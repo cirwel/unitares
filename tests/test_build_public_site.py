@@ -74,6 +74,10 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     assert (tmp_path / "drift-audit.html").is_file()
     assert (tmp_path / "favicon.svg").is_file()
     assert 'rel="icon" href="favicon.svg"' in landing
+    assert '<link rel="canonical" href="https://cirwel.github.io/unitares/">' in landing
+    assert '<meta property="og:url" content="https://cirwel.github.io/unitares/">' in landing
+    assert '<link rel="canonical" href="https://cirwel.github.io/unitares/glossary.html">' in glossary
+    assert '<meta property="og:url" content="https://cirwel.github.io/unitares/glossary.html">' in glossary
     assert "docs/public-site/index.md" in landing
 
 
@@ -121,6 +125,57 @@ def test_decision_case_study_is_linked_and_renders_the_comparison(tmp_path):
     assert "last available read" in trace[0].tail
     assert "proposes a feature freeze" in trace[1].tail
     assert "keep Discord as a fallback" in trace[2].tail
+
+    assert 'href="#searching-across-sessions"' in study
+    assert 'id="searching-across-sessions"' in study
+    live = figure("retrieval retrieval-live")
+    assert "Claude on the left and Gemini on the right" in live.findtext("figcaption/span")
+    split, available = live.findall("div/section")
+    totals = {"T3 alone": 0, "T3 + optional UNITARES": 0}
+    # Two models per topic, always Claude then Gemini. Check the specific
+    # misses as well as the totals so a swapped topic cannot silently pass.
+    for panel, topics, scores in (
+        (split, ["Accounts", "Portal", "Timeouts"], ["000000", "111011"]),
+        (available, ["Remote", "Migration", "Fallback"], ["111011", "111011"]),
+    ):
+        assert [s.text for s in panel.findall("div[@class='retrieval-topics']/span")] == topics
+        assert [s.text.rstrip(".") for s in panel.findall("details/p/strong")] == topics
+        for row, label, expected in zip(panel.findall("div[strong]"), totals, scores, strict=True):
+            assert row.text.strip() == label
+            pairs = row.findall("span[@aria-hidden='true']/span")
+            assert [len(pair.findall("i")) for pair in pairs] == [2, 2, 2]
+            blocks = "".join("1" if block.get("class") == "hit" else "0" for pair in pairs for block in pair)
+            assert blocks == expected
+            assert "".join(row.find("strong").itertext()) == f"{expected.count('1')}/6"
+            totals[label] += blocks.count("1")
+
+    prose = " ".join(study.split())
+    assert f"<strong>{totals['T3 + optional UNITARES']} complete answers out of 12</strong>" in prose
+    assert f"compared with <strong>{totals['T3 alone']} out of 12</strong>" in prose
+
+    assert 'href="#using-the-latest-reply"' in study
+    assert 'id="using-the-latest-reply"' in study
+    followup = figure("retrieval retrieval-followup")
+    replies, tasks = followup.findall("div/section")
+    assert "fallback" in replies.findtext("h3")
+    assert "one incident" in replies.findtext("p")
+    assert "settled task" in tasks.findtext("h3")
+    assert "recognized settled work in 8 of 8" in tasks.findtext("p")
+    assert "kept open work in 4 of 4" in tasks.findtext("p")
+    labels = ["Search alone", "With reminder", "With excerpts"]
+    for panel, size, counts in ((replies, 4, [3, 4, 4]), (tasks, 8, [8, 7, 7])):
+        for row, label, count in zip(panel.findall("div[strong]"), labels, counts, strict=True):
+            assert row.text.strip() == label
+            assert "".join(row.find("strong").itertext()) == f"{count}/{size}"
+            blocks = row.findall("span[@aria-hidden='true']/i")
+            assert len(blocks) == size
+            assert sum(block.get("class") == "hit" for block in blocks) == count
+    # Readers should see the stricter evidence check without expanding the method.
+    visible = prose.split('id="using-the-latest-reply"', 1)[1].split("<details", 1)[0]
+    assert "evidence visible in the logs or supplied excerpts" in visible
+    assert "<strong>all three groups scored 7 out of 8</strong>" in visible
+    assert "saved log cut off before the passage" in visible
+
     assert 'id="study-limits"' in study
     assert "t3-thread://" not in study
     assert "/Users/" not in study
@@ -396,6 +451,13 @@ def test_build_writes_normalized_cname(tmp_path):
     assert (tmp_path / "CNAME").read_text(encoding="utf-8") == (
         "docs.example.org\n"
     )
+    for filename, url in (
+        ("index.html", "https://docs.example.org/"),
+        ("glossary.html", "https://docs.example.org/glossary.html"),
+    ):
+        content = (tmp_path / filename).read_text(encoding="utf-8")
+        assert f'<link rel="canonical" href="{url}">' in content
+        assert f'<meta property="og:url" content="{url}">' in content
 
 
 def test_build_rewrites_relative_markdown_links_to_github_blobs(tmp_path):

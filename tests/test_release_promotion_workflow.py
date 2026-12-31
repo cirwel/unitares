@@ -1,7 +1,8 @@
-"""Structural guards for the release promotion workflow."""
+"""Structural guards for the approval-gated release promotion workflow."""
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -132,9 +133,8 @@ def test_promotion_is_dispatched_by_hand_for_one_tag():
     assert WORKFLOW["permissions"] == {"contents": "read"}
 
 
-def test_latest_moves_only_after_verification_and_acceptance():
-    # No environment: the promotion waits for its checks, not for a person.
-    assert "environment" not in JOBS["promote"]
+def test_latest_moves_only_behind_the_approval_environment():
+    assert JOBS["promote"]["environment"] == "release-promotion"
     assert set(JOBS["promote"]["needs"]) == {"verify", "native-bootstrap"}
     assert JOBS["native-bootstrap"]["needs"] == "verify"
     assert JOBS["native-bootstrap"]["uses"] == "./.github/workflows/native-bootstrap.yml"
@@ -301,18 +301,24 @@ def test_manual_publication_keeps_the_workflow_ref_bound_to_the_tag():
 
 
 def test_mutation_jobs_revalidate_before_writing():
-    # actions: read served only the removed environment reviewer lookup.
+    assert JOBS["verify"]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "attestations": "read",
+        "packages": "read",
+    }
     assert JOBS["promote"]["permissions"] == {
+        "actions": "read",
         "contents": "read",
         "attestations": "read",
         "packages": "write",
     }
-    assert "actions" not in JOBS["verify"]["permissions"]
+    assert JOBS["promote"]["environment"] == WORKFLOW["env"]["PROMOTION_ENVIRONMENT"] == "release-promotion"
     promote_names = [step.get("name") for step in JOBS["promote"]["steps"]]
-    assert promote_names.index("Revalidate release evidence before moving latest") < (
+    assert promote_names.index("Revalidate release evidence after approval") < (
         promote_names.index("Log in to GHCR")
     )
-    assert promote_names.index("Revalidate release evidence before moving latest") < (
+    assert promote_names.index("Revalidate release evidence after approval") < (
         promote_names.index("Point latest at the verified digest without rebuilding")
     )
     pin_names = [step.get("name") for step in JOBS["pin"]["steps"]]
@@ -320,8 +326,10 @@ def test_mutation_jobs_revalidate_before_writing():
         "Push a branch that advances PUBLISHED_VERSION"
     )
 
-    promote = _step("promote", "Revalidate release evidence before moving latest")["run"]
+    promote = _step("promote", "Revalidate release evidence after approval")["run"]
     assert "release_promotion_freshness.sh promote" in promote
+    assert '.reviewers[]?' in promote and ".reviewer.id" in promote
+    assert '.type == "User"' in promote and '.type == "Team"' in promote
     assert '--source-digest "$SOURCE_SHA"' in promote
     pin = _step("pin", "Refuse a stale pin re-run")["run"]
     assert "release_promotion_freshness.sh pin" in pin
@@ -473,7 +481,7 @@ def test_freshness_guard_requires_database_evidence_to_be_passed(tmp_path: Path)
     assert "POSTGRES_DIGEST must be set" in result.stderr
 
 
-def test_freshness_guard_refuses_latest_drift_since_verification(tmp_path: Path):
+def test_freshness_guard_refuses_latest_drift_during_approval(tmp_path: Path):
     repo, source_sha = _freshness_repo(tmp_path)
     result = _run_freshness(
         tmp_path,
@@ -484,7 +492,7 @@ def test_freshness_guard_refuses_latest_drift_since_verification(tmp_path: Path)
         latest_digest=DIGEST_B,
     )
     assert result.returncode != 0
-    assert "latest changed since verification" in result.stderr
+    assert "latest changed during approval" in result.stderr
 
 
 def test_freshness_guard_refuses_pin_when_latest_moved(tmp_path: Path):
@@ -517,7 +525,7 @@ def test_lease_plane_is_verified_like_the_server_image():
 
     # Both mutation jobs re-verify the lease plane before writing anything.
     for job, name in (
-        ("promote", "Revalidate release evidence before moving latest"),
+        ("promote", "Revalidate release evidence after approval"),
         ("pin", "Refuse a stale pin re-run"),
     ):
         step = _step(job, name)
@@ -558,7 +566,7 @@ def test_database_is_verified_wherever_the_tagged_compose_pulls_it():
     assert '--source-ref "refs/tags/$RELEASE_TAG"' in provenance
     assert '--source-digest "$SOURCE_SHA"' in provenance
     for job, name in (
-        ("promote", "Revalidate release evidence before moving latest"),
+        ("promote", "Revalidate release evidence after approval"),
         ("pin", "Refuse a stale pin re-run"),
     ):
         step = _step(job, name)
@@ -660,8 +668,8 @@ def test_tagged_compose_refuses_a_database_or_server_pin_from_another_release(tm
         assert f"does not pin {image}:v2.23.0" in stale.stderr
 
 
-def test_an_existing_pin_branch_stops_the_run_before_promotion():
-    """A re-dispatch must not move latest again only to fail at git push."""
+def test_an_existing_pin_branch_stops_the_run_before_approval():
+    """A re-dispatch must not re-run the approval only to fail at git push."""
     verify = _step("verify", "Require the newest release, ahead of PUBLISHED_VERSION")["run"]
     assert 'ls-remote --exit-code --heads origin "publish/$RELEASE_TAG"' in verify
     pin = _step("pin", "Push a branch that advances PUBLISHED_VERSION")["run"]
@@ -678,6 +686,7 @@ def _run_pin_evidence_check(
     tmp_path: Path,
     *,
     draft: str = "false",
+    prerelease: str = "false",
     attestation: str = '[{"verificationResult":{"verified":true}}]',
     attestation_exit_code: int = 0,
 ) -> subprocess.CompletedProcess[str]:
@@ -689,7 +698,7 @@ def _run_pin_evidence_check(
 set -euo pipefail
 case "${1:-} ${2:-}" in
   "release view")
-    printf '%s\n' "$FAKE_RELEASE_DRAFT"
+    printf '{"isDraft":%s,"isPrerelease":%s}\n' "$FAKE_RELEASE_DRAFT" "$FAKE_RELEASE_PRERELEASE"
     ;;
   "attestation verify")
     printf '%s\n' "$FAKE_ATTESTATION"
@@ -718,6 +727,7 @@ esac
         "LEASE_PLANE_DIGEST": DIGEST_L,
         "GITHUB_REPOSITORY": "cirwel/unitares",
         "FAKE_RELEASE_DRAFT": draft,
+        "FAKE_RELEASE_PRERELEASE": prerelease,
         "FAKE_ATTESTATION": attestation,
         "FAKE_ATTESTATION_EXIT_CODE": str(attestation_exit_code),
     }
@@ -739,7 +749,13 @@ def test_pin_evidence_recheck_accepts_a_published_attested_release(tmp_path: Pat
 def test_pin_evidence_recheck_refuses_a_draft_release(tmp_path: Path):
     result = _run_pin_evidence_check(tmp_path, draft="true")
     assert result.returncode != 0
-    assert "no longer has a published release page" in result.stderr
+    assert "no longer has a published non-prerelease GitHub release" in result.stderr
+
+
+def test_pin_evidence_recheck_refuses_a_prerelease(tmp_path: Path):
+    result = _run_pin_evidence_check(tmp_path, prerelease="true")
+    assert result.returncode != 0
+    assert "no longer has a published non-prerelease GitHub release" in result.stderr
 
 
 def test_pin_evidence_recheck_refuses_missing_or_invalid_attestation(tmp_path: Path):
@@ -748,6 +764,220 @@ def test_pin_evidence_recheck_refuses_missing_or_invalid_attestation(tmp_path: P
 
     empty = _run_pin_evidence_check(tmp_path, attestation="[]")
     assert empty.returncode != 0
+
+
+def _run_gate(
+    tmp_path: Path,
+    environment_response: str,
+    *,
+    gh_exit_code: int = 0,
+) -> subprocess.CompletedProcess[str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [ "$FAKE_GH_EXIT_CODE" -ne 0 ]; then
+  printf '%s\n' "$FAKE_GH_RESPONSE"
+  exit "$FAKE_GH_EXIT_CODE"
+fi
+jq_filter=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --jq)
+      jq_filter=$2
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+if [ -z "$jq_filter" ]; then
+  echo "fake gh expected --jq" >&2
+  exit 2
+fi
+printf '%s\n' "$FAKE_GH_RESPONSE" | jq -r "$jq_filter"
+"""
+    )
+    gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+    script = _step("verify", "Refuse an ungated promotion environment")["run"]
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GITHUB_REPOSITORY": "cirwel/unitares",
+        "PROMOTION_ENVIRONMENT": WORKFLOW["env"]["PROMOTION_ENVIRONMENT"],
+        "FAKE_GH_RESPONSE": environment_response,
+        "FAKE_GH_EXIT_CODE": str(gh_exit_code),
+    }
+    # GitHub runs `run:` scripts with bash -e -o pipefail.
+    return subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def _run_promote_gate(
+    tmp_path: Path,
+    environment_response: str,
+    *,
+    gh_exit_code: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Execute promote's post-approval reviewer check directly from the workflow."""
+    bin_dir = tmp_path / "promote_bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [ "$FAKE_GH_EXIT_CODE" != "0" ]; then
+  printf '%s\n' "$FAKE_GH_RESPONSE"
+  exit "$FAKE_GH_EXIT_CODE"
+fi
+jq_filter=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --jq) jq_filter="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -z "$jq_filter" ]; then
+  echo "fake gh expected --jq" >&2
+  exit 2
+fi
+printf '%s\n' "$FAKE_GH_RESPONSE" | jq -r "$jq_filter"
+"""
+    )
+    gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+
+    work_dir = tmp_path / "promote_work"
+    ci_dir = work_dir / "scripts" / "ci"
+    ci_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = work_dir / "freshness_reached"
+    if sentinel.exists():
+        sentinel.unlink()
+    freshness = ci_dir / "release_promotion_freshness.sh"
+    freshness.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+printf 'reached\\n' > "{sentinel}"
+exit 42
+"""
+    )
+    freshness.chmod(freshness.stat().st_mode | stat.S_IEXEC)
+
+    script = _step("promote", "Revalidate release evidence after approval")["run"]
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GITHUB_REPOSITORY": "cirwel/unitares",
+        "PROMOTION_ENVIRONMENT": WORKFLOW["env"]["PROMOTION_ENVIRONMENT"],
+        "FAKE_GH_RESPONSE": environment_response,
+        "FAKE_GH_EXIT_CODE": str(gh_exit_code),
+    }
+    proc = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    return proc, sentinel
+
+
+def test_missing_environment_fails_closed(tmp_path: Path):
+    """gh prints the 404 body on stdout; that must not read as a reviewer count."""
+    result = _run_gate(
+        tmp_path,
+        '{"message":"Not Found","status":"404"}',
+        gh_exit_code=1,
+    )
+    assert result.returncode != 0
+    assert "must exist with a required reviewer" in result.stderr
+
+    promote_result, sentinel = _run_promote_gate(
+        tmp_path,
+        '{"message":"Not Found","status":"404"}',
+        gh_exit_code=1,
+    )
+    assert promote_result.returncode == 1
+    assert "no longer has a required reviewer" in promote_result.stderr
+    assert not sentinel.exists()
+
+
+def test_environment_without_reviewers_fails_closed(tmp_path: Path):
+    response = '{"protection_rules": []}'
+    assert _run_gate(tmp_path, response).returncode != 0
+    promote_result, sentinel = _run_promote_gate(tmp_path, response)
+    assert promote_result.returncode == 1
+    assert "no longer has a required reviewer" in promote_result.stderr
+    assert not sentinel.exists()
+
+
+def test_required_reviewer_rule_without_people_fails_closed(tmp_path: Path):
+    for reviewers in ("[]", "null"):
+        response = (
+            '{"protection_rules": [{"type":"required_reviewers",'
+            f'"reviewers":{reviewers}'
+            "}]}"
+        )
+        json.loads(response)
+        result = _run_gate(tmp_path, response)
+        assert result.returncode != 0
+        assert "must exist with a required reviewer" in result.stderr
+        promote_result, sentinel = _run_promote_gate(tmp_path, response)
+        assert promote_result.returncode == 1
+        assert "no longer has a required reviewer" in promote_result.stderr
+        assert not sentinel.exists()
+
+    missing_reviewers = '{"protection_rules":[{"type":"required_reviewers"}]}'
+    json.loads(missing_reviewers)
+    result = _run_gate(tmp_path, missing_reviewers)
+    assert result.returncode != 0
+    assert "must exist with a required reviewer" in result.stderr
+    promote_result, sentinel = _run_promote_gate(tmp_path, missing_reviewers)
+    assert promote_result.returncode == 1
+    assert "no longer has a required reviewer" in promote_result.stderr
+    assert not sentinel.exists()
+
+
+def test_malformed_reviewer_entries_fail_closed(tmp_path: Path):
+    invalid_reviewers = [
+        "null",
+        "{}",
+        '{"type":"Robot","reviewer":{"id":7}}',
+        '{"type":"User","reviewer":null}',
+        '{"type":"User","reviewer":{}}',
+        '{"type":"Team","reviewer":{"id":0}}',
+        '{"type":"Team","reviewer":{"id":"7"}}',
+    ]
+    for reviewer in invalid_reviewers:
+        response = (
+            '{"protection_rules":[{"type":"required_reviewers","reviewers":['
+            f"{reviewer}"
+            "]}]}"
+        )
+        json.loads(response)
+        assert _run_gate(tmp_path, response).returncode != 0, reviewer
+        promote_result, sentinel = _run_promote_gate(tmp_path, response)
+        assert promote_result.returncode == 1, reviewer
+        assert not sentinel.exists(), reviewer
+
+
+def test_environment_with_a_reviewer_passes(tmp_path: Path):
+    response = (
+        '{"protection_rules": [{"type":"required_reviewers",'
+        '"reviewers":[{"type":"User","reviewer":{"id":7,"login":"operator"}}]}]}'
+    )
+    assert _run_gate(tmp_path, response).returncode == 0
+    promote_result, sentinel = _run_promote_gate(tmp_path, response)
+    assert promote_result.returncode == 42
+    assert sentinel.exists()
 
 
 def test_pin_regenerates_the_published_row_after_the_version_update():
@@ -762,3 +992,111 @@ def test_pin_regenerates_the_published_row_after_the_version_update():
     assert update < row < run.index("git add -u")
     assert "actions/runs/$GITHUB_RUN_ID" in run[row:]
     assert "releases/tag/$RELEASE_TAG" in run[row:]
+
+
+def test_promotion_verifies_master_first_parent_ancestry_version_and_non_prerelease(tmp_path: Path):
+    step = _step("verify", "Require the newest release, ahead of PUBLISHED_VERSION")
+    release_page_step = _step("verify", "Require a published release page")
+    promote_recheck_step = _step("promote", "Revalidate release evidence after approval")
+    pin_recheck_step = _step("pin", "Refuse a stale pin re-run")
+    for s in (release_page_step, promote_recheck_step, pin_recheck_step):
+        assert "isPrerelease" in s["run"]
+
+    # Behavioral check on Require a published release page with fake gh
+    gh_bin = tmp_path / "gh-bin"
+    gh_bin.mkdir()
+    fake_gh = gh_bin / "gh"
+    fake_gh.write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_RELEASE_JSON"\n')
+    fake_gh.chmod(0o755)
+    for payload, want_rc in (
+        ('{"isDraft":false,"isPrerelease":false}', 0),
+        ('{"isDraft":false,"isPrerelease":true}', 1),
+        ('{"isDraft":true,"isPrerelease":false}', 1),
+    ):
+        res = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", release_page_step["run"]],
+            env={
+                **os.environ,
+                "PATH": f"{gh_bin}:{os.environ['PATH']}",
+                "GH_TOKEN": "tok",
+                "GITHUB_REPOSITORY": "cirwel/unitares",
+                "RELEASE_TAG": "v2.22.3",
+                "FAKE_RELEASE_JSON": payload,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == want_rc, (payload, res.stderr)
+
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "master", str(repo)], check=True, capture_output=True)
+    _git(repo, "config", "user.name", "Release Test")
+    _git(repo, "config", "user.email", "release-test@example.com")
+    (repo / "VERSION").write_text("2.22.0\n")
+    (repo / "PUBLISHED_VERSION").write_text("2.22.0\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "v2.22.0")
+    _git(repo, "tag", "v2.22.0")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-u", "origin", "master")
+
+    def run_step(tag: str, version: str) -> subprocess.CompletedProcess[str]:
+        out = tmp_path / f"out-{tag}"
+        out.write_text("")
+        env = {
+            **os.environ,
+            "RELEASE_TAG": tag,
+            "VERSION": version,
+            "GITHUB_OUTPUT": str(out),
+        }
+        return subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", step["run"]],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Off-master side branch tag must be rejected
+    _git(repo, "checkout", "-b", "side")
+    (repo / "VERSION").write_text("2.22.1\n")
+    _git(repo, "add", "VERSION")
+    _git(repo, "commit", "-m", "side branch")
+    _git(repo, "tag", "v2.22.1")
+    _git(repo, "checkout", "master")
+    off_master = run_step("v2.22.1", "2.22.1")
+    assert off_master.returncode != 0
+    assert "not on master's first-parent history" in off_master.stderr
+
+    # Mismatched VERSION on master must be rejected
+    (repo / "VERSION").write_text("2.22.0\n")
+    (repo / "note.txt").write_text("master commit\n")
+    _git(repo, "add", "note.txt")
+    _git(repo, "commit", "-m", "forgot VERSION bump")
+    _git(repo, "tag", "v2.22.2")
+    bad_ver = run_step("v2.22.2", "2.22.2")
+    assert bad_ver.returncode != 0
+    assert "declares VERSION=2.22.0, expected 2.22.2" in bad_ver.stderr
+
+    # Proper release commit on master first-parent history with matching VERSION passes
+    (repo / "VERSION").write_text("2.22.3\n")
+    _git(repo, "add", "VERSION")
+    _git(repo, "commit", "-m", "release v2.22.3")
+    _git(repo, "tag", "v2.22.3")
+    good = run_step("v2.22.3", "2.22.3")
+    assert good.returncode == 0, good.stderr
+
+
+def test_pypi_publisher_verifies_master_first_parent_ancestry_and_version():
+    pypi_wf = yaml.safe_load((ROOT / ".github/workflows/publish-server-pypi.yml").read_text())
+    steps = pypi_wf["jobs"]["build"]["steps"]
+    checkout = next(s for s in steps if s.get("name") == "Check out master for the published version")
+    assert checkout["with"]["fetch-depth"] == 0
+    decide = next(s for s in steps if s.get("id") == "release")
+    assert "first_parents=$(git rev-list --first-parent HEAD)" in decide["run"]
+    assert 'grep -qxF -- "$tag_sha" <<< "$first_parents"' in decide["run"]
+    assert 'git show "refs/tags/$tag:VERSION"' in decide["run"]

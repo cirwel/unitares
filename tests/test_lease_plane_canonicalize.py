@@ -41,7 +41,7 @@ def test_canonicalize_case_detection_uses_tmpfile_probe():
 def test_canonicalize_resolves_var_to_private_var_on_macos():
     """Runtime check: os.path.realpath on macOS must double-resolve so
     /var/folders/.../tmpfile and /private/var/folders/.../tmpfile produce the same form."""
-    from src.lease_plane import canonicalize as canon
+    from unitares_sdk.lease_plane import canonicalize as canon
 
     if not Path("/private/var").exists() or not Path("/var").exists():
         pytest.skip("not on a macOS-style filesystem with /var → /private/var symlink")
@@ -256,7 +256,7 @@ def test_file_canonicalization_case_insensitive_apfs():
     Pins the §9 named gate `test_file_canonicalization_case_insensitive_apfs`."""
     import tempfile
 
-    from src.lease_plane.canonicalize import canonicalize, _is_case_insensitive
+    from unitares_sdk.lease_plane.canonicalize import canonicalize, _is_case_insensitive
 
     if not _is_case_insensitive():
         pytest.skip("filesystem is case-sensitive; gate premise N/A")

@@ -642,7 +642,7 @@ async def http_residents(request):
 
 
 # ---------------------------------------------------------------------------
-# Resident tag-hygiene audit — Vigil consumes this to detect tag drift
+# Resident tag-hygiene audit — detects missing required tags on active residents
 # ---------------------------------------------------------------------------
 
 async def http_resident_tag_audit(request):
@@ -653,12 +653,12 @@ async def http_resident_tag_audit(request):
         {
             "success": true,
             "required_tags": ["persistent", "autonomous"],
-            "checked": ["Vigil", "Sentinel", "Watcher", "Chronicler", "Lumen"],
+            "checked": ["examplemonitor", "examplewriter"],
             "missing": {
-                "Watcher": ["autonomous"],
+                "examplewriter": ["autonomous"],
                 ...
             },
-            "ok_count": 4
+            "ok_count": 1
         }
 
     `missing` is empty when the fleet is healthy. Each entry is a sorted list

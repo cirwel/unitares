@@ -299,6 +299,16 @@ async def test_check_working_state_points_at_the_gate_it_returns(
         assert "writes_held says whether a lifecycle hold applies" in data["next_action"]
         assert "write_gate says" not in data["next_action"]
 
+    from src.mcp_handlers.shared import lazy_mcp_server
+
+    meta = lazy_mcp_server.agent_metadata[first["agent_id"]]
+    with patch.object(meta, "status", "waiting_input"):
+        waiting = json.loads((await dispatch_tool(
+            "check_working_state", {"agent_id": first["agent_id"]},
+        ))[0].text)
+    assert "agent(action='resume')" in waiting["next_action"]
+    assert waiting["action_summary"]["writes_held"] is False
+
 
 @pytest.mark.legacy_identity_defaults
 @pytest.mark.asyncio
@@ -875,7 +885,7 @@ def _recovery_patches(module, server, agent_uuid, store):
     stack.enter_context(patch(f"{module}.mcp_server", server))
     stack.enter_context(patch(f"{module}.require_registered_agent", return_value=(agent_uuid, None)))
     stack.enter_context(patch("src.mcp_handlers.knowledge.handlers.store_discovery_internal", store))
-    stack.enter_context(patch("src.agent_storage.update_agent", new_callable=AsyncMock))
+    stack.enter_context(patch("src.agent_storage.transition_response_state", return_value="paused"))
     stack.enter_context(patch("src.agent_storage.persist_runtime_state", new_callable=AsyncMock))
     stack.enter_context(patch(
         "src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", new_callable=AsyncMock,
@@ -948,13 +958,13 @@ async def test_reviewed_recovery_does_not_resume_an_archived_or_deleted_agent(no
     with _recovery_patches(module, server, agent_uuid, store), patch(
         "src.mcp_handlers.utils.verify_agent_ownership", return_value=True,
     ):
-        from src.agent_storage import update_agent
+        from src.agent_storage import transition_response_state
 
         data = json.loads((await handle_self_recovery_review({
             "_agent_uuid": agent_uuid,
             "reflection": "I repeated the same failing step instead of reading the error.",
         }))[0].text)
-        update_agent.assert_not_awaited()
+        transition_response_state.assert_not_awaited()
 
     assert data["success"] is False
     assert data["error_code"] == "INVALID_STATUS_TRANSITION"
@@ -977,12 +987,12 @@ async def test_operator_resume_does_not_resume_an_archived_or_deleted_agent(no_a
     with _recovery_patches(module, server, "operator-agent", store), patch(
         "src.mcp_handlers.identity.operator.is_operator_caller", return_value=True,
     ):
-        from src.agent_storage import update_agent
+        from src.agent_storage import transition_response_state
 
         data = json.loads((await handle_operator_resume_agent({
             "_agent_uuid": "operator-agent", "target_agent_id": target, "reason": "bring it back",
         }))[0].text)
-        update_agent.assert_not_awaited()
+        transition_response_state.assert_not_awaited()
 
     assert data["success"] is False
     assert data["error_code"] == "INVALID_STATUS_TRANSITION"
@@ -992,14 +1002,58 @@ async def test_operator_resume_does_not_resume_an_archived_or_deleted_agent(no_a
 
 
 @pytest.mark.asyncio
-async def test_operator_resume_on_a_no_assessor_server_reads_and_records_no_state(no_assessor):
+@pytest.mark.parametrize("method", ["quick", "operator", "review"])
+async def test_refused_resume_records_only_the_independent_reflection(no_assessor, method):
+    from src.mcp_handlers.lifecycle import operations, self_recovery
+
+    target = "agent-waiting"
+    server, meta = _paused_recovery_server(target)
+    meta.status, meta.paused_at = "waiting_input", None
+    server.agent_metadata["operator-agent"] = SimpleNamespace(status="active")
+    caller = "operator-agent" if method == "operator" else target
+    store = AsyncMock()
+    module = operations if method == "review" else self_recovery
+    with (
+        _recovery_patches(module.__name__, server, caller, store),
+        patch("src.agent_storage.transition_response_state", new_callable=AsyncMock, return_value=False) as resume,
+        patch.object(self_recovery, "verify_agent_ownership", return_value=True),
+        patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True),
+        patch("src.mcp_handlers.identity.operator.is_operator_caller", return_value=True),
+    ):
+        if method == "operator":
+            result = await self_recovery.handle_operator_resume_agent({
+                "_agent_uuid": caller, "target_agent_id": target, "reason": "resume after waiting",
+            })
+        elif method == "review":
+            result = await operations.handle_self_recovery_review({
+                "_agent_uuid": caller, "reflection": "I checked the previous failure before retrying.",
+            })
+        else:
+            result = await self_recovery.handle_quick_resume({"_agent_uuid": caller})
+
+    data = json.loads(result[0].text)
+    resume.assert_awaited_once()
+    assert data["error_code"] == "AGENT_NOT_RESUMABLE"
+    assert meta.status == "waiting_input"
+    if method == "review":
+        assert store.await_args.kwargs["discovery_type"] == "recovery_reflection"
+        assert data["reflection_logged"] is True
+    else:
+        store.assert_not_awaited()
+    assert data["target_agent_id" if method == "operator" else "agent_id"] == target
+    assert "operator" in data["recovery"]["action"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit_fails", [False, True])
+async def test_operator_resume_on_a_no_assessor_server_reads_and_records_no_state(no_assessor, audit_fails):
     module = "src.mcp_handlers.lifecycle.self_recovery"
     from src.mcp_handlers.lifecycle.self_recovery import handle_operator_resume_agent
 
     target = "agent-none-target"
     server, meta = _paused_recovery_server(target)
     server.agent_metadata["operator-agent"] = SimpleNamespace(status="active")
-    store = AsyncMock()
+    store = AsyncMock(side_effect=RuntimeError("audit unavailable") if audit_fails else None)
     with _recovery_patches(module, server, "operator-agent", store), patch(
         "src.mcp_handlers.identity.operator.is_operator_caller", return_value=True,
     ):
@@ -1008,6 +1062,7 @@ async def test_operator_resume_on_a_no_assessor_server_reads_and_records_no_stat
         }))[0].text)
 
     assert data["action"] == "operator_resume" and data["assessor"] == "none", data
+    assert ("failed" in data["audit_note"]) == audit_fails
     assert meta.status == "active"
     _assert_no_reading(data)
     assert "target_metrics" not in data and "recovery_policy" not in data
@@ -1106,8 +1161,10 @@ def test_core_record_tools_are_never_refused(no_assessor):
     for tool, arguments in (
         ("process_agent_update", {}), ("sync_state", {}), ("get_governance_metrics", {}),
         ("check_working_state", {}), ("record_result", {}), ("outcome_event", {}),
-        ("knowledge", {"action": "search"}), ("store_finding", {}),
+        ("knowledge", {"action": "search"}), ("store_finding", {}), ("update_finding", {}),
         ("search_shared_memory", {}), ("request_review", {}), ("dialectic", {"action": "request"}),
+        ("file_claim", {"action": "claim"}), ("file_claim", {"action": "check"}),
+        ("file_claim", {"action": "release"}), ("consult", {}),
         ("export", {"action": "file", "complete_package": True}),
         ("onboard", {}), ("start_session", {}), ("identity", {}), ("agent", {"action": "get"}),
     ):
@@ -1162,7 +1219,7 @@ def test_instructions_describe_a_no_assessor_server(no_assessor, mode):
     )
 
     text = build_server_instructions(mode)
-    assert "no assessor runs here, so it returns no verdict or risk." in text
+    assert "no assessor runs here, so no verdict or risk." in text
     assert "raw recommendation, and effective action" not in text
     assert len(text.encode("utf-8")) <= INSTRUCTIONS_MAX_BYTES
     for phrase in _REQUIRED_IN_EVERY_MODE + _REQUIRED_BY_MODE[mode]:
@@ -1176,8 +1233,9 @@ def test_instructions_on_the_default_server_are_unchanged(monkeypatch):
     monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
     text = build_server_instructions("progressive")
     assert (
-        "sync_state records a check-in, raw recommendation, and effective action; "
-        "a bounded excerpt of its report text is kept."
+        "Call sync_state at milestones (a handoff, a revised belief): it records a "
+        "check-in, raw recommendation, and effective action, and keeps a bounded "
+        "excerpt of its report text."
     ) in text
     assert "no assessor" not in text
 

@@ -5,8 +5,8 @@ evaluation result, or evidence that the model is correct.
 
 UNITARES contains no musical vocabulary in its running code. The deployed
 decision path uses behavioral signals, EISV blends, warmup thresholds,
-and self-relative risk scoring. ODE state also supplies structural policy
-checks and feeds later behavioral observations. Read
+and self-relative risk scoring. ODE state also supplies structural policy checks (legacy ODE coherence/regime
+self-loops into behavioral observations are excluded by default under `SN1`). Read
 [`EISV_COMPUTATION.md`](../EISV_COMPUTATION.md) for the actual formulas and the
 deployed-versus-research boundary.
 
@@ -23,7 +23,7 @@ measurement, but it is not an equivalence between music theory and governance.
 | **Establishing a key** | Building an agent-specific behavioral baseline | With the current constants, self-relative scoring becomes available at 25 check-ins (`baseline_confidence >= 0.8`) against a 30-update warmup target. Absolute safety floors still apply. |
 | **Playing within a tonal context** | Remaining near the agent's established behavioral range | Near-baseline behavior is not automatically safe or correct; the reference frame describes what is typical for that agent. |
 | **Chromatic movement** | A change in the deployed `S` drift blend | `S` is not literal musical distance or Shannon entropy. A deviation may be exploration, noise, or instability; policy must interpret it with other evidence. |
-| **Intonation** | Calibration: comparing confidence with recorded evidence | I is a blend, not a claim-accuracy score. Its deployed calibration input is a lifetime fleet strategic aggregate; external outcomes have their own producer and scope. |
+| **Intonation** | Calibration: comparing confidence with recorded evidence | I is a blend, not a claim-accuracy score. Under default `SN1` (`UNITARES_PER_AGENT_I_CALIBRATION=1`), its calibration input is eligible per-agent tactical calibration (holding unread under `HU1` when unavailable); external outcomes have their own producer and scope. |
 | **Modulation** | A possible regime shift in the agent's behavior | Regime telemetry describes change. It does not prove that a new baseline is legitimate or beneficial. |
 | **Accumulated tension** | `V`, a separate EMA of the raw `E_obs − I_obs` gap | V has its own smoothing rate and generally differs from current E minus I. Behavioral V contributes to assessment; ODE V is a separate state used by structural checks. Neither is musical tension. |
 

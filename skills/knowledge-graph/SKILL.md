@@ -3,7 +3,7 @@ name: knowledge-graph
 description: >
   Use when an agent needs to search the shared knowledge graph, contribute a discovery,
   or update existing entries. Covers search, tagging, discovery types, and status lifecycle.
-last_verified: "2026-11-28"
+last_verified: "2026-12-30"
 freshness_days: 21
 source_files:
   - unitares/src/knowledge_notices.py
@@ -11,6 +11,7 @@ source_files:
   - unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql
   - unitares/src/knowledge_authority.py
   - unitares/src/mcp_handlers/knowledge/handlers.py
+  - unitares/src/mcp_handlers/knowledge/mutation_helpers.py
   - unitares/src/mcp_handlers/knowledge/read_metadata.py
   - unitares/src/mcp_handlers/knowledge/search_helpers.py
   - unitares/src/mcp_handlers/knowledge/validation_helpers.py
@@ -42,17 +43,25 @@ source_files:
 
 ## What It Is
 
-Shared institutional memory across all agents, backed by PostgreSQL (canonical
-rows) with Apache AGE (graph edges under `UNITARES_KNOWLEDGE_BACKEND=age`,
-required by the server either way except under the `unitares` command; native installs default to `postgres`
-full-text search, and the `unitares` command also searches by meaning, without AGE). Discoveries persist across sessions for every agent.
+Shared institutional memory across all agents, backed by PostgreSQL as the sole
+canonical knowledge graph backend (relational rows, tags, edges, and
+semantic/hybrid search via pure-NumPy `UNITARES_EMBEDDING_RUNTIME=numpy` or
+optional `pgvector` + `bge-m3`; Apache AGE is retired and
+`UNITARES_KNOWLEDGE_BACKEND=age` is a deprecated alias for `postgres`).
+Discoveries persist across sessions for every agent.
+
+- **Progressive surface:** `search_shared_memory` and `store_finding` are
+  advertised by default. `update_finding`, `leave_note`, and the `knowledge`
+  router are omitted from the 14-tool progressive listing — invoke them via
+  `use_tool(tool_name=..., arguments={...})` (direct calls work under
+  `UNITARES_TOOL_ADVERTISEMENT=full`).
 
 ## Search Before Creating
 
 Always search before adding new entries to avoid duplicating knowledge:
 
-```
-search_shared_memory(query="description of what you're looking for", tags=["relevant", "tags"], limit=10)
+```json
+search_shared_memory({"query": "description of what you're looking for", "tags": ["relevant", "tags"], "limit": 10})
 ```
 
 - `search_shared_memory` is the lean workflow alias for `knowledge(action="search")`
@@ -77,23 +86,19 @@ search_shared_memory(query="description of what you're looking for", tags=["rele
   open its full `details`, inspect `superseded_by`, `corrected_by` (open
   that newer entry too) and `resolution_notes`, and check canonical evidence. A summary or recent timestamp is not verification.
 
-When a search returns `more_results`, `archived_cold_fallback`, `imported_omitted`,
-`resolution_notes` offsets, or `staleness_warning`, read
-`references/search-and-notices.md`
-(remote MCP: `skills(name="knowledge-graph", reference="search-and-notices.md")`).
-
 ## Quick Contribution and CRUD
 
-Prefer `store_finding` / `update_finding` for structured work, or
-`knowledge(action="note")` / `leave_note()` for quick notes:
+Call `store_finding` directly for new entries; invoke `update_finding`,
+`leave_note`, or `knowledge` router actions via `use_tool`:
 
-```
-store_finding(
-  summary="What was found",
-  discovery_type="bug_found",
-  details="Evidence and impact",
-  tags=["domain", "component"]
-)
+```json
+store_finding({
+  "client_session_id": "<client_session_id>",
+  "summary": "What was found",
+  "discovery_type": "bug_found",
+  "details": "Evidence and impact",
+  "tags": ["domain", "component"]
+})
 ```
 
 - When checked evidence changes a finding's conclusion, update `summary` to the
@@ -103,12 +108,12 @@ store_finding(
 - To reply to another finding, pass `response_to={"discovery_id": ..., "response_type": ...}`.
 - To supersede an outdated finding in one call, pass `supersedes="<prior discovery_id>"` on `store_finding`.
 
-| Action (`knowledge(action=...)`) | Purpose |
+| Action via `use_tool(tool_name="knowledge", arguments={"action": ...})` | Purpose |
 |---|---|
-| `store` / `update` / `note` | Create (`store_finding`), modify (`update_finding`), or leave a quick note |
+| `store` / `update` / `note` | Create (`store_finding`), modify (`use_tool` → `update_finding`), or leave a quick note (`use_tool` → `leave_note`) |
 | `search` / `get` / `details` | Search (`search_shared_memory`), fetch one agent's rows or ID, or paginate full `details` (`offset`, `length` default 2000; `include_response_chain=true`) |
-| `list` / `stats` / `audit` | Raw counts, lifecycle buckets, or read-only staleness audit (`scope`: `open`\|`all`\|`by_agent`) |
-| `supersede` | Create a `SUPERSEDES` edge (`discovery_id` → `supersedes_id`, SQL `discovery_edges` + AGE when enabled) and mark older `superseded` |
+| `list` / `stats` / `audit` | Raw counts, lifecycle buckets, or read-only staleness audit (`scope`: `open`\|`all`\|`by_agent`; `exclude_types` / `exclude_tags` leave rows out of `top_stale` before the `top_n` cut) |
+| `supersede` | Create a `supersedes` edge (`discovery_id` → `supersedes_id` in `knowledge.discovery_edges`) and mark older `superseded` |
 | `promote` | Create a `governed_claim` from an imported memory + non-memory `evidence_ids` + `verification_basis` + `decision_standard` |
 | `synthesize` / `cleanup` | Roll up a topic tag into a `topic_rollup`, or run lifecycle archival passes (`dry_run` defaults true; never deletes) |
 | `notices` | Acknowledge received `knowledge_changes` revision UUIDs or mute/unmute delivery |
@@ -159,40 +164,60 @@ non-owners may close them only via `resolved`, `closed`, or `wont_fix`.
   after 7 days — never tag a durable finding about tests with `test`.
   `permanent`, `foundational`, `architecture`, `decision` (and types
   `architectural_decision`, `learning`, `pattern`) prevent auto-archival
-  (permanence wins on tie). `knowledge(action="cleanup")` scans up to `5,000`
-  rows per status bucket across newest-first pages (`MAX_QUERY_PAGES = 5` at
-  `1,000` rows/page) and also sweeps stale open public
-  `trajectory_continuity_score` nodes after 30 days (`r1_scores_archived`).
-  `store(..., supersedes=<older>)` refuses only when the older row carries a
-  permanent **tag** (`knowledge(action="supersede")` does not check tags).
+  (permanence wins on tie). Cleanup scans up to `5,000` rows per status bucket
+  across newest-first pages (`MAX_QUERY_PAGES = 5` at `1,000` rows/page) and
+  sweeps stale open public `trajectory_continuity_score` nodes after 30 days
+  (`r1_scores_archived`). `store_finding(..., supersedes=<older>)` refuses only
+  when the older row carries a permanent **tag** (`action="supersede"` does not
+  check tags).
 
 ## Closing the Loop
 
 When closing a finding (`resolved`, `closed`, `wont_fix`, `superseded`), pass
-`resolution_notes`, `closure_class`, and `closure_evidence`:
+`resolution_notes`, `closure_class`, and structured `closure_evidence` via
+`use_tool`:
 
-- `closure_class`: `fix_verified` (evidence: `deployed`, `observed`),
-  `unobserved` (evidence: `window`, `instrument_check`), `not_reproducible`,
-  `obsolete`, or `duplicate`.
+```json
+use_tool({
+  "tool_name": "update_finding",
+  "arguments": {
+    "client_session_id": "<client_session_id>",
+    "discovery_id": "<discovery-id>",
+    "status": "resolved",
+    "closure_class": "fix_verified",
+    "closure_evidence": {"deployed": "<commit/build>", "observed": "<verification signal>"},
+    "resolution_notes": "Deployed and verified."
+  }
+})
+```
+
+- `closure_class`: `fix_verified` (required `closure_evidence`: `{"deployed", "observed"}`),
+  `unobserved` (required `closure_evidence`: `{"window", "instrument_check"}`),
+  `not_reproducible`, `obsolete`, or `duplicate`.
 - Keep evidence values short pointers (commits, build SHAs, queries; 8 KiB JSON
   cap; 96 KiB details cap). Omitted fields on `update_finding` are preserved.
 - Reopening (`open`/`disputed`) clears `closure_class` and `closure_evidence`.
-- Periodically audit open debt with `knowledge(action="audit")` and preview
-  cleanup with `knowledge(action="cleanup")`.
+- Periodically audit open debt with
+  `use_tool(tool_name="knowledge", arguments={"action": "audit"})` and preview
+  cleanup with `use_tool(tool_name="knowledge", arguments={"action": "cleanup"})`.
 
 ## Authority, Synthesis, and Change Notices (Quick Pointers)
 
 - **Promoting imported memory**: imported rows are context, not policy; use
-  `knowledge(action="promote")` with independent non-memory evidence to mint an
-  attributable `governed_claim` with `provenance.transition_receipt`. When
-  promoting, verifying transition receipts, or running topic synthesis
-  (`topic_rollup` / `consolidation_hint`), read
-  `references/authority-and-synthesis.md`
-  (remote MCP: `skills(name="knowledge-graph", reference="authority-and-synthesis.md")`).
+  `use_tool(tool_name="knowledge", arguments={"action": "promote", ...})` with
+  independent non-memory evidence to mint an attributable `governed_claim` with
+  `provenance.transition_receipt`. When promoting, verifying transition
+  receipts, or running topic synthesis (`topic_rollup` / `consolidation_hint`),
+  read `references/authority-and-synthesis.md` (remote MCP — wrap in `use_tool`
+  on the progressive surface:
+  `skills(name="knowledge-graph", reference="authority-and-synthesis.md")`).
 - **Active-session change notices**: successful tool calls may include
   unprompted `knowledge_changes` (up to 3 coalesced row/revision pointers for
   your proved UUID). Read details before acting, and acknowledge exact revision
-  UUIDs via `knowledge(action="notices", acknowledge=[...])`. When handling
-  `knowledge_changes`, `gap_token`, `resolution_notes` offsets, or closure/staleness
-  edge cases, read `references/search-and-notices.md`
-  (remote MCP: `skills(name="knowledge-graph", reference="search-and-notices.md")`).
+  UUIDs via
+  `use_tool(tool_name="knowledge", arguments={"action": "notices", "acknowledge": ["<revision-uuid>"]})`.
+  When handling `more_results`, `archived_cold_fallback`, `imported_omitted`,
+  `knowledge_changes`, `gap_token`, `resolution_notes` offsets, or
+  closure/staleness edge cases, read `references/search-and-notices.md` (remote
+  MCP — wrap in `use_tool` on the progressive surface:
+  `skills(name="knowledge-graph", reference="search-and-notices.md")`).

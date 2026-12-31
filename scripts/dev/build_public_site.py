@@ -225,12 +225,21 @@ def add_glossary_anchors(data: dict, tokens: list[dict]) -> dict:
     return data
 
 
-def page(*, title: str, description: str, nav: str, source_path: str, body: str) -> str:
+def page(
+    *,
+    title: str,
+    description: str,
+    nav: str,
+    source_path: str,
+    body: str,
+    canonical_url: str,
+) -> str:
     """Fill the shared shell. ``nav`` names the section to mark as current."""
     text = PAGE_TEMPLATE.read_text(encoding="utf-8")
     values = {
         "TITLE": html.escape(title),
         "DESCRIPTION": html.escape(description),
+        "CANONICAL_URL": html.escape(canonical_url, quote=True),
         "SITE_URL": SITE_URL,
         "REPO_URL": REPO_URL,
         "SOURCE_PATH": source_path,
@@ -608,13 +617,19 @@ def latest_drift_audit() -> Path | None:
 
 
 def build(out_dir: Path, cname: str | None) -> None:
+    cname = cname.strip() if cname else None
+    canonical_base = f"https://{cname}/" if cname else SITE_URL
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(FAVICON, out_dir / "favicon.svg")
     for name in SITE_ASSETS:
         shutil.copyfile(ASSETS / name, out_dir / name)
 
     def _write(name: str, **fields: str) -> None:
-        out_dir.joinpath(name).write_text(page(**fields), encoding="utf-8")
+        path = "" if name == "index.html" else name
+        canonical_url = f"{canonical_base}{path}"
+        out_dir.joinpath(name).write_text(
+            page(canonical_url=canonical_url, **fields), encoding="utf-8"
+        )
 
     _write(
         "index.html",
@@ -713,7 +728,7 @@ def build(out_dir: Path, cname: str | None) -> None:
 
     # Optional custom domain for GitHub Pages.
     if cname:
-        out_dir.joinpath("CNAME").write_text(cname.strip() + "\n", encoding="utf-8")
+        out_dir.joinpath("CNAME").write_text(cname + "\n", encoding="utf-8")
 
     print(f"Built public site -> {out_dir} ({'with' if cname else 'no'} CNAME)")
 

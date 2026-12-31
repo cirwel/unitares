@@ -223,6 +223,10 @@ def _isolate_db_backend(monkeypatch):
     # redacted public node. Returns None on the real path; AsyncMock
     # leak-prevention requires an explicit stub.
     mock_backend.kg_add_discovery.return_value = None
+    mock_backend.kg_get_superseded_by = AsyncMock(return_value={})
+    mock_backend.kg_get_corrected_by = AsyncMock(return_value={})
+    mock_backend.kg_resolve_supersession = AsyncMock(return_value={})
+    mock_backend.kg_resolve_corrections = AsyncMock(return_value={})
     # Audit/tool operations
     mock_backend.append_audit_event.return_value = True
     mock_backend.query_audit_events.return_value = []
@@ -559,9 +563,26 @@ def _isolate_repo_data_writers(tmp_path_factory):
     mp.setattr(sequential_calibration, "DEFAULT_STATE_FILE", seq_file)
     mp.setattr(sequential_calibration, "_sequential_calibration_tracker_instance", None)
 
+    # Isolate agent state files (data/agents/{agent_id}_state.json) per worker
+    # so concurrent pytest workers never race on or delete each other's files.
+    env_state_root = os.environ.get("UNITARES_TEST_AGENT_STATE_ROOT")
+    agent_state_root = Path(env_state_root) if env_state_root else (root / "agent_state")
+    global _ISOLATED_AGENT_STATE_ROOT
+    prev_state_root = _ISOLATED_AGENT_STATE_ROOT
+    _ISOLATED_AGENT_STATE_ROOT = agent_state_root
+
+    from tests.helpers.agent_state_isolation import install_agent_state_isolation
+
+    install_agent_state_isolation(
+        agent_state_root,
+        repo_root=Path(__file__).resolve().parent.parent,
+        setattr_fn=mp.setattr,
+    )
+
     try:
         yield root
     finally:
+        _ISOLATED_AGENT_STATE_ROOT = prev_state_root
         mp.undo()
 
 
@@ -661,6 +682,17 @@ def _safe_background_task_spawns(monkeypatch):
     monkeypatch.setattr(background_tasks, "create_tracked_task", _safe_create_task)
 
 
+@pytest.fixture
+def no_live_embeddings(monkeypatch):
+    """Keep text-only KG tests independent of installed embedding models.
+
+    Writes can schedule a background vector refresh and searches can encode a
+    query even for rows without vectors. Loading a model can contact the model
+    hub and leave OpenMP variables in the test process.
+    """
+    monkeypatch.setenv("UNITARES_EMBEDDING_RUNTIME", "none")
+
+
 @pytest.fixture(autouse=True)
 def _isolate_knowledge_graph_singleton():
     """
@@ -692,6 +724,26 @@ def _isolate_knowledge_graph_singleton():
     if module is not None:
         module._graph_instance = None
         module._graph_lock = None
+        module._age_deprecation_warned = False
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sentence_transformers(monkeypatch):
+    """Prevent accidental live SentenceTransformer loads and OpenMP env leaks.
+
+    On machines where ``sentence-transformers`` is installed globally,
+    background ``kg_embedding_refresh`` tasks spawned by ``KnowledgeGraphPostgres``
+    would otherwise hit HuggingFace over the network and import PyTorch/OpenMP
+    (setting ``KMP_DUPLICATE_LIB_OK`` / ``KMP_INIT_AT_FORK`` in ``os.environ``).
+    Tests exercising the SentenceTransformer path explicitly patch
+    ``SENTENCE_TRANSFORMERS_AVAILABLE = True`` with a fake module.
+    """
+    import src.embeddings as emb_module
+
+    monkeypatch.setattr(emb_module, "SENTENCE_TRANSFORMERS_AVAILABLE", False)
+    yield
+    emb_module._embeddings_service = None
+    emb_module._service_lock = None
 
 
 @pytest.fixture(autouse=True)
@@ -873,11 +925,22 @@ def _isolate_drift_telemetry(tmp_path, monkeypatch):
     dt_module._telemetry = old
 
 
+_ISOLATED_AGENT_STATE_ROOT: Path | None = None
+
+
+def _agent_state_root() -> Path:
+    if _ISOLATED_AGENT_STATE_ROOT is not None:
+        return _ISOLATED_AGENT_STATE_ROOT
+    env_state_root = os.environ.get("UNITARES_TEST_AGENT_STATE_ROOT")
+    if env_state_root:
+        return Path(env_state_root)
+    return Path(__file__).parent.parent
+
+
 @pytest.fixture(autouse=True, scope="session")
-def _cleanup_stale_ghost_files():
-    """Remove test agent files left over from previous test runs."""
-    from pathlib import Path
-    agents_dir = Path(__file__).parent.parent / "data" / "agents"
+def _cleanup_stale_ghost_files(_isolate_repo_data_writers):
+    """Remove test agent files left over in this worker's isolated agents dir."""
+    agents_dir = _agent_state_root() / "data" / "agents"
     if agents_dir.exists():
         for pattern in ["test_*_state.json", ".test_*_state.lock",
                         "mcp_*test*_state.json", ".mcp_*test*_state.lock"]:
@@ -890,17 +953,17 @@ def _cleanup_stale_ghost_files():
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_ghost_agent_state_files():
+def _cleanup_ghost_agent_state_files(_isolate_repo_data_writers):
     """
     Remove agent state files created during each test.
 
     Tests that call dispatch_tool("process_agent_update") or create
     UNITARESMonitor instances with load_state=True auto-save state to
-    data/agents/{agent_id}_state.json. Without per-test cleanup, these
-    accumulate and can cause cross-test contamination.
+    data/agents/{agent_id}_state.json inside this worker's isolated state root.
+    Without per-test cleanup, these accumulate and can cause cross-test
+    contamination.
     """
-    from pathlib import Path
-    agents_dir = Path(__file__).parent.parent / "data" / "agents"
+    agents_dir = _agent_state_root() / "data" / "agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
     pre_existing = set(agents_dir.iterdir())
 
@@ -1074,6 +1137,25 @@ async def live_postgres_backend(monkeypatch):
         await conn.execute(CALIBRATION_RESET_SQL)
 
     yield be
+    bg_mod = sys.modules.get("src.background_tasks")
+    if bg_mod is not None:
+        loop = asyncio.get_running_loop()
+        pending = [
+            t
+            for t in list(getattr(bg_mod, "_supervised_tasks", ()))
+            if not t.done() and t.get_loop() is loop
+        ]
+        if pending:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=2.0,
+                )
+            except asyncio.TimeoutError:
+                for t in pending:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
     await be.close()
 
 
@@ -1102,9 +1184,12 @@ def set_governance_config(monkeypatch):
 @pytest.fixture(autouse=True)
 def _reset_host_availability_cooldowns(monkeypatch):
     """Provider cooldowns are process-global; one test's recorded usage limit
-    must not make a host unavailable in the next. Their Redis copy is cut off
-    too, so a cooldown a test records is never written anywhere; the root
-    conftest already points REDIS_URL at an unreachable port as the backstop.
+    must not make a host unavailable in the next. Both its PostgreSQL and
+    legacy Redis copies are cut off too, so a cooldown a test records is never
+    written anywhere; the root conftest already mocks get_db() and points
+    REDIS_URL at an unreachable port as backstops.
+
+    Also resets in-process enrichment dedup fallback caches when loaded.
 
     Only a module already loaded is touched: importing it here would break
     files that stub ``src.mcp_handlers`` in ``sys.modules`` at import time
@@ -1114,17 +1199,28 @@ def _reset_host_availability_cooldowns(monkeypatch):
     def _loaded():
         return sys.modules.get("src.mcp_handlers.support.host_availability")
 
+    def _enrichment_helpers():
+        return sys.modules.get("src.mcp_handlers.updates.enrichment_helpers")
+
     module = _loaded()
     if module is not None:
         async def _no_redis():
             return None
 
         monkeypatch.setattr(module, "_get_redis", _no_redis)
+        if hasattr(module, "_get_db"):
+            monkeypatch.setattr(module, "_get_db", lambda: None)
         module._reset_for_tests()
+    eh = _enrichment_helpers()
+    if eh is not None and hasattr(eh, "_reset_enrichment_dedup_caches_for_tests"):
+        eh._reset_enrichment_dedup_caches_for_tests()
     yield
     module = _loaded()
     if module is not None:
         module._reset_for_tests()
+    eh = _enrichment_helpers()
+    if eh is not None and hasattr(eh, "_reset_enrichment_dedup_caches_for_tests"):
+        eh._reset_enrichment_dedup_caches_for_tests()
 
 
 @pytest.fixture

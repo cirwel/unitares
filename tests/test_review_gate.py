@@ -1043,12 +1043,12 @@ def test_a_valid_attestation_with_a_unicode_verifier_is_reviewed_not_carried(car
 
 def test_the_held_check_names_the_waiver_route_when_no_family_is_left():
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
-                                     {"anthropic"}, {"google", "openai", "zhipu"})
+                                     {"anthropic"}, {"deepseek", "google", "openai", "xai", "zhipu"})
     assert "no family outside the authors is left" in desc
     assert "waiver with a line allowance" in desc and "none of the gate's own files" in desc
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
                                      {"anthropic"}, {"openai"})
-    assert "eligible to review: google, zhipu" in desc and "waiver" not in desc
+    assert "eligible to review: deepseek, google, xai, zhipu" in desc and "waiver" not in desc
 
 
 def test_the_carry_walks_through_several_base_merges(carry_repo):
@@ -1445,7 +1445,8 @@ def test_branch_author_family_reads_only_the_author_prefix(branch, family):
     assert rg.branch_author_family(branch) == family
 
 
-def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="", commit_log=""):
+def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="", commit_log="",
+                  author=None):
     if agy_model is None:
         monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)  # agy's default model is Gemini
     else:
@@ -1453,6 +1454,8 @@ def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="
     pr = _pr(3)
     pr["headRefName"] = branch
     pr["body"] = body
+    if author:
+        pr["author"] = {"login": author}
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
     monkeypatch.setattr(rg, "git", lambda *a, **k: commit_log if a[0] == "-c" else "h")
@@ -2262,14 +2265,31 @@ def test_resume_provider_selection_respects_cooldown_on_unchanged_retry(repo, mo
     assert calls == ["claude"]
 
 
+@pytest.mark.chaos
 def test_exhaustion_of_one_provider_does_not_block_the_other(repo, monkeypatch):
     calls = []
     monkeypatch.setattr(rg, "_review_locked", lambda *args: calls.append(args[-1]) or 0)
     args = SimpleNamespace(budget=30, failed_providers={"claude"})
     assert rg.review_with_fallback(args, 1, "k", "claude") == rg.UNREVIEWED
     assert calls == []
+    assert not hasattr(args, "completed_by")
+
+    # Only an explicit choice starts another provider. A local verdict cannot
+    # fill the missing hosted review slot on a sensitive change.
+    local = _comment(full_record("k", "CLEAN", 0, False, "gemma-local"))
+    assert rg.passing_families([local], "k") == set()
+    with rg._agy_model("gemini-test"):
+        assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+        hosted = _comment(full_record("k", "CLEAN", 0, False, args.completed_by, model=rg.agy_model_name()))
+    assert calls == ["antigravity"]
+    families = rg.passing_families([local, hosted], "k")
+    assert families == {"google"}
+    assert rg.second_family_check("success", "clean", [], families, {"openai"})[0] == "success"
+    assert rg.second_family_check("success", "clean", ["scripts/dev/review_gate.py"],
+                                  families, {"openai"})[0] == "action_required"
 
 
+@pytest.mark.chaos
 def test_both_unavailable_return_explicit_unreviewed(repo, monkeypatch, capsys):
     for provider in ("claude", "codex"):
         rg.remember_unavailable(provider, "rate limit", "exit 1")
@@ -4775,6 +4795,191 @@ def test_passing_families_counts_trusted_passing_records_only():
     assert rg.passing_families(comments, k, native) == {"google", "openai"}
 
 
+def _muse_review(key, **kw):
+    pin = json.loads(rg.POLICY_FILE.read_text())["muse_glimmer_digest"]
+    fields = dict(verdict="CLEAN", findings=0, disposed=False,
+                  reviewer=rg.MUSE_REVIEWER_PREFIX + pin, model=rg.MUSE_MODEL,
+                  review_id="1" * 32)
+    return full_record(key, **(fields | kw))
+
+
+def test_muse_is_meta_for_authorship_only(repo):
+    for label in ("ollama/muse-glimmer-1.5:30b", "meta-models/Muse-Glimmer-1.5-30B", "llama-4"):
+        assert rg.signature_author_families(_signed(label)) == {"meta"}
+        assert rg._review_credit(label, "") is None
+    assert "meta" not in rg.eligible_families({"openai"}, set())
+    assert rg.record_family(_muse_review("k" * 64)) is None
+    assert "scripts/dev/review_local.py" in rg.WAIVER_NEVER
+    assert rg.sensitive_paths(["scripts/dev/review_local.py"])
+
+
+def test_muse_reserves_one_budget_family_but_no_general_credit(monkeypatch):
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", True)
+    record = _muse_review("d" * 64)
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{
+        "scope": "full", "head": record.head, "key": record.key,
+        "family": None, "budget_family": "meta", "run_id": record.review_id,
+    }])
+    reserved = rg.inflight_budget_rounds(rg.CodexRounds(), 42)
+    assert reserved.cycles[0].families == {"meta"}
+    assert rg.codex_rounds([_app_comment(record)], [], []).cycles[0].families == {"meta"}
+    assert not rg.passing_families([_app_comment(record)], record.key)
+
+
+def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
+    k = "a" * 64
+    policy = json.loads(rg.POLICY_FILE.read_text())
+    monkeypatch.setattr(rg, "git", lambda *a: json.dumps(policy))
+    monkeypatch.setattr(rg, "diff_key", lambda *a: k)
+
+    def pair(*comments, head="a" * 40, families={"google"}, authors={"openai"},
+             changed=["feature.py"], capability=True):
+        return rg.with_muse_pair(families, list(comments), k, authors, "origin/master",
+                                 head, changed, capability)
+
+    clean = _comment(_muse_review(k))
+    assert rg.muse_reviewer_for({"google"}, {"openai"}, "origin/master", ["new.py"], True)
+    hint = rg.second_family_check("success", "ok", [], {"google"}, {"openai"},
+                                  capability=True, muse_eligible=True)[1]
+    assert rg.MUSE_MODEL in hint
+    assert pair(clean) == {"google", "meta"}
+    assert pair(clean, families=set()) == set()
+    assert pair(clean, families={"openai"}) == {"openai"}
+    assert pair(clean, authors=set()) == {"google"}
+    assert pair(clean, authors={"openai", "meta"}) == {"google"}
+    assert pair(clean, capability=False) == {"google"}
+    for paths in (None, [], ["src/oauth_provider.py", "ok.py"], ["scripts/dev/review.sh"]):
+        assert pair(clean, changed=paths) == {"google"}
+    for changes in (dict(model=""), dict(model="muse-glimmer:latest"), dict(review_id=""),
+                    dict(head="b" * 40), dict(reviewer="ollama-local"), dict(scope="legacy"),
+                    dict(reviewer="muse-local@" + "0" * 64), dict(scope="full-required")):
+        assert pair(_comment(_muse_review(k, **changes))) == {"google"}
+    assert pair(_comment(_muse_review(k), association="NONE")) == {"google"}
+    assert pair(_comment(_muse_review("b" * 64))) == {"google"}
+    finding = _muse_review(k, verdict="FINDINGS", findings=1)
+    answer = _comment(_muse_review(k, verdict="FINDINGS", findings=1, disposed=True),
+                      text="1. Rebutted. The guard rejects incomplete results.")
+    assert pair(_comment(finding)) == {"google"}
+    assert pair(answer) == {"google"}
+    assert pair(_comment(finding), answer) == {"google", "meta"}
+    assert pair(_comment(finding), answer, head="9" * 40) == {"google"}
+    incomplete = _muse_review(k, verdict="FINDINGS", findings=1, disposed=True, scope="full-required")
+    assert pair(_comment(finding), _comment(incomplete)) == {"google"}
+    newer = _muse_review(k, verdict="FINDINGS", findings=1, review_id="2" * 32)
+    assert pair(_comment(finding), answer, _comment(newer)) == {"google"}
+    assert pair(answer, _comment(finding)) == {"google"}
+    assert pair(_comment(newer), answer) == {"google"}
+    finding.model = ""
+    assert pair(_comment(finding), answer) == {"google"}
+    policy["second_family_paths"] = [None]
+    assert pair(clean) == {"google"}
+    policy.clear()
+    assert pair(clean) == {"google"}
+
+
+def test_muse_offline_disposition_must_cite_the_exact_verified_run(repo, tmp_path, capsys):
+    _git(repo, "checkout", "-q", "master")
+    policy = repo / "scripts/dev/review_policy.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(rg.POLICY_FILE.read_text())
+    _git(repo, "add", "scripts")
+    _git(repo, "commit", "-qm", "pin Muse")
+    _git(repo, "checkout", "-q", "feature")
+    _pushed(repo, tmp_path)
+    key = rg.diff_key("origin/master", "HEAD")
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "origin/master")
+    source = _muse_review(key, verdict="FINDINGS", findings=1, head=head, base=base)
+    url = "https://github.com/example/repo/pull/42#issuecomment-100"
+    original = _comment(source, url=url)
+    assert rg.muse_reviewer_for({"google"}, {"openai"}, "origin/master", ["feature.py"], True) == source.reviewer
+    reply = tmp_path / "reply.txt"
+    reply.write_text("1. Rebutted. Verified with a focused test.\n")
+    assert rg.main(["dispose", str(reply), "--emit", "--findings", "1",
+                    "--reviewer", source.reviewer, "--cites", url]) == 0
+    answer = {"author_association": "OWNER", "body": capsys.readouterr().out}
+
+    def pair(*comments, target=head):
+        return rg.with_muse_pair({"google"}, list(comments), key, {"openai"}, "origin/master",
+                                 target, ["feature.py"], True)
+
+    assert pair(original, answer) == {"google", "meta"}
+    assert pair(original, dict(answer, body=answer["body"].replace("\n", "\r\n"))) == {"google", "meta"}
+    assert pair(dict(original, html_url=""), answer) == {"google"}
+    assert pair(original, answer, target="9" * 40) == {"google"}
+    assert pair(original, dict(answer, author_association="NONE")) == {"google"}
+    assert pair(original, dict(answer, body=answer["body"].replace(url, url + "0") + url)) == {"google"}
+    newer = _muse_review(key, verdict="FINDINGS", findings=1, head=head, base=base,
+                         review_id="2" * 32)
+    second = _comment(newer, url=url + "1")
+    assert pair(original, second, answer) == {"google"}
+    assert rg.latest_matching([original, second, answer], key).url == second["html_url"]
+    assert rg.latest_matching([original, second, answer, answer], key).url == second["html_url"]
+    assert rg.latest_matching([original, answer], key).status()[0] == "success"
+
+
+def test_muse_and_hosted_dispositions_do_not_consume_each_others_findings():
+    key = "d" * 64
+    muse = _comment(_muse_review(key, verdict="FINDINGS", findings=1), url="muse")
+    hosted = _comment(full_record(key, "FINDINGS", 1, False, "gemini"), url="hosted")
+    reply = _comment(_muse_review(key, verdict="FINDINGS", findings=1, disposed=True))
+    other = _comment(full_record(key, "FINDINGS", 1, True, "gemini"))
+    for reviews in ([muse, hosted], [hosted, muse]):
+        assert rg.latest_matching([*reviews, reply], key).url == "hosted"
+        assert rg.latest_matching([*reviews, other], key).url == "muse"
+        assert rg.latest_matching([*reviews, reply, other], key).status()[0] == "success"
+
+
+def test_muse_local_credit_tracks_remote_head_even_on_same_diff(monkeypatch):
+    k = "d" * 64
+    info = {"headRefOid": "b" * 40, "baseRefName": "master",
+            "state": "OPEN", "body": "Classification: capability"}
+    monkeypatch.setattr(rg, "pr_view", lambda pr: info)
+    monkeypatch.setattr(rg, "diff_key", lambda *args: k)
+    monkeypatch.setattr(rg, "git", lambda *args: rg.POLICY_FILE.read_text())
+
+    def coverage(head):
+        comments = [_comment(_muse_review(k, head=head))]
+        return rg.with_local_muse_pair({"google"}, comments, k, {"openai"},
+                                       "origin/master", 5, ["feature.py"], True)
+
+    assert coverage("a" * 40) == {"google"}
+    assert coverage("b" * 40) == {"google", "meta"}
+    info["baseRefName"] = "release"
+    assert coverage("b" * 40) == {"google"}
+
+
+@pytest.mark.parametrize("paths,commits,status", [
+    (["feature.py"], set(), "success"),
+    (["feature.py"], {"meta"}, "action_required"),
+    (["feature.py", "src/oauth_provider.py"], set(), "action_required"),
+    (None, set(), "action_required"),
+])
+def test_ci_muse_pair_uses_trusted_base(monkeypatch, paths, commits, status):
+    key = "a" * 64
+    comments = [_comment(full_record(key, "CLEAN", 0, False, "glm-5.3")), _comment(_muse_review(key))]
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {
+        "state": "open", "head": {"sha": "a" * 40, "ref": "codex/feat"},
+        "base": {"ref": "release"}, "body": "Classification: capability\n" + _signed("gpt-6")})
+    def git(*args, **kw):
+        if args[0] == "show":
+            assert args[1] == "origin/release:scripts/dev/review_policy.json"
+            return rg.POLICY_FILE.read_text()
+        return ""
+    monkeypatch.setattr(rg, "git", git)
+    monkeypatch.setattr(rg, "base_merge_equivalents", lambda *a, **kw: [])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: rg.second_family_paths())
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: paths)
+    monkeypatch.setattr(rg, "commit_author_families", lambda *a, **kw: commits)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    posted = []
+    monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=42, post_status=True)) == 0
+    assert posted[0][3] == status
+
+
 def test_a_sensitive_diff_needs_two_families_before_the_check_passes():
     held = rg.second_family_check("success", "clean (antigravity)",
                                   ["src/oauth_provider.py", "x"], {"google"}, {"openai"})
@@ -5274,16 +5479,20 @@ def test_locally_an_unreadable_path_list_is_sensitive_too(monkeypatch, capsys):
 
 def test_an_emitted_disposition_cannot_credit_a_family_that_never_reviewed():
     """Claude on #2504 (P3): dispose --emit takes --reviewer as given, so a
-    disposed FINDINGS counts only against its original open record."""
+    disposed FINDINGS counts only against a preceding original open record."""
     k = "k" * 64
+    claude_disp = _comment(full_record(k, "FINDINGS", 1, True, "claude"), text="1. fixed in abc")
+    claude_orig = _comment(full_record(k, "FINDINGS", 1, False, "claude"))
     comments = [
         _comment(full_record(k, "CLEAN", 0, False, "codex-native")),
         _comment(full_record(k, "FINDINGS", 1, False, "codex")),
-        _comment(full_record(k, "FINDINGS", 1, True, "claude"), text="1. fixed in abc"),
+        claude_disp,
     ]
     assert rg.passing_families(comments, k) == {"openai"}
-    comments.append(_comment(full_record(k, "FINDINGS", 1, False, "claude")))
-    assert rg.passing_families(comments, k) == {"openai", "anthropic"}
+    # A later original must never retroactively validate an earlier disposition.
+    assert rg.passing_families(comments + [claude_orig], k) == {"openai"}
+    # Only when the original precedes the disposition does it earn credit.
+    assert rg.passing_families(comments[:2] + [claude_orig, claude_disp], k) == {"openai", "anthropic"}
 
 
 def test_the_codex_receipt_posts_even_when_another_family_is_clean(monkeypatch):
@@ -7660,15 +7869,15 @@ def test_a_waiver_is_bound_to_the_authorship_it_was_granted_against():
 
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
     held = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"anthropic"},
-                                  {"google", "openai", "zhipu"})
+                                  {"deepseek", "google", "openai", "xai", "zhipu"})
     assert held[0] == "action_required"
-    assert "authors: google, openai, zhipu" in held[1] and "needs an operator decision" in held[1]
+    assert "authors: deepseek, google, openai, xai, zhipu" in held[1] and "needs an operator decision" in held[1]
     # It says which decision (operator ruling 2026-11-20: two successors on
     # #3222 read "operator decision" as "no route exists"), in words only:
     # nothing here can be pasted and run.
     assert "review.sh" not in held[1] and "--" not in held[1] and "waive " not in held[1]
     open_ = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"google"}, {"anthropic"})
-    assert "eligible to review: openai" in open_[1]
+    assert "eligible to review: deepseek, openai, xai, zhipu" in open_[1]
 
 
 def test_waive_records_the_allowance_and_authors_and_refuses_an_allowance_below_the_change(monkeypatch):
@@ -7765,7 +7974,7 @@ def test_independent_and_eligible_families_exclude_authors_and_fail_closed_when_
     assert rg.independent_families({"anthropic", "openai", "google"}, {"anthropic", "openai"}) == {"google"}
     assert rg.independent_families({"openai", "google"}, set()) == set()
     assert rg.eligible_families(set(), set()) == []
-    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["google", "zhipu"]
+    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["deepseek", "google", "xai", "zhipu"]
 
 
 def test_second_family_check_excludes_author_families_and_fails_closed_on_unknown_authors():
@@ -7773,7 +7982,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert held[0] == "action_required"
     assert "have: openai" in held[1]
     assert "excluded author family: anthropic" in held[1]
-    assert "eligible to review: google, zhipu" in held[1]
+    assert "eligible to review: deepseek, google, xai, zhipu" in held[1]
 
     assert rg.second_family_check(
         "success", "clean", _PATHS, {"anthropic", "openai", "google"}, {"anthropic"}
@@ -7789,7 +7998,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert handover[0] == "action_required"
     assert "have: google" in handover[1]
     assert "excluded author family: anthropic" in handover[1]
-    assert "eligible to review: zhipu" in handover[1]
+    assert "eligible to review: deepseek, xai, zhipu" in handover[1]
 
 
 def test_apply_waiver_reports_only_independent_reviewed_families():
@@ -7834,7 +8043,7 @@ def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monke
     res_self = run_ci(_SIGNED_BODY, both)
     assert res_self[3] == "action_required"
     assert "excluded author family: anthropic" in res_self[4]
-    assert "eligible to review: google" in res_self[4]
+    assert "eligible to review: deepseek, google, xai, zhipu" in res_self[4]
 
     gemini = _signed("gemini-4-carbon-high")
     assert run_ci(gemini, both)[3] == "success"
@@ -8770,3 +8979,1556 @@ def test_a_long_review_keeps_its_verdict_line_with_other_line_endings(real_floor
     assert "(truncated; full text in the local .review-cache)" in body
     assert body.rstrip().endswith("VERDICT: FINDINGS(1)") and len(body) < 65536
     assert rg.record_reviewed(rec, body)
+
+
+def test_every_privileged_or_write_workflow_is_in_second_family_paths():
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    globs = rg.second_family_paths()
+    required = {
+        ".github/workflows/repo-scope.yml",
+        ".github/workflows/release-seams.yml",
+    }
+    wf_dir = repo_root / ".github" / "workflows"
+    wf_paths = sorted(set(wf_dir.glob("*.yml")) | set(wf_dir.glob("*.yaml")))
+
+    def _has_write_perm(perms) -> bool:
+        if isinstance(perms, str):
+            return perms.strip().lower() == "write-all"
+        return isinstance(perms, dict) and any(v == "write" for v in perms.values())
+
+    def _extract_triggers(on_block) -> set[str]:
+        if isinstance(on_block, dict):
+            return {str(k) for k in on_block.keys()}
+        if isinstance(on_block, list):
+            return {str(x) for x in on_block}
+        return {str(on_block)} if on_block is not None else set()
+
+    assert _has_write_perm("write-all") is True
+    assert _has_write_perm("read-all") is False
+    assert "pull_request_target" in _extract_triggers(["pull_request_target"])
+    assert "workflow_run" in _extract_triggers(["push", "workflow_run"])
+
+    for wf_path in wf_paths:
+        text = wf_path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text) or {}
+        on_block = data.get(True, data.get("on", {})) or {}
+        triggers = _extract_triggers(on_block)
+        top_perms = data.get("permissions")
+        has_write = _has_write_perm(top_perms)
+        has_implicit_default_perms = top_perms is None
+        has_env = False
+        has_job_secrets = False
+        jobs = [j for j in (data.get("jobs") or {}).values() if isinstance(j, dict)]
+        if has_implicit_default_perms and jobs and all(j.get("permissions") is not None for j in jobs):
+            has_implicit_default_perms = False
+        for job in jobs:
+            if _has_write_perm(job.get("permissions")):
+                has_write = True
+            if "environment" in job:
+                has_env = True
+            if "secrets" in job:
+                has_job_secrets = True
+        has_secrets = has_job_secrets or bool(re.search(r"\bsecrets(?:\.|\[|\s*:\s*inherit\b)", text))
+        if (
+            has_write
+            or has_implicit_default_perms
+            or has_env
+            or has_secrets
+            or "pull_request_target" in triggers
+            or "workflow_run" in triggers
+        ):
+            required.add(str(wf_path.relative_to(repo_root)))
+
+    missing = [wf for wf in sorted(required) if rg.sensitive_paths([wf], globs) != [wf]]
+    assert missing == [], f"privileged/write workflows missing from second_family_paths: {missing}"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("Classification: capability\n", True),
+    ("Class: capability\n", True),
+    ("**Classification:** `capability`\n", True),
+    ("`Classification: capability`\n", True),
+    ("- `Classification: capability`\n", True),
+    ("`Classification: capability` — adds tool X\n", True),
+    ("> Classification: capability\n", True),
+    ("```\nClassification: capability\n```\n", True),
+    ("Classification: fix\nClassification: capability\n", True),
+    ("Classification: fix\n", False),
+    ("No classification here.\n", False),
+])
+def test_is_capability_pr_matches_repo_wide_classification_rules(body, expected):
+    assert rg.is_capability_pr(body) is expected
+
+
+def test_waiver_target_paths_covers_all_changed_files_for_capability_prs(monkeypatch):
+    mixed = ["src/oauth_provider.py", "src/new_tool.py", "tests/test_new_tool.py"]
+    assert rg.waiver_target_paths(mixed, ["src/oauth_provider.py"], capability=False) == ["src/oauth_provider.py"]
+    assert rg.waiver_target_paths(mixed, ["src/oauth_provider.py"], capability=True) == mixed
+    assert rg.waiver_target_paths(["src/new_tool.py"], [], capability=True) == ["src/new_tool.py"]
+    assert rg.waiver_target_paths(None, ["(changed paths unreadable)"], capability=True) == ["(changed paths unreadable)"]
+    assert rg.sensitive_changed_lines("origin/master", "HEAD", []) is None
+
+    # Pathspec magic characters (such as a file named `:(exclude)*`) must be quoted literally.
+    seen_cmd: list[list[str]] = []
+    monkeypatch.setattr(rg, "_launch", lambda cmd, **k: seen_cmd.append(list(cmd)) or SimpleNamespace(returncode=0, stdout="12\t0\t:(exclude)*\n"))
+    assert rg.sensitive_changed_lines("origin/master", "HEAD", [":(exclude)*", "src/a.py"]) == 12
+    assert seen_cmd == [["git", "diff", "--numstat", "--no-renames", "origin/master...HEAD", "--", ":(literal):(exclude)*", ":(literal)src/a.py"]]
+
+
+def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(monkeypatch, capsys):
+    plain = ["src/new_feature.py"]
+    key = "a" * 64
+    measured_paths: list[list[str]] = []
+
+    def run_ci(body, comments, lines=5, changed=None):
+        files = plain if changed is None else changed
+        measured_paths.clear()
+        monkeypatch.setattr(rg, "gh_json", lambda *a: {
+            "state": "open", "head": {"sha": "h", "ref": "codex/new-feature"},
+            "base": {"ref": "master"}, "body": body,
+        })
+        monkeypatch.setattr(
+            rg, "git",
+            lambda *a, **k: '{"proposal_advisory": true}' if a and a[0] == "show" else "",
+        )
+        monkeypatch.setattr(rg, "changed_paths", lambda *a: files)
+        monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
+        monkeypatch.setattr(rg, "base_waiver_policy", lambda base: rg.waiver_policy())
+        monkeypatch.setattr(rg, "sensitive_changed_lines",
+                            lambda base, head, paths: measured_paths.append(list(paths)) or lines)
+        monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+        monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+        monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+        posted = []
+        monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+        assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+        return posted[0]
+
+    cap_body = "Adds a new tool.\n\nClassification: capability\n\n" + _signed("gpt-6.3-astra")
+    fix_body = "Fixes a bug.\n\nClassification: fix\n\n" + _signed("gpt-6.3-astra")
+    one_claude = [_comment(full_record(key, "CLEAN", 0, False, "claude"))]
+    two_indep = [
+        _comment(full_record(key, "CLEAN", 0, False, "claude")),
+        _comment(full_record(key, "CLEAN", 0, False, "antigravity", model="gemini-4-neon-high")),
+    ]
+    self_plus_one = [
+        _comment(full_record(key, "CLEAN", 0, False, "claude")),
+        _comment(full_record(key, "CLEAN", 0, False, "codex")),
+    ]
+
+    # Unreviewed capability PR stays neutral (matching sensitive paths so unreviewed drafts are
+    # not misclassified as CI-RED; the merge queue requires review=SUCCESS) and cannot be waived.
+    waiver = _waiver_with(key, authors="openai")
+    unreviewed = run_ci(cap_body, [])
+    assert unreviewed[3] == "neutral"
+    unreviewed_with_waiver = run_ci(cap_body, [waiver], lines=3)
+    assert unreviewed_with_waiver[3] == "neutral"
+
+    # Markdown-only docs/proposals PR stays advisory in CI even if classified capability.
+    proposal = ["docs/proposals/active/demo-v0.md"]
+    prop_ci = run_ci(cap_body, one_claude, changed=proposal)
+    assert prop_ci[3] == "success" and "proposal-only advisory:" in prop_ci[4]
+
+    # Ordinary fix PR outside second_family_paths passes with 1 independent family (and stays neutral if unreviewed).
+    assert run_ci(fix_body, [])[3] == "neutral"
+    assert run_ci(fix_body, one_claude)[3] == "success"
+
+    # Capability PR outside second_family_paths is held with 1 family or with self-review.
+    held = run_ci(cap_body, one_claude)
+    assert held[3] == "action_required" and "capability PR:" in held[4]
+    assert measured_paths == [plain]
+    held_self = run_ci(cap_body, self_plus_one)
+    assert held_self[3] == "action_required" and "excluded author family: openai" in held_self[4]
+
+    # Capability PR touching BOTH a small sensitive path and another file counts ALL changed paths for waiver size.
+    mixed = ["src/oauth_provider.py", "src/new_feature.py"]
+    run_ci(cap_body, [*one_claude, waiver], lines=50, changed=mixed)
+    assert measured_paths == [mixed]
+
+    # Capability PR passes with 2 independent families outside authors.
+    assert run_ci(cap_body, two_indep)[3] == "success"
+
+    # Capability PR with unknown authorship fails closed even with 2 reviewer families.
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {
+        "state": "open", "head": {"sha": "h", "ref": "feature/unsigned"},
+        "base": {"ref": "master"}, "body": "Classification: capability\n",
+    })
+    posted = []
+    monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    assert posted[0][3] == "action_required" and "authors: unknown" in posted[0][4]
+
+    # Bounded operator waiver lifts a small capability PR hold and refuses a large one.
+    waived = run_ci(cap_body, [*one_claude, waiver], lines=8)
+    assert waived[3] == "success" and "waived by the operator" in waived[4] and "capability PR" in waived[4]
+    assert measured_paths == [plain]
+    too_big = run_ci(cap_body, [*one_claude, waiver], lines=50)
+    assert too_big[3] == "action_required"
+
+    # Local second_family_pass enforces the same hold on capability PRs, including when
+    # completed_review_exit refreshed the PR body from fix -> capability mid-review.
+    _second_family_env(
+        monkeypatch, changed=plain, families={"anthropic"},
+        candidates=("claude", "codex", "antigravity"), authors=("openai",),
+    )
+    args = SimpleNamespace(base="origin/master", branch="codex/new-feature", budget=30, _pr_body=fix_body)
+    rg._REFRESHED_PR_BODIES[("o/r", 1, key)] = cap_body
+    assert rg.second_family_pass(args, "o/r", 1, key, "h", 0) == rg.NEEDS_SECOND_FAMILY
+    assert ("o/r", 1, key) not in rg._REFRESHED_PR_BODIES
+    assert args._pr_body == cap_body
+    out = capsys.readouterr().out
+    assert "classified as capability" in out and "--reviewer antigravity" in out
+    assert rg.second_family_pass(args, "o/r", 1, key, "h", 0, passed_family="google") == 0
+
+    # Local review.sh matches CI on Markdown-only docs/proposals capability PRs.
+    _second_family_env(
+        monkeypatch, changed=proposal, families={"anthropic"},
+        candidates=("claude", "codex", "antigravity"), authors=("openai",),
+    )
+    monkeypatch.setattr(
+        rg, "git",
+        lambda *a, **k: '{"proposal_advisory": true}' if a and a[0] == "show" else "",
+    )
+    prop_args = SimpleNamespace(base="origin/master", branch="codex/prop", budget=30, _pr_body=cap_body)
+    assert rg.second_family_pass(prop_args, "o/r", 1, key, "h", 0) == 0
+
+
+def test_post_check_records_evaluated_body_hash_and_capability_marker(monkeypatch):
+    import json as _json
+    posted_payloads = []
+    monkeypatch.setattr(rg, "gh_json", lambda *a: (
+        [{"check_runs": []}] if any("check-runs" in str(x) for x in a) else {
+            "state": "open", "head": {"sha": "h", "ref": "codex/new-feature"},
+            "base": {"ref": "master"}, "body": "Adds tool.\n\nClassification: capability\n\n" + _signed("gpt-6.3-astra"),
+        }
+    ))
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/new_feature.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "a" * 64)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [
+        _comment(full_record("a" * 64, "CLEAN", 0, False, "claude")),
+        _comment(full_record("a" * 64, "CLEAN", 0, False, "antigravity", model="gemini-4-neon-high")),
+    ])
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "_launch", lambda cmd, **kw: posted_payloads.append(_json.loads(kw["input"])) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    assert len(posted_payloads) == 1
+    body = "Adds tool.\n\nClassification: capability\n\n" + _signed("gpt-6.3-astra")
+    expected_marker = rg.review_check_body_marker(body, capability=True)
+    assert posted_payloads[0]["conclusion"] == "success"
+    assert expected_marker in posted_payloads[0]["output"]["summary"]
+    assert rg.review_check_body_marker("Classification: fix\n", capability=False) != expected_marker
+    assert ("o/r", 1, "h") not in rg._CHECK_SUMMARY_META
+
+
+# --- a pull request Dependabot provably wrote -----------------------------------
+
+_BOT = {"login": "dependabot[bot]", "id": 49699333, "type": "Bot"}
+_AGENT = {"login": "unitares-agents[bot]", "id": 342195540, "type": "Bot"}
+
+
+class _DependabotPr:
+    """A branch off master whose first commit stands for Dependabot's bump,
+    with GitHub's answers about it. Tests then change one fact at a time."""
+
+    def __init__(self, r: Path, monkeypatch):
+        self.r = r
+        _git(r, "checkout", "-q", "-b", "dependabot/pip/dev-1")
+        (r / "other.txt").write_text("bumped\n")
+        _git(r, "commit", "-q", "-am", "Bump the dev group")
+        self.bump = _git(r, "rev-parse", "HEAD")
+        self.user = dict(_BOT)
+        self.body = "Bumps the dev group.\n"
+        self.head_repo = "o/r"
+        self.facts = {self.bump: {"author": dict(_BOT), "committer": "web-flow", "verified": True}}
+        self.pushed = [(dict(_BOT), self.bump)]
+        self.fail = None
+        monkeypatch.setattr(rg, "gh_json", self._pull)
+        monkeypatch.setattr(rg, "api_pages", self._pages)
+
+    def head(self) -> str:
+        return _git(self.r, "rev-parse", "HEAD")
+
+    def by_agent(self, sha: str | None = None, *, committer="web-flow", verified=True) -> str:
+        sha = sha or self.head()
+        self.facts[sha] = {"author": dict(_AGENT), "committer": committer, "verified": verified}
+        self.pushed.insert(0, (dict(_AGENT), sha))
+        return sha
+
+    def _pull(self, *args):
+        if self.fail == "pull":
+            raise SystemExit("gh failed")
+        return {"user": self.user, "body": self.body, "base": {"ref": "master"},
+                "head": {"ref": "dependabot/pip/dev-1", "sha": self.head(),
+                         "repo": {"full_name": self.head_repo}}}
+
+    def _pages(self, endpoint: str):
+        if self.fail and self.fail in endpoint:
+            raise SystemExit("gh failed")
+        if "/activity?" in endpoint:
+            assert "ref=refs/heads/dependabot/pip/dev-1" in endpoint
+            return [{"actor": actor, "after": after} for actor, after in self.pushed]
+        return [{"sha": sha, "author": f["author"], "committer": {"login": f["committer"]},
+                 "commit": {"verification": {"verified": f["verified"]}}}
+                for sha, f in self.facts.items()]
+
+    def authors(self, commit_families=frozenset()) -> set[str]:
+        return rg.dependabot_authors("o/r", 7, "master", "HEAD", set(commit_families))
+
+
+@pytest.fixture
+def dependabot_pr(carry_repo, monkeypatch):
+    _git(carry_repo, "checkout", "-q", "master")
+    return _DependabotPr(carry_repo, monkeypatch)
+
+
+def test_dependabots_own_signed_pushed_commit_names_it_the_author(dependabot_pr):
+    assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
+    assert rg.reviewer_family(rg.DEPENDABOT_AUTHOR) is None  # never a model family
+
+
+def test_dependabot_authorship_survives_a_base_merge_and_an_empty_commit(dependabot_pr):
+    r = dependabot_pr.r
+    # GitHub's "update branch": a clean merge of the base.
+    _git(r, "checkout", "-q", "master")
+    (r / "f.txt").write_text("ONE on master\ntwo\nthree\nfour\nfive\n")
+    _git(r, "commit", "-q", "-am", "master moves")
+    _git(r, "checkout", "-q", "dependabot/pip/dev-1")
+    _git(r, "merge", "-q", "--no-edit", "master")
+    dependabot_pr.by_agent()
+    assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
+    # An empty commit to start required checks.
+    _git(r, "commit", "-q", "--allow-empty", "-m", "rerun checks")
+    dependabot_pr.by_agent(committer="cirwel", verified=False)
+    assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
+
+
+def test_a_skill_restamp_is_an_agents_writing_and_ends_the_dependabot_reading(carry_repo, monkeypatch):
+    """A review carries across a re-stamp, but the stamp is a file an agent wrote."""
+    _add_skill(carry_repo)
+    _git(carry_repo, "checkout", "-q", "master")
+    _git(carry_repo, "merge", "-q", "--ff-only", "feature")
+    pr = _DependabotPr(carry_repo, monkeypatch)
+    assert pr.authors() == {rg.DEPENDABOT_AUTHOR}
+    _restamp(carry_repo)
+    assert rg.attestation_only_commit("HEAD~1", "HEAD")  # the carry rule does accept it
+    pr.by_agent()
+    assert pr.authors() == set()
+
+
+def test_an_agents_content_commit_on_the_branch_leaves_authorship_unknown(dependabot_pr):
+    (dependabot_pr.r / "f.txt").write_text("an agent's fix\n")
+    _git(dependabot_pr.r, "commit", "-q", "-am", "fix the bump")
+    dependabot_pr.by_agent()
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_commit_signed_like_dependabots_but_pushed_by_someone_else_is_not_proof(dependabot_pr):
+    """What squash-merging an edited Dependabot pull request produces: Dependabot
+    as author, web-flow as committer, a verified signature, and an agent's code."""
+    dependabot_pr.pushed = [(dict(_AGENT), dependabot_pr.bump)]
+    assert dependabot_pr.authors() == set()
+    dependabot_pr.pushed = []  # the activity log no longer reaches back that far
+    assert dependabot_pr.authors() == set()
+
+
+@pytest.mark.parametrize("change", [
+    {"author": dict(_AGENT)}, {"author": {"login": "dependabot[bot]", "id": 1}}, {"author": None},
+    {"committer": "cirwel"}, {"verified": False}, {"verified": "true"},
+])
+def test_each_part_of_dependabots_signature_is_required(dependabot_pr, change):
+    dependabot_pr.facts[dependabot_pr.bump].update(change)
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_merge_that_keeps_only_the_branch_side_is_not_an_empty_commit(dependabot_pr):
+    r = dependabot_pr.r
+    _git(r, "checkout", "-q", "master")
+    (r / "f.txt").write_text("a security fix on master\n")
+    _git(r, "commit", "-q", "-am", "master fixes something")
+    _git(r, "checkout", "-q", "dependabot/pip/dev-1")
+    _git(r, "merge", "-q", "-s", "ours", "--no-edit", "master")  # same tree as the bump
+    dependabot_pr.by_agent()
+    assert dependabot_pr.authors() == set()
+
+
+def test_merging_back_a_bump_dependabot_replaced_is_not_dependabots_proposal(dependabot_pr):
+    """Every commit here is one Dependabot signed and pushed, and the merge is
+    clean. The diff is still one an agent composed: the base gave it nothing."""
+    r = dependabot_pr.r
+    _git(r, "checkout", "-q", "-b", "superseded", "master")
+    (r / "f.txt").write_text("one\ntwo\nthree\nfour\nan older bump\n")
+    _git(r, "commit", "-q", "-am", "Bump the dev group (replaced)")
+    older = _git(r, "rev-parse", "HEAD")
+    dependabot_pr.facts[older] = dict(dependabot_pr.facts[dependabot_pr.bump])
+    dependabot_pr.pushed.append((dict(_BOT), older))  # the log remembers the push
+    _git(r, "checkout", "-q", "dependabot/pip/dev-1")
+    _git(r, "merge", "-q", "--no-edit", "superseded")
+    merge = dependabot_pr.by_agent()
+    assert rg._clean_auto_merge(merge, dependabot_pr.bump, older)
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_merge_into_the_base_side_is_not_an_update_of_the_branch(dependabot_pr):
+    """Parents the other way round: the base first, Dependabot's commit second."""
+    r = dependabot_pr.r
+    _git(r, "checkout", "-q", "master")
+    (r / "f.txt").write_text("ONE on master\ntwo\nthree\nfour\nfive\n")
+    _git(r, "commit", "-q", "-am", "master moves")
+    _git(r, "checkout", "-q", "--detach", "master")
+    _git(r, "merge", "-q", "--no-edit", "--no-ff", "dependabot/pip/dev-1")
+    _git(r, "branch", "-f", "dependabot/pip/dev-1", "HEAD")
+    _git(r, "checkout", "-q", "dependabot/pip/dev-1")
+    dependabot_pr.by_agent()
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_two_parent_commit_cannot_be_dependabots_own(dependabot_pr):
+    r = dependabot_pr.r
+    _crafted_merge(r, {"other.txt": "chosen freely\n"})
+    crafted = dependabot_pr.head()
+    dependabot_pr.facts[crafted] = dict(dependabot_pr.facts[dependabot_pr.bump])
+    dependabot_pr.pushed.insert(0, (dict(_BOT), crafted))
+    assert dependabot_pr.authors() == set()
+
+
+@pytest.mark.parametrize("field, value", [
+    ("user", {"login": "dependabot[bot]", "id": 49699333, "type": "User"}),
+    ("user", {"login": "dependabot[bot]", "id": 7, "type": "Bot"}),
+    ("user", dict(_AGENT)), ("user", None),
+    ("head_repo", "fork/r"), ("head_repo", None),
+])
+def test_only_dependabot_opening_from_this_repository_counts(dependabot_pr, field, value):
+    setattr(dependabot_pr, field, value)
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_model_named_anywhere_ends_the_dependabot_reading(dependabot_pr):
+    assert dependabot_pr.authors({"anthropic"}) == set()
+    dependabot_pr.body = _signed("gemini-4-carbon-high")
+    assert dependabot_pr.authors() == set()
+
+
+def test_commits_github_does_not_list_or_lists_extra_end_it(dependabot_pr):
+    _git(dependabot_pr.r, "commit", "-q", "--allow-empty", "-m", "not listed")
+    assert dependabot_pr.authors() == set()
+    _git(dependabot_pr.r, "reset", "-q", "--hard", "HEAD~1")
+    dependabot_pr.facts["f" * 40] = dict(dependabot_pr.facts[dependabot_pr.bump])
+    assert dependabot_pr.authors() == set()
+
+
+@pytest.mark.parametrize("fail", ["pull", "/commits", "/activity"])
+def test_anything_github_will_not_answer_is_no_proof(dependabot_pr, fail):
+    dependabot_pr.fail = fail
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_head_other_than_the_pull_requests_is_not_judged(dependabot_pr, monkeypatch):
+    """The answers are about the pull request's head; another commit with a
+    non-empty range must not borrow them."""
+    bump = dependabot_pr.bump
+    real = dependabot_pr._pull
+    _git(dependabot_pr.r, "commit", "-q", "--allow-empty", "-m", "pushed since")
+    moved = dependabot_pr.head()
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {**real(), "head": {**real()["head"], "sha": moved}})
+    assert rg.dependabot_authors("o/r", 7, "master", bump) == set()
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {**real(), "head": {**real()["head"], "sha": bump}})
+    assert rg.dependabot_authors("o/r", 7, "master", bump) == {rg.DEPENDABOT_AUTHOR}
+
+
+def test_two_families_pass_a_dependabot_change_and_one_does_not():
+    sensitive, authors = [".github/workflows/ci.yml"], {rg.DEPENDABOT_AUTHOR}
+    assert rg.second_family_check("success", "clean", sensitive, {"openai", "anthropic"}, authors)[0] == "success"
+    held = rg.second_family_check("success", "clean", sensitive, {"anthropic"}, authors)
+    assert held[0] == "action_required" and "authors: dependabot" in held[1]
+    assert "unknown" not in held[1]
+    assert rg.second_family_check("success", "clean", sensitive, {"openai", "anthropic"}, set())[0] == "action_required"
+
+
+def test_a_dependabot_change_takes_no_waiver():
+    refusal = rg.waiver_refusal([".github/workflows/ci.yml"], [".github/workflows/ci.yml"], {"openai"},
+                                3, rg.waiver_policy("{}"), {rg.DEPENDABOT_AUTHOR})
+    assert refusal and "Dependabot" in refusal
+
+
+def test_the_local_author_lookup_uses_the_dependabot_proof(dependabot_pr, monkeypatch):
+    monkeypatch.setattr(rg, "git", _fetchless(rg.git))
+    assert rg.pr_authors_or_unknown("o/r", 7) == {rg.DEPENDABOT_AUTHOR}
+    assert rg.pr_authors_or_unknown("o/r", 7, require_complete=False) == set()
+    dependabot_pr.pushed = []
+    assert rg.pr_authors_or_unknown("o/r", 7) == set()
+
+
+def _fetchless(real):
+    """`git fetch origin ...` has no remote in these repositories; the refs it
+    would write are made here instead."""
+    def git(*args, **kwargs):
+        if args and args[0] == "fetch":
+            real("update-ref", "refs/remotes/origin/master", "refs/heads/master")
+            return ""
+        return real(*args, **kwargs)
+    return git
+
+
+@pytest.mark.parametrize("proof, conclusion, says", [
+    ({"dependabot"}, "success", "clean"),
+    (set(), "action_required", "author families are unknown"),
+])
+def test_ci_decides_a_dependabot_pull_request_by_the_proof(monkeypatch, proof, conclusion, says):
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"state": "open", "head": {"sha": "h", "ref": "dependabot/x"},
+                                                    "base": {"ref": "master"}, "body": "Bumps x."})
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [".github/workflows/ci.yml"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: [".github/workflows/*"])
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [
+        _comment(full_record("k", "CLEAN", 0, False, "antigravity", model="gemini-3.1-pro-high")),
+        _comment(full_record("k", "CLEAN", 0, False, "claude"))])
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "commit_author_families", lambda *a, **k: set())
+    asked = []
+    monkeypatch.setattr(rg, "dependabot_authors", lambda *a: asked.append(a) or set(proof))
+    posted = []
+    monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    assert asked == [("o/r", 1, "origin/master", "h", set())]
+    assert posted[0][3] == conclusion and says in posted[0][4]
+
+
+def test_ci_does_not_ask_for_the_dependabot_proof_when_a_model_signed(monkeypatch):
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"state": "open", "head": {"sha": "h", "ref": "b"},
+                                                    "base": {"ref": "master"}, "body": _SIGNED_BODY})
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "dependabot_authors", lambda *a: pytest.fail("asked for a signed pull request"))
+    monkeypatch.setattr(rg, "post_check", lambda *a: None)
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+
+
+@pytest.mark.parametrize("author, asked", [("dependabot[bot]", True), ("owner", False)])
+def test_sweep_asks_for_the_proof_only_on_dependabots_unsigned_pull_requests(monkeypatch, tmp_path,
+                                                                               author, asked):
+    seen = []
+    monkeypatch.setattr(rg, "dependabot_authors", lambda *a: seen.append(a) or {"dependabot"})
+    calls = _author_sweep(monkeypatch, tmp_path, "dependabot/pip/x", ["claude", "codex"], author=author)
+    assert bool(seen) is asked
+    if asked:
+        assert seen == [("owner/repo", 3, "origin/master", "h", set())]
+    # Dependabot is no model family, so no reviewer is passed over for it.
+    assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "claude"
+
+
+@pytest.mark.parametrize("proof, dispatched", [({"dependabot"}, True), (set(), False)])
+def test_sweep_sends_a_proven_dependabot_change_for_its_second_family(monkeypatch, tmp_path, proof,
+                                                                      dispatched):
+    """A requested review of a sensitive Dependabot change with one family
+    passed: with the proof the sweep fetches the second, without it the author
+    is unknown and it does not dispatch."""
+    pr = _pr(3)
+    pr["headRefName"] = "dependabot/github_actions/x"
+    pr["author"] = {"login": "dependabot[bot]"}
+    pr["labels"] = [{"name": "review-requested"}]
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "current_record", lambda *a: full_record("k", "CLEAN", 1, False, "codex"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [".github/workflows/ci.yml"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [".github/workflows/*"])
+    monkeypatch.setattr(rg, "passing_families", lambda *a: {"openai"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.setattr(rg, "second_family_candidates", lambda *a: ["claude", "antigravity"])
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    monkeypatch.setattr(rg, "_run", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "dependabot_authors", lambda *a: set(proof))
+    calls = []
+    monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
+    assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
+                                        dry_run=False, worktree=str(tmp_path / "wt"))) == 0
+    if dispatched:
+        # No reviewer is the author's family, so the first candidate goes.
+        assert len(calls) == 1 and calls[0][-4:] == ["--reviewer", "claude", "--fresh", "--respect-provider-cooldown"]
+    else:
+        assert calls == []
+
+
+def test_xai_and_deepseek_families_supply_independent_credit_and_exclude_local_models():
+    assert rg.reviewer_family("grok-4") == rg.reviewer_family("x-ai/grok-4.7") == "xai"
+    assert rg.reviewer_family("xai/grok-3") == rg.reviewer_family("cursor:grok-4.7") == "xai"
+    assert rg.reviewer_family("grok-4.7.1") == rg.reviewer_family("x-ai/grok-4.7.1") == "xai"
+    assert rg.reviewer_family("grok-4-fast-reasoning") == rg.reviewer_family("grok-code-fast-1") == "xai"
+    assert rg.reviewer_family("deepseek/deepseek-v3.2") == rg.reviewer_family("deepseek-r1") == "deepseek"
+    # Whole-token safety, mixed-family rejection, tight non-core lab list, and
+    # concrete-model requirement for xAI (never host, family label, CLI/build tag, or prefix).
+    for non_credit in (
+        "grokking-review", "deepseekr", "grok-deepseek", "x-ai/other", "qwen/qwen3-coder",
+        "grok", "xai", "x-ai/grok", "xai/grok", "grok-build", "grok-cli/0.4.2",
+        "grok-family", "xai-reviewer", "grok-reviewer", "grok-council",
+        "grok-default", "grok-latest", "grok-4-default", "grok-4-reviewer",
+        "grok-4-fast.unverified", "grok-4-fast.default", "grok-4.7.requested",
+        "grok-4.7.reviewer", "grok-4.7.build", "cursor:grok-4-fast.unverified",
+        "cursor:grok-4-fast.default",
+        "cursor", "cursor:grok", "cursor:xai", "cursor:auto", "cursor:composer-2.5",
+        "cursor:model-unverified", "cursor:grok-4.7-unverified", "unverified:grok-4.7",
+        "default:grok-4.7", "requested:grok-4.7", "grok-0.4.2",
+        "claude:grok-4.7", "grok-4-claude", "cursor:grok-4.7-claude",
+    ):
+        assert rg.reviewer_family(non_credit) is None, non_credit
+        assert rg._review_credit(non_credit, "") is None, non_credit
+    # Local/Ollama models remain supplemental for review credit while still identifying authors.
+    for local_name in (
+        "ollama:deepseek-r1", "local-deepseek-v3", "local-grok-4", "local-grok-4.7",
+        "ollama:grok", "ollama:grok-4.7", "local:grok-4.7", "ollama-grok-4.7",
+    ):
+        assert rg._review_credit(local_name, "") is None, local_name
+    assert rg._review_credit("cursor", "ollama:grok-4.7") is None
+    assert rg._review_credit("cursor", "local:grok-4.7") is None
+    assert rg._review_credit("cursor", "local-grok-4.7") is None
+    assert rg.signature_author_families(
+        "Model: ollama:deepseek-r1\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"deepseek"}
+    assert rg.signature_author_families(
+        "Model: x-ai/grok-4\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+    assert rg.signature_author_families(
+        "Model: grok-4.7\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+    assert rg.signature_author_families(
+        "Model: ollama:grok-4.7\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+    assert rg.signature_author_families(
+        "Model: local-grok-4\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+    # No new branch prefixes promoted.
+    for branch in ("grok/fix-1", "xai/fix-1", "deepseek/fix-1", "cursor/fix-1"):
+        assert rg.branch_author_family(branch) is None
+
+    key = "b" * 64
+    grok_rec = full_record(key, "CLEAN", 0, False, "grok-4.7")
+    ds_rec = full_record(key, "CLEAN", 0, False, "deepseek-v3.2")
+    assert rg.record_family(grok_rec) == "xai"
+    assert rg.record_family(ds_rec) == "deepseek"
+    assert rg.passing_families([_comment(grok_rec), _comment(ds_rec)], key) == {"xai", "deepseek"}
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  {"google"}) == ("success", "clean")
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  {"xai"})[0] == "action_required"
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  set())[0] == "action_required"
+
+
+def test_xai_verified_model_stamps_conflicts_and_record_parser_fail_closed(repo, tmp_path, monkeypatch, capsys):
+    # Provider-reported concrete Grok model IDs credit xai regardless of host.
+    assert rg._review_credit("cursor", "grok-4.7") == "xai"
+    assert rg._review_credit("cursor", "x-ai/grok-4.7") == "xai"
+    assert rg._review_credit("t3", "grok-4.7") == "xai"
+    assert rg._review_credit("cursor:grok-4.7", "") == "xai"
+    assert rg._review_credit("cursor:grok-4.7", "grok-4.7") == "xai"
+    assert rg._review_credit("cursor:grok-4.7", "x-ai/grok-4.7") == "xai"
+    assert rg._review_credit("cursor:claude-opus-5", "") == "anthropic"
+    assert rg._review_credit("cursor", "claude-opus-5") == "anthropic"
+    # Existing supported agy cases remain intact; unattested agy pins do not earn new xai credit.
+    assert rg._review_credit("antigravity", "default") == "google"
+    assert rg._review_credit("antigravity", "gpt-oss-120b-medium") == "openai"
+    assert rg._review_credit("antigravity", "claude-opus-5-5-high") == "anthropic"
+    assert rg._review_credit("antigravity", "grok-4.7") is None
+    assert rg._review_credit("antigravity", "x-ai/grok-4.7") is None
+    assert rg._review_lineage("antigravity", "x-ai/grok-4.7") == "xai"
+
+    # Conflicting, invalid, absent, dotted-placeholder, or non-concrete stamps fail closed.
+    for reviewer, model in (
+        ("cursor:grok-4.7", "claude-opus-5"),
+        ("grok-build", "composer-2.5"),
+        ("grok-4.7", "composer-2.5"),
+        ("cursor:grok-4.7", "grok-3"),
+        ("cursor:grok-4.7", "grok-4.7-fast"),
+        ("cursor", "grok-4-fast.unverified"),
+        ("cursor", "grok-4-fast.default"),
+        ("cursor", "grok-4.7.requested"),
+        ("grok-4.7/grok-3", ""),
+        ("cursor:grok-4.7", "null"),
+        ("cursor:grok-4.7", "default"),
+        ("cursor", ""),
+        ("cursor", "null"),
+        ("cursor", "default"),
+        ("cursor", "auto"),
+        ("cursor", "grok-build"),
+        ("cursor", "grok-cli/0.4.2"),
+        ("cursor", "grok-family"),
+        ("cursor", "xai-reviewer"),
+        ("cursor", "grok-4.7 extra"),
+        ("cursor", "-grok-4.7"),
+        ("t3", ""),
+        ("t3", "null"),
+        ("t3:grok-4.7", "null"),
+        ("claude", "grok-4.7"),
+        ("x-ai/other", "claude-opus-5"),
+        ("grok-build", "claude-opus-5"),
+        ("antigravity", "grok-build"),
+        ("antigravity", "xai-reviewer"),
+        ("antigravity", "-grok-4.7"),
+    ):
+        assert rg._review_credit(reviewer, model) is None, (reviewer, model)
+
+    # Record parser round-trip and fail-closed checks on malformed/conflicting markers.
+    key = "c" * 64
+    head = "a" * 40
+    base = "b" * 40
+    good_cursor = rg.parse_record(
+        f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+        f"reviewer=cursor model=grok-4.7 head={head} base={base} scope=full -->"
+    )
+    assert good_cursor is not None and rg.record_family(good_cursor) == "xai"
+    good_manual = rg.parse_record(
+        f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+        f"reviewer=cursor:grok-4.7 head={head} base={base} scope=full -->"
+    )
+    assert good_manual is not None and rg.record_family(good_manual) == "xai"
+    good_exec = rg.parse_record(
+        f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+        f"reviewer=cursor model=grok-4.7 executedModel=grok-4.7 head={head} base={base} scope=full -->"
+    )
+    assert good_exec is not None and rg.record_family(good_exec) == "xai"
+    # Equivalent bare vs explicit xAI provider-namespaced stamps match both ways.
+    for equiv_attrs in (
+        "reviewer=cursor model=grok-4.7 executedModel=x-ai/grok-4.7",
+        "reviewer=cursor model=x-ai/grok-4.7 executedModel=grok-4.7",
+        "reviewer=cursor model=grok-4.7 executedModel=xai/grok-4.7",
+        "reviewer=cursor model=xai/grok-4.7 executed_model=x-ai/grok-4.7",
+        "reviewer=cursor:grok-4.7 model=grok-4.7 executedModel=x-ai/grok-4.7",
+        "reviewer=cursor:grok-4.7 executedModel=grok-4.7 executed_model=x-ai/grok-4.7",
+    ):
+        equiv = rg.parse_record(
+            f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+            f"{equiv_attrs} head={head} base={base} scope=full -->"
+        )
+        assert equiv is not None and rg.record_family(equiv) == "xai", equiv_attrs
+
+    for bad_attrs in (
+        "reviewer=cursor:grok-4.7 model=claude-opus-5",
+        "reviewer=grok-build model=composer-2.5",
+        "reviewer=grok-build",
+        "reviewer=grok-cli/0.4.2",
+        "reviewer=grok-family",
+        "reviewer=xai-reviewer",
+        "reviewer=cursor model=grok-4-fast.unverified",
+        "reviewer=cursor model=grok-4-fast.default",
+        "reviewer=cursor:grok-4.7 model=",
+        "reviewer=cursor model=claude-opus-5 model=grok-4.7",
+        "reviewer=claude reviewer=grok-4.7",
+        "reviewer=cursor:grok-4.7 model=grok-4.7 executedModel=null",
+        "reviewer=cursor:grok-4.7 executedModel=null",
+        "reviewer=cursor:grok-4.7 executedModel=claude-opus-5",
+        "reviewer=cursor:grok-4.7 executedModel=grok-3",
+        "reviewer=cursor model=grok-4.7 executed_model=claude-opus-5",
+        "reviewer=cursor model=grok-4.7 executedModel=grok-build",
+        "reviewer=cursor model=grok-4.7 executedModel=x-ai/grok-3",
+        "reviewer=cursor model=grok-4.7 executedModel=ollama:grok-4.7",
+        "reviewer=cursor model=ollama:grok-4.7 executedModel=x-ai/grok-4.7",
+        "reviewer=cursor model=ollama:grok-4.7 executedModel=ollama:grok-4.7",
+        "reviewer=cursor model=grok-4.7 executedModel=local/grok-4.7",
+        "reviewer=cursor model=grok-4.7 executedModel=openrouter/grok-4.7",
+        "reviewer=cursor model=grok-4.7 executedModel=cursor/grok-4.7",
+        "reviewer=cursor model=grok-4.7 executedModel=x-ai/grok-4.7 executed_model=grok-3",
+        "reviewer=cursor:grok-4.7 executedModel=grok-4.7 executed_model=claude-opus-5",
+        "reviewer=antigravity model=grok-4.7",
+        "reviewer=t3 model=null",
+        "reviewer=cursor",
+    ):
+        parsed = rg.parse_record(
+            f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+            f"{bad_attrs} head={head} base={base} scope=full -->"
+        )
+        assert parsed is not None, bad_attrs
+        assert rg.record_family(parsed) is None, bad_attrs
+
+    # Same model under two hosts still counts as one family.
+    same_family = [
+        _comment(full_record(key, "CLEAN", 0, False, "cursor:grok-4.7", head=head, base=base)),
+        _comment(full_record(key, "CLEAN", 0, False, "t3", model="x-ai/grok-4.7", head=head, base=base)),
+    ]
+    assert rg.passing_families(same_family, key) == {"xai"}
+    assert rg.second_family_check("success", "clean", _PATHS, rg.passing_families(same_family, key),
+                                  {"google"})[0] == "action_required"
+
+    # Disposed FINDINGS inherits original verified model, but cannot forge or override one.
+    valid_disposed = [
+        _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="grok-4.7", head=head, base=base)),
+        _comment(full_record(key, "FINDINGS", 1, True, "cursor", head=head, base=base), text="1. fixed in abc"),
+    ]
+    assert rg.passing_families(valid_disposed, key) == {"xai"}
+    forged_disposed = [
+        _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="", head=head, base=base)),
+        _comment(full_record(key, "FINDINGS", 1, True, "cursor", model="grok-4.7", head=head, base=base),
+                 text="1. fixed in abc"),
+    ]
+    assert rg.passing_families(forged_disposed, key) == set()
+    overridden_disposed = [
+        _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="claude-opus-5", head=head, base=base)),
+        _comment(full_record(key, "FINDINGS", 1, True, "cursor", model="grok-4.7", head=head, base=base),
+                 text="1. fixed in abc"),
+    ]
+    assert rg.passing_families(overridden_disposed, key) == set()
+
+    # Manual `record --independent --emit` preserves exact model IDs and rejects vague names.
+    monkeypatch.setattr(rg, "_resolve_offline", lambda a: key)
+    review_file = tmp_path / "manual-review.txt"
+    review_file.write_text(
+        "Examined the full diff, base house rules, and changed tests; verified all edge cases cleanly.\n\nVERDICT: CLEAN\n",
+        encoding="utf-8",
+    )
+    for name, expected in (
+        ("grok-4.7", "xai"),
+        ("cursor:grok-4.7", "xai"),
+        ("x-ai/grok-4.7", "xai"),
+        ("grok-build", None),
+        ("grok-cli/0.4.2", None),
+        ("grok-family", None),
+        ("xai-reviewer", None),
+    ):
+        rc = rg.cmd_record(SimpleNamespace(
+            independent=True, emit=True, file=str(review_file),
+            reviewer_name=name, base="master", scope="full",
+        ))
+        assert rc == 0, name
+        emitted = capsys.readouterr().out
+        roundtrip = rg.parse_record(emitted)
+        assert roundtrip is not None and rg.record_family(roundtrip) == expected, name
+
+
+def test_dispositions_bind_to_actual_preceding_originals_across_gateway_models():
+    key = "d" * 64
+    head = "a" * 40
+    base = "b" * 40
+    orig_g = _comment(full_record(
+        key, "FINDINGS", 1, False, "antigravity",
+        model="gemini-4-neon-high", head=head, base=base, review_id="rev-gemini-1",
+    ))
+    disp_g = _comment(full_record(
+        key, "FINDINGS", 1, True, "antigravity",
+        model="gemini-4-neon-high", head=head, base=base, review_id="rev-gemini-1",
+    ), text="1. fixed in abc")
+    orig_c = _comment(full_record(
+        key, "FINDINGS", 1, False, "antigravity",
+        model="claude-opus-5-5-high", head=head, base=base, review_id="rev-claude-1",
+    ))
+    disp_c = _comment(full_record(
+        key, "FINDINGS", 1, True, "antigravity",
+        model="claude-opus-5-5-high", head=head, base=base, review_id="rev-claude-1",
+    ), text="1. rebutted: verified")
+
+    # 1. Interleaved gateway reviews sharing (reviewer, findings) keep both families.
+    interleaved = [orig_g, disp_g, orig_c, disp_c]
+    assert rg.passing_families(interleaved, key) == {"google", "anthropic"}
+    assert rg.latest_matching(interleaved, key).status()[0] == "success"
+
+    # 2. Both originals precede matching dispositions: order-independent for explicit IDs.
+    both_in_order = [orig_g, orig_c, disp_g, disp_c]
+    assert rg.passing_families(both_in_order, key) == {"google", "anthropic"}
+    assert rg.latest_matching(both_in_order, key).status()[0] == "success"
+    both_reversed = [orig_g, orig_c, disp_c, disp_g]
+    assert rg.passing_families(both_reversed, key) == {"google", "anthropic"}
+    assert rg.latest_matching(both_reversed, key).status()[0] == "success"
+
+    # 3. Distinct finding counts with explicit review_ids also dispose order-independently.
+    orig_c2 = _comment(full_record(
+        key, "FINDINGS", 2, False, "antigravity",
+        model="claude-opus-5-5-high", head=head, base=base, review_id="rev-claude-2",
+    ))
+    disp_c2 = _comment(full_record(
+        key, "FINDINGS", 2, True, "antigravity",
+        model="claude-opus-5-5-high", head=head, base=base, review_id="rev-claude-2",
+    ), text="1. fixed\n2. fixed")
+    out_of_order_counts = [orig_g, orig_c2, disp_g, disp_c2]
+    assert rg.passing_families(out_of_order_counts, key) == {"google", "anthropic"}
+    assert rg.latest_matching(out_of_order_counts, key).status()[0] == "success"
+
+    # 4. Contradictory review_id never silently falls back to another original.
+    wrong_id_disp = _comment(full_record(
+        key, "FINDINGS", 1, True, "antigravity",
+        model="gemini-4-neon-high", head=head, base=base, review_id="rev-does-not-exist",
+    ), text="1. fixed")
+    assert rg.passing_families([orig_g, wrong_id_disp], key) == set()
+    assert rg.latest_matching([orig_g, wrong_id_disp], key).status()[0] == "pending"
+
+    # 5. Matching review_id with contradictory supplied model fails closed (no fallback to orig_c).
+    contradict_model_disp = _comment(full_record(
+        key, "FINDINGS", 1, True, "antigravity",
+        model="claude-opus-5-5-high", head=head, base=base, review_id="rev-gemini-1",
+    ), text="1. fixed")
+    assert rg.passing_families([orig_g, orig_c, contradict_model_disp], key) == set()
+
+    # 6. Legacy / offline (unstamped, ID-less) dispositions stay compatible without inventing credit.
+    offline_disp_1 = _comment(
+        rg.Record(key, "FINDINGS", 1, True, "antigravity"), text="1. fixed in a"
+    )
+    offline_disp_2 = _comment(
+        rg.Record(key, "FINDINGS", 1, True, "antigravity"), text="1. fixed in b"
+    )
+    assert rg.passing_families([orig_g, orig_c, offline_disp_1], key) == {"anthropic"}
+    assert rg.passing_families([orig_g, orig_c, offline_disp_1, offline_disp_2], key) == {"google", "anthropic"}
+    unverified_orig = _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="", head=head, base=base))
+    unverified_disp = _comment(rg.Record(key, "FINDINGS", 1, True, "cursor"), text="1. fixed")
+    assert rg.passing_families([unverified_orig, unverified_disp], key) == set()
+    bad_exec_orig = {
+        "id": 901,
+        "author_association": "OWNER",
+        "body": (
+            f"<!-- unitares-review v1 key={key} verdict=FINDINGS findings=1 disposed=0 "
+            f"reviewer=cursor model=grok-4.7 executedModel=null head={head} base={base} "
+            f"scope=full review_id=rev-null -->\n### Review record — FINDINGS(1)\n\n"
+            f"Diff key `{key[:12]}` · reviewer `cursor`\n\n"
+            "Examined diff and found one issue in detail.\n\nVERDICT: FINDINGS(1)\n"
+        ),
+    }
+    bad_exec_disp = _comment(full_record(
+        key, "FINDINGS", 1, True, "cursor",
+        model="grok-4.7", head=head, base=base, review_id="rev-null",
+    ), text="1. fixed")
+    assert rg.passing_families([bad_exec_orig, bad_exec_disp], key) == set()
+
+    # 7. No retroactive matching to later originals (neither explicit ID nor ID-less).
+    assert rg.passing_families([disp_g, orig_g], key) == set()
+    assert rg.passing_families([offline_disp_1, orig_g], key) == set()
+
+    # 8. Conflicting provenance (head mismatch) on an ID-less disposition fails closed.
+    wrong_head_disp = _comment(full_record(
+        key, "FINDINGS", 1, True, "antigravity",
+        model="gemini-4-neon-high", head="f" * 40, base=base,
+    ), text="1. fixed")
+    assert rg.passing_families([orig_g, wrong_head_disp], key) == set()
+
+
+def test_mixed_author_signatures_and_commit_markers_conservatively_exclude_xai(repo):
+    # Paired mixed-author PR body with non-concrete historical xAI label excludes BOTH families.
+    mixed_body = (
+        "Summary.\n\n"
+        "---\nModel: claude-opus-5\nUNITARES agent: 00000000-0000-4000-8000-000000000001\n\n"
+        "---\nModel: grok-family\nUNITARES agent: 00000000-0000-4000-8000-000000000002\n"
+    )
+    authors = rg.signature_author_families(mixed_body)
+    assert authors == {"anthropic", "xai"}
+    # Because xai is an excluded author, openai + xai cannot pass two-family review.
+    held = rg.second_family_check("success", "clean", _PATHS, {"openai", "xai"}, authors)
+    assert held[0] == "action_required"
+    assert "excluded author family" in held[1] and "xai" in held[1]
+
+    # Non-concrete xAI labels still exclude xAI authorship while remaining ineligible as reviews.
+    for label in ("grok-family", "grok-build", "xai-reviewer", "grok-cli/0.4.2", "ollama:grok-4.7"):
+        body = f"Model: {label}\nUNITARES agent: 00000000-0000-4000-8000-000000000003\n"
+        assert rg.signature_author_families(body) == {"xai"}, label
+        assert rg._review_credit(label, "") is None, label
+
+    # Unclassified / unknown signatures still yield unknown authors and fail closed.
+    for unknown_label in ("unavailable", "hermes-4-70b", "grokking-review", "x-ai/other"):
+        body = f"Model: {unknown_label}\nUNITARES agent: 00000000-0000-4000-8000-000000000004\n"
+        assert rg.signature_author_families(body) == set(), unknown_label
+    assert rg.second_family_check("success", "clean", _PATHS, {"openai", "xai"}, set())[0] == "action_required"
+
+    # Commit subject [model:...] markers also exclude historical xAI labels.
+    base = _git(repo, "rev-parse", "master")
+    (repo / "author_note.txt").write_text("x\n")
+    _git(repo, "add", "author_note.txt")
+    _git(repo, "commit", "-q", "-m", "fix(x): note [model:grok-family]")
+    head = _git(repo, "rev-parse", "HEAD")
+    assert rg.commit_author_families(base, head, repo="cirwel/unitares", body="") == {"xai"}
+    (repo / "author_note.txt").write_text("y\n")
+    _git(repo, "commit", "-qam", "fix(x): follow up [model:claude-opus-5]")
+    head2 = _git(repo, "rev-parse", "HEAD")
+    assert rg.commit_author_families(base, head2, repo="cirwel/unitares", body="") == {"xai", "anthropic"}
+
+    # No new branch prefixes promoted.
+    for branch in ("grok/fix", "xai/fix", "deepseek/fix", "cursor/fix"):
+        assert rg.branch_author_family(branch) is None
+
+
+def test_missing_empty_invalid_or_placeholder_reviewer_never_earns_credit(reviewed_followup):
+    key = "e" * 64
+    head = "a" * 40
+    base = "b" * 40
+    reasoning = (
+        "Examined the full diff, base house rules, and changed files; verified all paths "
+        "cleanly with no actionable defects found.\n\nVERDICT: CLEAN\n"
+    )
+
+    def _clean_comment(reviewer_attr: str, model: str) -> dict:
+        rev_part = f" {reviewer_attr}" if reviewer_attr else ""
+        return {
+            "id": 910,
+            "author_association": "OWNER",
+            "body": (
+                f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0"
+                f"{rev_part} model={model} head={head} base={base} scope=full -->\n"
+                "### Review record — CLEAN\n\n"
+                f"Diff key `{key[:12]}` · reviewer `cursor`\n\n{reasoning}"
+            ),
+        }
+
+    # Missing, empty, placeholder, or invalid reviewer attrs fail closed for EVERY model family.
+    for model in ("grok-4.7", "claude-opus-5", "gpt-5.4"):
+        for rev_attr in (
+            "",  # missing reviewer attr altogether
+            "reviewer=",
+            "reviewer=unknown",
+            "reviewer=null",
+            "reviewer=none",
+            "reviewer=default",
+            "reviewer=auto",
+            "reviewer=unavailable",
+            "reviewer=unset",
+            "reviewer=unverified",
+            "reviewer=-cursor",
+            "reviewer=cursor:unknown",
+            "reviewer=cursor:null",
+            "reviewer=cursor:default",
+        ):
+            c = _clean_comment(rev_attr, model)
+            parsed = rg.parse_record(c["body"])
+            assert parsed is not None, (rev_attr, model)
+            assert rg.record_family(parsed) is None, (rev_attr, model)
+            assert rg.passing_families([c], key) == set(), (rev_attr, model)
+
+    # Direct _review_credit calls also reject empty, placeholder, or invalid reviewer labels.
+    for bad_rev in ("", "unknown", "null", "none", "default", "auto", "unavailable",
+                    "unset", "unverified", "-cursor", "bad reviewer", "cursor:null"):
+        assert rg._review_credit(bad_rev, "grok-4.7") is None, bad_rev
+        assert rg._review_credit(bad_rev, "claude-opus-5") is None, bad_rev
+
+    # Legitimate host + concrete model, exact manual names, and supported agy cases still pass.
+    assert rg.passing_families([_clean_comment("reviewer=cursor", "grok-4.7")], key) == {"xai"}
+    assert rg.passing_families([_clean_comment("reviewer=cursor", "claude-opus-5")], key) == {"anthropic"}
+    assert rg.passing_families([_clean_comment("reviewer=antigravity", "default")], key) == {"google"}
+
+    # Legacy FAILED record without a reviewer attr still parses cleanly for outage/failure handling.
+    legacy_failed = rg.parse_record(
+        f"<!-- unitares-review v1 key={key} verdict=FAILED findings=0 disposed=0 -->\n"
+        "No review completed.\n"
+    )
+    assert legacy_failed is not None and legacy_failed.verdict == "FAILED"
+    assert legacy_failed.reviewer == "unknown" and rg.record_family(legacy_failed) is None
+
+    # Same rule applies to scope=fix follow-up receipts: missing/placeholder reviewer earns nothing.
+    base_comments, fix = reviewed_followup
+    for bad_rev_attr in ("", "reviewer=", "reviewer=unknown", "reviewer=null"):
+        rev_part = f" {bad_rev_attr}" if bad_rev_attr else ""
+        forged_fix = {
+            "id": 911,
+            "author_association": "OWNER",
+            "body": (
+                f"<!-- unitares-review v1 key={fix.key} verdict=CLEAN findings=0 disposed=0"
+                f"{rev_part} head={fix.head} base={fix.base} scope=fix "
+                f"from_head={fix.from_head} from_key={fix.from_key} -->\n"
+                "### Review record — CLEAN\n\n"
+                f"Diff key `{fix.key[:12]}` · reviewer `cursor`\n\n{reasoning}"
+            ),
+        }
+        assert rg.passing_families(base_comments + [forged_fix], fix.key) == set(), bad_rev_attr
+
+
+def test_dispositions_normalize_equivalent_grok_namespaces_and_preserve_agy_default(reviewed_followup):
+    key = "f" * 64
+    head = "a" * 40
+    base = "b" * 40
+
+    # Equivalent bare <-> explicit x-ai/ and xai/ concrete Grok stamps work both ways,
+    # both with matching review_id and ID-less.
+    for orig_model, disp_model in (
+        ("grok-4.7", "x-ai/grok-4.7"),
+        ("grok-4.7", "xai/grok-4.7"),
+        ("x-ai/grok-4.7", "grok-4.7"),
+        ("xai/grok-4.7", "grok-4.7"),
+        ("x-ai/grok-4.7", "xai/grok-4.7"),
+    ):
+        for rid in ("rev-grok-eq", ""):
+            orig = _comment(full_record(
+                key, "FINDINGS", 1, False, "cursor",
+                model=orig_model, head=head, base=base, review_id=rid,
+            ))
+            disp = _comment(full_record(
+                key, "FINDINGS", 1, True, "cursor",
+                model=disp_model, head=head, base=base, review_id=rid,
+            ), text="1. fixed in abc")
+            assert rg.passing_families([orig, disp], key) == {"xai"}, (orig_model, disp_model, rid)
+
+    # Version disagreement (e.g. grok-4.6), local/Ollama, broad alias, malformed, or placeholder fail closed.
+    for bad_disp_model in (
+        "grok-4.6", "x-ai/grok-4.6", "claude-opus-5", "ollama:grok-4.7",
+        "local/grok-4.7", "openrouter/grok-4.7", "cursor/grok-4.7",
+        "default", "null", "grok-4-fast.unverified",
+    ):
+        for rid in ("rev-grok-bad", ""):
+            orig = _comment(full_record(
+                key, "FINDINGS", 1, False, "cursor",
+                model="grok-4.7", head=head, base=base, review_id=rid,
+            ))
+            disp = _comment(full_record(
+                key, "FINDINGS", 1, True, "cursor",
+                model=bad_disp_model, head=head, base=base, review_id=rid,
+            ), text="1. fixed in abc")
+            assert rg.passing_families([orig, disp], key) == set(), (bad_disp_model, rid)
+
+    # Model-less legacy disposition still inherits original's verified model.
+    orig_grok = _comment(full_record(
+        key, "FINDINGS", 1, False, "cursor",
+        model="grok-4.7", head=head, base=base, review_id="rev-legacy-inherit",
+    ))
+    legacy_disp = _comment(rg.Record(key, "FINDINGS", 1, True, "cursor"), text="1. fixed in abc")
+    assert rg.passing_families([orig_grok, legacy_disp], key) == {"xai"}
+
+    # Real agy `default` pin stays compatible in dispositions (with and without review_id),
+    # while non-agy `default` never earns credit.
+    for rid in ("rev-agy-default", ""):
+        orig_agy = _comment(full_record(
+            key, "FINDINGS", 1, False, "antigravity",
+            model="default", head=head, base=base, review_id=rid,
+        ))
+        disp_agy = _comment(full_record(
+            key, "FINDINGS", 1, True, "antigravity",
+            model="default", head=head, base=base, review_id=rid,
+        ), text="1. fixed in abc")
+        assert rg.passing_families([orig_agy, disp_agy], key) == {"google"}, rid
+        disp_agy_mismatch = _comment(full_record(
+            key, "FINDINGS", 1, True, "antigravity",
+            model="gemini-4-neon-high", head=head, base=base, review_id=rid,
+        ), text="1. fixed in abc")
+        assert rg.passing_families([orig_agy, disp_agy_mismatch], key) == set(), rid
+
+    non_agy_default = [
+        _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="default", head=head, base=base)),
+        _comment(full_record(key, "FINDINGS", 1, True, "cursor", model="default", head=head, base=base),
+                 text="1. fixed in abc"),
+    ]
+    assert rg.passing_families(non_agy_default, key) == set()
+
+    # Equivalent Grok namespaces also work on scope=fix follow-up dispositions,
+    # while version disagreement on scope=fix fails closed.
+    base_comments, fix = reviewed_followup
+    fix_orig = rg.Record(
+        fix.key, "FINDINGS", 1, False, "cursor", model="grok-4.7",
+        head=fix.head, base=fix.base, scope="fix", review_id="rev-fix-grok",
+        from_head=fix.from_head, from_key=fix.from_key,
+    )
+    fix_disp_eq = rg.Record(
+        fix.key, "FINDINGS", 1, True, "cursor", model="x-ai/grok-4.7",
+        head=fix.head, base=fix.base, scope="fix", review_id="rev-fix-grok",
+        from_head=fix.from_head, from_key=fix.from_key,
+    )
+    fix_disp_bad = rg.Record(
+        fix.key, "FINDINGS", 1, True, "cursor", model="grok-4.6",
+        head=fix.head, base=fix.base, scope="fix", review_id="rev-fix-grok",
+        from_head=fix.from_head, from_key=fix.from_key,
+    )
+    orig_c = _comment(fix_orig, text="[P2] README.md:1 minor note")
+    assert rg.passing_families(
+        base_comments + [orig_c, _comment(fix_disp_eq, text="1. rebutted: confirmed")], fix.key
+    ) == {"openai", "anthropic"}
+    assert rg.passing_families(
+        base_comments + [orig_c, _comment(fix_disp_bad, text="1. rebutted: confirmed")], fix.key
+    ) == set()
+
+
+def test_scope_fix_invalid_model_evidence_cannot_preserve_anchor_credit(reviewed_followup):
+    base_comments, fix = reviewed_followup
+    reasoning = (
+        "Examined the bounded fix delta against the prior findings, checked "
+        "callers and tests, and verified no unrelated changes or regressions.\n\n"
+    )
+
+    def _raw_fix_comment(
+        extra_attrs: str,
+        *,
+        verdict: str = "CLEAN",
+        findings: int = 0,
+        disposed: int = 0,
+        body_text: str | None = None,
+        comment_id: int = 920,
+    ) -> dict:
+        text = body_text if body_text is not None else f"{reasoning}VERDICT: {verdict}"
+        return {
+            "id": comment_id,
+            "author_association": "OWNER",
+            "body": (
+                f"<!-- unitares-review v1 key={fix.key} verdict={verdict} "
+                f"findings={findings} disposed={disposed} {extra_attrs} "
+                f"head={fix.head} base={fix.base} scope=fix "
+                f"from_head={fix.from_head} from_key={fix.from_key} -->\n"
+                f"### Review record — {verdict}\n\n"
+                f"Diff key `{fix.key[:12]}` · reviewer `codex`\n\n{text}"
+            ),
+        }
+
+    # Invalid, malformed, duplicate, empty, or conflicting supplied model/executedModel
+    # metadata on a CLEAN scope=fix receipt must set unverified_model=True and preserve
+    # zero anchor families.
+    for bad_attrs in (
+        "reviewer=codex model=claude-opus-5",
+        "reviewer=codex model=null",
+        "reviewer=codex model=auto",
+        "reviewer=codex model=default",
+        "reviewer=codex model=-grok",
+        "reviewer=codex model=grok-build",
+        "reviewer=codex model=composer-2.5",
+        "reviewer=codex model=",
+        "reviewer=codex model=gpt-5.4 model=gpt-5.4",
+        "reviewer=codex model=gpt-5.4 model=claude-opus-5",
+        "reviewer=codex reviewer=codex",
+        "reviewer=codex model=claude-opus-5 executedModel=claude-opus-5",
+        "reviewer=codex model=gpt-5.4 executedModel=claude-opus-5",
+        "reviewer=codex executedModel=null",
+        "reviewer=codex executedModel=claude-opus-5",
+        "reviewer=codex executedModel=gpt-oss-20b",
+        "reviewer=antigravity model=null",
+        "reviewer=antigravity model=auto",
+        "reviewer=antigravity model=-grok",
+        "reviewer=antigravity model=grok-build",
+        "reviewer=antigravity model=composer-2.5",
+        "reviewer=fix-verify:ollama:gemma4:latest model=claude-opus-5",
+        "reviewer=fix-verify:ollama:gemma4:latest model=null",
+        "reviewer=fix-verify:ollama:gemma4:latest model=-grok",
+        "reviewer=fix-verify:ollama:gemma4:latest model=grok-build",
+    ):
+        c = _raw_fix_comment(bad_attrs)
+        parsed = rg.parse_record(c["body"])
+        assert parsed is not None and parsed.unverified_model is True, bad_attrs
+        assert rg.passing_families(base_comments + [c], fix.key) == set(), bad_attrs
+
+    # Same shared validity decision applies to directly constructed Record instances.
+    direct_bad = rg.Record(
+        fix.key, "CLEAN", 0, False, "codex", model="claude-opus-5",
+        head=fix.head, base=fix.base, scope="fix",
+        from_head=fix.from_head, from_key=fix.from_key,
+    )
+    assert rg._record_model_evidence_valid(direct_bad) is False
+    assert rg.passing_families(base_comments + [_comment(direct_bad)], fix.key) == set()
+
+    # Disposed FINDINGS scope=fix receipts also fail closed when either the original
+    # finding or the disposition carries malformed, empty, duplicate, or conflicting model metadata.
+    for bad_orig_attrs in (
+        "reviewer=codex model=claude-opus-5 review_id=rev-bad-orig",
+        "reviewer=codex model=null review_id=rev-bad-orig",
+        "reviewer=codex model=auto review_id=rev-bad-orig",
+        "reviewer=codex model=-grok review_id=rev-bad-orig",
+    ):
+        orig_bad = _raw_fix_comment(
+            bad_orig_attrs, verdict="FINDINGS", findings=1, disposed=0,
+            body_text="[P2] README.md:1 minor note\n\nVERDICT: FINDINGS(1)",
+            comment_id=921,
+        )
+        disp_plain = _raw_fix_comment(
+            "reviewer=codex review_id=rev-bad-orig", verdict="FINDINGS",
+            findings=1, disposed=1, body_text="1. fixed in follow-up",
+            comment_id=922,
+        )
+        disp_same_bad = _raw_fix_comment(
+            bad_orig_attrs, verdict="FINDINGS", findings=1, disposed=1,
+            body_text="1. fixed in follow-up", comment_id=923,
+        )
+        assert rg.passing_families(base_comments + [orig_bad, disp_plain], fix.key) == set(), bad_orig_attrs
+        assert rg.passing_families(base_comments + [orig_bad, disp_same_bad], fix.key) == set(), bad_orig_attrs
+
+    valid_orig_no_model = _raw_fix_comment(
+        "reviewer=codex review_id=rev-ok-orig", verdict="FINDINGS", findings=1, disposed=0,
+        body_text="[P2] README.md:1 minor note\n\nVERDICT: FINDINGS(1)",
+        comment_id=924,
+    )
+    valid_orig_gpt = _raw_fix_comment(
+        "reviewer=codex model=gpt-5.4 review_id=rev-ok-gpt", verdict="FINDINGS", findings=1, disposed=0,
+        body_text="[P2] README.md:1 minor note\n\nVERDICT: FINDINGS(1)",
+        comment_id=925,
+    )
+    for bad_disp_model in ("model=claude-opus-5", "model=null", "model=auto", "model=-grok", "model=",
+                           "model=gpt-5.4 model=gpt-5.4"):
+        disp_vs_nomodel = _raw_fix_comment(
+            f"reviewer=codex {bad_disp_model} review_id=rev-ok-orig",
+            verdict="FINDINGS", findings=1, disposed=1,
+            body_text="1. fixed in follow-up", comment_id=926,
+        )
+        disp_vs_gpt = _raw_fix_comment(
+            f"reviewer=codex {bad_disp_model} review_id=rev-ok-gpt",
+            verdict="FINDINGS", findings=1, disposed=1,
+            body_text="1. fixed in follow-up", comment_id=927,
+        )
+        assert rg.passing_families(base_comments + [valid_orig_no_model, disp_vs_nomodel], fix.key) == set(), bad_disp_model
+        assert rg.passing_families(base_comments + [valid_orig_gpt, disp_vs_gpt], fix.key) == set(), bad_disp_model
+
+    # Honest CLEAN scope=fix controls preserve anchor families without requiring model=
+    # on legitimate manual/supplemental receipts or inventing full-review family credit.
+    for good_attrs in (
+        "reviewer=codex",
+        "reviewer=codex model=gpt-5.4",
+        "reviewer=codex model=gpt-5.4 executedModel=gpt-5.4",
+        "reviewer=antigravity model=default",
+        "reviewer=fix-verify:ollama:gemma4:latest",
+        "reviewer=fix-verify:ollama:gemma4:latest model=gemma4:latest",
+        "reviewer=fix-verify:ollama:m model=m",
+        "reviewer=cursor model=grok-4.7 executedModel=x-ai/grok-4.7",
+    ):
+        c = _raw_fix_comment(good_attrs)
+        parsed = rg.parse_record(c["body"])
+        assert parsed is not None and parsed.unverified_model is False, good_attrs
+        assert rg.passing_families(base_comments + [c], fix.key) == {"openai", "anthropic"}, good_attrs
+
+    # Local supplemental verifier remains ineligible for full-review family credit.
+    for local_rev, local_mod in (
+        ("fix-verify:ollama:gemma4:latest", ""),
+        ("fix-verify:ollama:gemma4:latest", "gemma4:latest"),
+        ("fix-verify:ollama:m", "m"),
+    ):
+        local_full = full_record("e" * 64, "CLEAN", 0, False, local_rev, model=local_mod)
+        assert rg.record_family(local_full) is None, (local_rev, local_mod)
+
+    # Honest disposed FINDINGS scope=fix controls preserve anchor families.
+    for orig_attrs, disp_attrs in (
+        ("reviewer=codex review_id=rev-ctrl-1", "reviewer=codex review_id=rev-ctrl-1"),
+        ("reviewer=codex model=gpt-5.4 review_id=rev-ctrl-2", "reviewer=codex model=gpt-5.4 review_id=rev-ctrl-2"),
+        ("reviewer=codex model=gpt-5.4 review_id=rev-ctrl-3", "reviewer=codex review_id=rev-ctrl-3"),
+        ("reviewer=antigravity model=default review_id=rev-ctrl-4",
+         "reviewer=antigravity model=default review_id=rev-ctrl-4"),
+        ("reviewer=fix-verify:ollama:gemma4:latest review_id=rev-ctrl-5",
+         "reviewer=fix-verify:ollama:gemma4:latest review_id=rev-ctrl-5"),
+    ):
+        orig_ok = _raw_fix_comment(
+            orig_attrs, verdict="FINDINGS", findings=1, disposed=0,
+            body_text="[P2] README.md:1 minor note\n\nVERDICT: FINDINGS(1)",
+            comment_id=928,
+        )
+        disp_ok = _raw_fix_comment(
+            disp_attrs, verdict="FINDINGS", findings=1, disposed=1,
+            body_text="1. fixed in follow-up", comment_id=929,
+        )
+        assert rg.passing_families(base_comments + [orig_ok, disp_ok], fix.key) == {"openai", "anthropic"}, (
+            orig_attrs, disp_attrs
+        )
+
+
+def test_grok_build_host_requires_explicit_valid_model_stamp(repo):
+    key = "c" * 64
+    head = "a" * 40
+    base = "b" * 40
+    reasoning = (
+        "Examined the full diff, base policy, and regression suite; verified "
+        "every changed path cleanly without defects.\n\nVERDICT: CLEAN"
+    )
+
+    def _full_comment(extra_attrs: str) -> dict:
+        return {
+            "id": 930,
+            "author_association": "OWNER",
+            "body": (
+                f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+                f"{extra_attrs} head={head} base={base} scope=full -->\n"
+                "### Review record — CLEAN\n\n"
+                f"Diff key `{key[:12]}` · reviewer `grok-build`\n\n{reasoning}"
+            ),
+        }
+
+    # Host/label alone (`grok-build`) never earns xAI credit.
+    host_only = _full_comment("reviewer=grok-build")
+    parsed_host_only = rg.parse_record(host_only["body"])
+    assert parsed_host_only is not None and rg.record_family(parsed_host_only) is None
+    assert rg.passing_families([host_only], key) == set()
+
+    # An explicit verified consistent concrete Grok model= stamp identifies xAI regardless of host.
+    for valid_attrs in (
+        "reviewer=grok-build model=grok-4.7",
+        "reviewer=grok-build model=x-ai/grok-4.7",
+        "reviewer=grok-build model=xai/grok-4.7",
+        "reviewer=grok-build model=grok-4.7 executedModel=x-ai/grok-4.7",
+    ):
+        c = _full_comment(valid_attrs)
+        parsed = rg.parse_record(c["body"])
+        assert parsed is not None and parsed.unverified_model is False, valid_attrs
+        assert rg.record_family(parsed) == "xai", valid_attrs
+        assert rg.passing_families([c], key) == {"xai"}, valid_attrs
+
+    # Invalid, non-concrete, local, or conflicting model= stamps still fail closed.
+    for bad_attrs in (
+        "reviewer=grok-build model=composer-2.5",
+        "reviewer=grok-build model=claude-opus-5",
+        "reviewer=grok-build model=gpt-5.4",
+        "reviewer=grok-build model=grok-build",
+        "reviewer=grok-build model=grok-family",
+        "reviewer=grok-build model=grok-4-fast.unverified",
+        "reviewer=grok-build model=null",
+        "reviewer=grok-build model=auto",
+        "reviewer=grok-build model=-grok",
+        "reviewer=grok-build model=ollama:grok-4.7",
+        "reviewer=grok-build model=",
+        "reviewer=grok-build model=grok-4.7 executedModel=grok-3",
+    ):
+        c = _full_comment(bad_attrs)
+        parsed = rg.parse_record(c["body"])
+        assert parsed is not None and rg.record_family(parsed) is None, bad_attrs
+        assert rg.passing_families([c], key) == set(), bad_attrs
+
+    # Conservative author exclusion stays intact for `grok-build` in signatures and commits.
+    sig = "Model: grok-build\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    assert rg.signature_author_families(sig) == {"xai"}
+    git_base = _git(repo, "rev-parse", "master")
+    (repo / "grok_build_author.txt").write_text("x\n")
+    _git(repo, "add", "grok_build_author.txt")
+    _git(repo, "commit", "-q", "-m", "fix: adjust gate [model:grok-build]")
+    git_head = _git(repo, "rev-parse", "HEAD")
+    assert rg.commit_author_families(git_base, git_head, repo="cirwel/unitares", body="") == {"xai"}
+
+
+def test_meta_authorship_and_no_generic_meta_credit_after_muse_merge(repo, monkeypatch):
+    # Standalone _author_model_family preserves `meta` author exclusion in signatures AND commits.
+    for label in ("ollama/muse-glimmer-1.5:30b", "meta-models/Muse-Glimmer-1.5-30B", "llama-4"):
+        assert rg.signature_author_families(_signed(label)) == {"meta"}, label
+    git_base = _git(repo, "rev-parse", "master")
+    (repo / "meta_author.txt").write_text("m1\n")
+    _git(repo, "add", "meta_author.txt")
+    _git(repo, "commit", "-q", "-m", "feat: draft [model:muse-glimmer-1.5:30b]")
+    head1 = _git(repo, "rev-parse", "HEAD")
+    assert rg.commit_author_families(git_base, head1, repo="cirwel/unitares", body="") == {"meta"}
+    (repo / "meta_author.txt").write_text("m2\n")
+    _git(repo, "commit", "-qam", "fix: tweak [model:llama-4]")
+    head2 = _git(repo, "rev-parse", "HEAD")
+    assert rg.commit_author_families(git_base, head2, repo="cirwel/unitares", body="") == {"meta"}
+
+    # Generic host/model stamps NEVER grant ordinary `meta` review credit.
+    key, head, base = "d" * 64, "a" * 40, "b" * 40
+    for rev, mod in (
+        ("cursor", rg.MUSE_MODEL),
+        ("cursor", "llama-4"),
+        ("t3", "meta-llama/llama-4"),
+        ("antigravity", "llama-4"),
+        ("cursor:llama-4", ""),
+        ("muse-reviewer", ""),
+    ):
+        assert rg._review_credit(rev, mod) is None, (rev, mod)
+        rec = full_record(key, "CLEAN", 0, False, rev, model=mod, head=head, base=base)
+        assert rg.record_family(rec) is None, (rev, mod)
+        assert rg.passing_families([_comment(rec)], key) == set(), (rev, mod)
+
+    # `with_muse_pair` stays limited to eligible non-sensitive capability PRs and valid markers.
+    policy = json.loads(rg.POLICY_FILE.read_text())
+    monkeypatch.setattr(rg, "git", lambda *a: json.dumps(policy))
+    monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+    muse_ok = _comment(_muse_review(key, head=head, base=base))
+    # Ordinary sensitive / gate paths (including this PR's paths) get no Muse credit.
+    assert rg.with_muse_pair(
+        {"openai"}, [muse_ok], key, {"google"}, "origin/master",
+        head, ["scripts/dev/review_gate.py"], capability=True,
+    ) == {"openai"}
+    assert rg.with_muse_pair(
+        {"openai"}, [muse_ok], key, {"google"}, "origin/master",
+        head, ["feature.py"], capability=False,
+    ) == {"openai"}
+    # Eligible non-sensitive capability PR still pairs cleanly.
+    assert rg.with_muse_pair(
+        {"openai"}, [muse_ok], key, {"google"}, "origin/master",
+        head, ["feature.py"], capability=True,
+    ) == {"openai", "meta"}
+    # Malformed/conflicting marker metadata (e.g. executedModel=null) invalidates Muse credit too.
+    bad_muse = dict(muse_ok, body=muse_ok["body"].replace(" -->", " executedModel=null -->", 1))
+    assert bad_muse["body"] != muse_ok["body"]
+    assert rg.parse_record(bad_muse["body"]).unverified_model is True
+    assert rg.with_muse_pair(
+        {"openai"}, [bad_muse], key, {"google"}, "origin/master",
+        head, ["feature.py"], capability=True,
+    ) == {"openai"}
+
+
+def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    agy_payload = json.dumps({
+        "status": "ERROR",
+        "response": "",
+        "error": ("Third-party quota reached. Please switch to Gemini models or upgrade "
+                  "your subscription to increase your limits. Resets in 109h7m38s."),
+    })
+    with rg._agy_model("claude-opus-5-5-high"):
+        assert rg.remember_unavailable("antigravity", agy_payload, "exit 3")
+        agy_hold = rg._provider_hold("antigravity")
+        assert agy_hold["reason"] == "quota"
+        assert abs((agy_hold["retry_after"] - now) - (109 * 3600 + 7 * 60 + 38)) < 1.0
+    with rg._agy_model("gemini-4-neon-high"):
+        assert rg.provider_cooldown("antigravity") is None
+
+
+def test_agy_stderr_short_error_preserves_reset_delay(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    stderr_payload = "AGY_ERROR: " + json.dumps({
+        "short_error": ("RESOURCE_EXHAUSTED (code 429): Third-party quota reached. "
+                        "Please switch to Gemini models or upgrade your subscription to "
+                        "increase your limits. Resets in 97h54m53s."),
+        "status": "RESOURCE_EXHAUSTED",
+        "error_code": 429,
+        "code_kind": "http",
+        "retryable": True,
+    })
+    with rg._agy_model("claude-opus-5-5-high"):
+        assert rg.remember_unavailable("antigravity", stderr_payload, "exit 1")
+        agy_hold = rg._provider_hold("antigravity")
+        assert agy_hold["reason"] == "quota"
+        assert abs((agy_hold["retry_after"] - now) - (97 * 3600 + 54 * 60 + 53)) < 1.0
+    # Also verify status=ERROR with short_error starting with RESOURCE_EXHAUSTED (code 429):
+    err_status_payload = "AGY_ERROR: " + json.dumps({
+        "short_error": "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 12h30m.",
+        "status": "ERROR",
+    })
+    assert rg._provider_failure("antigravity", err_status_payload, "exit 1") == (
+        "quota",
+        "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 12h30m.",
+    )
+
+
+def test_render_body_shows_model_and_record_reviewed_strips_model_header(monkeypatch):
+    head = "a" * 40
+    base = "b" * 40
+    key = "c" * 64
+    monkeypatch.setattr(rg, "diff_key", lambda b, h: key if (b, h) == (base, head) else "wrong")
+    monkeypatch.setattr(rg, "REVIEW_MIN_REASONING_CHARS", _REAL_FLOOR)
+
+    rec_with_model = rg.Record(
+        key, "CLEAN", 0, False, "antigravity", model="claude-opus-5-5-high",
+        head=head, base=base, scope="full", review_id="rev-1",
+    )
+    reasoning = (
+        "Examined the full diff, tests, and failure classification paths in detail; "
+        "verified header stripping, short_error reset parsing, and every edge case cleanly."
+    )
+    body = rg.render_body(rec_with_model, "CLEAN · 1.2 min", f"{reasoning}\n\nVERDICT: CLEAN")
+    assert f"Diff key `{key[:12]}` · reviewer `antigravity` · model `claude-opus-5-5-high`\n" in body
+    assert rg.record_reviewed(rec_with_model, body) is True
+
+    # The visible model header (~90 non-ws chars) must be stripped before checking the 120-char floor;
+    # otherwise 45 non-ws chars of body + unstripped header would falsely pass.
+    short_text = "Examined the diff briefly without full reasoning details."
+    bare_body = rg.render_body(rec_with_model, "CLEAN · 0.1 min", f"{short_text}\nVERDICT: CLEAN")
+    assert rg.record_reviewed(rec_with_model, bare_body) is False
+
+    # Records without a model keep the original two-field header unchanged.
+    rec_plain = rg.Record(
+        key, "CLEAN", 0, False, "codex", model="",
+        head=head, base=base, scope="full", review_id="rev-2",
+    )
+    plain_body = rg.render_body(rec_plain, "CLEAN · 1.0 min", f"{reasoning}\n\nVERDICT: CLEAN")
+    assert f"Diff key `{key[:12]}` · reviewer `codex`\n" in plain_body
+    assert " · model `" not in plain_body
+    assert rg.record_reviewed(rec_plain, plain_body) is True
+
+    # Unsafe/non-marker model values are never rendered into the visible header.
+    rec_bad = rg.Record(
+        key, "FAILED", 0, False, "antigravity", model="bad `model`\ninject",
+        head=head, base=base, scope="full", review_id="rev-3",
+    )
+    bad_body = rg.render_body(rec_bad, "FAILED", "No review completed.")
+    assert " · model `" not in bad_body
+

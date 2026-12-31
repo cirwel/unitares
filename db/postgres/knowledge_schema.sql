@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS knowledge.discoveries (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ,
     resolved_at         TIMESTAMPTZ,
+    archived_at         TIMESTAMPTZ,
+    archive_reason      TEXT,
 
     -- Content
     summary             TEXT NOT NULL,
@@ -73,6 +75,7 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_discoveries_agent ON knowledge.discover
 CREATE INDEX IF NOT EXISTS idx_knowledge_discoveries_type ON knowledge.discoveries(type);
 CREATE INDEX IF NOT EXISTS idx_knowledge_discoveries_status ON knowledge.discoveries(status);
 CREATE INDEX IF NOT EXISTS idx_knowledge_discoveries_created ON knowledge.discoveries(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_knowledge_discoveries_id_pattern ON knowledge.discoveries(id text_pattern_ops);
 CREATE INDEX IF NOT EXISTS idx_knowledge_discoveries_response_to ON knowledge.discoveries(response_to_id) WHERE response_to_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_discoveries_epoch ON knowledge.discoveries(epoch);
 
@@ -158,6 +161,35 @@ CREATE TABLE IF NOT EXISTS knowledge.discovery_edges (
 );
 
 CREATE INDEX IF NOT EXISTS idx_knowledge_edges_src ON knowledge.discovery_edges(src_id);
+
+-- -----------------------------------------------------------------------------
+-- Extracted Concepts (canonical SQL store for ConceptExtractor)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS knowledge.concepts (
+    concept_id          TEXT PRIMARY KEY,
+    label               TEXT NOT NULL,
+    source_tags         TEXT[] NOT NULL DEFAULT '{}',
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS knowledge.discovery_concepts (
+    discovery_id        TEXT NOT NULL REFERENCES knowledge.discoveries(id) ON DELETE CASCADE,
+    concept_id          TEXT NOT NULL REFERENCES knowledge.concepts(concept_id) ON DELETE CASCADE,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (discovery_id, concept_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_discovery_concepts_concept ON knowledge.discovery_concepts(concept_id);
+
+CREATE TABLE IF NOT EXISTS knowledge.concept_relations (
+    src_concept_id      TEXT NOT NULL REFERENCES knowledge.concepts(concept_id) ON DELETE CASCADE,
+    dst_concept_id      TEXT NOT NULL REFERENCES knowledge.concepts(concept_id) ON DELETE CASCADE,
+    strength            REAL NOT NULL DEFAULT 1.0,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (src_concept_id, dst_concept_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_concept_relations_dst ON knowledge.concept_relations(dst_concept_id);
 CREATE INDEX IF NOT EXISTS idx_knowledge_edges_dst ON knowledge.discovery_edges(dst_id);
 CREATE INDEX IF NOT EXISTS idx_knowledge_edges_type ON knowledge.discovery_edges(edge_type);
 

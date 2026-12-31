@@ -586,7 +586,7 @@ def attestation_only_commit(parent: str, commit: str) -> bool:
     return True
 
 
-def base_merge_equivalents(base: str, head: str) -> list[tuple[str, str]]:
+def base_merge_equivalents(base: str, head: str, *, force_sensitive: bool = False) -> list[tuple[str, str]]:
     """Earlier diff keys that describe the same PR change as `head`, newest
     first, as (key, commit) pairs.
 
@@ -635,7 +635,7 @@ def base_merge_equivalents(base: str, head: str) -> list[tuple[str, str]]:
     changed = changed_paths(base, head)
     if changed is None:
         return []
-    sensitive = bool(changed and sensitive_paths(changed, base_policy_paths(base)))
+    sensitive = force_sensitive or bool(changed and sensitive_paths(changed, base_policy_paths(base)))
     out: list[tuple[str, str]] = []
     try:
         cur = head
@@ -801,6 +801,7 @@ class Record:
     # In-memory provenance from proven base-merge carry; never a marker field.
     original_key: str = ""
     provider_outage: bool = False  # scheduling only, never review evidence
+    unverified_model: bool = False  # parser flag: invalid, empty, duplicate, or conflicting reviewer/model evidence
 
     def full(self) -> bool:
         return (self.scope == "full" and bool(self.head and self.base)
@@ -834,7 +835,25 @@ def parse_record(body: str) -> Record | None:
     m = RECORD_RE.match((body or "").lstrip())
     if not m:
         return None
-    attrs = dict(kv.split("=", 1) for kv in m.group("attrs").split() if "=" in kv)
+    attrs: dict[str, str] = {}
+    duplicate_attrs: set[str] = set()
+    for kv in m.group("attrs").split():
+        if "=" not in kv:
+            continue
+        k, v = kv.split("=", 1)
+        if k in attrs:
+            duplicate_attrs.add(k)
+        attrs[k] = v
+    exec_vals = [attrs[k] for k in ("executedModel", "executed_model") if k in attrs]
+    unverified_model = not _marker_model_evidence_valid(
+        attrs.get("reviewer", ""),
+        attrs.get("model", ""),
+        model_attr_present="model" in attrs,
+        executed_models=exec_vals,
+        duplicate_attrs=bool(
+            duplicate_attrs & {"model", "reviewer", "executedModel", "executed_model"}
+        ),
+    )
     try:
         return Record(
             key=attrs["key"],
@@ -844,6 +863,7 @@ def parse_record(body: str) -> Record | None:
             reviewer=attrs.get("reviewer", "unknown"),
             model=attrs.get("model", ""),
             provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
+            unverified_model=unverified_model,
             **{name: attrs.get(name, "legacy" if name == "scope" else "")
                for name in ("head", "base", "scope", "review_id", "from_head", "from_key")},
         )
@@ -886,7 +906,8 @@ _OBJECT_ID_RE = re.compile(r"[0-9a-f]{40,64}")
 # The two lines render_body writes under the marker, at that position only.
 _RECORD_HEADER_RE = re.compile(
     r"[ \t]*\n### Review record — (?P<heading>[^\n]*)\n[ \t]*\n"
-    r"Diff key `[^`\n]{1,12}` · reviewer `[^`\n]*`[ \t]*(?:\n|\Z)")
+    r"Diff key `[^`\n]{1,12}` · reviewer `[^`\n]*`"
+    r"(?: · model `[A-Za-z0-9_.:@/+-]+`)?[ \t]*(?:\n|\Z)")
 # The only text a posting client may leave after the verdict, each form whole
 # and last in the comment: the provenance signature the App wrapper stamps, or
 # the hosted session's credit line.
@@ -1076,6 +1097,32 @@ def proposal_advisory(paths: list[str] | None, base: str) -> bool:
         return False
 
 
+def _disposition_index(pending: list[Record], reply: Record) -> int | None:
+    """Match Muse by run, linked non-Muse by review_id, else latest non-Muse."""
+    if reply.reviewer.startswith(MUSE_REVIEWER_PREFIX):
+        for i in range(len(pending) - 1, -1, -1):
+            if _muse_disposition_matches(pending[i], reply, reply.text):
+                return i
+        return None
+    if reply.review_id:
+        # An explicitly linked disposition answers ONLY the open finding
+        # with that review_id, reviewer, and finding count; never fall
+        # back to a different finding on a contradictory review_id.
+        for i in range(len(pending) - 1, -1, -1):
+            source = pending[i]
+            if (not source.reviewer.startswith(MUSE_REVIEWER_PREFIX)
+                    and source.review_id == reply.review_id
+                    and source.reviewer == reply.reviewer
+                    and source.findings == reply.findings):
+                return i
+        return None
+    for i in range(len(pending) - 1, -1, -1):
+        source = pending[i]
+        if not source.reviewer.startswith(MUSE_REVIEWER_PREFIX):
+            return i if source.findings == reply.findings else None
+    return None
+
+
 def latest_matching(comments: list[dict], key: str,
                     native: list[Record] = ()) -> Record | None:
     """The record that decides `key`'s status. Comments arrive oldest first.
@@ -1112,12 +1159,19 @@ def latest_matching(comments: list[dict], key: str,
     found, completed, open_findings, required_full = None, None, [], None
     for rec in sorted(records, key=lambda r: timestamp(r.created_at)):
         original = None
+        cited = index = None
+        if rec.verdict == "FINDINGS" and rec.disposed:
+            muse = rec.reviewer.startswith(MUSE_REVIEWER_PREFIX)
+            cited = None if muse else _cited_native_review(rec)
+            index = None if cited else _disposition_index(open_findings, rec)
+            if index is None and muse:
+                # A duplicate or unmatched response cannot resolve another run.
+                continue
         found = rec
         if rec.verdict != "FAILED" and rec.scope != "full-required":
             completed = rec
         if rec.verdict == "FINDINGS":
             # A disposition answers ONE findings record, not every earlier one.
-            cited = _cited_native_review(rec) if rec.disposed else None
             if not rec.disposed:
                 open_findings.append(rec)
             elif cited:
@@ -1133,8 +1187,8 @@ def latest_matching(comments: list[dict], key: str,
                 # moves the head (keeping this diff key) drops it. The
                 # disposition names it, so it stays disposed and consumes
                 # nothing else.
-            elif open_findings and open_findings[-1].findings == rec.findings:
-                original = open_findings.pop()
+            elif index is not None:
+                original = open_findings.pop(index)
                 if rec.scope == "legacy" and original.scope == "fix":
                     for name in ("scope", "head", "base", "from_head", "from_key", "review_id", "original_key"):
                         setattr(rec, name, getattr(original, name))
@@ -1604,7 +1658,7 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
         # is checking its own slot. Older locks used one family for both.
         if "budget_family" in meta:
             lineage = meta["budget_family"]
-            fam = lineage if lineage in _FAMILY_TOKENS else None
+            fam = lineage if lineage in _FAMILY_TOKENS or lineage == "meta" else None
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
         if not m_head:
@@ -2243,37 +2297,350 @@ _FAMILY_TOKENS = {
     "anthropic": {"claude", "anthropic", "opus", "sonnet", "haiku"},
     # gemma: Google's open model, what a free local verifier runs.
     "google": {"antigravity", "agy", "gemini", "gemma", "google"},
-    # Recorded by hand (record --independent); no provider here runs it.
+    # Recorded via `review.sh record --independent` (no hardcoded external
+    # harness adapters); local/Ollama models stay excluded in _review_credit.
     "zhipu": {"glm", "zhipu"},
+    # `xai` additionally requires a concrete verified Grok model ID (see _concrete_grok_model).
+    "xai": {"grok", "xai"},
+    "deepseek": {"deepseek"},
 }
+# Kept outside _FAMILY_TOKENS so `meta` is author/cycle lineage only, never a
+# general review provider (only `with_muse_pair` grants capability-only Meta credit).
+_META_TOKENS = frozenset({"muse", "llama", "meta"})
+
+# Concrete Grok model ID (e.g. `grok-4`, `grok-4.7`, `grok-3-mini`,
+# `grok-4-fast-reasoning`, `grok-2-vision-1212`, `grok-code-fast-1`). Rejects
+# bare lab/family/host/CLI labels (`grok`, `xai`, `grok-build`, `grok-cli/0.4.2`,
+# `grok-family`, `xai-reviewer`) and default/alias/placeholder suffixes.
+_GROK_MODEL_ID_RE = re.compile(
+    r"^grok-(?:[1-9]\d*(?:\.\d+)*|code(?:-[a-z0-9]+)*-[1-9]\d*(?:\.\d+)*)"
+    r"(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*$"
+)
+_GROK_NON_MODEL_TOKENS = frozenset({
+    "auto", "build", "cli", "connector", "council", "default", "fallback",
+    "family", "harness", "host", "latest", "none", "null", "provider",
+    "proxy", "requested", "review", "reviewer", "selected", "subagent",
+    "unavailable", "unknown", "unset", "unverified", "wrapper",
+})
+_NON_MODEL_PREFIX_TOKENS = frozenset({
+    "auto", "default", "fallback", "none", "null", "requested", "selected",
+    "unavailable", "unknown", "unset", "unverified",
+})
+_PLACEHOLDER_MODELS = frozenset({
+    "auto", "default", "none", "null", "unavailable", "unknown", "unset",
+})
+_PLACEHOLDER_REVIEWERS = _PLACEHOLDER_MODELS | frozenset({"unverified"})
+_X_AI_SEGMENT_RE = re.compile(r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])")
+_XAI_EXPLICIT_NAMESPACES = frozenset({"x-ai", "xai"})
+
+
+def _valid_reviewer_label(value: object) -> bool:
+    """Whether ``value`` is a real marker-safe reviewer label, not empty/invalid/placeholder."""
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-") or not REVIEWER_NAME_RE.fullmatch(cleaned):
+        return False
+    segments = [seg.lower() for seg in re.split(r"[/:]", cleaned)]
+    if any(not seg or seg.startswith("-") for seg in segments):
+        return False
+    if segments[-1] in _PLACEHOLDER_REVIEWERS or all(seg in _PLACEHOLDER_REVIEWERS for seg in segments):
+        return False
+    return True
+
+
+def _valid_reported_model(value: object) -> str:
+    """Return a validated marker-safe non-placeholder model ID, or ''."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-") or cleaned.lower() in _PLACEHOLDER_MODELS:
+        return ""
+    return marker_model(cleaned)
+
+
+def _canonical_explicit_grok_stamp(value: str) -> str | None:
+    """Normalize bare or explicitly xAI-namespaced Grok model stamps.
+
+    Accepts ONLY ``<grok-id>``, ``x-ai/<grok-id>``, or ``xai/<grok-id>`` where
+    ``<grok-id>`` is a concrete Grok model ID (retaining local/Ollama exclusion
+    and refusing arbitrary host prefixes or overly broad aliases).
+    """
+    raw = _valid_reported_model(value)
+    if not raw or ":" in raw:
+        return None
+    tokens = set(re.split(r"[^a-z]+", raw.lower()))
+    if tokens & {"ollama", "local", "gemma"}:
+        return None
+    if "/" in raw:
+        ns, _, rest = raw.partition("/")
+        if "/" in rest or ns.lower() not in _XAI_EXPLICIT_NAMESPACES:
+            return None
+        leaf = rest
+    else:
+        leaf = raw
+    concrete = _concrete_grok_model(leaf)
+    return concrete if concrete == leaf.lower() else None
+
+
+def _models_equivalent(first: str, second: str) -> bool:
+    """Whether two model stamps name the exact same model.
+
+    Matches case-insensitively, plus equivalent bare and explicitly
+    xAI-namespaced concrete Grok IDs (``grok-4.7`` <-> ``x-ai/grok-4.7`` <->
+    ``xai/grok-4.7``). Local/Ollama stamps, arbitrary host prefixes, malformed
+    values, and version mismatches fail closed.
+    """
+    a, b = _valid_reported_model(first), _valid_reported_model(second)
+    if not a or not b:
+        return False
+    if a.casefold() == b.casefold():
+        return True
+    ca = _canonical_explicit_grok_stamp(a)
+    cb = _canonical_explicit_grok_stamp(b)
+    return bool(ca and cb and ca == cb)
+
+
+def _disposition_models_equivalent(reviewer: str, orig_model: str, disp_model: str) -> bool:
+    """Whether a disposition's explicit ``model=`` matches its original review's ``model=``.
+
+    Uses ``_models_equivalent`` so bare and explicit xAI-namespaced concrete
+    Grok IDs (``grok-4.7`` <-> ``x-ai/grok-4.7`` <-> ``xai/grok-4.7``) match
+    both ways, while preserving Antigravity's exact ``default`` fallback pin.
+    Never promotes empty, malformed, conflicting, local, or unverified stamps.
+    """
+    raw_orig = (orig_model or "").strip()
+    raw_disp = (disp_model or "").strip()
+    if not raw_orig or not raw_disp:
+        return False
+    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
+    if (tokens & {"antigravity", "agy"}) and raw_orig.lower() == "default" and raw_disp.lower() == "default":
+        return True
+    return _models_equivalent(raw_orig, raw_disp)
+
+
+def _author_model_family(model: str) -> str | None:
+    """Conservative author-exclusion classifier for PR signatures and commit markers.
+
+    Separate from independent review credit (`_review_credit` / `reviewer_family`):
+    whole-token matching against ``_FAMILY_TOKENS`` plus ``_META_TOKENS`` preserves
+    exclusion of historical or non-concrete xAI/Grok labels (e.g. ``grok-family``,
+    ``grok-build``, ``xai-reviewer``), Meta/Muse/Llama models, and local/Ollama
+    models without relaxing review-credit eligibility or promoting new branch
+    prefixes.
+    """
+    tokens = set(re.split(r"[^a-z]+", (model or "").lower()))
+    found = [family for family, names in _FAMILY_TOKENS.items() if tokens & names]
+    if tokens & _META_TOKENS:
+        found.append("meta")
+    return found[0] if len(found) == 1 else None
+
+
+def _mentioned_families(value: str) -> set[str]:
+    """Every model family mentioned by whole alphabetic tokens in ``value``.
+
+    Used for conflict detection so even non-concrete labels (e.g. ``xai-reviewer``,
+    ``grok-build``, ``x-ai/other``) and ``meta`` tokens conflict with a
+    contradictory ``model=`` stamp.
+    """
+    low = (value or "").lower()
+    tokens = set(re.split(r"[^a-z]+", low))
+    fams = {family for family, names in _FAMILY_TOKENS.items() if tokens & names}
+    if tokens & _META_TOKENS:
+        fams.add("meta")
+    if _X_AI_SEGMENT_RE.search(low):
+        fams.add("xai")
+    return fams
+
+
+def _concrete_grok_model(value: str, *, allow_local_hyphen_prefix: bool = False) -> str | None:
+    """Extract a normalized concrete Grok model ID from ``value``, or None.
+
+    Accepts exact model IDs (``grok-4.7``) and host/provider-namespaced forms
+    using ``/`` or ``:`` (``x-ai/grok-4.7``, ``xai/grok-3``, ``cursor:grok-4.7``).
+    Rejects hosts, family labels, CLI user-agents (``grok-cli/0.4.2``), build
+    tags (``grok-build``), requested/default placeholders, and multi-family names.
+    """
+    raw = (value or "").strip()
+    if not raw or raw.startswith("-") or not REVIEWER_NAME_RE.fullmatch(raw):
+        return None
+    segments = re.split(r"[/:]", raw)
+    if any(not seg or seg.startswith("-") for seg in segments):
+        return None
+    prefixes, leaf = segments[:-1], segments[-1].lower()
+    for prefix in prefixes:
+        p_low = prefix.lower()
+        if (set(re.split(r"[^a-z0-9]+", p_low)) & _NON_MODEL_PREFIX_TOKENS
+                or _GROK_MODEL_ID_RE.fullmatch(p_low)):
+            return None
+    if allow_local_hyphen_prefix:
+        for local_prefix in ("local-", "ollama-"):
+            if leaf.startswith(local_prefix):
+                leaf = leaf.removeprefix(local_prefix)
+                break
+    if not _GROK_MODEL_ID_RE.fullmatch(leaf):
+        return None
+    if any(part in _GROK_NON_MODEL_TOKENS for part in re.split(r"[-.]", leaf)[1:]):
+        return None
+    all_tokens = set(re.split(r"[^a-z]+", raw.lower()))
+    if (all_tokens & _META_TOKENS
+            or any(all_tokens & names for fam, names in _FAMILY_TOKENS.items() if fam != "xai")):
+        return None
+    return leaf
+
+
+def _supplied_model_valid(reviewer: str, model: str) -> bool:
+    """Whether a non-empty supplied model stamp is valid and consistent with ``reviewer``.
+
+    Preserves documented Antigravity ``default`` fallback and unclassified local
+    supplemental aliases while failing closed on placeholders, malformed values,
+    non-concrete Grok labels, and reviewer/model family or Grok-version conflicts.
+    """
+    raw_rev = (reviewer or "").strip()
+    raw_mod = (model or "").strip()
+    if not _valid_reviewer_label(raw_rev) or not raw_mod:
+        return False
+    tokens = set(re.split(r"[^a-z]+", raw_rev.lower()))
+    if tokens & {"antigravity", "agy"}:
+        if not marker_model(raw_mod) or raw_mod.startswith("-"):
+            return False
+        if raw_mod.lower() == "default":
+            return True
+        if not _valid_reported_model(raw_mod):
+            return False
+        return model_family(raw_mod) is not None
+    if not _valid_reported_model(raw_mod):
+        return False
+    mod_fam = reviewer_family(raw_mod)
+    if not mod_fam:
+        rev_is_local = bool(tokens & {"ollama", "local", "gemma"})
+        return rev_is_local and not _mentioned_families(raw_mod)
+    rev_fams = _mentioned_families(raw_rev)
+    if rev_fams and rev_fams != {mod_fam}:
+        return False
+    if mod_fam == "xai":
+        rev_grok = _concrete_grok_model(raw_rev, allow_local_hyphen_prefix=True)
+        mod_grok = _concrete_grok_model(raw_mod, allow_local_hyphen_prefix=True)
+        if rev_grok and mod_grok and rev_grok != mod_grok:
+            return False
+    return True
+
+
+def _marker_model_evidence_valid(
+    reviewer: str,
+    model: str,
+    *,
+    model_attr_present: bool = False,
+    executed_models: list[str] | tuple[str, ...] = (),
+    duplicate_attrs: bool = False,
+) -> bool:
+    """Single shared validity decision for marker reviewer/model evidence.
+
+    Checks reviewer label validity, duplicate/empty model attributes, supplied
+    ``model=`` validity and consistency with ``reviewer``, and any
+    ``executedModel`` / ``executed_model`` stamps. Allows absent ``model=`` on
+    legitimate manual and supplemental records without conflating supplemental
+    follow-up verifiers with full-review family credit.
+    """
+    if duplicate_attrs:
+        return False
+    raw_rev = (reviewer or "").strip()
+    raw_mod = (model or "").strip()
+    if not _valid_reviewer_label(raw_rev):
+        return False
+    if model_attr_present and not raw_mod:
+        return False
+    if raw_mod and not _supplied_model_valid(raw_rev, raw_mod):
+        return False
+    if executed_models:
+        if any(not _valid_reported_model(val) for val in executed_models):
+            return False
+        if len(executed_models) > 1 and any(
+            not _models_equivalent(executed_models[0], val) for val in executed_models[1:]
+        ):
+            return False
+        if raw_mod:
+            if any(not _models_equivalent(raw_mod, val) for val in executed_models):
+                return False
+        else:
+            rev_credit = _review_credit(raw_rev, "")
+            for val in executed_models:
+                if not _supplied_model_valid(raw_rev, val):
+                    return False
+                if rev_credit is not None and _review_credit(raw_rev, val) != rev_credit:
+                    return False
+    return True
+
+
+def _record_model_evidence_valid(rec: Record) -> bool:
+    """Whether ``rec`` satisfies parse-time and record-level model-evidence checks."""
+    return (not rec.unverified_model
+            and _marker_model_evidence_valid(rec.reviewer, rec.model))
+
+
+def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> str | None:
+    """Resolve model family from (reviewer, model), failing closed on conflicts."""
+    raw_rev = (reviewer or "").strip()
+    raw_mod = (model or "").strip()
+    if not _valid_reviewer_label(raw_rev):
+        return None
+    tokens = set(re.split(r"[^a-z]+", raw_rev.lower()))
+    model_tokens = set(re.split(r"[^a-z]+", raw_mod.lower()))
+    is_local = bool((tokens | model_tokens) & {"ollama", "local", "gemma"})
+    if credit and is_local:
+        return None
+    # Multi-family hosted gateway (`agy` / `antigravity`) must stamp a
+    # well-formed model. Note: the current `agy` CLI runner stamps its
+    # configured pin rather than provider-reported execution; preserve existing
+    # supported families (`google`/default, `anthropic`, hosted `gpt-oss` ->
+    # `openai`) while never granting new `xai` credit from an unattested pin.
+    agy = bool(tokens & {"antigravity", "agy"})
+    if agy and not raw_mod:
+        return None
+    if raw_mod and not _supplied_model_valid(raw_rev, raw_mod):
+        return None
+    if credit:
+        # Preserve hosted GPT-OSS evidence from agy, which stamps the model.
+        manual = tokens if agy else tokens | model_tokens
+        if "gptoss" in manual or {"gpt", "oss"} <= manual:
+            return None
+    if agy:
+        mod_fam = model_family(raw_mod)
+        if credit and mod_fam == "xai":
+            return None
+        return mod_fam
+    if raw_mod:
+        mod_fam = reviewer_family(raw_mod)
+        if not mod_fam:
+            # _supplied_model_valid allows an unclassified alias only on a local
+            # reviewer (e.g. ("gemma-local", "custom-alias")); preserve lineage
+            # only, never full-review credit.
+            return None if credit else reviewer_family(raw_rev)
+        return mod_fam
+    return reviewer_family(raw_rev)
+
+
+# Meta is author lineage, not a general review provider. Only a checked
+# full local run can supply the capability-only pairing below.
+MUSE_MODEL = "muse-glimmer-1.5:30b"
+MUSE_REVIEWER_PREFIX = "muse-local@"
 
 
 def _review_lineage(reviewer: str, model: str) -> str | None:
     """Model family for cycle spending, including supplemental reviews."""
-    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
-    return model_family(model) if tokens & {"antigravity", "agy"} else reviewer_family(reviewer)
+    return _model_and_reviewer_family(reviewer, model, credit=False)
 
 
 def _review_credit(reviewer: str, model: str) -> str | None:
     """Family eligible for independent review credit. Keep review status and
     author lineage (reviewer_family) separate from this decision."""
-    # Manual records have only a reviewer name. Local reviews and bare
-    # open-weight names remain supplemental, including as follow-up sources.
-    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
-    model_tokens = set(re.split(r"[^a-z]+", (model or "").lower()))
-    if (tokens | model_tokens) & {"ollama", "local", "gemma"}:
-        return None
-    # Preserve hosted GPT-OSS evidence from agy, which stamps the model.
-    agy = bool(tokens & {"antigravity", "agy"})
-    if agy and not marker_model(model):
-        return None
-    manual = tokens if agy else tokens | model_tokens
-    if "gptoss" in manual or {"gpt", "oss"} <= manual:
-        return None
-    return _review_lineage(reviewer, model)
+    family = _model_and_reviewer_family(reviewer, model, credit=True)
+    return None if family == "meta" else family
 
 
 def record_family(rec: Record) -> str | None:
+    if not _record_model_evidence_valid(rec):
+        return None
     return _review_credit(rec.reviewer, rec.model)
 
 
@@ -2307,14 +2674,22 @@ def reviewer_family(reviewer: str) -> str | None:
     """The model family behind a record's reviewer name, or None when the name
     does not say. Matched on whole tokens of the name (split on anything that
     is not a letter), so "strategy-review" is not Google and "gpt-5-reviewer"
-    is OpenAI. An unrecognised name (a recorded "council") counts as NO
-    family: counting it as its own would let two reviews from one family
-    satisfy the two-family rule. Record such a review under a name that
-    carries its family (e.g. "gemini-council", "gpt-5-reviewer")."""
-    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
-    found = [family for family, names in _FAMILY_TOKENS.items() if tokens & names]
+    is OpenAI. For ``xai``, only a concrete Grok model ID (e.g. ``grok-4.7``,
+    ``x-ai/grok-4.7``, ``cursor:grok-4.7``) qualifies — never bare hosts,
+    family labels, or CLI/build tags. Muse/Llama/Meta tokens identify ``meta``
+    author/cycle lineage (never ordinary review credit). An unrecognised name
+    (a recorded "council") counts as NO family: counting it as its own would
+    let two reviews from one family satisfy the two-family rule. Record such a
+    review under a name that carries its family (e.g. "gemini-council",
+    "gpt-5-reviewer", or exact "grok-4.7")."""
+    found = _mentioned_families(reviewer)
     # A name that says two families ("claude-then-gpt") says none.
-    return found[0] if len(found) == 1 else None
+    if len(found) != 1:
+        return None
+    family = next(iter(found))
+    if family == "xai":
+        return "xai" if _concrete_grok_model(reviewer, allow_local_hyphen_prefix=True) else None
+    return family
 
 
 def followup_passes(rec: Record, body: str, originals: list[Record | None]) -> bool:
@@ -2329,6 +2704,72 @@ def followup_passes(rec: Record, body: str, originals: list[Record | None]) -> b
                 for r in originals))
 
 
+def _disposition_provenance_matches(rec: Record, orig: Record) -> bool:
+    """Whether ``orig`` satisfies every non-empty provenance field carried by ``rec``."""
+    if rec.scope != "legacy" and orig.scope != rec.scope:
+        return False
+    for field in ("head", "base", "from_head", "from_key"):
+        val = getattr(rec, field)
+        if val and getattr(orig, field) != val:
+            return False
+    return True
+
+
+def _match_disposed_original(
+    rec: Record,
+    preceding_originals: list[Record],
+    open_originals: list[Record],
+) -> Record | None:
+    """Bind a disposed FINDINGS record to its actual preceding original on this diff.
+
+    - Never matches an original posted after ``rec`` (no retroactive matching).
+    - When ``rec.review_id`` is present, matches ONLY a preceding original with
+      that exact ``review_id`` and compatible provenance; never falls back to a
+      different original on a contradictory or unknown ``review_id``.
+    - When ``rec.review_id`` is absent, respects non-empty provenance fields
+      and any supplied ``rec.model`` (requiring exact ``orig.model == rec.model``
+      without silently falling back to another model), preferring still-open
+      preceding originals in reverse chronological order for legacy / offline
+      ``dispose --emit`` records.
+    """
+    same_shape = [
+        orig for orig in preceding_originals
+        if orig.reviewer == rec.reviewer and orig.findings == rec.findings
+    ]
+    if rec.review_id:
+        id_matches = [
+            orig for orig in same_shape
+            if orig.review_id == rec.review_id and _disposition_provenance_matches(rec, orig)
+        ]
+        if not id_matches:
+            return None
+        open_set = {id(o) for o in open_originals}
+        for orig in reversed(id_matches):
+            if id(orig) in open_set:
+                return orig
+        return id_matches[-1]
+
+    compat_open = [
+        orig for orig in open_originals
+        if orig.reviewer == rec.reviewer and orig.findings == rec.findings
+        and _disposition_provenance_matches(rec, orig)
+    ]
+    if rec.model:
+        for orig in reversed(compat_open):
+            if _disposition_models_equivalent(rec.reviewer, orig.model, rec.model):
+                return orig
+        compat_all = [orig for orig in same_shape if _disposition_provenance_matches(rec, orig)]
+        for orig in reversed(compat_all):
+            if _disposition_models_equivalent(rec.reviewer, orig.model, rec.model):
+                return orig
+        return None
+
+    if compat_open:
+        return compat_open[-1]
+    compat_all = [orig for orig in same_shape if _disposition_provenance_matches(rec, orig)]
+    return compat_all[-1] if compat_all else None
+
+
 def passing_families(comments: list[dict], key: str, native: list[Record] = ()) -> set[str]:
     """Full-review families, with independent coverage of any follow-up delta.
 
@@ -2339,41 +2780,61 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
     trusted = [(c, comment_record(c)) for c in comments
                if trusted_review_comment(c)]
     # A disposition's reviewer field is not verified (dispose --emit takes it
-    # as given), so a disposed FINDINGS credits a family only when the review
-    # it answers, the same reviewer's open FINDINGS on this diff, is on record.
-    # (reviewer, findings) -> the original review's model (for agy records).
-    originals = {(r.reviewer, r.findings): r for _, r in trusted
-                 if r and (r.full() or r.scope == "fix")
-                 and r.key == key and r.verdict == "FINDINGS" and not r.disposed}
+    # as given), so a disposed FINDINGS credits a family only when bound to an
+    # actual preceding open FINDINGS record on this diff.
+    preceding_originals: list[Record] = []
+    open_originals: list[Record] = []
     # A native Codex review is a GitHub review, not a comment: its disposition
     # cites the review by URL (as latest_matching matches it), with its count.
     native_findings = {r.url: r.findings for r in native
                        if r.key == key and r.verdict == "FINDINGS" and r.url}
     for c, rec in trusted:
-        if rec and rec.disposed and rec.scope == "legacy":
-            original = originals.get((rec.reviewer, rec.findings))
-            if original:
-                for name in ("scope", "head", "base", "from_head", "from_key", "review_id", "original_key"):
-                    setattr(rec, name, getattr(original, name))
         body = c.get("body", "")
-        if rec is not None:
-            if rec.scope == "fix" or rec.reviewer.startswith("fix-verify:"):
-                if (rec.key == key and followup_passes(rec, body, [r for _, r in trusted])
-                        and followup_objects_valid(rec)):
-                    families.update(record_family(source)
-                                    for source in followup_sources(rec, comments, native))
-                continue
-            rec.text = body
-        native_source = next((r for r in native if rec and r.key == key and r.scope == "full" and r.head
+        if rec is None:
+            continue
+        if (rec.key == key and rec.verdict == "FINDINGS" and not rec.disposed
+                and (rec.full() or rec.scope == "fix")):
+            preceding_originals.append(rec)
+            open_originals.append(rec)
+            continue
+        matched_original: Record | None = None
+        if rec.key == key and rec.verdict == "FINDINGS" and rec.disposed:
+            matched_original = _match_disposed_original(
+                rec, preceding_originals, open_originals
+            )
+            if rec.scope == "legacy" and matched_original is not None:
+                for name in ("scope", "head", "base", "from_head", "from_key", "review_id", "original_key"):
+                    setattr(rec, name, getattr(matched_original, name))
+        if rec.scope == "fix" or rec.reviewer.startswith("fix-verify:"):
+            if rec.key == key and followup_objects_valid(rec):
+                if rec.verdict == "FINDINGS" and rec.disposed:
+                    if (matched_original is not None
+                            and followup_passes(rec, body, [matched_original])):
+                        model_ok = (
+                            not rec.model
+                            or _disposition_models_equivalent(rec.reviewer, matched_original.model, rec.model)
+                        )
+                        if (model_ok
+                                and _record_model_evidence_valid(rec)
+                                and _record_model_evidence_valid(matched_original)):
+                            open_originals[:] = [o for o in open_originals if o is not matched_original]
+                            families.update(record_family(source)
+                                            for source in followup_sources(rec, comments, native))
+                elif followup_passes(rec, body, preceding_originals):
+                    if _record_model_evidence_valid(rec):
+                        families.update(record_family(source)
+                                        for source in followup_sources(rec, comments, native))
+            continue
+        rec.text = body
+        native_source = next((r for r in native if r.key == key and r.scope == "full" and r.head
                               and r.reviewer == "codex-native" and rec.reviewer == "codex-native"
                               and ((rec.disposed and r.url == _cited_native_review(rec) and r.findings == rec.findings)
                                    or (rec.verdict == "CLEAN" and rec.scope == "full" and rec.head == r.head
                                        and r.verdict == "CLEAN"))), None)
-        if rec is None or rec.key != key or not (rec.full() or native_source):
+        if rec.key != key or not (rec.full() or native_source):
             continue
-        answers_a_review = (rec.reviewer, rec.findings) in originals
+        answers_a_review = matched_original is not None
         if not answers_a_review and rec.reviewer == "codex-native":
-            rec.text = body
             cited = _cited_native_review(rec)
             # _cited_native_review already requires the cited count to match
             # the disposition's. A cited review no longer in view (a base-only
@@ -2384,17 +2845,118 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
                 rec.verdict == "FINDINGS" and rec.disposed
                 and dispositions_complete(body, rec.findings)
                 and answers_a_review):
-            if rec.disposed and not rec.model:
-                # A disposition written without the model (older, or --emit)
-                # counts by the model of the review it answers.
-                original = originals.get((rec.reviewer, rec.findings))
-                rec.model = original.model if original else ""
+            if rec.disposed and matched_original is not None:
+                if not rec.model:
+                    # A disposition written without the model (older, or --emit)
+                    # counts by the model of the review it answers.
+                    rec.model = matched_original.model
+                    rec.unverified_model = rec.unverified_model or matched_original.unverified_model
+                elif (not _disposition_models_equivalent(rec.reviewer, matched_original.model, rec.model)
+                      or matched_original.unverified_model):
+                    # Never let a disposition invent or change the original review's model.
+                    rec.unverified_model = True
+                if (_record_model_evidence_valid(rec)
+                        and _record_model_evidence_valid(matched_original)):
+                    open_originals[:] = [o for o in open_originals if o is not matched_original]
             families.add(record_family(rec))
     for rec in native:
         if rec.key == key and rec.scope == "full" and rec.head and (rec.verdict == "CLEAN" or (rec.verdict == "FINDINGS" and rec.disposed)):
             families.add(record_family(rec))
     families.discard(None)
     return families
+
+
+def muse_reviewer_for(families: set[str], authors: set[str], base: str,
+                      changed: list[str] | None, capability: bool) -> str | None:
+    """Allow one verified Meta review alongside an independent hosted pass.
+
+    Read the exact target policy without the legacy fallback to a local copy.
+    Ordinary records, anchor/fix receipts and waivers get no local credit.
+    """
+    if (not capability or not changed or not authors or "meta" in authors
+            or len(independent_families(families, authors)) != 1):
+        return None
+    try:
+        policy = json.loads(git("show", f"{base}:scripts/dev/review_policy.json"))
+    except (SystemExit, subprocess.SubprocessError, ValueError, OSError):
+        return None
+    if not isinstance(policy, dict):
+        return None
+    globs = policy.get("second_family_paths")
+    digest = policy.get("muse_glimmer_digest")
+    if (not isinstance(globs, list) or not globs
+            or not all(isinstance(g, str) and g.strip() for g in globs)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or sensitive_paths(changed, globs) or sensitive_paths(changed, WAIVER_NEVER)):
+        return None
+    return MUSE_REVIEWER_PREFIX + digest
+
+
+def _muse_disposition_matches(source: Record, reply: Record, body: str) -> bool:
+    if source.reviewer != reply.reviewer or source.findings != reply.findings:
+        return False
+    if reply.full() or reply.scope == source.scope == "full-required":
+        return (bool(reply.review_id) and reply.head == source.head and reply.base == source.base
+                and reply.review_id == source.review_id)
+    # dispose --emit cannot read the online record. Only its generated
+    # heading can identify the exact trusted run, never free-form reply text.
+    if (reply.scope != "legacy" or reply.head or reply.base or reply.review_id
+            or reply.model or not source.url):
+        return False
+    rest = RECORD_RE.sub("", body.lstrip().replace("\r\n", "\n"), count=1)
+    header = _RECORD_HEADER_RE.match(rest)
+    return bool(header and header["heading"] == f"dispositions for FINDINGS({source.findings}) — {source.url}")
+
+
+def with_muse_pair(families: set[str], comments: list[dict], key: str, authors: set[str],
+                   base: str, head: str, changed: list[str] | None, capability: bool) -> set[str]:
+    if not any(MUSE_REVIEWER_PREFIX in (c.get("body") or "") for c in comments):
+        return families
+    reviewer = muse_reviewer_for(families, authors, base, changed, capability)
+    if not reviewer:
+        return families
+    # Review comments arrive oldest first. Bind a disposition to the most
+    # recent verified run, never to all reviews with the same finding count.
+    source = None
+    passed = False
+    for comment in comments:
+        if not trusted_review_comment(comment):
+            continue
+        rec = comment_record(comment)
+        if not rec or rec.original_key or rec.key != key or rec.reviewer != reviewer:
+            continue
+        if rec.disposed:
+            if (source and source.verdict == rec.verdict == "FINDINGS"
+                    and _record_model_evidence_valid(rec)
+                    and _muse_disposition_matches(source, rec, comment["body"])
+                    and dispositions_complete(comment["body"], rec.findings)):
+                passed = True
+        elif rec.full() and rec.head == head and rec.verdict in {"CLEAN", "FINDINGS"}:
+            source = (rec if _record_model_evidence_valid(rec)
+                      and rec.model == MUSE_MODEL and re.fullmatch(r"[0-9a-f]{32}", rec.review_id)
+                      else None)
+            if source:
+                source.url = comment.get("html_url", "")
+            passed = source is not None and rec.verdict == "CLEAN"
+    return families | {"meta"} if passed else families
+
+
+def with_local_muse_pair(families: set[str], comments: list[dict], key: str, authors: set[str],
+                         base: str, pr: int, changed: list[str] | None, capability: bool) -> set[str]:
+    # Local HEAD can differ from the PR even when the diff keys agree.
+    # The author check has fetched the current PR objects. Match the remote
+    # head and decline credit on missing objects, retargets or a new diff.
+    if not capability or not any(MUSE_REVIEWER_PREFIX in (c.get("body") or "") for c in comments):
+        return families
+    try:
+        info = pr_view(pr)
+        head = info["headRefOid"]
+        if (info["state"] != "OPEN" or base != f"origin/{info['baseRefName']}"
+                or not is_capability_pr(info.get("body") or "") or diff_key(base, head) != key):
+            return families
+    except (SystemExit, subprocess.SubprocessError, OSError, KeyError, ValueError):
+        return families
+    return with_muse_pair(families, comments, key, authors, base, head, changed, capability)
 
 
 def key_review_coverage(
@@ -2436,7 +2998,7 @@ def key_review_coverage(
                     completed.add(fam)
             else:
                 blocked_revs.add(rec.reviewer)
-            if rec.scope == "fix" and followup_objects_valid(rec):
+            if rec.scope == "fix" and _record_model_evidence_valid(rec) and followup_objects_valid(rec):
                 for source in followup_sources(rec, comments, native):
                     if sfam := record_family(source):
                         completed.add(sfam)
@@ -2489,28 +3051,69 @@ def eligible_families(authors: set[str], families: set[str]) -> list[str]:
     return sorted(set(_FAMILY_TOKENS) - set(authors) - set(families))
 
 
+# Same pattern as pr-babysitter.sh, _ship_resume.py, and check_detection_record.py
+# (plus optional emphasis around the label/value) across the full PR body so the
+# enforcing gate never fails open on any declaration another parser accepts.
+_CLASSIFICATION_RE = re.compile(
+    r"\b(?:classification|class)(?:\*{1,2}|_{1,2})?\s*:\s*[*_` ]*(fix|capability)\b",
+    re.IGNORECASE,
+)
+
+
+def pr_classifications(body: str) -> set[str]:
+    """Declared PR classifications (`fix`, `capability`) across the PR body."""
+    return {match.group(1).lower() for match in _CLASSIFICATION_RE.finditer(body or "")}
+
+
+def is_capability_pr(body: str) -> bool:
+    """True when the PR body declares `Classification: capability`."""
+    return "capability" in pr_classifications(body)
+
+
+def waiver_target_paths(changed: list[str] | None, sensitive: list[str],
+                        capability: bool = False) -> list[str]:
+    """Paths whose changed-line count governs a second-family waiver.
+
+    On a capability PR, the entire diff is under two-family review even if it
+    also touches a small listed path, so the waiver line count covers all
+    changed paths (failing closed when changed paths cannot be read).
+    """
+    if capability:
+        return ["(changed paths unreadable)"] if changed is None else list(changed)
+    return sensitive
+
+
 def second_family_check(conclusion: str, desc: str, sensitive: list[str],
-                        families: set[str], authors: set[str] = frozenset()) -> tuple[str, str]:
-    """Hold a passing check on a sensitive diff until two independent families passed.
+                        families: set[str], authors: set[str] = frozenset(),
+                        *, capability: bool = False, muse_eligible: bool = False) -> tuple[str, str]:
+    """Hold a passing check on a sensitive or capability diff until two independent families passed.
 
     Author families are excluded even when recorded on the PR, and unknown PR
-    authorship fails closed on sensitive paths (matching waiver semantics).
+    authorship fails closed on sensitive/capability diffs (matching waiver semantics).
+    Missing/failed reviews remain neutral (like sensitive paths, avoiding false
+    CI-RED states on unreviewed drafts); the merge queue (`pr-babysitter.sh`
+    `unmet_required_checks`) requires `review=SUCCESS` on both sensitive paths
+    and capability PRs before arming merge.
     The message states the facts an operator needs (who passed, who wrote it,
     who could still review) and no command: when no family outside the
     authors remains, the way forward is an operator decision, not a rerun.
     It names that decision in words (a waiver with a line allowance, and the
     one thing that rules it out), because "needs an operator decision" alone
     was read on #3222 as "no route exists"."""
-    if conclusion != "success" or not sensitive:
+    if conclusion != "success" or (not sensitive and not capability):
         return conclusion, desc
     independent = independent_families(families, authors)
     if len(independent) >= 2:
         return conclusion, desc
-    more = f" (+{len(sensitive) - 1} more)" if len(sensitive) > 1 else ""
+    if sensitive:
+        more = f" (+{len(sensitive) - 1} more)" if len(sensitive) > 1 else ""
+        subject = f"security-sensitive path {sensitive[0]}{more}"
+    else:
+        subject = "capability PR"
     if not authors:
         have = ", ".join(sorted(families)) or "none"
         return ("action_required",
-                f"security-sensitive path {sensitive[0]}{more}: PR author families are unknown "
+                f"{subject}: PR author families are unknown "
                 f"({_UNKNOWN_AUTHORS_GUIDANCE}); cannot verify independent two-family review "
                 f"coverage (have: {have}; authors: unknown)")
     have = ", ".join(sorted(independent)) or "none"
@@ -2519,6 +3122,8 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     excluded = sorted(set(families) & set(authors))
     excl_note = f"; excluded author family: {', '.join(excluded)}" if excluded else ""
     eligible = eligible_families(authors, independent)
+    if muse_eligible and capability and not sensitive:
+        eligible.append(f"meta (local {MUSE_MODEL})")
     if eligible:
         tail = f"eligible to review: {', '.join(eligible)}"
     else:
@@ -2527,7 +3132,7 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
                 "accepts only when the diff changes none of the gate's own files "
                 "(docs/operations/github-workflow-conventions.md#second-family-review)")
     return ("action_required",
-            f"security-sensitive path {sensitive[0]}{more}: needs review coverage "
+            f"{subject}: needs review coverage "
             f"from {missing} (have: {have}; authors: {wrote}{excl_note}); {tail}")
 
 
@@ -2556,6 +3161,7 @@ WAIVER_DEFAULTS = {"max_changed_lines": 20, "max_per_pr": 2}
 WAIVER_MIN_REASON = 20
 # Fixed in code so a policy edit cannot add itself to the waivable set.
 WAIVER_NEVER = ("scripts/dev/review_gate.py", "scripts/dev/review_policy.json",
+                "scripts/dev/review_local.py",
                 "scripts/dev/review_providers.json",
                 "scripts/dev/review.sh", ".github/workflows/review-gate.yml")
 
@@ -2596,8 +3202,11 @@ def base_waiver_policy(base: str) -> dict:
 def sensitive_changed_lines(base: str, head: str, sensitive: list[str]) -> int | None:
     """Added plus removed lines on ``sensitive``, from git; None when unknown
     (a binary change or an unreadable diff is never small)."""
+    if not sensitive or sensitive == ["(changed paths unreadable)"]:
+        return None
+    pathspecs = [f":(literal){p}" for p in sensitive]
     try:
-        proc = _launch(["git", "diff", "--numstat", "--no-renames", f"{base}...{head}", "--", *sensitive],
+        proc = _launch(["git", "diff", "--numstat", "--no-renames", f"{base}...{head}", "--", *pathspecs],
                        capture_output=True, text=True)
     except Exception:  # noqa: BLE001
         return None
@@ -2632,6 +3241,9 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
         return "no family has passed this diff yet; a waiver replaces the second review, never the first"
     if not authors:
         return f"the PR's author families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE})"
+    if DEPENDABOT_AUTHOR in authors:
+        return ("a Dependabot pull request takes no waiver: no model wrote it, so any two "
+                "families can review it")
     if not set(families) - set(authors):
         return (f"no family outside the authors ({', '.join(sorted(authors))}) has passed this diff; "
                 "a waiver keeps one independent review, never a self-review")
@@ -2640,10 +3252,10 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
     if held:
         return f"{held[0]} is part of the review gate and cannot be waived"
     if lines is None:
-        return "the size of the change on the sensitive paths could not be read"
+        return "the size of the change on the two-family scope could not be read"
     cap = max(policy["max_changed_lines"], allow_lines or 0)
     if lines > cap:
-        return (f"{lines} changed lines on the sensitive paths exceeds the waivable "
+        return (f"{lines} changed lines on the two-family scope exceeds the waivable "
                 f"limit of {cap}; get a second family, split the PR, or the operator "
                 "deliberately allows this size for this diff (waive --allow-lines)")
     return None
@@ -2705,17 +3317,20 @@ def applicable_waiver(comments, key, changed, sensitive, families, lines, policy
 
 def apply_waiver(held: tuple[str, str], comments: list[dict], key: str, changed: list[str] | None,
                  sensitive: list[str], families: set[str], lines: int | None,
-                 policy: dict, authors: set[str] = frozenset()) -> tuple[str, str]:
+                 policy: dict, authors: set[str] = frozenset(),
+                 *, capability: bool = False) -> tuple[str, str]:
     """``held`` is second_family_check's action_required; lift it when a valid,
     in-bounds waiver names this diff."""
     if held[0] != "action_required":
         return held
-    reason = applicable_waiver(comments, key, changed, sensitive, families, lines, policy, authors)
+    target_paths = waiver_target_paths(changed, sensitive, capability)
+    reason = applicable_waiver(comments, key, changed, target_paths, families, lines, policy, authors)
     if reason is None:
         return held
     have = ", ".join(sorted(independent_families(families, authors))) or ", ".join(sorted(families))
+    label = "capability PR" if capability and not sensitive else sensitive[0]
     return ("success", f"second family waived by the operator ({lines} changed line(s) on "
-                       f"{sensitive[0]}; have: {have}): {reason[:120]}")
+                       f"{label}; have: {have}): {reason[:120]}")
 
 
 def waiver_reason_for(comments: list[dict], key: str, changed: list[str] | None,
@@ -3237,9 +3852,13 @@ def _provider_failure(reviewer: str, text: str, note: str) -> tuple[str, str] | 
             return None
         if not isinstance(data, dict) or data.get("status") not in ("ERROR", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED"):
             return None
-        # The status identifies the failure. Only the error field can give
-        # its reset time, never the model's response or other envelope data.
-        message = data["error"] if isinstance(data.get("error"), str) else ""
+        # The status identifies the failure. Only the error/short_error field
+        # can give its reset time, never the model's response or other envelope
+        # data (agy stdout JSON uses "error"; stderr AGY_ERROR uses "short_error").
+        err = data.get("error")
+        short_err = data.get("short_error")
+        message = (err if isinstance(err, str) and err.strip()
+                   else short_err if isinstance(short_err, str) else "")
         if data["status"] == "RESOURCE_EXHAUSTED":
             return "quota", message
         if data["status"] == "UNAUTHENTICATED":
@@ -3263,9 +3882,9 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
     if _CLAUDE_EPOCH_LIMIT.fullmatch(message):
         return "quota", message
     if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour|opus|sonnet|haiku|fable) )?limit|"
-                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:individual )?quota|"
+                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:(?:individual|third-party) )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
-                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
+                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?: \(code \d+\))?(?=$|[.:!]| [·•∙]|,? resets? )",
                 message, re.I):
         return "quota", message
     return None
@@ -4000,7 +4619,9 @@ def _public_review_text(text: str) -> str:
 def render_body(rec: Record, heading: str, text: str) -> str:
     """The exact comment body a record is posted as (and `--emit` prints)."""
     body = f"{render_marker(rec)}\n### Review record — {heading}\n\n"
-    body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n"
+    model = marker_model(rec.model)
+    model_part = f" · model `{model}`" if model else ""
+    body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`{model_part}\n\n"
     public = _public_review_text(text)
     if public != text:
         body += ("*Local paths shortened, including in quotes. `…/` stands for the temporary root "
@@ -4088,11 +4709,15 @@ def _resolve(args) -> tuple[int, str, str, str]:
             raise SystemExit("review_gate: local HEAD differs from the PR head — push first, "
                              "or the record would describe a diff CI never sees")
     repo = repo_slug()
+    args._pr_body = info.get("body") or ""
+    capability = is_capability_pr(args._pr_body)
     # Read the PR's records as CI does: a review or open finding carried across
     # a base merge is this diff's, so `dispose` can answer it and `review` does
     # not start over as if it were absent.
     _CARRY_BASES[(repo, info["number"])] = git("rev-parse", args.base).strip()
-    _CARRY[(repo, info["number"])] = (key, base_merge_equivalents(args.base, head))
+    equivalents = (base_merge_equivalents(args.base, head, force_sensitive=True)
+                   if capability else base_merge_equivalents(args.base, head))
+    _CARRY[(repo, info["number"])] = (key, equivalents)
     return info["number"], repo, key, info["headRefName"]
 
 
@@ -4129,6 +4754,13 @@ def _advance_ref(ref: str, new: str) -> str:
     return "stuck"
 
 
+# Live PR body captured during completed_review_exit handoff, keyed by
+# (repo, pr, diff_key), so second_family_pass sees body edits (such as
+# Classification: fix -> capability) made while inference was running without
+# changing completed_review_exit's call signature.
+_REFRESHED_PR_BODIES: dict[tuple[str, int, str], str] = {}
+
+
 def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) -> int:
     """A completed review must still describe the PR we are handing back."""
     if result:
@@ -4140,6 +4772,7 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
     try:
         info = pr_view(pr)
         require_open(pr, info)
+        _REFRESHED_PR_BODIES[(repo, pr, key)] = info.get("body") or ""
         base_refspec = f"+refs/heads/{info['baseRefName']}:{base_ref}"
         git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
             base_refspec, f"+refs/pull/{pr}/head:{head_ref}")
@@ -4181,6 +4814,7 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
         fetched_head = git("rev-parse", head_ref).strip()
         current = fetched_key == key
         open_finding = None
+        pr_capability = is_capability_pr(info.get("body") or "")
         if fetched_head != head:
             # The head moved during the review: an amend, or a base merge GitHub
             # made. A clean base merge is the same PR change, as CI's carry
@@ -4188,7 +4822,8 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
             # fetched head with that chain, so read it as CI does: a finding
             # posted meanwhile, on any key or native to either head, keeps the
             # PR blocked.
-            equivalents = base_merge_equivalents(checked_base, head_ref)
+            equivalents = (base_merge_equivalents(checked_base, head_ref, force_sensitive=True)
+                           if pr_capability else base_merge_equivalents(checked_base, head_ref))
             current = current or key in {k for k, _ in equivalents}
             if current:
                 _CARRY[(repo, pr)] = (fetched_key, equivalents)
@@ -4211,7 +4846,9 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
             # more). Register that set for the second-family pass, and read
             # the findings through it as CI does, since a larger carry can
             # bring in an open finding the review never saw.
-            _CARRY[(repo, pr)] = (key, base_merge_equivalents(checked_base, head_ref))
+            equivalents = (base_merge_equivalents(checked_base, head_ref, force_sensitive=True)
+                           if pr_capability else base_merge_equivalents(checked_base, head_ref))
+            _CARRY[(repo, pr)] = (key, equivalents)
             latest = current_record(repo, pr, key, head, pr_comments(repo, pr))
             if latest and latest.verdict == "FINDINGS" and not latest.disposed:
                 open_finding = latest
@@ -4529,14 +5166,18 @@ def cmd_review(args) -> int:
                     req_fam = _provider_credit(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
-                    req_auth = pr_authors_or_unknown(repo, pr, bool(req_sens))
-                    if not req_sens and not req_auth:
+                    req_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                               and not proposal_advisory(changed, args.base))
+                    req_two_family = bool(req_sens) or req_cap
+                    req_waiver_paths = waiver_target_paths(changed, req_sens, req_cap)
+                    req_auth = pr_authors_or_unknown(repo, pr, req_two_family)
+                    if not req_two_family and not req_auth:
                         branch_fam = branch_author_family(branch)
                         if branch_fam:
                             req_auth = {branch_fam}
                     snap_recs = initial_native.records
                     comp_fams, blocked_fams, blocked_revs = key_review_coverage(
-                        comments, key, snap_recs, sensitive=bool(req_sens)
+                        comments, key, snap_recs, sensitive=req_two_family
                     )
                     inflight_other = {
                         m.get("family") for m in active_family_locks(pr)
@@ -4544,16 +5185,17 @@ def cmd_review(args) -> int:
                         and (not m.get("key") or m.get("key") == key)
                         and (not m.get("head") or m.get("head") == head)
                     }
-                    ind_done_or_inflight = (comp_fams | inflight_other) - req_auth
-                    author_ok = (bool(req_auth) and req_fam not in req_auth) if req_sens else (req_fam not in req_auth)
+                    cur_fams = passing_families(comments, key, snap_recs) if req_two_family else set()
+                    paired = with_local_muse_pair(cur_fams, comments, key, req_auth, args.base, pr, changed, req_cap)
+                    ind_done_or_inflight = (comp_fams | paired | inflight_other) - req_auth
+                    author_ok = (bool(req_auth) and req_fam not in req_auth) if req_two_family else (req_fam not in req_auth)
                     resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
                     resumable_allows = (not resumable_only) or (
-                        bool(req_sens) and existing.status()[0] == "success"
+                        req_two_family and existing.status()[0] == "success"
                     )
-                    cur_fams = passing_families(comments, key, snap_recs) if req_sens else set()
                     waived = bool(
-                        req_sens and req_auth and waiver_reason_for(
-                            comments, key, changed, req_sens,
+                        req_two_family and req_auth and waiver_reason_for(
+                            comments, key, changed, req_waiver_paths,
                             cur_fams, args.base, head, req_auth
                         )
                     )
@@ -4568,8 +5210,10 @@ def cmd_review(args) -> int:
                             why = ("resumable delivery returns open findings without starting another family"
                                    if open_existing else
                                    "resumable delivery keeps existing review on non-sensitive diffs")
-                        elif req_sens and not req_auth:
-                            why = "PR author families are unknown on sensitive path"
+                        elif req_two_family and not req_auth:
+                            why = ("PR author families are unknown on sensitive path"
+                                   if req_sens else
+                                   "PR author families are unknown on capability PR")
                         elif req_fam and req_fam in req_auth:
                             why = (f"{req_fam} is a PR author family and {existing.reviewer} has unresolved findings"
                                    if open_existing else
@@ -4818,11 +5462,15 @@ def cmd_review(args) -> int:
                                         source = None
                                     else:
                                         req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                                        req_authors = pr_authors_or_unknown(repo, pr) if req_sensitive else set()
-                                        anchor_families = all_anchor_families if req_sensitive and req_authors else set()
+                                        req_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                                                   and not proposal_advisory(changed, args.base))
+                                        req_two_family = bool(req_sensitive) or req_cap
+                                        req_waiver_paths = waiver_target_paths(changed, req_sensitive, req_cap)
+                                        req_authors = pr_authors_or_unknown(repo, pr) if req_two_family else set()
+                                        anchor_families = all_anchor_families if req_two_family and req_authors else set()
                                         anchor_independent = independent_families(anchor_families, req_authors) if req_authors else set()
-                                        if (req_sensitive and req_authors and len(anchor_independent) < 2
-                                                and not waiver_reason_for(comments, key, changed, req_sensitive,
+                                        if (req_two_family and req_authors and len(anchor_independent) < 2
+                                                and not waiver_reason_for(comments, key, changed, req_waiver_paths,
                                                                           anchor_families, args.base, head, req_authors)):
                                             if had_passing_followup:
                                                 # A follow-up already preserved the single anchor family on
@@ -4877,21 +5525,27 @@ def cmd_review(args) -> int:
                                              "model-family coverage still apply." if ROUND_CAP_ENABLED else
                                              "Provider limits and required model-family coverage still apply."))
                                 sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                                families = passing_families(comments, key, snapshot.records) if sensitive else set()
-                                authors = pr_authors_or_unknown(repo, pr) if sensitive else set()
+                                pr_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                                          and not proposal_advisory(changed, args.base))
+                                two_family = bool(sensitive) or pr_cap
+                                waiver_paths = waiver_target_paths(changed, sensitive, pr_cap)
+                                families = passing_families(comments, key, snapshot.records) if two_family else set()
+                                authors = pr_authors_or_unknown(repo, pr) if two_family else set()
+                                families = with_local_muse_pair(families, comments, key, authors, args.base,
+                                                                pr, changed, pr_cap)
                                 independent = independent_families(families, authors)
                                 inflight_current = {
                                     m.get("family") for m in active_family_locks(pr)
                                     if m.get("scope") == "full"
                                     and m.get("family") in _FAMILY_TOKENS and m.get("family") != family
                                     and m.get("key") == key and m.get("head") == head
-                                } if sensitive else set()
+                                } if two_family else set()
                                 missing_required_family = bool(
-                                    sensitive and family and authors and family not in authors
+                                    two_family and family and authors and family not in authors
                                     and families and len(independent_families(families | inflight_current, authors)) < 2
                                     and family not in independent
                                     and family not in rounds.attempted_families
-                                    and not waiver_reason_for(comments, key, changed, sensitive, families, args.base, head,
+                                    and not waiver_reason_for(comments, key, changed, waiver_paths, families, args.base, head,
                                                               authors)
                                 )
                                 joining_cycle = rounds.can_join(head, key, budget_family) or missing_required_family
@@ -4926,7 +5580,7 @@ def cmd_review(args) -> int:
                                 if (rounds.last_findings and not rounds.answered_since and not args.fresh and not force_full
                                         and not joining_cycle and not (running_unrun_family or prior_completed)
                                         and not grant_id and not getattr(args, "authorize_full_review", None)
-                                        and not sensitive and not rounds.last_severe):
+                                        and not two_family and not rounds.last_severe):
                                     scope_kind = "fix"
                                     action = ("capped", rounds)
                                 else:
@@ -5103,8 +5757,13 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     # treated as sensitive rather than as "nothing changed".
     sensitive = (sensitive_paths(changed, base_policy_paths(base)) if changed is not None
                  else ["(changed paths unreadable)"])
-    if not sensitive:
+    refreshed_body = _REFRESHED_PR_BODIES.pop((repo, pr, key), None)
+    if refreshed_body is not None:
+        args._pr_body = refreshed_body
+    capability = is_capability_pr(getattr(args, "_pr_body", "") or "")
+    if (not sensitive and not capability) or proposal_advisory(changed, base):
         return result
+    waiver_paths = waiver_target_paths(changed, sensitive, capability)
     try:
         comments = pr_comments(repo, pr)
         native = read_native(repo, pr, key, head, comments).records
@@ -5115,6 +5774,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     families = passing_families(comments, key, native)
     completed = getattr(args, "completed_followup", None)
     if (completed and completed.scope == "fix" and completed.key == key and completed.head == head
+            and _record_model_evidence_valid(completed)
             and followup_passes(completed, completed.text,
                                 [comment_record(c) for c in comments if trusted_review_comment(c)])
             and followup_objects_valid(completed)):
@@ -5134,10 +5794,11 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         # own model-aware family (record_family), not by a provider name.
         families.add(passed_family)
     authors = pr_authors_or_unknown(repo, pr)
+    families = with_local_muse_pair(families, comments, key, authors, base, pr, changed, capability)
     independent = independent_families(families, authors)
     if len(independent) >= 2:
         return result
-    waived = waiver_reason_for(comments, key, changed, sensitive, families, base, head, authors)
+    waived = waiver_reason_for(comments, key, changed, waiver_paths, families, base, head, authors)
     if waived:
         print(f"[review] second family waived by the operator ({waived[:120]}); CI accepts it")
         return result
@@ -5164,13 +5825,21 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     have = ", ".join(sorted(independent)) or "none"
     note = f"; excluded author family: {', '.join(excluded)}" if excluded else ""
     if not authors:
-        print(f"[review] NEEDS SECOND FAMILY: {sensitive[0]} is security-sensitive and PR author "
-              f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
+        if sensitive:
+            print(f"[review] NEEDS SECOND FAMILY: {sensitive[0]} is security-sensitive and PR author "
+                  f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
+        else:
+            print(f"[review] NEEDS SECOND FAMILY: this PR is classified as capability and PR author "
+                  f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
         return NEEDS_SECOND_FAMILY
-    if candidates or lanes:
+    muse = muse_reviewer_for(families, authors, base, changed, capability)
+    if candidates or lanes or muse:
         runs = "; ".join([f"./scripts/dev/review.sh --fresh --reviewer {c}" for c in candidates]
                          + [f"./scripts/dev/review.sh --fresh --reviewer antigravity --agy-model {m}"
                             for m in lanes])
+        if muse:
+            command = f"unitares-github -- review local --pr {pr} --model {MUSE_MODEL} --record"
+            runs = f"{runs}; {command}" if runs else command
         next_step = f"run one of: {runs}"
     elif not eligible_families(authors, independent):
         next_step = (f"no family outside the authors ({', '.join(sorted(authors))}) is left to "
@@ -5178,10 +5847,12 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     else:
         next_step = ("no other provider is eligible now (disabled, cooling down or exhausted "
                      "on this diff)")
-    print(f"[review] NEEDS SECOND FAMILY: {sensitive[0]} is security-sensitive and needs review "
+    subject_phrase = (f"{sensitive[0]} is security-sensitive"
+                      if sensitive else "this PR is classified as capability")
+    print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
           f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}. "
           "Or record an independent review under a name that carries its model family "
-          "(e.g. gemini-…, gpt-…, glm-…) with ./scripts/dev/review.sh record --independent.")
+          "(e.g. gemini-…, gpt-…, glm-…, grok-4.7, deepseek-…) with ./scripts/dev/review.sh record --independent.")
     return NEEDS_SECOND_FAMILY
 
 
@@ -5694,17 +6365,19 @@ def cmd_waive(args) -> int:
     changed = changed_paths(args.base, head)
     sensitive = (sensitive_paths(changed, base_policy_paths(args.base)) if changed is not None
                  else ["(changed paths unreadable)"])
+    capability = is_capability_pr(getattr(args, "_pr_body", "") or "")
+    waiver_paths = waiver_target_paths(changed, sensitive, capability)
     comments = pr_comments(repo, pr)
     families = passing_families(comments, key, read_native(repo, pr, key, head, comments).records)
     policy = base_waiver_policy(args.base)
-    lines = sensitive_changed_lines(args.base, head, sensitive)
+    lines = sensitive_changed_lines(args.base, head, waiver_paths)
     authors = pr_authors_or_unknown(repo, pr)
     allow = getattr(args, "allow_lines", None)
     if allow is not None and lines is not None and allow < lines:
         print(f"[review] cannot waive: --allow-lines {allow} is below the {lines} changed "
-              "line(s) on the sensitive paths")
+              "line(s) on the two-family scope")
         return 1
-    refusal = waiver_refusal(changed, sensitive, families, lines, policy, authors, allow)
+    refusal = waiver_refusal(changed, waiver_paths, families, lines, policy, authors, allow)
     if refusal:
         print(f"[review] cannot waive: {refusal}")
         return 1
@@ -5714,7 +6387,8 @@ def cmd_waive(args) -> int:
         print(f"[review] cannot waive: this PR already carries {len(already)} waiver(s) "
               f"(limit {policy['max_per_pr']}); split the PR or get a second family")
         return 1
-    hunks = git("diff", "--no-renames", f"{args.base}...{head}", "--", *sensitive, check=False)
+    pathspecs = [f":(literal){p}" for p in waiver_paths]
+    hunks = git("diff", "--no-renames", f"{args.base}...{head}", "--", *pathspecs, check=False)
     if len(hunks) > 6000:
         hunks = hunks[:6000] + "\n… (truncated)"
     terms = f" allow_lines={allow}" if allow is not None else ""
@@ -5722,7 +6396,7 @@ def cmd_waive(args) -> int:
     independent = ", ".join(sorted(set(families) - authors))
     body = (f"<!-- {WAIVER_MARKER} key={key}{terms} -->\n### Second family waived by the operator\n\n"
             f"Diff key `{key[:12]}` · {lines} changed line(s) on "
-            f"{', '.join(sensitive)} · families that passed: {', '.join(sorted(families))}"
+            f"{', '.join(waiver_paths)} · families that passed: {', '.join(sorted(families))}"
             f" · author families: {', '.join(sorted(authors))} · independent: {independent}"
             + (f" · line allowance raised by the operator to {allow}" if allow is not None else "")
             + "\n\n"
@@ -5754,15 +6428,12 @@ def cmd_dispose(args) -> int:
 
 
 def _dispose_emit(args) -> int:
-    """`dispose --emit`: the disposition body, without gh.
+    """Render a disposition offline. Copy the count, reviewer and URL from the open record.
 
-    Offline there is no way to read the open FINDINGS record, so the caller
-    names it: its finding count, its reviewer and its URL, all as shown on the
-    PR. CI checks only the diff key, the count, and a native-review URL
-    (`_cited_native_review`); a wrong count or key leaves the findings open.
-    Any other cite, and the reviewer, are NOT verified: CI answers the latest
-    open FINDINGS record with the same count, and the check shows whatever
-    reviewer was passed. Copy both from the open record exactly.
+    CI matches the diff key and finding count. Native reviews use the cited
+    review URL. To close a Muse finding on any PR, the marker must name the
+    exact muse-local@<digest> reviewer and the generated heading must cite
+    the original comment URL. This applies even without Meta credit.
     """
     missing = [f for f in ("findings", "reviewer", "cites") if getattr(args, f, None) in (None, "")]
     if missing:
@@ -5940,7 +6611,7 @@ def signature_author_families(body: str) -> set[str]:
             continue
         match = _SIGNATURE_MODEL.match(line)
         if match and i + 1 < len(lines) and _SIGNATURE_AGENT.match(lines[i + 1]):
-            family = reviewer_family(match.group(1))
+            family = _author_model_family(match.group(1))
             if family:
                 families.add(family)
     return families
@@ -6008,7 +6679,7 @@ def commit_author_families(base: str, head: str, *, repo: str, body: str) -> set
         if coauthors.startswith("%(trailers:"):
             raise SystemExit("review_gate: Git commit trailer formatting is unavailable")
         if match := _COMMIT_SUBJECT_MODEL.search(subject):
-            if family := reviewer_family(match[1]):
+            if family := _author_model_family(match[1]):
                 families.add(family)
         addresses = [author_email]
         for trailer in coauthors.split("\x1e"):
@@ -6018,6 +6689,93 @@ def commit_author_families(base: str, head: str, *, repo: str, body: str) -> set
             if family := _COMMIT_AUTHOR_EMAIL_FAMILIES.get(address.lower()):
                 families.add(family)
     return families
+
+
+#: Author token for a pull request Dependabot provably wrote. It is not a model
+#: family, so every reviewing family is independent of it.
+DEPENDABOT_AUTHOR = "dependabot"
+_DEPENDABOT_LOGIN, _DEPENDABOT_ID = "dependabot[bot]", 49699333
+
+
+def _is_dependabot(actor: dict | None) -> bool:
+    return (actor or {}).get("login") == _DEPENDABOT_LOGIN and (actor or {}).get("id") == _DEPENDABOT_ID
+
+
+def _unchanged_content_commit(sha: str, parents: list[str], base: str) -> bool:
+    """A commit an agent may add to a Dependabot branch without becoming an
+    author: it puts nothing of its own into the diff. Either an empty commit
+    (one parent, the same tree), or GitHub's "update branch": exactly git's
+    own conflict-free merge of the branch with a commit already on the base.
+
+    The second parent must be on the base. Merging anything else composes a
+    diff Dependabot did not propose, even from Dependabot's own commits: the
+    activity log still vouches for a bump Dependabot later replaced, and an
+    agent could merge that one back in. A two-parent commit that keeps one
+    parent's tree is not an empty commit either: it can discard everything
+    the base gained. A skill attestation re-stamp is not accepted, although a
+    review carries across one: an agent writes that file."""
+    if len(parents) == 1:
+        return (git("rev-parse", f"{sha}^{{tree}}").strip()
+                == git("rev-parse", f"{parents[0]}^{{tree}}").strip())
+    return (len(parents) == 2 and _is_ancestor(parents[1], base)
+            and _clean_auto_merge(sha, parents[0], parents[1]))
+
+
+def dependabot_authors(repo: str, pr: int, base: str, head: str,
+                       commit_families: set[str] = frozenset()) -> set[str]:
+    """``{DEPENDABOT_AUTHOR}`` when GitHub's own records show Dependabot wrote
+    this pull request and no model did; otherwise the empty set, which the
+    callers read as unknown authorship.
+
+    Without this a Dependabot bump to a second-family path could never pass:
+    it names no model, and unknown authorship fails closed. Its authorship is
+    not unknown, though. All of these must hold:
+
+    - Dependabot opened the pull request, from a branch of this repository,
+      and neither the description nor any commit names a model.
+    - The commits GitHub lists are exactly the ones between ``base`` and
+      ``head``.
+    - Every commit is either Dependabot's own or adds nothing of its own to
+      the diff (`_unchanged_content_commit`), and at least one is Dependabot's.
+
+    Dependabot's own commit has one parent, Dependabot as author, a signature
+    GitHub verified for its `web-flow` committer, and an entry in the branch's
+    activity log saying Dependabot pushed it. The signature alone is not
+    enough: squash-merging a Dependabot pull request that an agent has pushed
+    to yields a commit with the same author, committer and signature. The
+    activity log names who put a commit on the branch, and an agent cannot
+    push as Dependabot. Anything unreadable counts as "no"."""
+    if commit_families:
+        return set()
+    try:
+        info = gh_json("api", f"repos/{repo}/pulls/{pr}")
+        branch = info.get("head") or {}
+        if (not _is_dependabot(info.get("user")) or (info.get("user") or {}).get("type") != "Bot"
+                or ((branch.get("repo") or {}).get("full_name") or "").lower() != repo.lower()
+                or branch.get("sha") != git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
+                or pr_author_families(info)):
+            return set()
+        local = {row.split()[0]: row.split()[1:]
+                 for row in git("rev-list", "--parents", f"{base}..{head}").splitlines()}
+        listed = {c["sha"]: c for c in api_pages(f"repos/{repo}/pulls/{pr}/commits?per_page=100")}
+        if not local or set(local) != set(listed):
+            return set()
+        ref = urllib.parse.quote(f"refs/heads/{branch['ref']}", safe="/")
+        pushed = {entry.get("after")
+                  for entry in api_pages(f"repos/{repo}/activity?ref={ref}&per_page=100")
+                  if _is_dependabot(entry.get("actor"))}
+        own = 0
+        for sha, parents in local.items():
+            commit = listed[sha]
+            signed = ((commit.get("commit") or {}).get("verification") or {}).get("verified") is True
+            if (len(parents) == 1 and sha in pushed and signed and _is_dependabot(commit.get("author"))
+                    and (commit.get("committer") or {}).get("login") == "web-flow"):
+                own += 1
+            elif not _unchanged_content_commit(sha, parents, base):
+                return set()
+        return {DEPENDABOT_AUTHOR} if own else set()
+    except (SystemExit, Exception):  # noqa: BLE001 - an unreadable proof is no proof
+        return set()
 
 
 def pr_authors_or_unknown(repo: str, pr: int, require_complete: bool = True) -> set[str]:
@@ -6037,7 +6795,7 @@ def pr_authors_or_unknown(repo: str, pr: int, require_complete: bool = True) -> 
               file=sys.stderr)
         return set() if require_complete else opening
     if require_complete and not opening:
-        return set()
+        return dependabot_authors(repo, pr, f"origin/{base}", head, commits)
     return opening | commits
 
 
@@ -6087,20 +6845,28 @@ def cmd_sweep(args) -> int:
         if git("rev-parse", f"refs/review-gate/pr-{n}").strip() != head:
             continue  # pushed since the listing; next run
         opening = pr_author_families(p)
+        capability = is_capability_pr(p.get("body") or "")
         try:
             authored_by = opening | commit_author_families(f"origin/{base}", head, repo=repo, body=p.get("body") or "")
         except SystemExit:
             paths = changed_paths(f"origin/{base}", head)
-            if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")):
+            if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")) or capability:
                 print(f"[sweep] PR #{n}: commit provenance unavailable; skipping sensitive review")
                 continue
             print(f"[sweep] PR #{n}: commit provenance unavailable; using PR authorship for ordinary review")
             authored_by = opening
+        else:
+            # The listing's author only saves a request per unsigned PR; the
+            # proof reads the pull request itself.
+            if not opening and (p.get("author") or {}).get("login") == _DEPENDABOT_LOGIN:
+                authored_by = authored_by | dependabot_authors(repo, n, f"origin/{base}", head, authored_by)
         key = diff_key(f"origin/{base}", head)
         # The same records CI decides with, so the sweep does not re-review a
         # PR whose review carried across a base merge.
         _CARRY_BASES[(repo, n)] = git("rev-parse", f"origin/{base}").strip()
-        _CARRY[(repo, n)] = (key, base_merge_equivalents(f"origin/{base}", head))
+        equivalents = (base_merge_equivalents(f"origin/{base}", head, force_sensitive=True)
+                       if capability else base_merge_equivalents(f"origin/{base}", head))
+        _CARRY[(repo, n)] = (key, equivalents)
         comments = pr_comments(repo, n)
         try:
             rec = current_record(repo, n, key, head, comments)
@@ -6116,14 +6882,17 @@ def cmd_sweep(args) -> int:
             sensitive = (["(changed paths unreadable)"] if changed is None else
                          sensitive_paths(changed, base_policy_paths(f"origin/{base}"))
                          if changed else [])
-            if sensitive:
+            if (sensitive or capability) and not proposal_advisory(changed, f"origin/{base}"):
+                waiver_paths = waiver_target_paths(changed, sensitive, capability)
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
-                if not opening:
+                families = with_muse_pair(families, comments, key, authored_by, f"origin/{base}",
+                                          head, changed, capability)
+                if not opening and DEPENDABOT_AUTHOR not in authored_by:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
                 elif len(independent := independent_families(families, authored_by)) < 2:
-                    waived = waiver_reason_for(comments, key, changed, sensitive, families,
+                    waived = waiver_reason_for(comments, key, changed, waiver_paths, families,
                                                f"origin/{base}", head, authored_by)
                     eligible = ([] if waived else second_family_candidates(
                         p["headRefName"], independent, comments, key))
@@ -6245,6 +7014,20 @@ def review_check(rec: Record | None, *, requested: bool = False, held: bool = Fa
     return "success", rec.status()[1]
 
 
+_CHECK_SUMMARY_META: dict[tuple[str, int, str], str] = {}
+
+
+def review_check_body_hash(body: str) -> str:
+    """Short SHA-256 digest of the PR body evaluated by ``cmd_ci``."""
+    return hashlib.sha256((body or "").encode("utf-8")).hexdigest()[:16]
+
+
+def review_check_body_marker(body: str, capability: bool) -> str:
+    """Machine-readable check-run summary marker binding a review pass to the evaluated PR body."""
+    return (f"<!-- unitares-review-check body_sha256={review_check_body_hash(body)} "
+            f"capability={'1' if capability else '0'} -->")
+
+
 def post_check(repo: str, pr: int, head: str, conclusion: str, description: str,
                url: str) -> None:
     """Use neutral for outages; commit statuses cannot represent a warning."""
@@ -6254,9 +7037,11 @@ def post_check(repo: str, pr: int, head: str, conclusion: str, description: str,
     existing = [c for page in pages for c in page.get("check_runs", [])
                 if c.get("external_id") == external_id
                 and (c.get("app") or {}).get("slug") == "github-actions"]
+    meta = _CHECK_SUMMARY_META.pop((repo, pr, head), "")
+    summary = f"{description}\n\n{url}" + (f"\n\n{meta}" if meta else "")
     payload = {"name": STATUS_CONTEXT, "head_sha": head, "external_id": external_id,
                "status": "completed", "conclusion": conclusion,
-               "output": {"title": description, "summary": f"{description}\n\n{url}"}}
+               "output": {"title": description, "summary": summary}}
     if url:
         payload["details_url"] = url
     endpoint = f"repos/{repo}/check-runs"
@@ -6302,7 +7087,9 @@ def cmd_ci(args) -> int:
         f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}",
         f"+refs/pull/{pr}/head:refs/review-gate/head")
     key = diff_key(f"origin/{base_ref}", head)
-    equivalents = base_merge_equivalents(f"origin/{base_ref}", head)
+    capability = is_capability_pr(info.get("body") or "")
+    equivalents = (base_merge_equivalents(f"origin/{base_ref}", head, force_sensitive=True)
+                   if capability else base_merge_equivalents(f"origin/{base_ref}", head))
     comments, carried = carry_records(pr_comments(repo, pr), key, equivalents)
     _CARRY_BASES[(repo, pr)] = git("rev-parse", f"origin/{base_ref}").strip()
     _CARRY[(repo, pr)] = (key, equivalents)  # after the read: read_native carries native evidence
@@ -6332,17 +7119,26 @@ def cmd_ci(args) -> int:
                  else ["(changed paths unreadable)"])
     families = passing_families(comments, key, snapshot.records)
     authors = set()
-    if sensitive and (opening := pr_author_families(info)):
+    if sensitive or capability:
+        opening = pr_author_families(info)
         try:
-            authors = opening | commit_author_families(f"origin/{base_ref}", head, repo=repo, body=info.get("body") or "")
+            commits = commit_author_families(f"origin/{base_ref}", head, repo=repo, body=info.get("body") or "")
+            authors = (opening | commits if opening else
+                       dependabot_authors(repo, pr, f"origin/{base_ref}", head, commits))
         except SystemExit:
-            print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
-    held = second_family_check(conclusion, desc, sensitive, families, authors)
-    if held[0] != conclusion:
+            if opening:
+                print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
+    families = with_muse_pair(families, comments, key, authors, f"origin/{base_ref}", head, changed, capability)
+    muse = muse_reviewer_for(families, authors, f"origin/{base_ref}", changed, capability)
+    held = second_family_check(conclusion, desc, sensitive, families, authors, capability=capability,
+                               muse_eligible=bool(muse))
+    if conclusion == "success" and held[0] != conclusion:
+        target_paths = waiver_target_paths(changed, sensitive, capability)
         held = apply_waiver(
             held, comments, key, changed, sensitive, families,
-            sensitive_changed_lines(f"origin/{base_ref}", head, sensitive),
-            base_waiver_policy(f"origin/{base_ref}"), authors)
+            sensitive_changed_lines(f"origin/{base_ref}", head, target_paths),
+            base_waiver_policy(f"origin/{base_ref}"), authors,
+            capability=capability)
     conclusion, desc = held
     carried = {**carried, **snapshot.carried}
     if rec is not None and rec.url in carried:
@@ -6355,7 +7151,11 @@ def cmd_ci(args) -> int:
     if conclusion == "neutral":
         print(f"::warning::{desc}")
     if args.post_status:
-        post_check(repo, pr, head, conclusion, desc, url)
+        _CHECK_SUMMARY_META[(repo, pr, head)] = review_check_body_marker(info.get("body") or "", capability)
+        try:
+            post_check(repo, pr, head, conclusion, desc, url)
+        finally:
+            _CHECK_SUMMARY_META.pop((repo, pr, head), None)
     return 0
 
 

@@ -38,8 +38,12 @@ def _invalid_export_stem(custom_filename: Any) -> bool:
 
 _FINDING_FIELDS = (
     "id", "type", "summary", "details", "tags", "severity", "status",
-    "response_to_id", "response_type", "closure_class", "closure_evidence",
-    "superseded_by",
+    "response_to_id", "response_type", "closure_class", "closure_standard",
+    "closure_evidence", "verification_stale", "verification_state",
+    "superseded_by", "replacement_state", "active_replacements",
+    "contested_replacements", "direct_replacements",
+    "corrected_by", "active_corrections", "contested_corrections",
+    "correction_target_state", "annotations_incomplete",
     "created_at", "updated_at", "resolved_at",
 )
 _EISV_OUTCOME_KEYS = (
@@ -199,27 +203,135 @@ def _family(rows: list, limit: int, fields: tuple | None = None) -> dict:
 
 
 async def _attach_replacements(items: list, graph: Any = None) -> None:
-    """Give each superseded finding its replacement ids as ``superseded_by``.
+    """Annotate exported findings with ``superseded_by``, ``corrected_by``, and closure/verification metadata."""
+    import inspect
+    from src.knowledge_graph import is_verification_stale
 
-    The replacement link is not a column on the finding's row: it lives only
-    on the knowledge graph's SUPERSEDES edge, so it is read through the graph
-    backend. Fail-soft: when the graph cannot be read, a superseded finding
-    keeps its status and gets an empty ``superseded_by``.
-    """
+    closing_statuses = {"resolved", "closed", "wont_fix", "superseded"}
+    for item in items:
+        if item.get("closure_class") is None and (
+            item.get("status") in closing_statuses
+            or (item.get("status") in {"archived", "cold"} and bool(item.get("resolved_at")))
+        ):
+            item["closure_standard"] = "undeclared"
+        if is_verification_stale(
+            item.get("summary"),
+            item.get("details"),
+            item.get("closure_class"),
+            item.get("closure_evidence"),
+            item.get("provenance") if isinstance(item.get("provenance"), dict) else None,
+        ):
+            item["verification_stale"] = True
+            item["verification_state"] = "claim_modified_after_verification"
+
     superseded = [i for i in items if i.get("status") == "superseded" and i.get("id")]
-    if not superseded:
+    non_superseded = [i for i in items if i.get("status") != "superseded" and i.get("id")]
+    if not superseded and not non_superseded:
         return
     replacements: dict = {}
+    rich_sup_info: dict = {}
+    corrections: dict = {}
+    rich_corr_info: dict = {}
+    sup_failed = False
+    corr_failed = False
     try:
         if graph is None:
             from src.knowledge_graph import get_knowledge_graph
             graph = await get_knowledge_graph()
-        if hasattr(graph, "get_superseded_by"):
-            replacements = await graph.get_superseded_by([i["id"] for i in superseded]) or {}
     except Exception as e:  # noqa: BLE001 — the link is best-effort in an export
-        logger.debug("export: supersession lookup failed (non-fatal): %s", e)
+        logger.debug("export: knowledge graph init failed (non-fatal): %s", e)
+        sup_failed = bool(superseded)
+        corr_failed = bool(non_superseded)
+        graph = None
+
+    if graph is not None and superseded:
+        inst_dict = getattr(graph, "__dict__", {}) or {}
+        is_mock = type(graph).__module__.startswith("unittest.mock")
+        use_rich_sup = "resolve_superseded_by" in inst_dict or (
+            not is_mock
+            and "get_superseded_by" not in inst_dict
+            and inspect.iscoroutinefunction(getattr(type(graph), "resolve_superseded_by", None))
+        )
+        if use_rich_sup:
+            try:
+                rich_sup_info = await graph.resolve_superseded_by([i["id"] for i in superseded]) or {}
+                replacements = {did: list(info.get("active") or []) for did, info in rich_sup_info.items()}
+            except Exception as e:  # noqa: BLE001
+                logger.debug("export: supersession resolution failed (non-fatal): %s", e)
+                sup_failed = True
+        elif inspect.iscoroutinefunction(getattr(graph, "get_superseded_by", None)):
+            try:
+                replacements = await graph.get_superseded_by([i["id"] for i in superseded]) or {}
+            except Exception as e:  # noqa: BLE001
+                logger.debug("export: supersession lookup failed (non-fatal): %s", e)
+                sup_failed = True
+
+    if graph is not None and non_superseded:
+        inst_dict = getattr(graph, "__dict__", {}) or {}
+        is_mock = type(graph).__module__.startswith("unittest.mock")
+        use_rich_corr = "resolve_corrected_by" in inst_dict or (
+            not is_mock
+            and "get_corrected_by" not in inst_dict
+            and inspect.iscoroutinefunction(getattr(type(graph), "resolve_corrected_by", None))
+        )
+        if use_rich_corr:
+            try:
+                rich_corr_info = await graph.resolve_corrected_by([i["id"] for i in non_superseded]) or {}
+                corrections = {did: list(info.get("active") or []) for did, info in rich_corr_info.items()}
+            except Exception as e:  # noqa: BLE001
+                logger.debug("export: correction resolution failed (non-fatal): %s", e)
+                corr_failed = True
+        elif inspect.iscoroutinefunction(getattr(graph, "get_corrected_by", None)):
+            try:
+                corrections = await graph.get_corrected_by([i["id"] for i in non_superseded]) or {}
+            except Exception as e:  # noqa: BLE001
+                logger.debug("export: correction lookup failed (non-fatal): %s", e)
+                corr_failed = True
+
     for item in superseded:
-        item["superseded_by"] = list(replacements.get(item["id"]) or [])
+        did = item["id"]
+        newer = list(replacements.get(did) or [])
+        item["superseded_by"] = newer
+        info = rich_sup_info.get(did) or {}
+        contested = list(info.get("contested") or [])
+        direct = list(info.get("direct") or [])
+        row_inc = sup_failed or bool(info.get("truncated"))
+        if contested:
+            item["contested_replacements"] = contested[:5]
+        if direct and direct != newer:
+            item["direct_replacements"] = direct[:5]
+        if row_inc:
+            item["annotations_incomplete"] = True
+            item["replacement_state"] = "incomplete"
+        elif newer:
+            if contested or len(newer) > 1:
+                item["replacement_state"] = "multiple"
+                item["active_replacements"] = newer[:5]
+            else:
+                item["replacement_state"] = "single"
+        elif contested:
+            item["replacement_state"] = "contested"
+        elif info.get("had_edges"):
+            item["replacement_state"] = "no_active_successor"
+        else:
+            item["replacement_state"] = "unlinked"
+
+    for item in non_superseded:
+        did = item["id"]
+        newer = list(corrections.get(did) or [])
+        info = rich_corr_info.get(did) or {}
+        contested = list(info.get("contested") or [])
+        row_inc = corr_failed or bool(info.get("truncated"))
+        if newer:
+            item["corrected_by"] = newer
+            if len(newer) > 1:
+                item["active_corrections"] = newer[:5]
+        if contested:
+            item["contested_corrections"] = contested[:5]
+        if info.get("target_state") == "modified_since_correction":
+            item["correction_target_state"] = "modified_since_correction"
+        if row_inc:
+            item["annotations_incomplete"] = True
 
 
 async def _read_agent_record(db: Any, agent_id: str, limit: int, graph: Any = None) -> dict:
@@ -237,8 +349,15 @@ async def _read_agent_record(db: Any, agent_id: str, limit: int, graph: Any = No
         await db.list_identity_checkpoints(identity.identity_id, limit=fetch)
         if identity is not None else []
     )
-    findings = _family(await db.kg_query(agent_id=agent_id, limit=fetch), limit, _FINDING_FIELDS)
-    await _attach_replacements(findings["items"], graph)
+    unfiltered_findings = _family(await db.kg_query(agent_id=agent_id, limit=fetch), limit)
+    await _attach_replacements(unfiltered_findings["items"], graph)
+    findings = {
+        **unfiltered_findings,
+        "items": [
+            {k: v for k, v in item.items() if k in _FINDING_FIELDS}
+            for item in unfiltered_findings["items"]
+        ],
+    }
     outcomes = _family(await db.list_agent_outcomes(agent_id, limit=fetch), limit)
     for item in outcomes["items"]:
         snapshot = {k[len("eisv_"):]: item.pop(k, None) for k in _EISV_OUTCOME_KEYS}

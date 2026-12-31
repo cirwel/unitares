@@ -32,8 +32,8 @@ def census(tmp_path, monkeypatch):
             "Label": name, "ProgramArguments": ["/usr/bin/true"], "StartInterval": 60,
         }))
     for collector in ("collect_crontab", "collect_systemd", "collect_remote_host",
-                      "collect_codex", "collect_hermes", "collect_claude_tasks",
-                      "collect_claude_hooks", "collect_external"):
+                      "collect_codex", "collect_hermes", "collect_t3_scheduled_tasks",
+                      "collect_claude_tasks", "collect_claude_hooks", "collect_external"):
         monkeypatch.setattr(mod, collector, lambda warnings: [])
     monkeypatch.setattr(mod, "collect_github_actions", lambda *args: [])
     monkeypatch.setattr(mod, "check_own_install_health", lambda warnings: None)

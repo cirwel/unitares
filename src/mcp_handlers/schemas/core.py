@@ -1525,11 +1525,11 @@ class ConsultParams(AgentIdentityMixin):
         None,
         description=(
             "Ask 2 or 3 distinct CLI hosts (claude:host-adapter, "
-            "codex:host-adapter, antigravity:host-adapter) the same brief in "
-            "parallel; each answer comes back separately under members, with "
-            "its own audit record. Needs cloud_allowed; effort is thorough, "
-            "allow_degraded false, and host_id unset. Nothing combines the "
-            "answers. No fallback or same-family exclusion: you choose the hosts."
+            "codex:host-adapter, antigravity:host-adapter, hermes:host-adapter) "
+            "the same brief in parallel; each answer comes back separately under "
+            "members, with its own audit record. Needs cloud_allowed; effort is "
+            "thorough, allow_degraded false, and host_id unset. Nothing combines "
+            "the answers. No fallback or same-family exclusion: you choose the hosts."
         ),
         json_schema_extra={"brief": "Ask 2-3 CLI hosts at once; needs cloud_allowed."},
     )
@@ -1587,7 +1587,10 @@ class ConsultParams(AgentIdentityMixin):
         # host's lane.
         default_factory=lambda data: (
             "thorough" if data.get("host_ids") is not None or data.get("host_id") in (
-                "claude:host-adapter", "codex:host-adapter", "antigravity:host-adapter",
+                "claude:host-adapter",
+                "codex:host-adapter",
+                "antigravity:host-adapter",
+                "hermes:host-adapter",
             ) else "standard"
         ),
         description=(
@@ -1648,7 +1651,7 @@ class ListInferenceHostsParams(AgentIdentityMixin):
         None,
         description=(
             "Optional provider kind filter, e.g. ollama, hf, codex_host_adapter, "
-            "claude_host_adapter, antigravity_host_adapter."
+            "claude_host_adapter, antigravity_host_adapter, hermes_host_adapter."
         ),
     )
 

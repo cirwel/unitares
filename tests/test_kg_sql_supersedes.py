@@ -23,6 +23,7 @@ class _FakeSQLConn:
     def __init__(self, discoveries: dict[str, dict]):
         self.discoveries = discoveries
         self.edges: list[tuple[str, str, str, str, float, str | None]] = []
+        self.edge_metadata: dict[tuple[str, str, str], dict] = {}
         self.pending_mirrors: set[tuple[str, str]] = set()
         self.tx_entries = 0
         self.tx_exits = 0
@@ -38,6 +39,7 @@ class _FakeSQLConn:
         self.tx_entries += 1
         snap_disc = copy.deepcopy(self.discoveries)
         snap_edges = list(self.edges)
+        snap_meta = copy.deepcopy(self.edge_metadata)
         snap_pending = set(self.pending_mirrors)
         self._tx_depth += 1
         try:
@@ -46,6 +48,8 @@ class _FakeSQLConn:
             self.discoveries.clear()
             self.discoveries.update(snap_disc)
             self.edges[:] = snap_edges
+            self.edge_metadata.clear()
+            self.edge_metadata.update(snap_meta)
             self.pending_mirrors.clear()
             self.pending_mirrors.update(snap_pending)
             raise
@@ -56,7 +60,72 @@ class _FakeSQLConn:
                 self._advisory_lock.release()
             self.tx_exits += 1
 
+    def _is_active_supersedes(self, src: str, dst: str, etype: str) -> bool:
+        if etype != "supersedes":
+            return False
+        meta = self.edge_metadata.get((src, dst, etype)) or {}
+        return not bool(meta.get("inactive_on_reopen"))
+
     async def fetch(self, sql: str, *args):
+        if "WITH RECURSIVE reach(" in sql:
+            reach: set[str] = set(args[0])
+            adj: dict[str, list[tuple[str, int]]] = {}
+            for idx, (src, dst, etype, *_) in enumerate(self.edges):
+                if self._is_active_supersedes(src, dst, etype):
+                    adj.setdefault(dst, []).append((src, idx))
+            queue_n = list(reach)
+            while queue_n:
+                node_id = queue_n.pop(0)
+                for nxt, _idx in adj.get(node_id, ()):
+                    if nxt not in reach:
+                        reach.add(nxt)
+                        queue_n.append(nxt)
+            out_rows = []
+            for u in reach:
+                for v, idx in adj.get(u, ()):
+                    disc = self.discoveries.get(v)
+                    out_rows.append(
+                        {
+                            "u": u,
+                            "v": v,
+                            "edge_created_at": f"edge-{idx:06d}",
+                            "node_exists": v if disc is not None else None,
+                            "status": (disc.get("status") or "open") if disc is not None else "open",
+                            "closure_class": disc.get("closure_class") if disc is not None else None,
+                            "node_created_at": disc.get("created_at") if disc is not None else None,
+                        }
+                    )
+            return out_rows
+        if "c.response_to_id = ANY($1::text[])" in sql:
+            target_set = set(args[0])
+            rows = []
+            for did, row in self.discoveries.items():
+                parent_id = row.get("response_to_id")
+                if (
+                    parent_id in target_set
+                    and row.get("response_type") in {"correction", "supersedes"}
+                    and did != parent_id
+                ):
+                    parent = self.discoveries.get(parent_id) or {}
+                    rows.append(
+                        {
+                            "response_to_id": parent_id,
+                            "id": did,
+                            "status": row.get("status") or "open",
+                            "closure_class": row.get("closure_class"),
+                            "created_at": row.get("created_at") or "",
+                            "provenance": row.get("provenance"),
+                            "has_supersedes_edge": any(
+                                self._is_active_supersedes(src, dst, et) and dst == did
+                                for src, dst, et, *_ in self.edges
+                            ),
+                            "parent_summary": parent.get("summary"),
+                            "parent_details": parent.get("details"),
+                            "parent_provenance": parent.get("provenance"),
+                        }
+                    )
+            rows.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+            return rows
         if "response_to_id = ANY($1::text[])" in sql:
             # Apply the statement's own lists and order, so dropping one from
             # the query changes what this returns.
@@ -76,6 +145,17 @@ class _FakeSQLConn:
             if "ORDER BY created_at DESC, id DESC" in sql:
                 rows.sort(key=lambda row: (row["at"], row["id"]), reverse=True)
             return rows
+        if "SELECT id, response_to_id, provenance" in sql and "FROM knowledge.discoveries" in sql:
+            ids = set(args[0])
+            return [
+                {
+                    "id": did,
+                    "response_to_id": row.get("response_to_id"),
+                    "provenance": row.get("provenance"),
+                }
+                for did, row in self.discoveries.items()
+                if did in ids
+            ]
         if "FROM knowledge.discoveries" in sql and "ANY($1::text[])" in sql:
             ids = set(args[0])
             return [
@@ -149,7 +229,7 @@ class _FakeSQLConn:
                     continue
                 visited.add(cur)
                 for src, dst, etype, *_ in self.edges:
-                    if etype == "supersedes" and src == cur:
+                    if self._is_active_supersedes(src, dst, etype) and src == cur:
                         if dst == target_id:
                             return 1
                         stack.append(dst)
@@ -183,15 +263,45 @@ class _FakeSQLConn:
             if did not in self.discoveries:
                 return None
             row = self.discoveries[did]
+            import json as _json
             import re as _re
-            for col, idx_str in _re.findall(r"\b(status|details|closure_class|updated_at)\s*=\s*\$(\d+)", sql):
+            for col, idx_str in _re.findall(r"\b(status|details|closure_class|updated_at|provenance)\s*=\s*\$(\d+)", sql):
                 idx = int(idx_str) - 1
                 if 0 <= idx < len(args):
-                    row[col] = args[idx]
+                    val = args[idx]
+                    if col == "provenance" and isinstance(val, str):
+                        try:
+                            val = _json.loads(val)
+                        except Exception:
+                            pass
+                    row[col] = val
             return {"id": did, **row}
         return None
 
     async def execute(self, sql: str, *args):
+        if "UPDATE knowledge.discovery_edges" in sql and "inactive_on_reopen" in sql:
+            dst_id = args[0]
+            actor = args[1] if len(args) > 1 else None
+            updated = 0
+            for src, dst, etype, *_ in self.edges:
+                if dst == dst_id and self._is_active_supersedes(src, dst, etype):
+                    meta = dict(self.edge_metadata.get((src, dst, etype)) or {})
+                    meta.update(
+                        {
+                            "inactive_on_reopen": True,
+                            "reopened_at": "2026-12-29T00:00:00+00:00",
+                            "reopened_by": actor or "unknown",
+                        }
+                    )
+                    self.edge_metadata[(src, dst, etype)] = meta
+                    updated += 1
+            return f"UPDATE {updated}"
+        if "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'" in sql:
+            dst_id = args[0]
+            self.edges[:] = [
+                e for e in self.edges if not (e[1] == dst_id and e[2] == "supersedes")
+            ]
+            return "DELETE 1"
         if "pg_advisory_xact_lock" in sql:
             self.advisory_lock_calls += 1
             self.sql_events.append("lock")
@@ -226,6 +336,11 @@ class _FakeSQLConn:
             src, dst, created_by = args[0], args[1], args[2]
             if not any(e[0] == src and e[1] == dst and e[2] == "supersedes" for e in self.edges):
                 self.edges.append((src, dst, "supersedes", "supersedes", 1.0, created_by))
+            elif "DO UPDATE" in sql:
+                meta = dict(self.edge_metadata.get((src, dst, "supersedes")) or {})
+                if meta.get("inactive_on_reopen"):
+                    meta.pop("inactive_on_reopen", None)
+                    self.edge_metadata[(src, dst, "supersedes")] = meta
             return "INSERT 0 1"
         return "OK"
 
@@ -306,7 +421,7 @@ async def test_postgres_backend_supersede_and_update_record_sql_edge():
         {"status": "superseded", "superseded_by": "new-2", "updated_at": "2026-12-02T00:00:00+00:00"},
     )
     assert ok is True
-    assert await pg.get_superseded_by(["old-1"]) == {"old-1": ["new-1", "new-2"]}
+    assert await pg.get_superseded_by(["old-1"]) == {"old-1": ["new-2", "new-1"]}
 
 
 @pytest.mark.asyncio

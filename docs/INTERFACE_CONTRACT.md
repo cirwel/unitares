@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.10.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.13.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1790,3 +1790,64 @@ consult can let a host read a project.
   `project_dir`.
 - **Compatibility:** additive, and off until the operator lists a project. A
   call without `project_dir` is unchanged apart from `reason`.
+
+## 3.11.0 (2026-12-28)
+
+Minor release adding `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous Portal `z-ai/glm-5.3`) to `consult`, `delegate_inference`, and `list_inference_hosts`.
+
+- **Affected:**
+  - `list_inference_hosts` adds `hermes:host-adapter` (`provider_kind: "hermes_host_adapter"`, `family: "zhipu"` by default or derived from `UNITARES_HERMES_MODEL` unless declared in the hosts file, `extension: "agent_orchestrator"`), and `provider_kind`'s parameter description lists `hermes_host_adapter`.
+  - `consult` accepts `host_id="hermes:host-adapter"` (auto-inferring `effort="thorough"`) and includes it in valid `host_ids` alongside `claude:host-adapter`, `codex:host-adapter`, and `antigravity:host-adapter`; `host_ids`'s full description names `hermes:host-adapter`. Like Antigravity, Hermes answers from the brief and does not read a `project_dir`.
+  - `inference_config` adds `JOB_NAME_HOST_CAP["consult.thorough"] = 4` so `consult.thorough` can list all four built-in thorough hosts, while `JOB_HOST_CAP["first_answer"]` (and `dialectic_reviewer`) remains `3`.
+- **Compatibility:** additive. On servers with a `consult.thorough` job in the inference hosts file, existing callers are unchanged unless the operator adds `hermes:host-adapter` to `consult.thorough.prefer`. Without a `consult.thorough` job, an installed and available `hermes` CLI joins the eligible thorough peers (when adapters are enabled via `UNITARES_HOST_ADAPTER_ENABLED=1` or, in direct mode, `other_models` in `settings.toml`), so `consult(effort="thorough")` without an explicit `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED` when multiple peers are eligible.
+- **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and the overall `surface_sha256` move because `provider_kind`'s description changed. `consult`'s progressive brief schema is unchanged (39,168 / 39,200 B).
+- **Client action:** none required. Callers wishing to consult GLM-5.3 via Hermes Agent can pass `host_id="hermes:host-adapter"` (or include it in `host_ids`) with `privacy="cloud_allowed"`.
+
+## 3.12.0 (2026-12-28)
+
+knowledge(action='audit') takes optional exclude_types and exclude_tags, applied before top_stale is cut to top_n, and its reply adds top_stale_matching_total, top_stale_truncated and top_stale_exclusions; bucket counts are unchanged.
+
+- **Input:** `knowledge(action="audit")` gains optional `exclude_types` (exact
+  type names) and `exclude_tags` (whole tags; `*` matches any run of characters
+  within one tag and is the only wildcard). Each takes at most 50 values of at
+  most 128 characters. Types and tags combine by OR. They are applied to the
+  sorted stale and candidate entries before the cut to `top_n`.
+- **Output:** the audit reply always carries `top_stale_matching_total` (how
+  many entries the list was cut from, after exclusions), `top_stale_truncated`
+  (whether the cut to `top_n` or to the serializer's 100 entries left any out)
+  and `top_stale_exclusions` with `excluded_count`, `applied_types` and
+  `applied_tags`. `buckets` and `total_audited` are unchanged and still count
+  every entry scored, so `top_stale_matching_total + excluded_count` equals
+  `buckets.stale + buckets.candidate_for_archive`. `applied_types` and
+  `applied_tags` echo the filters as read; they do not say what matched.
+- **Refusals:** a list that is not a list of strings, or has more than 50
+  values, fails parameter validation. An empty value, a value over 128
+  characters, a `*` in `exclude_types`, or a tag pattern with no literal
+  character is refused with `Invalid audit exclusion`. Nothing is dropped
+  silently.
+- **Descriptions:** `knowledge` describes both parameters. They are left out of
+  the `search_shared_memory` alias schema, so the default tool listing is the
+  same size.
+- **Compatibility:** additive. A call without the parameters returns the same
+  `top_stale`, `buckets` and `total_audited` as before, plus the three new
+  fields. A server from before 3.12.0 ignores the parameters and returns no
+  `top_stale_exclusions`; a caller that relies on the exclusions checks for
+  that field.
+- **Schema digests:** `knowledge`'s `input_schema_sha256` and the overall
+  `surface_sha256` move. No other capability's digest moves.
+- **Client action:** none required. A client that pins digests refreshes the
+  two above.
+
+## 3.13.0 (2026-12-29)
+
+`file_claim(action="claim")` with a nonempty `work` label now reports other
+agents using the same label even when absolute paths differ. A successful
+claim with matches includes `related_claims` (one example per other holder,
+up to three, using the proven check response shape) and `has_more_related`.
+Labels match exactly after trimming. They never grant exclusivity or let an
+override end another checkout's claim. Exact path conflicts are unchanged.
+
+The description now explains the unfiltered bound check. Older servers omit
+the advisory fields. Existing clients need no changes. Neither input schema
+digests nor the surface digest change because only tool prose and optional
+response fields changed.

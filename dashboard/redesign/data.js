@@ -119,7 +119,11 @@
     const response = await fetch(path, Object.assign({}, options, { headers, credentials: "same-origin", cache: "no-store" }));
     let body;
     try { body = await response.json(); } catch { body = null; }
-    if (!response.ok || !body) throw new Error((body && body.error) || "Connector request failed. Try again.");
+    if (!response.ok || !body) {
+      const failure = new Error((body && body.error) || "Connector request failed. Try again.");
+      if (body && typeof body.setup_url === "string") failure.setupUrl = body.setup_url;
+      throw failure;
+    }
     return body;
   }
 
@@ -641,6 +645,22 @@
         if (!r || !Array.isArray(r.transcript)) return null;
         return { transcript: r.transcript, resolution: r.resolution, reason: r.reason, recommended: r.recommended_action, topic: r.topic };
       }, () => null);
+    },
+
+    async fileClaims() {
+      return withFallback(async () => {
+        const op = operatorToken();
+        const result = await authFetch("/v1/file-claims", {
+          cache: "no-store", headers: op ? { "X-Unitares-Operator": op } : {},
+        });
+        if (result && Array.isArray(result.claims) && result.claims.every((c) =>
+          c && typeof c.path === "string" && typeof c.holder === "string" &&
+          typeof c.reason === "string" && Number.isFinite(Date.parse(c.expires_at))
+        )) return { claims: result.claims, has_more: result.has_more === true };
+        const totals = result && result.totals;
+        if (totals && Number.isInteger(totals.files) && Number.isInteger(totals.holders)) return { totals };
+        return null;
+      }, () => S().fileClaims || null);
     },
 
     async activity() {

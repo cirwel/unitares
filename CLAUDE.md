@@ -5,7 +5,6 @@ Claude Code bootstrap (`unitares-governance-plugin` owns the adapter bundle and 
 ## Claude-specific wiring
 
 - **Identity:** the plugin `session-start` hook binds this process and the pre-call hook threads its `client_session_id`; do not mint a second identity with `start_session(force_new=true)`. Machine-local hooks are wired in `~/.claude/settings.json`; verify registrations there, since retired scripts stay on disk.
-- **Watcher:** external (`UNITARES_WATCHER_AGENT`). Close findings with `python3 "$UNITARES_WATCHER_AGENT" --resolve|--dismiss <fingerprint> --agent-id <your-uuid>` and cite fingerprints in commits.
 - **Subagents & memory:** definitions live in `agents/` (`scripts/dev/check-repo-scope.sh` rejects tracked `.claude/`); install by copying to `~/.claude/agents/`, and mirror to the plugin with `scripts/dev/sync-plugin-agents.sh`. Harness memory (`MEMORY.md`, `.claude/agent-memory/`) is a private cache, not identity or shared memory.
 - **Local overlay:** gitignored `.claude/CLAUDE.md` wins on local conflicts. `commands/*.md` and `.unitares/session.json` are Codex-only.
 
@@ -59,21 +58,22 @@ EISV runs synchronously on fresh check-ins to summarize observations over time a
 ## Stack
 
 - Python 3.14+, asyncio, Pydantic v2, MCP server
-- PostgreSQL 17+ with AGE 1.7.0 and pgvector (`db/postgres/Dockerfile.age-vector` ships PG18; native Homebrew PostgreSQL@17 in `docs/install/PLAYBOOK.md`)
+- PostgreSQL 17+ with standard contrib extensions `pgcrypto` and `pg_trgm` (`pgvector` optional for `bge-m3`/HNSW; Apache AGE retired; `db/postgres/Dockerfile.age-vector` ships PG18; native Homebrew PostgreSQL@17 in `docs/install/PLAYBOOK.md`)
 - Redis — de-facto primary session/identity store, **not optional** (degraded local-only mode without it)
 
 ## Setup
 
 Quickstart via Docker: `docker compose up -d --wait --build` (`.github/CONTRIBUTING.md`). Native install:
 
-1. Install PostgreSQL 17+ with the AGE and pgvector extensions
+1. Install PostgreSQL 17+ (`pgcrypto` and `pg_trgm` ship in stock contrib; `pgvector` optional)
 2. Create a `governance` database
 3. Install dependencies: `pip install -e ".[full]" -c constraints.txt`
 4. Start: `python src/mcp_server.py --port 8767`
 
 ## Delivery
 
-- **Ship through the tools.** `./scripts/dev/ship.sh` (or `git deliver`) makes the branch, the draft PR, its signature and its labels. Run `./scripts/dev/test-cache.sh` before the first commit and `./scripts/dev/check-shared-contract.sh` after editing this contract.
+- **Validate before committing.** On a named branch, run affected checks (e.g. `python3 -m pytest <test-files>`, `npm test` in `dashboard/`, `./scripts/dev/check-shared-contract.sh` for this contract). Run `./scripts/dev/test-cache.sh` for suite-wide changes (shared fixtures, collection or test configuration), gaps in focused or PR coverage, or explicit requirements.
+- **Ship through the tools.** Before `git deliver`, run `python3 scripts/dev/check_detection_record.py --body-file FILE`. Fix local PR metadata yourself from evidence (`unknown` only for missing detection facts), recheck and deliver the signed draft. After required CI and review pass, mark ready and apply `approved-to-merge`. See [queue rules](docs/operations/github-workflow-conventions.md) for eligible `ready-when-validated` drafts.
 - **Single-writer surfaces:** check open PRs and run `git surface claim` before editing migrations, identity/onboarding (coupled with `unitares-governance-plugin`), product prose, hot RFCs, or the plugin skill mirror, and before deleting more than ~200 lines of tests. The authoritative list is in [the conventions doc](docs/operations/github-workflow-conventions.md#single-writer-surfaces).
 - **Review:** substantive diffs get independent review of the actual diff (`./scripts/dev/review.sh`); design critique such as `consult(purpose="critique")` is not implementation review. `scripts/dev/review_policy.json` `second_family_paths` need two model families outside the authors, and every committer on such a diff shares one family. Never fabricate a review or retry an unavailable provider; note the shortfall instead.
 - ⛔ **Never** run `gh pr merge --auto` or poll PRs on timers. Push to another session's branch only under a verified successor grant or the 12h stuck-PR adoption route ([conventions](docs/operations/github-workflow-conventions.md#adoption)); an owner's request alone transfers nothing.
@@ -82,7 +82,7 @@ Quickstart via Docker: `docker compose up -d --wait --build` (`.github/CONTRIBUT
 ## Substrate Tax & Code Notes
 
 - `governance_core/` sits at the repo root. Handlers in `src/mcp_handlers/` use `@mcp_tool` and Pydantic v2 schemas in `src/mcp_handlers/schemas/` (`docs/dev/TOOL_REGISTRATION.md`); import `lazy_mcp_server as mcp_server` from `shared.py` and patch `{MODULE}.mcp_server` in tests.
-- asyncpg from `get_db()` is `ExecutorPool`-wrapped: await it directly. Redis is not: guard every Redis await with `asyncio.wait_for` (`docs/UNIFIED_ARCHITECTURE.md`). AGE KG tests error, not fail, without live AGE.
+- asyncpg from `get_db()` is `ExecutorPool`-wrapped: await it directly. Redis is not: guard every Redis await with `asyncio.wait_for` (`docs/UNIFIED_ARCHITECTURE.md`). Legacy AGE KG tests skip/error without live AGE.
 
 ## Strict Identity, Simple Contract
 
