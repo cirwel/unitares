@@ -13,9 +13,8 @@ No hooks are required. A client can also connect to a running local server
 at `http://localhost:8767/mcp/`.
 
 Using the [governance plugin](../integration/MCP_CLIENTS.md#plugins-and-skills)
-for Claude Code or Codex? Start `uvx unitares` in a terminal. If the setup
-prompt includes that client, answer `n` for the whole group and connect other
-clients individually. The plugin connects to the running server.
+for Claude Code or Codex? Start `uvx unitares` in a terminal and skip that
+client in setup. The plugin connects to the running server.
 
 The first agent starts the server and later ones share it. If UNITARES already runs on
 this machine on port 8767, however it was installed, agents join that one. If it
@@ -44,8 +43,15 @@ check its tools separately. A newer client cannot add a tool to that server.
 | Compose knowledge backend | `age` | `postgres` |
 <!-- END install features -->
 
-If setup offers to connect clients, pressing Enter accepts the whole group.
-Without the prompt, use the [manual commands](../../README.md#install).
+If setup lists several clients by number, enter one number, a list such as
+`1,3`, or `all`. Enter skips the list. At a yes/no prompt, Enter accepts
+all named clients and `n` skips. To add a client later, use the **Repeat client setup** row
+above. Without a prompt, use the [manual commands](../../README.md#install).
+
+Setup leaves existing entries alone, including disabled ones. Check the
+client's MCP settings if setup cannot read them. Local HTTP entries need
+a running server. The standard `uvx unitares` command starts or joins one.
+
 Change only the `settings.toml` keys your build accepts. An unknown key
 prevents startup. Remove it and restart if you see “there is no setting”.
 
