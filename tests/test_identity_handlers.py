@@ -4042,7 +4042,7 @@ class TestHandleOnboardV2:
         patch_onboard_deps.agent_metadata[test_uuid] = archived
         patch_onboard_deps.load_metadata_async = AsyncMock()
         monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
-        refresh = persistence._Refresh({test_uuid: persistence._Lifecycle.capture(archived)})
+        refresh = persistence._Refresh()
         monkeypatch.setattr(persistence, "_refresh_changes", {object(): refresh})
         from src.db.mixins.identity import ArchivedPausePending
 
@@ -4069,7 +4069,7 @@ class TestHandleOnboardV2:
                 assert data["recovery"]["reason"] == "archived_pause_pending"
             else:
                 assert "reactivate" in data["error"]
-            assert refresh.mirrored == {}
+            assert refresh.generations == {}
             assert (archived.status, archived.archived_at) == ("archived", "earlier")
             return
         assert data["success"] is True
@@ -4078,8 +4078,7 @@ class TestHandleOnboardV2:
         assert data.get("previous_status") == "archived"
         assert "reactivated" in data.get("welcome", "").lower()
         assert archived.paused_at is None
-        assert refresh.mirrored[test_uuid].status == "active"
-        assert refresh.mirrored[test_uuid].reactivated
+        assert refresh.generations == {test_uuid: 1}
         assert (archived.status, archived.archived_at) == ("active", None)
 
     @pytest.mark.asyncio

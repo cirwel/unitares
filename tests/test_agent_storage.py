@@ -195,6 +195,22 @@ class TestEnsureDbReady:
 class TestGetAgent:
 
     @pytest.mark.asyncio
+    async def test_archive_evidence_is_identical_on_single_and_paged_reads(self):
+        from src import agent_storage, agent_metadata_persistence as persistence
+
+        identity = _make_identity(status="archived")
+        identity.disabled_at = datetime.now(timezone.utc)
+        db = _mock_db(get_identity=identity, list_identities=[identity])
+        with patch("src.agent_storage.get_db", return_value=db):
+            single = await agent_storage.get_agent(identity.agent_id)
+            paged, = await agent_storage.list_agents(include_archived=True)
+        for record in (single, paged):
+            meta = persistence._metadata_from_agent_record(record, "now")
+            assert meta.archived_at == identity.disabled_at.isoformat()
+            assert meta._registry_updated_at == identity.updated_at
+            assert "_registry_updated_at" not in meta.to_dict()
+
+    @pytest.mark.asyncio
     async def test_returns_none_when_not_found(self):
         db = _mock_db(get_identity=None)
         with patch("src.agent_storage.get_db", return_value=db):

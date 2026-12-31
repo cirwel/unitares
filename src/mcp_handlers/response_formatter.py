@@ -301,6 +301,8 @@ def _compact_enforcement(value: Any) -> Optional[dict]:
             "mode",
             "basis",
             "actuation_id",
+            "auto_recovery_initiated",
+            "auto_recovery_note",
             "applied_at",
             "failure",
             "error",

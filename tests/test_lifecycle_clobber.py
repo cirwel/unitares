@@ -18,6 +18,7 @@ agent_storage.persist_runtime_state() so values survive force-reload.
 
 import asyncio
 import json
+from copy import deepcopy
 
 import pytest
 from tests.lifecycle_auth import operator_caller, no_operator, bound_caller
@@ -149,6 +150,13 @@ class TestMarkResponseCompletePersistsRuntimeState:
             return initial
 
         other = make_agent_meta(status="paused")
+        async def latest(key):
+            assert key == AGENT_ID
+            row = deepcopy(live)
+            row.label = "from-registry"
+            return row
+
+        monkeypatch.setattr(persistence, "_read_agent_metadata", latest)
         monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
         graph = AsyncMock()
         graph.query.return_value = []
@@ -205,6 +213,8 @@ class TestMarkResponseCompletePersistsRuntimeState:
 
         monkeypatch.setattr(model, "_metadata_loaded", False)
         monkeypatch.setattr(persistence, "agent_metadata", cache)
+        monkeypatch.setattr(persistence, "_read_agent_metadata",
+                            AsyncMock(side_effect=lambda _: deepcopy(live) if token == "old" else loaded))
         monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
         monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
         with patch("src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", AsyncMock()):
@@ -244,6 +254,7 @@ class TestMarkResponseCompletePersistsRuntimeState:
 
         monkeypatch.setattr(model, "_metadata_loaded", False)
         monkeypatch.setattr(persistence, "agent_metadata", cache)
+        monkeypatch.setattr(persistence, "_read_agent_metadata", AsyncMock(return_value=make_agent_meta()))
         monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
         monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
         with patch("src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", AsyncMock()):
@@ -272,6 +283,7 @@ class TestMarkResponseCompletePersistsRuntimeState:
 
         monkeypatch.setattr(model, "_metadata_loaded", False)
         monkeypatch.setattr(persistence, "agent_metadata", cache)
+        monkeypatch.setattr(persistence, "_read_agent_metadata", AsyncMock(return_value=later))
         monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
         monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
         await persistence.load_metadata_async()
@@ -575,6 +587,7 @@ class TestExecuteResolutionPersistsRuntimeState:
             server.agent_metadata[AGENT_ID].paused_at = "different"
         conditions = [{"condition": "reviewed"}]
         page = paused()
+        committed = paused()
         ready, publish = asyncio.Event(), asyncio.Event()
 
         async def snapshot():
@@ -588,6 +601,9 @@ class TestExecuteResolutionPersistsRuntimeState:
                     page.paused_at = "newer"
                 publish.set()
                 await refresh
+            committed.status, committed.paused_at = "active", None
+            committed.dialectic_conditions = conditions
+            committed.lifecycle_events = [kwargs["lifecycle_event"]]
             return {"applied": True, "pause_token": token, "dialectic_conditions": conditions}
 
         monkeypatch.setattr("src.mcp_handlers.dialectic.resolution.mcp_server", server)
@@ -596,6 +612,7 @@ class TestExecuteResolutionPersistsRuntimeState:
         monkeypatch.setattr(persistence._model, "_metadata_loaded", True)
         monkeypatch.setattr(persistence._model, "_emit_lifecycle_event", MagicMock())
         monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+        monkeypatch.setattr(persistence, "_read_agent_metadata", AsyncMock(return_value=committed))
         monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
         lookup = AsyncMock(return_value=paused())
         if initial == "lookup_failure":
@@ -611,7 +628,8 @@ class TestExecuteResolutionPersistsRuntimeState:
         finally:
             publish.set()
             await refresh
-        assert server.agent_metadata[AGENT_ID] is page
+        assert server.agent_metadata[AGENT_ID] is (committed if timing == "after_commit" else page)
+        page = server.agent_metadata[AGENT_ID]
         if initial == "different_token" and timing == "after_commit":
             assert result["new_status"] == "paused"  # Unrelated cached hold at return.
         else:
@@ -1000,6 +1018,24 @@ class TestCircuitBreakerPersistsRuntimeState:
         monkeypatch.setattr(ald, "agent_metadata", cache)
         monkeypatch.setattr(persistence, "agent_metadata", cache)
         monkeypatch.setattr(persistence._model, "_metadata_loaded", True)
+        async def latest(key):
+            assert key == AGENT_ID
+            if timing in ("newer_pause", "later_update"):
+                return page
+            fresh = deepcopy(page)
+            sent = db.increment_update_count.await_args.kwargs["extra_metadata"]
+            fresh.total_updates = 2
+            fresh.recent_update_timestamps = sent["recent_update_timestamps"]
+            fresh.recent_decisions = sent["recent_decisions"]
+            fresh.last_update = fresh.recent_update_timestamps[-1]
+            if pause:
+                event = pause_write.await_args.kwargs["lifecycle_event"]
+                fresh.status, fresh.paused_at = "paused", event["timestamp"]
+                fresh.lifecycle_events.append(event)
+            persistence._trim_detector_window(fresh)
+            return fresh
+
+        monkeypatch.setattr(persistence, "_read_agent_metadata", latest)
         monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
         monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", hydrate)
         try:
@@ -1009,7 +1045,7 @@ class TestCircuitBreakerPersistsRuntimeState:
             if refresh:
                 await refresh
         await asyncio.sleep(0)
-        assert cache[AGENT_ID] is page
+        page = cache[AGENT_ID]
         assert hydrate.await_args.args[0][AGENT_ID] is page
         if pause:
             event = pause_write.await_args.kwargs["lifecycle_event"]
@@ -1182,7 +1218,7 @@ class TestCircuitBreakerPersistsRuntimeState:
         auto_recovery.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("replacement", [None, "resumed", "still_paused"])
+    @pytest.mark.parametrize("replacement", [None, "resumed", "still_paused", "failed_read", "raced_read"])
     async def test_existing_durable_pause_generation_is_reused(self, replacement):
         from src import agent_loop_detection as ald
         from src import agent_storage
@@ -1216,6 +1252,16 @@ class TestCircuitBreakerPersistsRuntimeState:
             "status": "active" if replacement == "resumed" else "paused",
             "pause_token": None if replacement == "resumed" else "pause-existing",
         })
+        uncertain = replacement in ("failed_read", "raced_read")
+
+        async def reread(*args):
+            if replacement == "failed_read":
+                raise RuntimeError("registry unavailable")
+            cache[AGENT_ID] = make_agent_meta(status="active", loop_cooldown_until=None)
+            return {"status": "paused", "pause_token": "pause-existing"}
+
+        if uncertain:
+            binding.side_effect = reread
         with patch.object(ald, "agent_metadata", cache), \
              patch.object(ald, "monitors", {AGENT_ID: monitor}), \
              patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
@@ -1226,7 +1272,7 @@ class TestCircuitBreakerPersistsRuntimeState:
              patch.object(agent_storage, "read_authoritative_pause_binding", binding), \
              patch.object(ald, "save_monitor_state_async", AsyncMock()):
             with patch.dict("os.environ", {
-                "UNITARES_AUTO_DIALECTIC_RECOVERY": "0",
+                "UNITARES_AUTO_DIALECTIC_RECOVERY": "1" if uncertain else "0",
                 "UNITARES_POLICY_ACTUATION": "enforce",
             }):
                 result = await ald.process_update_authenticated_async(
@@ -1235,7 +1281,15 @@ class TestCircuitBreakerPersistsRuntimeState:
 
         meta = cache[AGENT_ID]
         assert binding.await_count == int(replacement is not None)
-        if replacement == "resumed":
+        if uncertain:
+            assert result["auto_recovery_initiated"] is False
+            assert "confirm" in result["auto_recovery_note"].lower()
+            assert "self_recovery" in result["auto_recovery_note"]
+            from src.mcp_handlers.response_formatter import _compact_enforcement
+            compact = _compact_enforcement(result["enforcement"])
+            assert compact["auto_recovery_initiated"] is False
+            assert compact["auto_recovery_note"] == result["auto_recovery_note"]
+        if replacement == "resumed" or uncertain:
             assert (meta.status, meta.paused_at) == ("active", None)
         else:
             assert meta.status == "paused"

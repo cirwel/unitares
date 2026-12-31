@@ -105,6 +105,7 @@ class AgentRecord:
 
     # Extra metadata (from core.identities.metadata JSONB)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    disabled_at: Optional[datetime] = None
 
 
 async def get_agent(agent_id: str) -> Optional[AgentRecord]:
@@ -140,6 +141,7 @@ async def get_agent(agent_id: str) -> Optional[AgentRecord]:
         status=identity.status,
         created_at=identity.created_at,
         updated_at=identity.updated_at,
+        disabled_at=getattr(identity, "disabled_at", None),
         last_activity_at=identity.last_activity_at,
         tags=identity.metadata.get("tags", []),
         notes=identity.metadata.get("notes"),
@@ -390,7 +392,11 @@ async def persist_runtime_state(
     if not updates:
         return True
 
-    return await db.update_identity_metadata(agent_id, updates, merge=True)
+    persisted = await db.update_identity_metadata(agent_id, updates, merge=True)
+    if persisted:
+        from src.agent_metadata_persistence import mark_registry_change
+        mark_registry_change(agent_id)
+    return persisted
 
 
 async def pause_agent_with_token(
@@ -625,6 +631,7 @@ async def list_agents(
             status=identity.status,
             created_at=identity.created_at,
             updated_at=identity.updated_at,
+            disabled_at=getattr(identity, "disabled_at", None),
             last_activity_at=identity.last_activity_at,
             tags=identity.metadata.get("tags", []),
             notes=identity.metadata.get("notes"),

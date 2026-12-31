@@ -24,7 +24,7 @@ from src import eisv_instrument
 from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_state_async
 from src.agent_identity_auth import verify_agent_ownership
 from src.agent_metadata_persistence import (
-    CommittedUpdate, accept_committed_pause, load_metadata_async, publish_pause_release,
+    CommittedUpdate, accept_committed_pause, load_metadata_async, mark_registry_change, publish_pause_release,
 )
 from src.perf_monitor import record_ms as _perf_record_ms
 from src.loop_rules import LoopWindow, evaluate_loop_rules, to_utc
@@ -669,12 +669,11 @@ async def execute_admitted_update_async(
         else:
             # Cache publication cannot turn a committed increment into a failed write.
             _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
-            if meta is not None:
-                meta = agent_metadata.get(agent_id, meta)
-                if type(new_count) is int and new_count > 0:
-                    CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, meta)
-                else:
-                    logger.warning("No confirmed update count for %s; skipping cache publication", agent_id[:8])
+            meta = agent_metadata.get(agent_id, meta)
+            if type(new_count) is int and new_count > 0:
+                CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, meta)
+            else:
+                logger.warning("No confirmed update count for %s; skipping cache publication", agent_id[:8])
 
         # Enforce pause decisions (circuit breaker)
         if (
@@ -684,6 +683,9 @@ async def execute_admitted_update_async(
         ):
             decision_reason = result.get('decision', {}).get('reason', 'Circuit breaker triggered')
             actuation_id = str(uuid4())
+            # Sample the token at actuation, after the count write.
+            now = datetime.now(timezone.utc).isoformat()
+            observed_token = meta.paused_at
             pause_event = {
                 "event": "paused",
                 "timestamp": now,
@@ -753,9 +755,12 @@ async def execute_admitted_update_async(
                 current = latest
             meta = current
             publish = publish and meta.status in ("active", "waiting_input", "paused")
-            if publish and durable_pause_applied and not reused_pause_generation:
-                publish = accept_committed_pause(agent_id, meta, pause_event)
+            if durable_pause_applied and not reused_pause_generation:
+                accepted = accept_committed_pause(agent_id, meta, pause_event, observed_token=observed_token)
+                publish = publish and accepted
             else:
+                if reused_pause_generation:
+                    mark_registry_change(agent_id)
                 publish = publish and meta.paused_at in (None, cache_pause_token)
             if publish:
                 meta_state = getattr(meta, "__dict__", {})
@@ -824,11 +829,23 @@ async def execute_admitted_update_async(
                     task.add_done_callback(_background_tasks.discard)
                     result["auto_recovery_initiated"] = True
                     result["auto_recovery_note"] = "Dialectic recovery auto-initiated (self-governance mode)"
-                elif auto_recovery and not durable_pause_applied:
+                elif auto_recovery and durable_pause_applied:
+                    result["auto_recovery_initiated"] = False
+                    result["auto_recovery_note"] = (
+                        "Could not confirm the current pause generation. "
+                        "Run self_recovery(action='check') before requesting recovery."
+                    )
+                elif auto_recovery:
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = (
                         "Dialectic recovery not started because the pause "
                         "generation was not committed durably."
+                    )
+                if auto_recovery:
+                    # The compact response carries enforcement, not all result keys.
+                    result["enforcement"].update(
+                        auto_recovery_initiated=result["auto_recovery_initiated"],
+                        auto_recovery_note=result["auto_recovery_note"],
                     )
             except Exception as e:
                 logger.warning(f"Could not auto-initiate dialectic recovery: {e}")

@@ -4,7 +4,6 @@ Lifecycle query handlers — read-only agent listing and metadata retrieval.
 Extracted from handlers.py for maintainability.
 """
 
-import asyncio
 import hashlib
 import uuid
 from dataclasses import dataclass
@@ -12,7 +11,7 @@ from typing import Any, Optional, Sequence
 from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
-from src.agent_metadata_persistence import cache_current_metadata, observe_metadata_fill
+from src.agent_metadata_persistence import cache_current_metadata, read_cached_metadata
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 from ..types import ToolArgumentsDict
 from ..utils import (
@@ -1400,7 +1399,7 @@ async def handle_get_agent_metadata(arguments: Sequence[TextContent]) -> list:
             cached_meta = (
                 None
                 if target_agent in mcp_server.agent_metadata
-                else await asyncio.wait_for(metadata_cache.get(target_agent), timeout=1.0)
+                else await read_cached_metadata(metadata_cache, target_agent)
             )
             # Check again after the await: onboarding or a check-in can install
             # a live record while the cache read is in flight, and that record
@@ -1417,7 +1416,6 @@ async def handle_get_agent_metadata(arguments: Sequence[TextContent]) -> list:
                 # Fill the in-memory cache. Both membership checks above ran
                 # with no await between the second one and this write, so it
                 # never replaces a live record.
-                observe_metadata_fill(agent_id, meta)
                 mcp_server.agent_metadata[agent_id] = meta
                 # Skip to response building (meta already loaded)
                 monitor = mcp_server.monitors.get(agent_id)
