@@ -50,16 +50,24 @@ RETURNS TRIGGER AS $$
 DECLARE
     v_ids TEXT[];
 BEGIN
-    IF TG_TABLE_NAME = 'agents' AND TG_OP = 'DELETE' THEN
-        v_ids := ARRAY[OLD.id];
-    ELSIF TG_TABLE_NAME = 'agents' THEN
-        v_ids := ARRAY[NEW.id];
-    ELSIF TG_OP = 'DELETE' THEN
-        v_ids := ARRAY[OLD.agent_id];
-    ELSIF TG_OP = 'UPDATE' AND OLD.agent_id IS DISTINCT FROM NEW.agent_id THEN
-        v_ids := ARRAY[OLD.agent_id, NEW.agent_id];
+    -- Nested, not AND-chained: PL/pgSQL may evaluate every operand, and
+    -- OLD.id / OLD.agent_id exist only on their own table.
+    IF TG_TABLE_NAME = 'agents' THEN
+        IF TG_OP = 'INSERT' THEN
+            v_ids := ARRAY[NEW.id];
+        ELSIF TG_OP = 'DELETE' THEN
+            v_ids := ARRAY[OLD.id];
+        ELSE
+            v_ids := ARRAY[OLD.id, NEW.id];
+        END IF;
     ELSE
-        v_ids := ARRAY[NEW.agent_id];
+        IF TG_OP = 'INSERT' THEN
+            v_ids := ARRAY[NEW.agent_id];
+        ELSIF TG_OP = 'DELETE' THEN
+            v_ids := ARRAY[OLD.agent_id];
+        ELSE
+            v_ids := ARRAY[OLD.agent_id, NEW.agent_id];
+        END IF;
     END IF;
     PERFORM set_config(
         'unitares.registry_touched',

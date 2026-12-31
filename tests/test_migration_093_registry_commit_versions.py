@@ -282,9 +282,11 @@ async def test_commit_locks_version_rows_in_agent_id_order():
 async def test_agent_delete_does_not_deadlock_with_an_identity_writer():
     """An agent DELETE must not lock the version row before commit.
 
-    T1 holds the identity row and will lock the version row at commit; T2
-    deletes the agent, which waits for T1's identity row. A cascading foreign
-    key would have T2 take the version row first and deadlock with T1.
+    T1 holds the identity row and will lock the version row at commit. T2
+    deletes the agent; its cascade to core.identities waits for T1. With a
+    cascading foreign key on core.registry_versions, T2 could take the version
+    row first (PostgreSQL fires the two cascades in trigger-name order) and
+    deadlock with T1. Without one, both commit.
     """
     async with _live_db() as connect:
         t1c, t2c = await connect(), await connect()
@@ -299,7 +301,6 @@ async def test_agent_delete_does_not_deadlock_with_an_identity_writer():
 
             async def delete_agent():
                 await t2.start()
-                await t2c.execute("DELETE FROM core.identities WHERE agent_id = $1", agent_id)
                 await t2c.execute("DELETE FROM core.agents WHERE id = $1", agent_id)
                 await t2.commit()
 
@@ -319,6 +320,23 @@ async def test_agent_delete_does_not_deadlock_with_an_identity_writer():
                     except Exception:  # noqa: BLE001
                         await conn.execute("ROLLBACK")
             await _cleanup(t1c, agent_id)
+
+
+@pytest.mark.asyncio
+async def test_changing_an_agent_id_moves_its_version_row():
+    async with _live_db() as connect:
+        conn = await connect()
+        old_id = f"mig093-{uuid.uuid4()}"
+        new_id = f"mig093-{uuid.uuid4()}"
+        await conn.execute("INSERT INTO core.agents (id, api_key) VALUES ($1, 'k')", old_id)
+        try:
+            assert await conn.fetchval(_VERSION_ROW, old_id) == 1
+            await conn.execute("UPDATE core.agents SET id = $2 WHERE id = $1", old_id, new_id)
+            assert await conn.fetchval(_VERSION_ROW, old_id) == 0
+            assert await conn.fetchval(_VERSION_ROW, new_id) == 1
+        finally:
+            await _cleanup(conn, old_id)
+            await _cleanup(conn, new_id)
 
 
 @pytest.mark.asyncio
@@ -352,7 +370,7 @@ async def test_deleting_an_agent_removes_its_version_row():
 
 @pytest.mark.asyncio
 async def test_agent_created_and_deleted_in_one_transaction_commits():
-    """The commit-time bump must not trip the foreign key for a deleted agent."""
+    """Creating and deleting an agent in one transaction leaves no version row."""
     async with _live_db() as connect:
         conn = await connect()
         agent_id = f"mig093-{uuid.uuid4()}"
