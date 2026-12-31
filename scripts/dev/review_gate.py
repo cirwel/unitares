@@ -803,19 +803,46 @@ class Record:
     provider_outage: bool = False  # scheduling only, never review evidence
     unverified_model: bool = False  # parser flag: invalid, empty, duplicate, or conflicting reviewer/model evidence
 
+    # Keep optional execution stamps for display only, outside marker and credit logic.
+    display_stamps: tuple[str, ...] = field(default=(), compare=False, repr=False)
+
     def full(self) -> bool:
         return (self.scope == "full" and bool(self.head and self.base)
                 and not self.reviewer.startswith("fix-verify:"))
 
+    def muse_label(self) -> str:
+        """Display only. Manual host names are declarations, never proof of credit."""
+        if self.unverified_model:
+            return ""
+        if self.reviewer in {"muse-wonder-1.0@hosted-cli", "muse-wonder-1.0@hosted-t3"}:
+            model, label = "muse-wonder-1.0", "Muse Wonder (Hosted)"
+        elif self.model == MUSE_MODEL and re.fullmatch(r"muse-local@[0-9a-f]{64}", self.reviewer):
+            model, label = MUSE_MODEL, GLIMMER_LABEL
+        else:
+            return ""
+        if (self.model and self.model != model) or any(m != model for m in self.display_stamps):
+            return ""
+        return label
+
+    def display_reviewer(self) -> str:
+        label = self.muse_label()
+        if not label:
+            return self.reviewer
+        model = f" · {self.model}" if self.model and self.model not in self.reviewer else ""
+        return f"{label}{model} · {self.reviewer}"
+
     def status(self) -> tuple[str, str]:
         if self.scope == "full-required" and (self.disposed or self.verdict == "FAILED"):
             return "pending", "UNREVIEWED: review incomplete or follow-up scope declined; run review.sh --fresh --reviewer PROVIDER"
+        name = self.display_reviewer()
+        suffix = f" · {name}" if name != self.reviewer else f" ({name})"
         if self.verdict == "CLEAN":
-            return "success", f"clean ({self.reviewer})"
+            return "success", f"clean{suffix}"
         if self.verdict == "FINDINGS" and self.disposed:
-            return "success", f"{self.findings} finding(s) disposed ({self.reviewer})"
+            return "success", f"{self.findings} finding(s) disposed{suffix}"
         if self.verdict == "FINDINGS":
-            return "pending", f"{self.findings} finding(s) need fixes or dispositions"
+            suffix = f" · {name}" if name != self.reviewer else ""
+            return "pending", f"{self.findings} finding(s) need fixes or dispositions{suffix}"
         return "pending", f"UNREVIEWED: {self.reviewer} unavailable; no completed review"
 
 
@@ -864,6 +891,7 @@ def parse_record(body: str) -> Record | None:
             model=attrs.get("model", ""),
             provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
             unverified_model=unverified_model,
+            display_stamps=tuple(exec_vals),
             **{name: attrs.get(name, "legacy" if name == "scope" else "")
                for name in ("head", "base", "scope", "review_id", "from_head", "from_key")},
         )
@@ -2639,6 +2667,7 @@ _HOSTED_MUSE = {
 
 # Only a checked full local run can supply the capability-only pairing below.
 MUSE_MODEL = "muse-glimmer-1.5:30b"
+GLIMMER_LABEL = "Muse Glimmer (Local)"
 MUSE_REVIEWER_PREFIX = "muse-local@"
 
 
@@ -3149,7 +3178,7 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     eligible = eligible_families(authors, independent)
     only_meta = eligible == ["meta"]
     if muse_eligible and capability and not sensitive:
-        eligible.append(f"meta (local {MUSE_MODEL})")
+        eligible.append(f"meta ({GLIMMER_LABEL}, {MUSE_MODEL})")
     if eligible:
         # Present the two Meta routes as alternatives for one family slot.
         if "meta" in eligible and eligible[-1].startswith("meta ("):
@@ -4652,6 +4681,9 @@ def _public_review_text(text: str) -> str:
 
 def render_body(rec: Record, heading: str, text: str) -> str:
     """The exact comment body a record is posted as (and `--emit` prints)."""
+    # Keep generated labels inside the header, outside the reviewer's reasoning.
+    if not rec.disposed and rec.verdict in {"CLEAN", "FINDINGS"} and (label := rec.muse_label()):
+        heading += f" · {label}"
     body = f"{render_marker(rec)}\n### Review record — {heading}\n\n"
     model = marker_model(rec.model)
     model_part = f" · model `{model}`" if model else ""

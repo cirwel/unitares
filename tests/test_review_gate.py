@@ -4803,6 +4803,61 @@ def _muse_review(key, **kw):
     return full_record(key, **(fields | kw))
 
 
+@pytest.mark.parametrize("reviewer,model,label", [
+    ("muse-local@" + "a" * 64, rg.MUSE_MODEL, "Muse Glimmer (Local)"),
+    ("muse-wonder-1.0@hosted-cli", "", "Muse Wonder (Hosted)"),
+    ("muse-wonder-1.0@hosted-t3", "", "Muse Wonder (Hosted)"),
+])
+def test_muse_display_preserves_review_evidence(real_floor, reviewer, model, label):
+    rec = full_record("a" * 64, "CLEAN", 0, False, reviewer, model=model)
+    body = rg.render_body(rec, "CLEAN", "VERDICT: CLEAN")
+    assert body.splitlines()[:4] == [
+        rg.render_marker(rec), f"### Review record — CLEAN · {label}", "",
+        f"Diff key `{rec.key[:12]}` · reviewer `{reviewer}`"]
+    summary = rg.parse_record(body).status()[1]
+    assert label in summary and reviewer in summary
+    if model:
+        assert model in summary
+    after_marker = body.removeprefix(rg.render_marker(rec))
+    header = rg._RECORD_HEADER_RE.match(after_marker)
+    assert header and header["heading"] == f"CLEAN · {label}"
+    assert after_marker[header.end():].strip() == "VERDICT: CLEAN"
+    assert rg.record_reviewed(rec, rg.render_body(rec, "CLEAN", _REASONED))
+    assert not rg.record_reviewed(rec, body)
+    assert rg.record_family(rec) is None
+
+
+@pytest.mark.parametrize("reviewer,model", [
+    ("muse-wonder-1.0", ""), ("muse", ""), ("ollama", "muse-wonder-1.0"), ("muse-wonder-1.0", rg.MUSE_MODEL),
+    ("hosted:cli", ""), ("muse-local@short", rg.MUSE_MODEL),
+])
+def test_ambiguous_muse_display_keeps_raw_reviewer(reviewer, model):
+    rec = full_record("a" * 64, "CLEAN", 0, False, reviewer, model=model)
+    assert not rec.muse_label()
+    assert rec.status() == ("success", f"clean ({reviewer})")
+
+
+@pytest.mark.parametrize("attr", ["executedModel", "executed_model"])
+def test_wonder_label_hidden_when_execution_stamp_disagrees(attr):
+    rec = full_record("a" * 64, "CLEAN", 0, False, "muse-wonder-1.0@hosted-cli")
+    marker = rg.render_marker(rec).replace(" -->", f" {attr}={rg.MUSE_MODEL} -->")
+    parsed = rg.parse_record(marker)
+    assert not parsed.muse_label()
+    assert rg.record_family(parsed) is None
+
+
+def test_manual_wonder_host_round_trip(repo, tmp_path, capsys):
+    _pushed(repo, tmp_path)
+    review = tmp_path / "review.txt"
+    review.write_text(_REASONED)
+    name = "muse-wonder-1.0@hosted-t3"
+    assert rg.main(["record", str(review), "--reviewer-name", name, "--independent", "--emit"]) == 0
+    body = capsys.readouterr().out
+    assert "Muse Wonder (Hosted)" in body
+    assert rg.parse_record(body).reviewer == name
+    assert rg.record_reviewed(rg.parse_record(body), body)
+
+
 def test_muse_is_meta_for_authorship_only(repo):
     # These local and bare labels establish only lineage.
     for label in ("ollama/muse-glimmer-1.5:30b", "meta-models/Muse-Glimmer-1.5-30B", "llama-4"):
