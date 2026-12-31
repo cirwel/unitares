@@ -32,15 +32,15 @@ the promoted tag. PyPI and cached installs can lag. For current source, run
 check its tools separately. A newer client cannot add a tool to that server.
 
 <!-- BEGIN install features -->
-| Feature | Release `5.2.0` | Current source |
+| Feature | Release `6.0.0` | Current source |
 |---|---|---|
-| Repeat client setup | Use manual commands | `uvx --from . unitares connect` |
+| Repeat client setup | `uvx unitares connect` | `uvx --from . unitares connect` |
 | Local edit leases | On by default | On by default |
-| Advisory `file_claim` in the initial tool list | No | Yes |
-| Local `settings.toml` keys | `file_claims`, `other_models`, `check_in_scores` | `file_claims`, `other_models`, `check_in_scores`, `search_by_meaning` |
-| Local search by meaning | Unavailable | On by default. Disable with `search_by_meaning = false` |
-| Compose embedding runtime | `unset` | `numpy` |
-| Compose knowledge backend | `age` | `postgres` |
+| Advisory `file_claim` in the initial tool list | Yes | Yes |
+| Local `settings.toml` keys | `file_claims`, `other_models`, `check_in_scores`, `search_by_meaning` | `file_claims`, `other_models`, `check_in_scores`, `search_by_meaning` |
+| Local search by meaning | On by default. Disable with `search_by_meaning = false` | On by default. Disable with `search_by_meaning = false` |
+| Compose embedding runtime | `numpy` | `numpy` |
+| Compose knowledge backend | `postgres` | `postgres` |
 <!-- END install features -->
 
 If setup lists several clients by number, enter one number, a list such as
@@ -100,7 +100,7 @@ For a server other machines connect to, run it in Docker. You need Git and
 Docker Compose; the last line, a check, also needs `make` and Python 3.
 
 ```bash
-git clone --branch v5.2.0 --depth 1 https://github.com/cirwel/unitares.git
+git clone --branch v6.0.0 --depth 1 https://github.com/cirwel/unitares.git
 cd unitares
 docker compose up -d --wait
 make coordination-demo
