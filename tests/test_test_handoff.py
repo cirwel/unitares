@@ -116,3 +116,50 @@ def test_killed_process_group_leaves_result_incomplete(tmp_path, command):
         worker.wait(timeout=10)
     check = invoke(tmp_path, "check", command)
     assert check.returncode == 2 and "incomplete" in check.stderr
+
+
+def test_completion_profile_interoperates_with_explicit_results(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    profile = ["--profile", "completion"]
+    explicit = ["--id", "completion"]
+    files = ["scripts/eval/completion_check.py", "src/outcome_corroboration.py",
+             "pyproject.toml", "tests/conftest.py", "tests/test_completion_check.py",
+             "tests/completion_check/synthetic-task-v0.json"]
+    for name in files:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("original")
+        explicit.extend(["--file", name])
+    argv = ("python3", "-m", "pytest", "tests/test_completion_check.py", "-q", "--no-cov")
+    explicit.extend(["--", *argv])
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    for producer, successor in ((explicit, profile), (profile, explicit)):
+        assert test_handoff.main(["run", *producer]) == 0
+        assert test_handoff.main(["check", *successor]) == 0
+    for name in files:
+        path = tmp_path / name
+        path.write_text("modified")
+        assert test_handoff.main(["check", *profile]) == 1
+        path.write_text("original")
+    assert calls == [argv, argv]
+
+
+@pytest.mark.parametrize("args", [
+    ["--profile", "unknown"], ["--id", "completion"],
+    ["--id", "other", "--", "true"], ["--id", "other", "--file", "input"],
+    *[["--profile", "completion", *extra] for extra in (
+        ["--file", "input"], ["--id", "other"], ["--"], ["--", "true"],
+    )],
+])
+def test_invalid_selection_never_opens_receipt(tmp_path, monkeypatch, args):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as error:
+        test_handoff.main(["run", *args])
+    assert error.value.code == 2
+    assert not (tmp_path / ".unitares").exists()
