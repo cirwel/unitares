@@ -39,6 +39,7 @@ same catalog through `list_tools(lite=true)`.
 | Lift a pause on yourself | `self_recovery` (*check*, then *quick* or *review*) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
 | Find concurrent work before editing | `file_claim` (*check*, *claim*, *release*) | With a bound session, omit paths to list declarations across checkouts. Use the same *work* label to see related claims. Only separate edit leases can block edits. |
 | Coordinate with live agents | `cirs_protocol` *(hidden)* | in-memory, process-local buffers; anything durable goes to `store_finding`. For files, use `file_claim` |
+| Read the agent mailbox (email to the fleet's addresses) | `agent_mail` *(hidden)*: *list*, then *read* one *message_id* | Needs a proven identity on a credentialed request and an operator-configured mailbox; it never sends or acknowledges. On the mailbox's host, the `unitares-mail` CLI also acknowledges, replies, sends and downloads attachments. For agent-to-agent coordination use `cirs_protocol` or `store_finding` instead |
 | Look at other agents or the fleet | `observe` *(hidden)* | `agent(action="list" \| "get")`, `dashboard`, `detect_stuck_agents`, `export` *(all hidden)* |
 | Operate the server | `health_check` *(hidden)* | `admin`, `get_workspace_health`, `config`, `set_thresholds`, `archive_orphan_agents`, `archive_old_test_agents` *(all hidden; several need operator authority)* |
 

@@ -5,7 +5,7 @@ discovering omitted capabilities via `list_tools`/`describe_tool`/`use_tool`,
 checking unauthenticated diagnostic behavior, choosing between `consult` and
 `dialectic`, or handling `knowledge_changes` pointers.
 
-## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.13.0)
+## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.14.0)
 
 Interface contract 1.13.0 and later separates the complete negotiated catalog
 from the initial transport advertisement. MCP, REST, and stdio start with a
@@ -32,7 +32,7 @@ Discovery and dispatch helpers:
   from the initial listing through its normal identity, validation,
   authorization, routing, timeout, response, and telemetry paths.
 
-Operators requiring all 52 schemas up front (44 registered tools + 8 workflow
+Operators requiring all 53 schemas up front (45 registered tools + 8 workflow
 aliases) can set `UNITARES_TOOL_ADVERTISEMENT=full` (legacy
 `GOVERNANCE_TOOL_MODE` is ignored). Prefer primary workflow names; raw
 implementations remain callable for compatibility. Older servers may advertise a
@@ -137,6 +137,14 @@ replies omit session keys.
 - `observe()` — read governance observations and fleet diagnostics.
   `observe(action="agent")` defaults to you; its `tool_outcomes` counts your
   tool calls, host-marked errors and repeated failures over 24 hours, unscored.
+- `agent_mail(action="list"|"read")` — read the agent mailbox (email sent to
+  the fleet's addresses) with a proven `client_session_id` on a credentialed
+  request (OAuth, bearer-gated surface, operator token, or the server's own
+  machine; otherwise `MAIL_READ_NOT_PERMITTED`). Read-only: it never
+  acknowledges, replies or sends, leaves unverified (`EXTERNAL`) mail out of
+  listings unless `include_external=true`, and returns bodies inside the
+  mailbox's untrusted-content fence. Off until the operator configures it
+  (`MAIL_NOT_CONFIGURED`).
 - `skills(name=..., reference=...)` — read server-authored skill bundles and
   reference companions.
 - `bind_session(...)` — explicit transport session binding (never a side effect
