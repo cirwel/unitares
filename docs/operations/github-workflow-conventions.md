@@ -184,9 +184,23 @@ manual auto-merge arming.
     established operator-only channel — GitHub login, author association, UUID
     footer, and acceptance comments do **not** prove operator origin (shared
     credentials). Leave the PR unchanged if origin or scope is ambiguous.
+    - <a id="standing-grant"></a>**Standing grant** (operator decision
+      2026-12-04, KG `2026-12-04T07:57:27.124026+00:00`): an agent-authored PR
+      with no live owner and no operator veto (a `no-adopt` label, or an
+      approval or readiness label the operator removed) carries a verified grant
+      of branch writing, readiness and queue entry, without a per-PR
+      instruction, once it is stuck (conflicting, failing a required check
+      after the queue's one automatic rerun, behind its base, or its owner
+      session confirmed ended, never from a failed lookup) or its owner has been
+      quiet `>=48h`. It never grants a waiver or deployment. Claim the PR
+      surface, re-verify eligibility, then follow **Before acting**, citing this
+      grant as the source.
     - Grants name the successor by UNITARES agent UUID and specify
       **separately** whether branch writing, readiness, and queue entry are
-      authorized; one scope never implies another.
+      authorized; one scope never implies another. A restart that declares its
+      predecessor carries forward that session's recorded grant only once the
+      predecessor has confirmed ended and only for the same task; waivers,
+      deploys and other tasks' grants never carry.
     - **Combined phrase:** A direct operator instruction to `handle`, `land`,
       `finish`, or `take over` a named PR grants branch writing, readiness, and
       queue entry for that PR, but **never** grants an operator waiver or
@@ -209,7 +223,10 @@ manual auto-merge arming.
     author family leaves only one of the three local-provider families, forcing
     a recorded GLM `zhipu` review or [operator waiver](#second-family-review)).
     A cross-family successor takes delivery only (readiness, queue label,
-    dispositions, PR text — no commits, which would also void its own review).
+    dispositions, PR text — no commits, which would also void its own review)
+    and writes no code. Without asking the operator, it may dispatch one fresh
+    agent with a verified model from the PR's author family to write and commit
+    the fixes on that PR only.
     If a cross-family commit is unavoidable, warn on the PR first so the waiver
     is requested once and early.
   - **Author-set computation & stacks:** Keep every contributor's signature in
@@ -236,7 +253,8 @@ manual auto-merge arming.
 - <a id="declared-readiness"></a>**Agent-declared & conditional readiness
   (`ready-when-validated`):** Readiness is agent-declared, never
   operator-inferred (ask silent owners via the project channel; silence, age,
-  and green checks never transfer ownership).
+  and green checks alone never transfer ownership; only the
+  [standing grant](#standing-grant)'s conditions do).
   - When ending a session before CI/review finish, the delivery owner (opening
     owner, completed adopter, or named successor holding both readiness and
     queue-entry authority) may label a draft outside
