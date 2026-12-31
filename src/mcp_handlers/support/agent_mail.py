@@ -15,6 +15,7 @@ from ..context import (
     get_session_proof_origin,
     get_session_resolution_source,
     get_session_signals,
+    is_local_stdio_call,
 )
 from ..decorators import action_router
 from ..identity.operator import is_operator_caller
@@ -72,13 +73,15 @@ def _credential_basis() -> str | None:
     every private-network address without a token, and the mailbox holds
     verification codes and forwarded mail, so an address alone is not
     enough. The request must come from this machine (where the unitares-mail
-    CLI already reads the mailbox), carry a validated OAuth token or the
-    operator token, or arrive on a transport the operator gated with a
-    credential for every request.
+    CLI already reads the mailbox), including a local stdio client, carry a
+    validated OAuth token or the operator token, or arrive on a transport the
+    operator gated with a credential for every request.
     """
     signals = get_session_signals()
     if signals is None:
-        return None
+        # The stdio server sets no signals; it marks the calls it serves
+        # itself, whose caller is the local process that spawned it.
+        return "local_stdio" if is_local_stdio_call() else None
     if signals.same_machine:
         return "same_machine"
     if signals.oauth_client_id:

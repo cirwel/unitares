@@ -350,6 +350,25 @@ async def test_at_the_largest_max_chars_the_rest_is_left_to_the_host(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {"ok": True},
+    {"ok": True, "messages": "none"},
+    {"ok": True, "messages": [ROW, "not a row"]},
+])
+async def test_a_broken_listing_is_not_an_empty_mailbox(monkeypatch, configured, payload):
+    _Worker(monkeypatch, lambda request: httpx.Response(200, json=payload))
+    with pytest.raises(mail.MailError) as caught:
+        await mail.list_messages(mail.load_config())
+    assert caught.value.code == "MAIL_UPSTREAM_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_listing_is_an_empty_mailbox(monkeypatch, configured):
+    _Worker(monkeypatch, lambda request: httpx.Response(200, json={"ok": True, "messages": []}))
+    assert (await mail.list_messages(mail.load_config()))["messages"] == []
+
+
+@pytest.mark.asyncio
 async def test_an_answer_that_is_not_json_is_refused(monkeypatch, configured):
     _Worker(monkeypatch, lambda request: httpx.Response(200, text="<html>"))
     with pytest.raises(mail.MailError) as caught:
@@ -452,6 +471,36 @@ async def test_a_query_is_sent_trimmed(monkeypatch, configured, as_caller):
 def test_with_no_transport_signals_there_is_no_credential(monkeypatch):
     monkeypatch.setattr(tool, "get_session_signals", lambda: None)
     assert tool._credential_basis() is None
+
+
+def test_a_call_the_stdio_server_serves_itself_is_local(monkeypatch):
+    from src.mcp_handlers.context import reset_local_stdio_call, set_local_stdio_call
+
+    monkeypatch.setattr(tool, "get_session_signals", lambda: None)
+    token = set_local_stdio_call(True)
+    try:
+        assert tool._credential_basis() == "local_stdio"
+    finally:
+        reset_local_stdio_call(token)
+    assert tool._credential_basis() is None
+
+
+@pytest.mark.asyncio
+async def test_the_stdio_server_marks_only_the_calls_it_dispatches(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src import mcp_server_std
+    from src.mcp_handlers.context import is_local_stdio_call
+
+    seen = []
+
+    async def dispatch(name, arguments):
+        seen.append(is_local_stdio_call())
+        return []
+    monkeypatch.setattr("src.mcp_handlers.dispatch_tool", AsyncMock(side_effect=dispatch))
+    await mcp_server_std._call_local_tool("agent_mail", {"action": "list"})
+    assert seen == [True]
+    assert is_local_stdio_call() is False
 
 
 @pytest.mark.asyncio

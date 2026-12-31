@@ -87,6 +87,29 @@ def reset_session_signals(token: object) -> None:
     """Reset SessionSignals using token from set_session_signals."""
     _session_signals.reset(token)
 
+
+# True only while the stdio server dispatches a call it serves itself (not
+# proxied), so the caller is the process that spawned it over a pipe on this
+# machine. Set by src/mcp_server_std.py, never from tool input. Kept apart from
+# SessionSignals on purpose: stdio sets no signals, and identity code reads
+# "no signals" as an in-process caller.
+_local_stdio_call: ContextVar[bool] = ContextVar('local_stdio_call', default=False)
+
+
+def set_local_stdio_call(value: bool) -> object:
+    """Mark the current call as served by the local stdio server. Returns token for reset."""
+    return _local_stdio_call.set(value)
+
+
+def reset_local_stdio_call(token: object) -> None:
+    """Reset the stdio marker using token from set_local_stdio_call."""
+    _local_stdio_call.reset(token)
+
+
+def is_local_stdio_call() -> bool:
+    """Whether the stdio server is dispatching this call itself."""
+    return _local_stdio_call.get()
+
 # Session context - set at request entry, accessible throughout the request lifecycle
 _session_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar('session_context', default=None)
 

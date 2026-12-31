@@ -272,7 +272,10 @@ async def list_messages(
         params["q"] = query
     payload = await _get(config, "/v1/messages", params)
     rows = payload.get("messages")
-    messages = [_pick(row, LIST_FIELDS) for row in rows] if isinstance(rows, list) else []
+    # A broken listing must not read as an empty mailbox.
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise MailError("MAIL_UPSTREAM_ERROR", "The agent mailbox answered with a listing this server cannot read.")
+    messages = [_pick(row, LIST_FIELDS) for row in rows]
     tiers = payload.get("tiers_included")
     return {
         "messages": messages,
