@@ -1049,6 +1049,20 @@ def _target(config: dict[str, Any]) -> str | list[str]:
     return [*command, *args] if isinstance(command, list) else [command, *args]
 
 
+def _reported_state(status: str) -> str | None:
+    """Recognize the same client status when locating and interpreting it."""
+    status = status.strip().lower()
+    if "disabled" in status:
+        return "off"
+    if "needs auth" in status or status in ("unauthenticated", "needs_auth", "expired", "not_logged_in"):
+        return "auth"
+    if "fail" in status or status.startswith(("✘", "✗")):
+        return "failing"
+    if status.startswith(("✓", "✔", "!", "⚠", "connected")):
+        return "configured"
+    return None
+
+
 def _servers(tool: _Tool, output: str, port: int) -> list[_Registration]:
     """Return recognizable registrations. Raise on unreadable lists so setup skips that client."""
     entries = []
@@ -1062,14 +1076,7 @@ def _servers(tool: _Tool, output: str, port: int) -> list[_Registration]:
             return
         if not isinstance(status, str):
             raise ValueError("invalid server status")
-        status = status.lower()
-        state = "configured"
-        if not enabled or "disabled" in status:
-            state = "off"
-        elif "needs auth" in status or status in ("unauthenticated", "needs_auth", "expired"):
-            state = "auth"
-        elif "fail" in status or "✘" in status or "✗" in status:
-            state = "failing"
+        state = (_reported_state(status) or "configured") if enabled else "off"
         launcher = known and not (isinstance(target, str) and target.lower().startswith(("http://", "https://")))
         if launcher and isinstance(settings, dict):
             configured_port = str(settings.get("UNITARES_LOCAL_PORT", ""))
@@ -1124,14 +1131,15 @@ def _servers(tool: _Tool, output: str, port: int) -> list[_Registration]:
                 raise ValueError("incomplete server list")
             for line in lines:
                 name, sep, body = line.partition(": ")
-                # Use the first status marker. Error details may have
-                # another separator and even a second status word.
-                marker = re.search(r" - (?=[✓✔✘✗!⚠]|(?:connected|failed|disabled|needs auth)\b)", body, re.I)
-                if marker:
-                    target = body[:marker.start()]
-                    status = body[marker.end():].partition(" - ")[0]
-                else:
-                    target, _, status = body.rpartition(" - ")
+                # Both arguments and diagnostics may contain " - ". Stop at
+                # the first reported state and leave the error details out.
+                parts = body.split(" - ")
+                boundary = next((i for i in range(1, len(parts)) if _reported_state(parts[i])), None)
+                if boundary is None:
+                    if len(parts) != 2:
+                        raise ValueError("ambiguous server status")
+                    boundary = 1
+                target, status = " - ".join(parts[:boundary]), parts[boundary]
                 if not sep or not target or not status:
                     raise ValueError("unrecognized server line")
                 add(name, re.sub(r"\s+\((HTTP|SSE|stdio)\)$", "", target, flags=re.I), True, status)

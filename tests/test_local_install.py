@@ -1939,3 +1939,17 @@ def test_claude_error_details_cannot_replace_the_target_or_status(tmp_path, monk
     assert not _added(calls)
     assert "did not connect" in out and f"claude mcp get {name}" in out
     assert ("local HTTP" if target.startswith("http") else "stdio, starts or joins") in out
+
+
+@pytest.mark.parametrize("name", ["work", "unitares"])
+@pytest.mark.parametrize("status", ["Needs authentication", "Needs Auth", "! Needs authentication"])
+def test_claude_auth_status_before_private_error_detail(tmp_path, monkeypatch, capsys, name, status):
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "claude": f"{name}: http://localhost:8767/mcp/ (HTTP) - {status} - token expired",
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True, record_welcome=False)
+    out = capsys.readouterr().out
+    assert not _added(calls)
+    assert "needs authentication" in out and f"{name} — local HTTP on port 8767" in out
+    assert "token expired" not in out and "mcp add" not in out
