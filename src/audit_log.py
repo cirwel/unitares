@@ -790,14 +790,24 @@ class AuditLogger:
         )
         self._schedule_postgres_write(asdict(entry))
 
-    def log_agent_mail_read(self, *, agent_id: Optional[str], details: Dict) -> None:
+    async def record_agent_mail_read(
+        self, *, agent_id: Optional[str], details: Dict, timeout_s: float = 5.0,
+    ) -> None:
         """Record that an agent read the agent mailbox, never what it read.
 
         ``details`` names the action, the credential that admitted the request,
         and for a read the message id and trust tier, so the operator can see
         who opened which message. Subjects, senders and bodies are left out.
-        Postgres only, for the reason given on ``log_consultation``.
+
+        Unlike the fire-and-forget events above, this write is awaited and
+        raises when it does not land: agent_mail returns mail only after its
+        record is in Postgres, so no read goes unrecorded. Postgres only, for
+        the reason given on ``log_consultation``.
         """
+        import asyncio
+
+        from src.audit_db import append_audit_event_async
+
         entry = AuditEntry(
             timestamp=datetime.now().isoformat(),
             agent_id=agent_id,
@@ -805,7 +815,9 @@ class AuditLogger:
             confidence=0.0,
             details=details,
         )
-        self._schedule_postgres_write(asdict(entry))
+        written = await asyncio.wait_for(append_audit_event_async(asdict(entry)), timeout=timeout_s)
+        if written is False:
+            raise RuntimeError("agent_mail_read audit event was not stored")
 
     def log_inference_call(
         self,

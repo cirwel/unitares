@@ -46,6 +46,9 @@ def worker(monkeypatch):
 
     transport = httpx.MockTransport(handle)
     monkeypatch.setattr(mail, "_client", lambda: httpx.AsyncClient(transport=transport, follow_redirects=False))
+    from src.audit_log import audit_logger
+
+    monkeypatch.setattr(audit_logger, "record_agent_mail_read", AsyncMock(return_value=None))
     for name in (mail.CONFIG_ENV, "UNITARES_MCP_BEARER_TOKENS", "UNITARES_REST_STRICT", "UNITARES_OPERATOR_TOKENS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(mail.URL_ENV, URL)

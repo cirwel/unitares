@@ -1867,7 +1867,9 @@ can check mail. It never acknowledges, replies, sends or serves attachments.
   token or the operator token, or on an MCP or REST surface the operator gated
   with a credential for every request. Otherwise it is refused with
   `MAIL_READ_NOT_PERMITTED`. Each read writes an `agent_mail_read` audit row
-  naming the agent, action and message id, never the mail's content.
+  naming the agent, action and message id, never the mail's content. The row
+  is written before any mail is returned, and a read whose row cannot be
+  written returns nothing (`MAIL_AUDIT_UNAVAILABLE`).
 - Until the operator sets `UNITARES_AGENT_MAIL_URL` and
   `UNITARES_AGENT_MAIL_TOKEN`, or `UNITARES_AGENT_MAIL_CONFIG`, both actions
   answer `MAIL_NOT_CONFIGURED`.

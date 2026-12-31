@@ -107,14 +107,27 @@ def _reader() -> tuple[str | None, str | None, Sequence[TextContent] | None]:
     return caller, basis, None
 
 
-def _audit(caller: str, details: Dict[str, Any]) -> None:
-    """Record that mail was read and by whom, never what it said."""
+_AUDIT_UNAVAILABLE = (
+    "This read could not be recorded in the audit log, so no mail is returned. "
+    "Try again once the server's database is reachable."
+)
+
+
+async def _audited(caller: str, details: Dict[str, Any]) -> Sequence[TextContent] | None:
+    """Record that mail was read and by whom, never what it said.
+
+    The record is written before any mail is returned, and a read whose
+    record does not land returns nothing: every read the tool answers is on
+    the audit log. Returns the refusal, or None once the record is stored.
+    """
     try:
         from src.audit_log import audit_logger
 
-        audit_logger.log_agent_mail_read(agent_id=caller, details=details)
-    except Exception:  # an audit failure must not turn a read into an error
-        logger.warning("agent_mail audit record failed", exc_info=True)
+        await audit_logger.record_agent_mail_read(agent_id=caller, details=details)
+    except Exception:
+        logger.warning("agent_mail audit record failed; withholding the mail", exc_info=True)
+        return [error_response(_AUDIT_UNAVAILABLE, error_code="MAIL_AUDIT_UNAVAILABLE")]
+    return None
 
 
 def _refused(exc: mail.MailError) -> Sequence[TextContent]:
@@ -163,13 +176,15 @@ async def handle_list_agent_mail(arguments: Dict[str, Any]) -> Sequence[TextCont
     except mail.MailError as exc:
         return _refused(exc)
     count = len(listing["messages"])
-    _audit(caller, {
+    refusal = await _audited(caller, {
         "action": "list",
         "credential": basis,
         "route": route.lower() if route else None,
         "include_external": include_external,
         "count": count,
     })
+    if refusal is not None:
+        return refusal
     return success_response({
         "messages": listing["messages"],
         "count": count,
@@ -199,13 +214,15 @@ async def handle_read_agent_mail(arguments: Dict[str, Any]) -> Sequence[TextCont
         )
     except mail.MailError as exc:
         return _refused(exc)
-    _audit(caller, {
+    refusal = await _audited(caller, {
         "action": "read",
         "credential": basis,
         "message_id": message_id,
         "trust_tier": message.get("trust_tier"),
         "body_truncated": message.get("body_truncated"),
     })
+    if refusal is not None:
+        return refusal
     return success_response({
         "message": message,
         "content_notice": mail.CONTENT_NOTICE,

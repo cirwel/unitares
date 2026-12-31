@@ -422,8 +422,10 @@ def audits(monkeypatch):
     from src.audit_log import audit_logger
 
     recorded: list[dict] = []
-    monkeypatch.setattr(audit_logger, "log_agent_mail_read",
-                        lambda *, agent_id, details: recorded.append({"agent_id": agent_id, **details}))
+
+    async def record(*, agent_id, details):
+        recorded.append({"agent_id": agent_id, **details})
+    monkeypatch.setattr(audit_logger, "record_agent_mail_read", record)
     return recorded
 
 
@@ -462,15 +464,50 @@ async def test_each_read_is_audited_without_its_content(monkeypatch, configured,
 
 
 @pytest.mark.asyncio
-async def test_a_failed_audit_does_not_fail_the_read(monkeypatch, configured, as_caller):
+@pytest.mark.parametrize("handler, answer", [
+    (tool.handle_list_agent_mail, _ok_list), (tool.handle_read_agent_mail, _ok_read("code 424242")),
+])
+async def test_a_read_that_cannot_be_recorded_returns_no_mail(monkeypatch, configured, as_caller, handler, answer):
     from src.audit_log import audit_logger
 
-    def broken(**_):
+    async def broken(**_):
         raise RuntimeError("audit down")
-    monkeypatch.setattr(audit_logger, "log_agent_mail_read", broken)
-    _Worker(monkeypatch, _ok_list)
+    monkeypatch.setattr(audit_logger, "record_agent_mail_read", broken)
+    _Worker(monkeypatch, answer)
     as_caller(AMY)
-    assert _payload(await tool.handle_list_agent_mail({}))["success"] is True
+    result = await handler({"message_id": "msg_1"})
+    payload = _payload(result)
+    assert payload["error_code"] == "MAIL_AUDIT_UNAVAILABLE"
+    assert "424242" not in result[0].text and "Your verification code" not in result[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [False, RuntimeError("db down")])
+async def test_the_audit_record_raises_when_it_does_not_land(monkeypatch, stored):
+    from src.audit_log import AuditLogger
+
+    written = []
+
+    async def append(entry):
+        written.append(entry)
+        if isinstance(stored, Exception):
+            raise stored
+        return stored
+    monkeypatch.setattr("src.audit_db.append_audit_event_async", append)
+    with pytest.raises(Exception):
+        await AuditLogger().record_agent_mail_read(agent_id=AMY, details={"action": "read"})
+    assert written[0]["event_type"] == "agent_mail_read"
+    assert written[0]["details"] == {"action": "read"}
+
+
+@pytest.mark.asyncio
+async def test_the_audit_record_returns_once_stored(monkeypatch):
+    from src.audit_log import AuditLogger
+
+    async def append(entry):
+        return True
+    monkeypatch.setattr("src.audit_db.append_audit_event_async", append)
+    await AuditLogger().record_agent_mail_read(agent_id=AMY, details={"action": "list"})
 
 
 @pytest.mark.asyncio
