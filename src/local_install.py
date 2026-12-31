@@ -975,18 +975,18 @@ def _display_command(target: str) -> list[str]:
     """Read a CLI display, which can contain literal spaces and apostrophes."""
     import shlex
 
-    # Some clients print the executable path verbatim. Don't absorb a separate
-    # absolute argument (e.g. ssh host /bin/uvx unitares) into the path.
-    if target.startswith("/") and not re.search(r"""\s[/.'"~-]""", target):
-        if target.endswith("/uvx unitares"):
-            return [target.removesuffix(" unitares"), "unitares"]
-        if target.endswith("/unitares"):
-            return [target]
     try:
-        return shlex.split(target)
+        words = shlex.split(target)
     except ValueError:
         # Client displays need not be shell-quoted, e.g. /Users/O'Brien/bin/tool.
-        return target.split()
+        words = target.split()
+    # An unquoted path with spaces and a wrapper with arguments can look
+    # identical. Only join words if the full local executable exists.
+    if target.startswith("/") and target.endswith(("/uvx unitares", "/unitares")):
+        executable = target.removesuffix(" unitares")
+        if " " in executable and shutil.which(executable):
+            return [executable] if executable == target else [executable, "unitares"]
+    return words
 
 
 def _connection(target: str | list[str], port: int) -> tuple[bool, str]:
@@ -1124,11 +1124,12 @@ def _servers(tool: _Tool, output: str, port: int) -> list[_Registration]:
                 raise ValueError("incomplete server list")
             for line in lines:
                 name, sep, body = line.partition(": ")
-                # Split at the status marker, even if an argument or error
-                # message also contains " - ".
-                match = re.fullmatch(r"(.+) - ((?:[✓✔✘✗!⚠]|connected|failed|disabled|needs auth).*)", body, re.I)
-                if match:
-                    target, status = match.groups()
+                # Use the first status marker. Error details may have
+                # another separator and even a second status word.
+                marker = re.search(r" - (?=[✓✔✘✗!⚠]|(?:connected|failed|disabled|needs auth)\b)", body, re.I)
+                if marker:
+                    target = body[:marker.start()]
+                    status = body[marker.end():].partition(" - ")[0]
                 else:
                     target, _, status = body.rpartition(" - ")
                 if not sep or not target or not status:

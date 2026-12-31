@@ -1859,9 +1859,17 @@ def test_recheck_after_prompt_preserves_a_new_registration(tmp_path, monkeypatch
     assert "skipped" in capsys.readouterr().out
 
 
+def _installed_launcher(tmp_path, name):
+    executable = tmp_path / "my tools" / name
+    executable.parent.mkdir(exist_ok=True)
+    executable.write_text("#!/bin/sh\nexit 1\n")
+    executable.chmod(0o755)
+    return executable
+
+
 def test_disabled_and_failed_aliases_are_explained_but_never_changed(tmp_path, monkeypatch, capsys):
     calls = _fake_tools(tmp_path, monkeypatch, {
-        "claude": "Checking MCP server health...\nwork: /opt/my tools/uvx unitares - ✗ Failed - timeout\n",
+        "claude": f"Checking MCP server health...\nwork: {_installed_launcher(tmp_path, 'uvx')} unitares - ✗ Failed - timeout\n",
         "codex": json.dumps([{"name": "work.notes", "enabled": False, "transport": {
             "command": "/opt/bin/uvx", "args": ["unitares"],
             "env": {"UNITARES_LOCAL_PORT": "18767", "UNITARES_LOCAL_HOME": "/private/notes"}}}]),
@@ -1902,10 +1910,32 @@ def test_match_actual_command_or_active_local_mcp_endpoint_only(tmp_path, monkey
     ("/usr/bin/ssh devbox /opt/bin/uvx unitares", False),
     ("/usr/bin/docker exec c /opt/bin/uvx unitares", False),
     ("/usr/bin/ssh devbox /opt/bin/unitares", False),
+    ("/usr/local/bin/docker run cirwel/unitares", False),
+    ("/usr/bin/ssh devbox bin/uvx unitares", False),
+    ("/usr/bin/env FOO=1 bin/unitares", False),
+    ("/usr/bin/npx org/unitares", False),
 ])
-def test_text_client_displays_are_not_shell_commands(program, command, matches):
+def test_text_client_displays_are_not_shell_commands(tmp_path, program, command, matches):
+    if command.startswith("/opt/my tools/"):
+        executable = "uvx" if command.endswith("uvx unitares") else "unitares"
+        command = command.replace("/opt/my tools/" + executable, str(_installed_launcher(tmp_path, executable)))
     tool = next(tool for tool in local_install._TOOLS if tool.program == program)
     output = (f"work: {command} - ✔ Connected" if program == "claude" else
               f"NAME TYPE STATUS COMMAND/URL\nwork stdio enabled {command}")
     entries = local_install._servers(tool, output, 8767)
     assert [entry.name for entry in entries] == (["work"] if matches else [])
+
+
+@pytest.mark.parametrize(("name", "target", "detail"), [
+    ("work", "/opt/bin/uvx unitares", "failed to connect"),
+    ("work", "http://localhost:8767/mcp/ (HTTP)", "needs auth"),
+    ("unitares", "/opt/bin/uvx unitares", "disabled by policy"),
+])
+def test_claude_error_details_cannot_replace_the_target_or_status(tmp_path, monkeypatch, capsys, name, target, detail):
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": f"{name}: {target} - ✗ Failed - {detail}"})
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True, record_welcome=False)
+    out = capsys.readouterr().out
+    assert not _added(calls)
+    assert "did not connect" in out and f"claude mcp get {name}" in out
+    assert ("local HTTP" if target.startswith("http") else "stdio, starts or joins") in out
