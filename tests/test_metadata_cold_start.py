@@ -219,8 +219,9 @@ async def test_refresh_preserves_exact_local_suffix_across_repeated_event_names(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timing", ["before", "during", "later_pause", "already_seen"])
-async def test_refresh_during_pause_expiry(monkeypatch, timing):
+@pytest.mark.parametrize("timing", ["before", "during", "later_pause", "already_seen", "after_read"])
+@pytest.mark.parametrize("outcome", ["expired", "already_active", "repaired_stale_pause_token"])
+async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
     from src import agent_metadata_model as model, agent_metadata_persistence as persistence
     from src.mcp_handlers.support import pause_ttl
 
@@ -228,15 +229,18 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing):
     loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
     token = "2026-01-01T00:00:01+00:00"
     pause = {"event": "paused", "timestamp": token}
-    if timing == "before":
+    if timing in ("before", "after_read"):
         live.status, live.paused_at = "paused", token
         live.lifecycle_events.append({**pause, "timestamp": "2026-01-01T00:00:01.1+00:00"})
     loaded.status, loaded.paused_at = "paused", token
+    loaded.loop_cooldown_until = token
     loaded.lifecycle_events.append(pause)
     cache = {"agent": live}
-    expire = AsyncMock(return_value={"applied": True})
+    expire = AsyncMock(return_value={"applied": True, outcome: True})
 
     async def snapshot():
+        if timing == "after_read":
+            return {"agent": loaded}
         if timing != "before":
             live.status, live.paused_at = "paused", token
             live.lifecycle_events.append(pause)
@@ -244,7 +248,9 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing):
         event = expire.await_args.kwargs["lifecycle_event"]
         if timing == "already_seen":
             loaded.status, loaded.paused_at = "active", None
-            loaded.lifecycle_events.append(event)
+            loaded.loop_cooldown_until = None
+            if outcome == "expired":
+                loaded.lifecycle_events.append(event)
         elif timing == "later_pause":
             loaded.paused_at = "another-generation"
         return {"agent": loaded}
@@ -257,12 +263,16 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing):
     monkeypatch.setattr("src.agent_storage.expire_pause_if_token", expire)
     monkeypatch.setattr(pause_ttl, "_emit_audit", MagicMock())
     await persistence.load_metadata_async()
+    if timing == "after_read":
+        assert await pause_ttl.maybe_auto_expire_pause_async("agent", live)
     if timing == "later_pause":
         assert (loaded.status, loaded.paused_at) == ("paused", "another-generation")
         assert loaded.lifecycle_events == [pause]
     else:
         assert (loaded.status, loaded.paused_at) == ("active", None)
-        assert loaded.lifecycle_events == [pause, expire.await_args.kwargs["lifecycle_event"]]
+        assert loaded.loop_cooldown_until is None
+        expected = [expire.await_args.kwargs["lifecycle_event"]] if outcome == "expired" else []
+        assert loaded.lifecycle_events == [pause, *expected]
 
 
 @pytest.mark.asyncio
@@ -327,7 +337,7 @@ async def test_safety_net_refresh_clears_only_the_consumed_pause(monkeypatch, ti
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
-    "committed", "optimistic", "rearchived", "mid_read_archive", "paused", "waiting_input",
+    "committed", "optimistic", "rearchived", "mid_read_archive", "paused", "waiting_input", "early_edit", "cold",
 ])
 async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(monkeypatch, case):
     from src import agent_metadata_persistence as persistence
@@ -335,9 +345,9 @@ async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(m
     live = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
     loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
     loaded.status = "archived"
-    live.status = "active" if case == "mid_read_archive" else "archived"
+    live.status = "active" if case in ("mid_read_archive", "early_edit") else "archived"
     loaded._registry_updated_at = "2099-01-01T00:00:00Z" if case == "rearchived" else "2000-01-01T00:00:00Z"
-    cache = {"agent": live}
+    cache = {} if case == "cold" else {"agent": live}
     at = "2026-01-01T00:00:03Z"
 
     async def snapshot():
@@ -368,7 +378,7 @@ async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(m
         assert loaded.response_completed == (case == "waiting_input")
         assert loaded.last_response_at == (at if case == "waiting_input" else None)
     else:
-        assert loaded.status == ("active" if case in ("committed", "mid_read_archive") else "archived")
+        assert loaded.status == ("archived" if case in ("optimistic", "rearchived") else "active")
 
 
 @pytest.mark.asyncio
@@ -411,6 +421,42 @@ async def test_older_refresh_cannot_split_a_newer_registry_publication(monkeypat
     assert cache["agent"].status == ("waiting_input" if complete else "active")
     assert cache["agent"].lifecycle_events == new.lifecycle_events
     hydrate.assert_awaited_once_with({"agent": new})
+
+
+@pytest.mark.parametrize("status", ["archived", "deleted", "active"])
+@pytest.mark.parametrize("newer", [True, False])
+def test_registry_mirror_order_is_independent_of_legacy_event_time(status, newer):
+    from datetime import datetime, timezone
+    from src import agent_metadata_persistence as persistence
+
+    live = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    if status == "active":
+        loaded.status = live.status = "archived"
+    before = persistence._Lifecycle.capture(live)
+    old_status = loaded.status
+    loaded._registry_updated_at = "2026-01-01T00:00:02Z"
+    loaded.lifecycle_events = [{"event": "resumed", "timestamp": None}]
+    live.status = status
+    live.lifecycle_events.append({"event": "stuck_detected", "timestamp": "2026-01-01T00:00:01Z"})
+    stamp = datetime(2026, 1, 1, 0, 0, 3 if newer else 1, tzinfo=timezone.utc)
+    persistence._merge_lifecycle(loaded, live, before, [], mirrored=(status, stamp))
+    assert loaded.status == (status if newer else old_status)
+    assert loaded.lifecycle_events == [{"event": "resumed", "timestamp": None}]
+
+
+def test_past_archive_time_cannot_reactivate_a_completed_agent():
+    from src import agent_metadata_persistence as persistence
+
+    live = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live.status, live.archived_at = "archived", "2026-01-01T00:00:03Z"
+    before = persistence._Lifecycle.capture(live)
+    live.status = "active"
+    loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    loaded.status, loaded.response_completed = "waiting_input", True
+    loaded.lifecycle_events = [{"event": "response_completed", "timestamp": "2026-01-01T00:00:01Z"}]
+    persistence._merge_lifecycle(loaded, live, before, [])
+    assert (loaded.status, loaded.response_completed) == ("waiting_input", True)
 
 
 @pytest.mark.parametrize("stamp", [None, "legacy"])

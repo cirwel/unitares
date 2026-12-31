@@ -3073,36 +3073,26 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     logger.info(f"[ONBOARD] Found archived agent {agent_uuid[:8]}... — auto-unarchiving")
                     try:
                         db = get_db()
-                        await db.update_agent_fields(agent_uuid, status="active")
+                        if not await db.update_agent_fields(agent_uuid, status="active"):
+                            raise RuntimeError("Could not reactivate the archived agent")
                         # S21-b §3: also write core.identities.status. The pre-S21-b
                         # auto-unarchive only touched core.agents, generating the
                         # 88-row identity='archived'/agent='active' inversion class
                         # the reconciler has to clean up. Mirror both surfaces here.
-                        try:
-                            await db.update_identity_status(agent_uuid, "active", None)
-                        except Exception as _us_err:
-                            logger.warning(f"[ONBOARD] Could not sync core.identities.status: {_us_err}")
-                        try:
-                            srv = get_mcp_server()
-                            if agent_uuid in srv.agent_metadata:
-                                srv.agent_metadata[agent_uuid].status = "active"
-                                srv.agent_metadata[agent_uuid].archived_at = None
-                        except Exception:
-                            pass
+                        if not await db.update_identity_status(agent_uuid, "active", None):
+                            raise RuntimeError("Could not reactivate the archived identity")
+                        from src.agent_metadata_persistence import mirror_status_to_dict
+
+                        mirror_status_to_dict(agent_uuid, "active")
                         try:
                             from src.cache import get_metadata_cache
-                            await get_metadata_cache().invalidate(agent_uuid)
+                            await asyncio.wait_for(get_metadata_cache().invalidate(agent_uuid), timeout=1.0)
                         except Exception:
                             pass
-                        # Wave 2 audit: force=True dropped per PR #350 precedent.
-                        # The in-memory mutation 10 lines above (status='active',
-                        # archived_at=None) is the actual consistency mechanism;
-                        # the cache invalidation above covers external readers.
-                        # The full PG reload here was redundant belt-and-suspenders
-                        # and triggered 3221 sequential cache.set awaits per onboard
-                        # of an archived agent.
+                        # The mirror also reaches in-flight reads. Load only
+                        # on cold start instead of forcing a full registry read.
                         try:
-                            await srv.load_metadata_async()
+                            await get_mcp_server().load_metadata_async()
                         except Exception:
                             pass
                         logger.info(f"[ONBOARD] Auto-unarchived agent {agent_uuid[:8]}...")

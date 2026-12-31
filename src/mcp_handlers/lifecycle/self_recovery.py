@@ -33,6 +33,7 @@ from mcp.types import TextContent
 from datetime import datetime, timezone
 import json
 
+from src.agent_metadata_persistence import keep_recovery_attempt
 from ..utils import (
     require_registered_agent,
     success_response,
@@ -609,7 +610,8 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
                 error_category="system_error",
                 details={"agent_id": agent_id, "cause": str(e)},
             )]
-        meta_early.recovery_attempt_at = recovery_attempt_at
+        keep_recovery_attempt(meta_early, recovery_attempt_at)
+        keep_recovery_attempt(mcp_server.agent_metadata.get(agent_uuid, meta_early), recovery_attempt_at)
 
     no_assessor = not assessor_enabled()
     if no_assessor:

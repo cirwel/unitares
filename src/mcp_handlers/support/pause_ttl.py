@@ -233,9 +233,9 @@ async def _expire_pause_durably(
             getattr(meta, "status", None) == "paused"
             and getattr(meta, "paused_at", None) == original_paused_at
         ):
-            meta.status = "active"
-            meta.paused_at = None
-            return True
+            from src.agent_metadata_persistence import publish_pause_release
+
+            return publish_pause_release(agent_uuid, meta, original_paused_at, None)
         return getattr(meta, "status", None) != "paused"
 
     logger.warning(

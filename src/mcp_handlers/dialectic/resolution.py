@@ -6,7 +6,7 @@ Applies conditions and resumes agents based on peer agreement.
 """
 
 from typing import Dict, Any, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from src.agent_metadata_persistence import publish_pause_release
@@ -266,10 +266,24 @@ async def execute_resolution(
     # Resume the agent (if paused - skip if discovery dispute)
     status_changed = False
     if enforce_pause_token:
+        if meta is None:
+            # A review can release a pause created on another worker. Seed
+            # the same cache used by check-ins so in-flight reads can observe
+            # the commit even if their page arrives after this call returns.
+            from src.agent_metadata_persistence import load_agent_metadata_from_postgres
+
+            try:
+                baseline = await load_agent_metadata_from_postgres(agent_id)
+            except Exception as exc:
+                # The exact-token transaction remains authoritative on a miss.
+                logger.warning("Dialectic cache fill unavailable: %s", type(exc).__name__)
+                baseline = None
+            if baseline is not None:
+                meta = mcp_server.agent_metadata.setdefault(agent_id, baseline)
         resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
         lifecycle_event = {
             "event": "resumed",
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "reason": resume_reason,
         }
         from src import agent_storage
@@ -308,6 +322,8 @@ async def execute_resolution(
             }
 
         durable_conditions = list(resume.get("dialectic_conditions") or [])
+        if meta is None:
+            meta = mcp_server.agent_metadata.get(agent_id)
         if meta is not None:
             # Publish only after commit. The locked durable writer owns the
             # bounded condition list; merging the pre-commit cache here would
@@ -333,7 +349,7 @@ async def execute_resolution(
         resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
         lifecycle_event = {
             "event": "resumed",
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "reason": resume_reason,
         }
         from src import agent_storage
@@ -359,7 +375,9 @@ async def execute_resolution(
             }
 
         if meta.paused_at == original_pause and meta.status in ("active", "paused"):
-            publish_pause_release(agent_id, meta, original_pause, lifecycle_event)
+            publish_pause_release(
+                agent_id, meta, original_pause, lifecycle_event, status_mirrored=True,
+            )
         status_changed = True
 
     # If linked to discovery, update discovery status based on resolution

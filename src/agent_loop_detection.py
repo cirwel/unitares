@@ -652,7 +652,8 @@ async def execute_admitted_update_async(
             })
             _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
             if meta is not None:
-                meta.total_updates = new_count
+                meta = agent_metadata.get(agent_id, meta)
+                meta.total_updates = max(meta.total_updates, new_count)
         except Exception as e:
             # Record the failed-persist sample under a distinct key so the
             # success-path series (`ode.persist_ms`) reflects only successful
@@ -661,6 +662,7 @@ async def execute_admitted_update_async(
             _perf_record_ms("ode.persist_failed_ms", (time.perf_counter() - _t_persist) * 1000.0)
             logger.warning(f"Failed to increment update count for {agent_id[:8]}...: {e}")
             if meta is not None:
+                meta = agent_metadata.get(agent_id, meta)
                 meta.total_updates += 1
 
         # Enforce pause decisions (circuit breaker)
@@ -721,15 +723,24 @@ async def execute_admitted_update_async(
             # pause: no session may be bound to a generation that was not
             # committed durably.  The request handler detects cache/durable
             # disagreement and refuses rather than minting an active no-op.
-            meta_state = getattr(meta, "__dict__", {})
-            ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")
-            if (
-                not isinstance(ttl_refusal, dict)
-                or ttl_refusal.get("pause_token") != cache_pause_token
-            ):
-                meta_state.pop("_pause_ttl_recovery_refusal", None)
-            meta.status = "paused"
-            meta.paused_at = cache_pause_token
+            # A refresh can publish while storage is awaited. Its row may
+            # already contain this exact pause, even followed by a resume.
+            meta = agent_metadata.get(agent_id, meta)
+            seen = pause_event in (getattr(meta, "lifecycle_events", None) or [])
+            publish = not seen and (
+                meta.status == "active"
+                or (meta.status == "paused" and meta.paused_at in (None, cache_pause_token))
+            )
+            if publish:
+                meta_state = getattr(meta, "__dict__", {})
+                ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")
+                if (
+                    not isinstance(ttl_refusal, dict)
+                    or ttl_refusal.get("pause_token") != cache_pause_token
+                ):
+                    meta_state.pop("_pause_ttl_recovery_refusal", None)
+                meta.status = "paused"
+                meta.paused_at = cache_pause_token
             actuation_id = mark_circuit_breaker_enforcement_applied(
                 result,
                 actor="agent_loop_detection",
@@ -750,7 +761,7 @@ async def execute_admitted_update_async(
                 result["enforcement"]["persistence_error"] = (
                     pause_persistence_error
                 )
-            if not reused_pause_generation:
+            if publish and not reused_pause_generation:
                 meta.add_lifecycle_event(
                     "paused",
                     decision_reason,
@@ -780,13 +791,14 @@ async def execute_admitted_update_async(
 
             try:
                 auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
-                if auto_recovery and durable_pause_applied:
+                if (auto_recovery and durable_pause_applied
+                        and meta.status == "paused" and meta.paused_at == cache_pause_token):
                     task = loop.create_task(_auto_initiate_dialectic_recovery(agent_id, decision_reason))
                     _background_tasks.add(task)
                     task.add_done_callback(_background_tasks.discard)
                     result["auto_recovery_initiated"] = True
                     result["auto_recovery_note"] = "Dialectic recovery auto-initiated (self-governance mode)"
-                elif auto_recovery:
+                elif auto_recovery and not durable_pause_applied:
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = (
                         "Dialectic recovery not started because the pause "
@@ -972,7 +984,7 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
             )
             lifecycle_event = {
                 "event": "safety_net_resumed",
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
                 "reason": resume_reason,
             }
             try:

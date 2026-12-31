@@ -10,7 +10,7 @@ from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
 from src import agent_storage
-from src.agent_metadata_persistence import response_cache_target
+from src.agent_metadata_persistence import keep_recovery_attempt, response_cache_target
 from src.checkin_assessor import assessor_enabled
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 from ..utils import (
@@ -375,7 +375,8 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         await agent_storage.persist_runtime_state(agent_uuid, recovery_attempt_at=recovery_ts)
     except Exception as e:
         logger.warning(f"persist_runtime_state(recovery_attempt_at) failed: {e}")
-    meta.recovery_attempt_at = recovery_ts
+    keep_recovery_attempt(meta, recovery_ts)
+    keep_recovery_attempt(mcp_server.agent_metadata.get(agent_uuid, meta), recovery_ts)
 
     if no_assessor:
         # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) has no

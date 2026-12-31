@@ -4031,11 +4031,19 @@ class TestHandleOnboardV2:
         assert data.get("agent_id") is not None
 
     @pytest.mark.asyncio
-    async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis):
+    async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
+        from src import agent_metadata_persistence as persistence
         from src.mcp_handlers.identity.handlers import handle_onboard_v2
 
         test_uuid = str(uuid.uuid4())
+        archived = SimpleNamespace(status="archived", archived_at="earlier")
+        patch_onboard_deps.agent_metadata[test_uuid] = archived
+        patch_onboard_deps.load_metadata_async = AsyncMock()
+        monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
+        refresh = persistence._Refresh({test_uuid: persistence._Lifecycle.capture(archived)})
+        monkeypatch.setattr(persistence, "_refresh_changes", {object(): refresh})
+        mock_db.update_identity_status.return_value = True
         mock_redis.get.return_value = {
             "agent_id": test_uuid,
             "display_agent_id": "Claude_20260207",
@@ -4057,6 +4065,8 @@ class TestHandleOnboardV2:
         assert "reactivated" in data.get("welcome", "").lower()
         # Verify DB update was called
         mock_db.update_agent_fields.assert_called_with(test_uuid, status="active")
+        assert refresh.mirrored[test_uuid][0] == "active"
+        assert (archived.status, archived.archived_at) == ("active", None)
 
     @pytest.mark.asyncio
     async def test_archived_token_without_explicit_resume_returns_s1c_reject(
