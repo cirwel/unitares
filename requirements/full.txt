@@ -80,7 +80,7 @@ pytest-cov>=4.1.0,<8.0.0
 pytest-asyncio>=0.21.0,<2.0.0
 hypothesis>=6.0.0,<7.0.0
 # Starlette 1.x TestClient backend (httpx 0.x fallback is deprecated).
-httpx2>=2.0.0,<3.0.0
+httpx2>=2.18.2,<3.0.0
 fakeredis>=2.38.0,<3.0.0
 
 # Public Pages generator and its regression tests
