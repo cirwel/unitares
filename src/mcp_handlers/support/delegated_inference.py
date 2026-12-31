@@ -183,6 +183,11 @@ def _raw_excerpt_details(adapter_result: Dict[str, Any]) -> Dict[str, Any]:
     return details
 
 
+def _named_model(value: Any) -> str | None:
+    """A model name, or None for a missing or blank one."""
+    return value.strip() or None if isinstance(value, str) else None
+
+
 async def run_delegated_inference(
     request: DelegatedInferenceRequest,
 ) -> InferenceOutcome:
@@ -596,7 +601,8 @@ async def run_delegated_inference(
         # A host client may pin a model when the caller names none (Antigravity
         # does); report the model actually asked for.
         "model_requested": (
-            (request.model or "").strip() or adapter_provenance.get("model_requested")
+            _named_model(request.model)
+            or _named_model(adapter_provenance.get("model_requested"))
         ),
         "task_type": request.task_type,
         "privacy_class": host.get("privacy_class"),

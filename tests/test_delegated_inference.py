@@ -768,6 +768,32 @@ async def test_delegate_inference_reports_a_pin_the_host_client_chose(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_a_blank_model_with_no_client_pin_records_no_model(monkeypatch):
+    """The adapter seeds model_requested from the caller's model, as
+    invoke_host_adapter does; a blank one is no model, not a name."""
+    monkeypatch.setattr(di, "get_inference_host", lambda _host_id: _codex_host())
+    monkeypatch.setattr(di, "get_context_resolved_agent_id", lambda: "uuid-requester")
+
+    async def fake_invoke(host_id, prompt, **kwargs):
+        return {
+            "ok": True, "host_id": host_id, "text": "answer", "exit_status": 0,
+            "provenance": {
+                "model_used": None,
+                "model_requested": kwargs.get("model"),
+                "model_reporting_status": "unavailable_from_antigravity_json",
+                "tokens_used": 3,
+                "terminal_answer": {"schema": "unitares.terminal_answer.v1", "status": "complete"},
+            },
+        }
+
+    monkeypatch.setattr(di, "invoke_host_adapter", fake_invoke)
+    parsed = _payload(await di.handle_delegate_inference({
+        "prompt": "question", "host_id": "codex:host-adapter", "model": "   ",
+    }))
+    assert parsed["inference"]["model_requested"] is None
+
+
+@pytest.mark.asyncio
 async def test_failed_delegation_names_its_privacy_class(monkeypatch):
     monkeypatch.setattr(di, "get_inference_host", lambda _host_id: _claude_host())
 
