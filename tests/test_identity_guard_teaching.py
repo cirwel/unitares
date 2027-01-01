@@ -223,8 +223,8 @@ def test_no_alias_points_at_a_path0_name():
     from src.mcp_handlers.tool_stability import list_all_aliases
 
     for alias, canonical in list_all_aliases().items():
-        assert canonical not in ("identity", "start_session"), (
-            f"{alias} resolves to {canonical}, which takes middleware PATH 0; "
+        assert canonical.new_name not in ("identity", "start_session"), (
+            f"{alias} resolves to {canonical.new_name}, which takes middleware PATH 0; "
             "adding an alias of a PATH 0 name changes its identity posture"
         )
 
