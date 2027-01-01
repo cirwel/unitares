@@ -10,7 +10,7 @@ from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
 from src import agent_storage
-from src.agent_metadata_persistence import cached_lifecycle, keep_recovery_attempt, response_cache_target
+from src.agent_metadata_persistence import cached_lifecycle, keep_recovery_attempt, response_cache_target, track_registry_write
 from src.checkin_assessor import assessor_enabled
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 from ..utils import (
@@ -187,9 +187,11 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
     async with _response_lock(agent_uuid):
         observed = cached_lifecycle(meta)
         try:
-            if not await agent_storage.transition_response_state(
-                agent_uuid, transition="complete", lifecycle_event=event_entry,
-            ):
+            with track_registry_write(agent_uuid) as write:
+                previous = await agent_storage.transition_response_state(
+                    agent_uuid, transition="complete", lifecycle_event=event_entry,
+                )
+            if not previous:
                 return [error_response(
                     "Cannot complete a response in the current lifecycle state.",
                     error_code="AGENT_NOT_COMPLETABLE", error_category="state_error",
@@ -205,7 +207,7 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
 
         current = response_cache_target(
             agent_uuid, meta, event_entry, ("complete", None), observed=observed,
-        )
+        ) if await write.can_publish() else None
         if current is not None:
             meta = current
             meta.status = "waiting_input"

@@ -263,6 +263,7 @@ async def update_agent(
     purpose: Optional[str] = None,
     parent_agent_id: Optional[str] = None,
     spawn_reason: Optional[str] = None,
+    defer_publication: bool = False,
 ) -> bool:
     """
     Update agent metadata.
@@ -273,38 +274,42 @@ async def update_agent(
     await _ensure_db_ready()
     db = get_db()
 
-    # Update core.agents
-    if hasattr(db, "update_agent_fields"):
-        if not await db.update_agent_fields(
-            agent_id=agent_id,
-            status=status,
-            purpose=purpose,
-            notes=notes,
-            tags=tags,
-            parent_agent_id=parent_agent_id,
-            spawn_reason=spawn_reason,
-        ):
-            return False
+    from src.agent_metadata_persistence import track_registry_write
 
-    # Update core.identities metadata
-    metadata_updates = {}
-    if tags is not None:
-        metadata_updates["tags"] = tags
-    if notes is not None:
-        metadata_updates["notes"] = notes
-    if purpose is not None:
-        metadata_updates["purpose"] = purpose
-    metadata_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+    with track_registry_write(agent_id) as write:
+        # Update core.agents
+        if hasattr(db, "update_agent_fields"):
+            if not await db.update_agent_fields(
+                agent_id=agent_id,
+                status=status,
+                purpose=purpose,
+                notes=notes,
+                tags=tags,
+                parent_agent_id=parent_agent_id,
+                spawn_reason=spawn_reason,
+            ):
+                return False
 
-    if metadata_updates:
-        if not await db.update_identity_metadata(agent_id, metadata_updates, merge=True):
-            return False
+        # Update core.identities metadata
+        metadata_updates = {}
+        if tags is not None:
+            metadata_updates["tags"] = tags
+        if notes is not None:
+            metadata_updates["notes"] = notes
+        if purpose is not None:
+            metadata_updates["purpose"] = purpose
+        metadata_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    # Update status if provided
-    if status is not None:
-        disabled_at = datetime.now(timezone.utc) if status in ("archived", "deleted") else None
-        if not await db.update_identity_status(agent_id, status, disabled_at):
-            return False
+        if metadata_updates:
+            if not await db.update_identity_metadata(agent_id, metadata_updates, merge=True):
+                return False
+
+        # Update status if provided
+        if status is not None:
+            disabled_at = datetime.now(timezone.utc) if status in ("archived", "deleted") else None
+            if not await db.update_identity_status(agent_id, status, disabled_at):
+                return False
+    if status is not None and not defer_publication and await write.can_publish():
         # S21-b §3: mirror PG status into the in-memory dict so the auth
         # check doesn't return stale-positive (live verification's 67-row
         # active/archived inversion class).
@@ -342,6 +347,7 @@ async def persist_runtime_state(
     loop_detected_at: Any = _RUNTIME_STATE_UNSET,
     loop_cooldown_until: Any = _RUNTIME_STATE_UNSET,
     append_lifecycle_event: Optional[Dict[str, Any]] = None,
+    defer_publication: bool = False,
 ) -> bool:
     """Persist transient runtime state to the identity metadata JSON blob.
 
@@ -400,7 +406,7 @@ async def persist_runtime_state(
         return True
 
     persisted = await db.update_identity_metadata(agent_id, updates, merge=True)
-    if persisted:
+    if persisted and not defer_publication:
         from src.agent_metadata_persistence import mark_registry_change
         mark_registry_change(agent_id)
     return persisted
@@ -504,27 +510,31 @@ async def archive_agent(
         datetime.fromisoformat(archived_at) if archived_at
         else datetime.now(timezone.utc)
     )
-    await db.update_identity_status(
-        agent_id=agent_id,
-        status="archived",
-        disabled_at=disabled_at,
-    )
+    from src.agent_metadata_persistence import track_registry_write
 
-    if hasattr(db, "update_agent_fields"):
-        # Write archived_at alongside status so core.agents stays
-        # self-consistent (previously the timestamp landed only in
-        # core.identities.disabled_at + audit.events, leaving
-        # core.agents.archived_at NULL).
-        await db.update_agent_fields(
-            agent_id=agent_id, status="archived", archived_at=disabled_at
+    with track_registry_write(agent_id) as write:
+        await db.update_identity_status(
+            agent_id=agent_id,
+            status="archived",
+            disabled_at=disabled_at,
         )
 
-    # S21-b §3
-    try:
-        from src.agent_metadata_persistence import mirror_status_to_dict
-        mirror_status_to_dict(agent_id, "archived", disabled_at=disabled_at)
-    except Exception as e:
-        logger.debug("Status mirror failed during archive: %s", type(e).__name__)
+        if hasattr(db, "update_agent_fields"):
+            # Write archived_at alongside status so core.agents stays
+            # self-consistent (previously the timestamp landed only in
+            # core.identities.disabled_at + audit.events, leaving
+            # core.agents.archived_at NULL).
+            await db.update_agent_fields(
+                agent_id=agent_id, status="archived", archived_at=disabled_at
+            )
+
+    if await write.can_publish():
+        # S21-b §3
+        try:
+            from src.agent_metadata_persistence import mirror_status_to_dict
+            mirror_status_to_dict(agent_id, "archived", disabled_at=disabled_at)
+        except Exception as e:
+            logger.debug("Status mirror failed during archive: %s", type(e).__name__)
 
     logger.info("Archived agent")
     return True
@@ -543,23 +553,27 @@ async def delete_agent(agent_id: str) -> bool:
     await _ensure_db_ready()
     db = get_db()
 
-    persisted = await db.update_identity_status(
-        agent_id=agent_id,
-        status="deleted",
-        disabled_at=datetime.now(timezone.utc),
-    )
-    if not persisted:
-        return False
-    if hasattr(db, "update_agent_fields"):
-        if not await db.update_agent_fields(agent_id=agent_id, status="deleted"):
-            return False
+    from src.agent_metadata_persistence import track_registry_write
 
-    # S21-b §3
-    try:
-        from src.agent_metadata_persistence import mirror_status_to_dict
-        mirror_status_to_dict(agent_id, "deleted")
-    except Exception as e:
-        logger.debug("Status mirror failed during delete: %s", type(e).__name__)
+    with track_registry_write(agent_id) as write:
+        persisted = await db.update_identity_status(
+            agent_id=agent_id,
+            status="deleted",
+            disabled_at=datetime.now(timezone.utc),
+        )
+        if not persisted:
+            return False
+        if hasattr(db, "update_agent_fields"):
+            if not await db.update_agent_fields(agent_id=agent_id, status="deleted"):
+                return False
+
+    if await write.can_publish():
+        # S21-b §3
+        try:
+            from src.agent_metadata_persistence import mirror_status_to_dict
+            mirror_status_to_dict(agent_id, "deleted")
+        except Exception as e:
+            logger.debug("Status mirror failed during delete: %s", type(e).__name__)
 
     logger.info("Deleted agent")
     return True

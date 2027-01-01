@@ -1363,3 +1363,75 @@ async def test_redis_fill_retains_registry_evidence_without_exposing_it():
     assert restored._loop_clear_id == "old"
     assert "_registry_version" not in restored.to_dict()
     assert "_loop_clear_id" not in restored.to_dict()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["unrelated", "version", "during_reread", "failed", "deleted"])
+async def test_registry_write_reconciles_only_conflicting_rows(monkeypatch, race):
+    from src import agent_metadata_persistence as p
+
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live._registry_version = 1
+    cache = {"agent": live}
+    redis = AsyncMock()
+    fresh = deepcopy(live)
+    fresh.status, fresh._registry_version = "waiting_input", 3
+
+    async def lookup(key):
+        assert await p.read_cached_metadata(redis, key) is None
+        if race == "failed":
+            raise ConnectionError("registry unavailable")
+        if race == "during_reread" and read.await_count == 1:
+            p.mark_registry_change(key)
+            return live
+        return None if race == "deleted" else fresh
+
+    read = AsyncMock(side_effect=lookup)
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr(p, "_read_agent_metadata", read)
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis)
+    with p.track_registry_write("agent") as write:
+        if race == "version":
+            cache["agent"] = deepcopy(live)
+            cache["agent"]._registry_version = 2
+        else:
+            p.mark_registry_change("other" if race == "unrelated" else "agent")
+
+    assert await write.can_publish() is (race == "unrelated")
+    if race == "unrelated":
+        redis.invalidate.assert_not_called()
+        read.assert_not_called()
+        assert cache["agent"] is live
+    else:
+        redis.invalidate.assert_awaited_once_with("agent")
+        redis.get.assert_not_called()
+        assert read.await_count == (2 if race == "during_reread" else 1)
+        if race in ("failed", "deleted"):
+            assert "agent" not in cache
+        else:
+            assert cache["agent"] is fresh
+    assert not p._refresh_changes
+
+
+@pytest.mark.asyncio
+async def test_ttl_expiry_cannot_clear_a_hold_after_registry_invalidation(monkeypatch):
+    from src import agent_metadata_persistence as p
+    from src.mcp_handlers.support.pause_ttl import _expire_pause_durably
+
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live.status, live.paused_at = "paused", "first"
+    fresh = deepcopy(live)
+    fresh.paused_at = "second"
+    cache = {"agent": live}
+
+    async def expire(key, **kwargs):
+        p.mark_registry_change(key)
+        return {"applied": True}
+
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr(p, "_read_agent_metadata", AsyncMock(return_value=fresh))
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
+    monkeypatch.setattr("src.agent_storage.expire_pause_if_token", expire)
+    assert not await _expire_pause_durably("agent", live, "first")
+    assert cache["agent"] is fresh
+    assert (fresh.status, fresh.paused_at) == ("paused", "second")

@@ -560,6 +560,69 @@ def mark_registry_change(agent_id: str) -> None:
         read.invalidate(agent_id)
 
 
+@dataclass
+class _RegistryWrite:
+    """A write result can update the cache only while its observation is current."""
+
+    agent_id: str
+    read: _Refresh
+    version: int
+    reconciled: bool = False
+
+    @property
+    def changed(self) -> bool:
+        live = agent_metadata.get(self.agent_id)
+        return bool(self.read.generations) or getattr(live, "_registry_version", 0) != self.version
+
+    async def can_publish(self) -> bool:
+        """Check immediately after the write, with no await before publication.
+
+        A competing commit may have happened on either side of ours. Never
+        replay the delta. Invalidate Redis and use a guarded read for warm
+        entries. A cold slot (including a deletion) can stay cold.
+        """
+        if not self.changed:
+            return True
+        key = self.agent_id
+        with _track_read(key) as read:
+            # Also block Redis fills while invalidation is in flight.
+            mark_registry_change(key)
+            generation = read.generations[key]
+            try:
+                from src.cache import get_metadata_cache
+                await asyncio.wait_for(get_metadata_cache().invalidate(key), timeout=1.0)
+            except Exception as exc:
+                logger.warning("Metadata invalidation failed: %s", type(exc).__name__)
+            if key in agent_metadata:
+                try:
+                    self.reconciled = await _reload_registry_entry(key) is not None
+                except Exception as exc:
+                    logger.warning("Metadata reconciliation failed: %s", type(exc).__name__)
+                    if read.generations[key] == generation:
+                        agent_metadata.pop(key, None)
+        return False
+
+
+@contextmanager
+def track_registry_write(agent_id: str):
+    """Observe local commits, confirmed deletions and versioned fills across a write."""
+    with _track_read(agent_id) as read:
+        yield _RegistryWrite(agent_id, read, getattr(agent_metadata.get(agent_id), "_registry_version", 0))
+
+
+async def _reload_registry_entry(agent_id: str) -> AgentMetadata | None:
+    fresh = await load_agent_metadata_from_postgres(agent_id)
+    if fresh is None:
+        mark_registry_change(agent_id)
+        agent_metadata.pop(agent_id, None)
+    else:
+        live = agent_metadata.get(agent_id)
+        if live is not None:
+            _merge_process_local(fresh, live)
+        agent_metadata[agent_id] = fresh
+    return fresh
+
+
 async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata) -> tuple[bool, bool]:
     """Return whether the durable pause matches and whether it is safe to mirror."""
     from src import agent_storage
@@ -814,8 +877,13 @@ async def load_metadata_async(force: bool = False) -> None:
             if key in deferred or (key not in cached_before and key not in result and key not in read.generations)
         }
         for token, other in list(_refresh_changes.items()):
-            if token in older and other.agent_id is None:
-                other.superseded = True
+            if other.agent_id is None:
+                if token in older:
+                    other.superseded = True
+            elif other.agent_id not in result and other.agent_id not in retained and other.agent_id not in deferred:
+                # Absence has no registry version. Signal a confirmed deletion
+                # even if the slot was already cold when the refresh started.
+                other.invalidate(other.agent_id)
         # CRITICAL: Use .clear()/.update() to preserve the dict reference
         # across all modules that imported agent_metadata. No await separates
         # the three calls, so no reader sees a partial cache.
@@ -1047,23 +1115,20 @@ def register_minted_agent_in_dict(
     return True
 
 
-async def publish_reactivation(agent_id: str, observed: tuple, *, target: str = "active") -> bool:
+async def publish_reactivation(
+    agent_id: str, observed: tuple, *, target: str = "active", changed: bool = False,
+) -> bool:
     """Publish the committed status. A differing database row supersedes it."""
-    if target == "paused":
+    if changed or target == "paused":
         # Restore the exact token and recovery evidence, even on a cold cache.
         mark_registry_change(agent_id)
     elif mirror_status_to_dict(agent_id, "active", reactivated=True, observed=observed):
         return True
     # The archive time may have appeared during the transaction. It could
     # belong to either the consumed archive or a later one. Ask the registry.
-    fresh = await load_agent_metadata_from_postgres(agent_id)
+    fresh = await _reload_registry_entry(agent_id)
     if fresh is None:
-        agent_metadata.pop(agent_id, None)
         return False
-    live = agent_metadata.get(agent_id)
-    if live is not None:
-        _merge_process_local(fresh, live)
-    agent_metadata[agent_id] = fresh
     return fresh.status == target and (target == "paused" or fresh.paused_at is None)
 
 

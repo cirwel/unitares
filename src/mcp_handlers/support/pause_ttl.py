@@ -178,17 +178,23 @@ async def _expire_pause_durably(
     }
     try:
         from src import agent_storage
+        from src.agent_metadata_persistence import track_registry_write
 
-        resume = await agent_storage.expire_pause_if_token(
-            agent_uuid,
-            expected_pause_token=original_paused_at,
-            lifecycle_event=lifecycle_event,
-        )
+        with track_registry_write(agent_uuid) as write:
+            resume = await agent_storage.expire_pause_if_token(
+                agent_uuid,
+                expected_pause_token=original_paused_at,
+                lifecycle_event=lifecycle_event,
+            )
     except Exception as exc:  # noqa: BLE001 — a failed commit stays paused
         logger.warning(
             "[pause-ttl] durable pause expiry failed; keeping cache paused: %r",
             exc,
         )
+        return False
+
+    if not await write.can_publish():
+        # This traversal cannot grant admission using the old generation.
         return False
 
     if not resume.get("applied"):

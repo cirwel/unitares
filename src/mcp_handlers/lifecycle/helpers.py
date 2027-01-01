@@ -17,7 +17,7 @@ from src.identity.lineage_semantics import is_intentional_lineage_reason
 from src.logging_utils import get_logger
 from src.cache import get_metadata_cache
 from src.agent_metadata_model import AgentMetadata
-from src.agent_metadata_persistence import cached_lifecycle, response_cache_target
+from src.agent_metadata_persistence import cached_lifecycle, response_cache_target, track_registry_write
 from ..utils import error_response
 
 logger = get_logger(__name__)
@@ -176,10 +176,11 @@ async def _resume_with_persistence(
     async with _response_lock(agent_uuid):
         observed = cached_lifecycle(meta)
         try:
-            previous = await storage_module.transition_response_state(
-                agent_uuid, transition=transition, lifecycle_event=event_entry,
-                expected_pause_token=pause_token,
-            )
+            with track_registry_write(agent_uuid) as write:
+                previous = await storage_module.transition_response_state(
+                    agent_uuid, transition=transition, lifecycle_event=event_entry,
+                    expected_pause_token=pause_token,
+                )
             if not previous:
                 return None, [error_response(
                     "Cannot resume this agent. Check the current lifecycle state.",
@@ -210,7 +211,7 @@ async def _resume_with_persistence(
         # A newer lifecycle event can publish locally before the commit returns.
         current = response_cache_target(
             agent_uuid, meta, event_entry, target, observed=observed,
-        )
+        ) if await write.can_publish() else None
         if current is not None:
             meta = current
             meta.status = "active"

@@ -4034,7 +4034,7 @@ class TestHandleOnboardV2:
     @pytest.mark.parametrize("verbose", [False, True])
     @pytest.mark.parametrize("reactivated", [
         True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived",
-        "cache_failure", "cold_failure", "paused", "later_pause", "deleted", "split_hold", "later_active",
+        "cache_failure", "cold_failure", "paused", "later_pause", "deleted", "split_hold", "later_active", "unchanged_snapshot",
     ])
     async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated, verbose):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
@@ -4054,7 +4054,7 @@ class TestHandleOnboardV2:
         if reactivated is True:
             outcome = "active"
         sync_failure = reactivated in ("cache_failure", "cold_failure")
-        unavailable = reactivated in ("rearchived", "deleted")
+        unavailable = reactivated in ("rearchived", "deleted", "unchanged_snapshot")
         held = reactivated in ("paused", "later_pause", "split_hold")
         raced = sync_failure or unavailable or held or reactivated in ("cold", "warm", "later_active")
         if raced:
@@ -4064,6 +4064,11 @@ class TestHandleOnboardV2:
                 archived.archived_at = None
 
             async def commit(key):
+                if reactivated == "unchanged_snapshot":
+                    # The local writer never saw the intermediate lifecycle.
+                    # The invalidation alone must force a registry reread.
+                    persistence.mark_registry_change(key)
+                    return "active"
                 if reactivated == "cold_failure":
                     return "active"
                 if reactivated in ("paused", "later_active"):
@@ -4082,7 +4087,7 @@ class TestHandleOnboardV2:
                 row.status = "active" if reactivated == "split_hold" else "paused"
                 row.paused_at = "2026-12-31T22:00:00Z"
                 row.lifecycle_events = [{"event": "paused", "timestamp": row.paused_at, "reason": "breaker"}]
-            elif reactivated == "deleted":
+            elif reactivated in ("deleted", "unchanged_snapshot"):
                 row = None
             lookup = AsyncMock(return_value=row)
             if unavailable or sync_failure:

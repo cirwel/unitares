@@ -25,7 +25,7 @@ from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_s
 from src.agent_identity_auth import verify_agent_ownership
 from src.agent_metadata_persistence import (
     CommittedUpdate, accept_committed_pause, confirm_pause_binding, load_metadata_async,
-    mark_registry_change, publish_pause_release,
+    mark_registry_change, publish_pause_release, track_registry_write,
 )
 from src.perf_monitor import record_ms as _perf_record_ms
 from src.loop_rules import LoopWindow, evaluate_loop_rules, to_utc
@@ -654,10 +654,11 @@ async def execute_admitted_update_async(
             # receive another update while the count increment is in flight.
             timestamps = list(meta.recent_update_timestamps) if meta else [now]
             decisions = list(meta.recent_decisions) if meta else [decision_action]
-            new_count = await db.increment_update_count(agent_id, extra_metadata={
-                "recent_update_timestamps": timestamps,
-                "recent_decisions": decisions,
-            })
+            with track_registry_write(agent_id) as increment:
+                new_count = await db.increment_update_count(agent_id, extra_metadata={
+                    "recent_update_timestamps": timestamps,
+                    "recent_decisions": decisions,
+                })
         except Exception as e:
             # Record the failed-persist sample under a distinct key so the
             # success-path series (`ode.persist_ms`) reflects only successful
@@ -673,7 +674,10 @@ async def execute_admitted_update_async(
             _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
             meta = agent_metadata.get(agent_id, meta)
             if type(new_count) is int and new_count > 0:
-                CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, meta)
+                if await increment.can_publish():
+                    CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, meta)
+                else:
+                    meta = agent_metadata.get(agent_id, meta)
             else:
                 logger.warning("No confirmed update count for %s; skipping cache publication", agent_id[:8])
 
@@ -698,39 +702,40 @@ async def execute_admitted_update_async(
             reused_pause_generation = False
             cache_pause_token = now
             pause_persistence_error = None
-            try:
-                from src import agent_storage
-                pause_result = await agent_storage.pause_agent_with_token(
-                    agent_id,
-                    pause_token=now,
-                    lifecycle_event=pause_event,
-                )
-                durable_pause_applied = bool(pause_result.get("applied"))
-                if not durable_pause_applied:
-                    pause_persistence_error = (
-                        pause_result.get("reason") or "pause_write_refused"
+            with track_registry_write(agent_id) as pause_write:
+                try:
+                    from src import agent_storage
+                    pause_result = await agent_storage.pause_agent_with_token(
+                        agent_id,
+                        pause_token=now,
+                        lifecycle_event=pause_event,
                     )
-                    existing_token = pause_result.get("current_pause_token")
-                    if (
-                        pause_persistence_error
-                        == "already_paused_different_generation"
-                        and isinstance(existing_token, str)
-                        and existing_token.strip()
-                    ):
-                        # A stale cache reached the actuator after another
-                        # process already committed the pause. Reuse that
-                        # generation; publishing ``now`` would invent an
-                        # uncommitted token and make recovery fail closed.
-                        reused_pause_generation = True
-                        cache_pause_token = existing_token
-                        pause_persistence_error = None
-            except Exception as e:
-                pause_persistence_error = type(e).__name__
-                logger.warning(
-                    "pause_agent_with_token failed for %s...: %s",
-                    agent_id[:8],
-                    e,
-                )
+                    durable_pause_applied = bool(pause_result.get("applied"))
+                    if not durable_pause_applied:
+                        pause_persistence_error = (
+                            pause_result.get("reason") or "pause_write_refused"
+                        )
+                        existing_token = pause_result.get("current_pause_token")
+                        if (
+                            pause_persistence_error
+                            == "already_paused_different_generation"
+                            and isinstance(existing_token, str)
+                            and existing_token.strip()
+                        ):
+                            # A stale cache reached the actuator after another
+                            # process already committed the pause. Reuse that
+                            # generation; publishing ``now`` would invent an
+                            # uncommitted token and make recovery fail closed.
+                            reused_pause_generation = True
+                            cache_pause_token = existing_token
+                            pause_persistence_error = None
+                except Exception as e:
+                    pause_persistence_error = type(e).__name__
+                    logger.warning(
+                        "pause_agent_with_token failed for %s...: %s",
+                        agent_id[:8],
+                        e,
+                    )
 
             # Preserve the historical fail-safe local circuit breaker if the
             # database is unavailable, but never auto-resolve that degraded
@@ -739,9 +744,10 @@ async def execute_admitted_update_async(
             # disagreement and refuses rather than minting an active no-op.
             # A refresh can publish while storage is awaited. Its row may
             # already contain this exact pause, even followed by a resume.
+            unchanged = reused_pause_generation or await pause_write.can_publish()
             current = agent_metadata.get(agent_id, meta)
             pause_seen = pause_event in (getattr(current, "lifecycle_events", None) or [])
-            publish = not pause_seen
+            publish = unchanged and not pause_seen
             if reused_pause_generation:
                 # The database establishes reuse even if a concurrent refresh
                 # makes it unsafe to publish the token into the current cache.
@@ -756,8 +762,9 @@ async def execute_admitted_update_async(
             meta = current
             publish = publish and meta.status in ("active", "waiting_input", "paused")
             if durable_pause_applied and not reused_pause_generation:
-                accepted = accept_committed_pause(agent_id, meta, pause_event, observed_token=observed_token)
-                publish = publish and accepted
+                if unchanged:
+                    accepted = accept_committed_pause(agent_id, meta, pause_event, observed_token=observed_token)
+                    publish = publish and accepted
             else:
                 if reused_pause_generation:
                     mark_registry_change(agent_id)
@@ -775,10 +782,20 @@ async def execute_admitted_update_async(
             # A refresh can see this commit, its release and a later state.
             # Keep the receipt without announcing a live trip.
             released = (
-                durable_pause_applied and not reused_pause_generation and pause_seen
+                durable_pause_applied and not reused_pause_generation
+                and (pause_seen or pause_write.reconciled)
                 and meta.status != "paused" and meta.paused_at is None
             )
-            if released:
+            unconfirmed = durable_pause_applied and not unchanged and not pause_write.reconciled
+            if unconfirmed:
+                # The receipt survives eviction. Keep the pause directive
+                # without announcing a live trip or binding recovery to it.
+                result["enforcement"].update(
+                    applied=True, mode="circuit_breaker", actor="agent_loop_detection",
+                    effect=CIRCUIT_BREAKER_DURABLE_EFFECT, actuation_id=actuation_id,
+                    applied_at=now, note="Pause committed. Current registry state unavailable.",
+                )
+            elif released:
                 note = "The circuit breaker pause was applied and then released."
                 result.update(paused=False, circuit_breaker_triggered=False)
                 result["enforcement"].update(
@@ -843,7 +860,7 @@ async def execute_admitted_update_async(
 
             try:
                 auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
-                if released:
+                if released or unconfirmed:
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = result["enforcement"]["note"]
                 elif (auto_recovery and durable_pause_applied
@@ -865,7 +882,7 @@ async def execute_admitted_update_async(
                         "Dialectic recovery not started because the pause "
                         "generation was not committed durably."
                     )
-                if auto_recovery or released:
+                if auto_recovery or released or unconfirmed:
                     # The compact response carries enforcement, not all result keys.
                     result["enforcement"].update(
                         auto_recovery_initiated=result["auto_recovery_initiated"],
@@ -1057,12 +1074,13 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
             try:
                 from src import agent_storage
 
-                resume = await agent_storage.resume_agent_if_pause_token(
-                    agent_id,
-                    expected_pause_token=expected_pause_token,
-                    dialectic_condition_additions=[],
-                    lifecycle_event=lifecycle_event,
-                )
+                with track_registry_write(agent_id) as release:
+                    resume = await agent_storage.resume_agent_if_pause_token(
+                        agent_id,
+                        expected_pause_token=expected_pause_token,
+                        dialectic_condition_additions=[],
+                        lifecycle_event=lifecycle_event,
+                    )
             except Exception as e:
                 logger.warning(
                     "Durable safety-net resume failed for %s...; keeping "
@@ -1081,6 +1099,8 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
                 )
                 return
 
+            if not await release.can_publish():
+                return
             # Publish the committed transition only if this process still
             # holds the same pause generation. A newer local pause wins.
             if (

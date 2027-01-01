@@ -9,7 +9,9 @@ from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from src.agent_metadata_persistence import publish_dialectic_release, publish_pause_release
+from src.agent_metadata_persistence import (
+    mark_registry_change, publish_dialectic_release, publish_pause_release, track_registry_write,
+)
 from src.dialectic_protocol import DialecticSession, Resolution
 from src.dialectic_reviewed_work import read_reviewed_work_authorship
 from src.logging_utils import get_logger
@@ -265,31 +267,33 @@ async def execute_resolution(
     
     # Resume the agent (if paused - skip if discovery dispute)
     status_changed = False
+    publish = True
     if enforce_pause_token:
-        baseline = None
-        if meta is None:
-            # Keep the cold snapshot private until the exact-token write succeeds.
-            from src.agent_metadata_persistence import load_agent_metadata_from_postgres
+        with track_registry_write(agent_id) as write:
+            baseline = None
+            if meta is None:
+                # Keep the cold snapshot private until the exact-token write succeeds.
+                from src.agent_metadata_persistence import load_agent_metadata_from_postgres
 
-            try:
-                baseline = await load_agent_metadata_from_postgres(agent_id)
-            except Exception as exc:
-                # The exact-token transaction remains authoritative on a miss.
-                logger.warning("Dialectic cache fill unavailable: %s", type(exc).__name__)
-        resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
-        lifecycle_event = {
-            "event": "resumed",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "reason": resume_reason,
-        }
-        from src import agent_storage
+                try:
+                    baseline = await load_agent_metadata_from_postgres(agent_id)
+                except Exception as exc:
+                    # The exact-token transaction remains authoritative on a miss.
+                    logger.warning("Dialectic cache fill unavailable: %s", type(exc).__name__)
+            resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
+            lifecycle_event = {
+                "event": "resumed",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "reason": resume_reason,
+            }
+            from src import agent_storage
 
-        resume = await agent_storage.resume_agent_if_pause_token(
-            agent_id,
-            expected_pause_token=expected_pause_token or "",
-            dialectic_condition_additions=list(staged_meta.dialectic_conditions),
-            lifecycle_event=lifecycle_event,
-        )
+            resume = await agent_storage.resume_agent_if_pause_token(
+                agent_id,
+                expected_pause_token=expected_pause_token or "",
+                dialectic_condition_additions=list(staged_meta.dialectic_conditions),
+                lifecycle_event=lifecycle_event,
+            )
         if not resume.get("applied"):
             reason = resume.get("reason") or "pause_resume_cas_refused"
             if reason == "pause_generation_superseded":
@@ -317,14 +321,16 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        if baseline is not None:
-            meta = mcp_server.agent_metadata.setdefault(agent_id, baseline)
-        # The durable writer owns the bounded tail. Never merge it with
-        # pre-commit conditions that may have been evicted by the cap.
-        publish_dialectic_release(
-            agent_id, meta, expected_pause_token or "", lifecycle_event,
-            list(resume.get("dialectic_conditions") or []),
-        )
+        publish = await write.can_publish()
+        if publish:
+            if baseline is not None:
+                meta = mcp_server.agent_metadata.setdefault(agent_id, baseline)
+            # The durable writer owns the bounded tail. Never merge it with
+            # pre-commit conditions that may have been evicted by the cap.
+            publish_dialectic_release(
+                agent_id, meta, expected_pause_token or "", lifecycle_event,
+                list(resume.get("dialectic_conditions") or []),
+            )
         status_changed = True
     elif meta.status == "paused":
         original_pause = meta.paused_at
@@ -336,21 +342,30 @@ async def execute_resolution(
         }
         from src import agent_storage
 
-        # Legacy direct callers predate durable dialectic effects. Preserve
-        # their call shape, but a persistence refusal is a failed execution,
-        # never a successful resolution.
-        runtime_persisted = await agent_storage.persist_runtime_state(
-            agent_id,
-            paused_at=None,
-            loop_detected_at=None,
-            loop_cooldown_until=None,
-            append_lifecycle_event=lifecycle_event,
-        )
-        status_persisted = runtime_persisted is True and await agent_storage.update_agent(
-            agent_id, status="active"
-        )
+        # The legacy two-write path owns a single cache publication. Defer
+        # both lower-level mirrors so they cannot invalidate their own guard.
+        runtime_persisted = False
+        try:
+            with track_registry_write(agent_id) as write:
+                runtime_persisted = await agent_storage.persist_runtime_state(
+                    agent_id,
+                    paused_at=None,
+                    loop_detected_at=None,
+                    loop_cooldown_until=None,
+                    append_lifecycle_event=lifecycle_event,
+                    defer_publication=True,
+                )
+                status_persisted = runtime_persisted is True and await agent_storage.update_agent(
+                    agent_id, status="active", defer_publication=True,
+                )
+        finally:
+            if runtime_persisted is True:
+                # Even a partial commit invalidates concurrent readers.
+                mark_registry_change(agent_id)
+        publish = await write.can_publish()
         if runtime_persisted is not True or status_persisted is not True:
-            meta.dialectic_conditions = original_conditions
+            if publish:
+                meta.dialectic_conditions = original_conditions
             return {
                 "success": False,
                 "warning": "The resume could not be persisted authoritatively.",
@@ -358,7 +373,7 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        if meta.paused_at == original_pause and meta.status in ("active", "paused"):
+        if publish and meta.paused_at == original_pause and meta.status in ("active", "paused"):
             publish_pause_release(
                 agent_id, meta, original_pause, lifecycle_event, status_mirrored=True,
             )
@@ -409,11 +424,11 @@ async def execute_resolution(
             # Don't fail resolution if discovery update fails
 
     # A registry reload can replace the object while persistence is awaited.
-    meta = mcp_server.agent_metadata.get(agent_id, meta)
+    meta = mcp_server.agent_metadata.get(agent_id, meta if publish else None)
     result = {
         "success": True,
         "agent_id": agent_id,
-        "new_status": getattr(meta, "status", "active"),
+        "new_status": getattr(meta, "status", "active" if publish else "unknown"),
         "applied_conditions": applied_conditions,
         "resolution_hash": resolution.hash(),
         "status_changed": status_changed,

@@ -3075,17 +3075,22 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     label = existing_identity.get("label")
                     logger.info(f"[ONBOARD] Found archived agent {agent_uuid[:8]}... — auto-unarchiving")
                     from src.db.mixins.identity import ArchivedPausePending
-                    from src.agent_metadata_persistence import cached_lifecycle, mark_registry_change, publish_reactivation
+                    from src.agent_metadata_persistence import (
+                        cached_lifecycle, mark_registry_change, publish_reactivation, track_registry_write,
+                    )
 
                     try:
                         db = get_db()
                         observed = cached_lifecycle(get_mcp_server().agent_metadata.get(agent_uuid))
-                        _restored_status = await db.reactivate_archived_agent(agent_uuid)
+                        with track_registry_write(agent_uuid) as write:
+                            _restored_status = await db.reactivate_archived_agent(agent_uuid)
                         if not _restored_status:
                             raise RuntimeError("Could not reactivate the archived agent")
                         failed_entry = None
                         try:
-                            published = await publish_reactivation(agent_uuid, observed, target=_restored_status)
+                            published = await publish_reactivation(
+                                agent_uuid, observed, target=_restored_status, changed=write.changed,
+                            )
                         except Exception as exc:
                             logger.warning("[ONBOARD] Reactivation cache sync failed: %s", type(exc).__name__)
                             failed_entry = get_mcp_server().agent_metadata.get(agent_uuid)
