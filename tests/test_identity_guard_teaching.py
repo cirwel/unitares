@@ -247,11 +247,12 @@ def test_path0_gate_is_keyed_on_the_invoked_name():
 
 @pytest.mark.asyncio
 async def test_promoted_start_session_takes_middleware_path0(monkeypatch):
-    """start_session is canonical now, so it takes PATH 0 like identity.
+    """start_session keeps the PATH 0 treatment its handler had as onboard.
 
-    This is the regression guard for keying PATH 0 on the canonical name:
-    if the set drops start_session, a caller presenting agent_uuid falls
-    back to session resolution and binds someone else.
+    The promotion renamed the canonical registration; it did not move the
+    PATH 0 set. This guards that parity: if the set drops start_session, a
+    caller presenting agent_uuid falls back to session resolution and
+    binds someone else.
     """
     monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
     victim = "99999999-9999-4999-8999-999999999999"

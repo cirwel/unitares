@@ -37,7 +37,7 @@ command is a probe of a deployed peer.
 
 Each capability record gives one public name, its canonical implementation,
 its kind, and its name on each transport. A `workflow_alias` is a
-first-class public spelling such as `start_session` or `sync_state`; a
+first-class public spelling such as `sync_state`; a
 `canonical_tool` is the underlying registered tool. Both are dispatched by the
 same server authority.
 
@@ -1887,4 +1887,4 @@ Prune two duplicate public tool spellings: search_knowledge_graph (use search_sh
 
 ## 5.0.0 (2026-12-31)
 
-Promote start_session from workflow alias to the canonical registration and prune the onboard spelling. start_session keeps its digest envelope (ToolMeta.experience); its input schema digest moves to the onboarding handler's canonical schema (previously the workflow-alias schema narrowed it). Two behavior notes: REST `start_session` now reaches the same dispatch path as MCP (previously the direct HTTP registration sat under `onboard`), so the envelope applies there as it did on MCP, and `start_session(agent_uuid=...)` now takes the middleware PATH 0 passthrough like `identity`, because the name is canonical rather than an alias. onboard stops dispatching. The Python SDK onboarding methods now call `start_session` and unwrap the envelope, so Python SDK callers need no action; the Elixir SDK is transport-level, so its callers that pass `onboard` to `Transport.call_tool/4` must pass `start_session` instead (its `Identity.from_onboard/1` decoder reads the envelope either way).
+Promote start_session from workflow alias to the canonical registration and prune the onboard spelling. start_session keeps its digest envelope (ToolMeta.experience); its input schema digest moves to the onboarding handler's canonical schema (previously the workflow-alias schema narrowed it). Two behavior notes: REST `start_session` now reaches the same dispatch path as MCP (previously the direct HTTP registration sat under `onboard`), so the envelope applies there as it did on MCP, and the canonical handler keeps the middleware PATH 0 treatment it had as `onboard` (no new passthrough is claimed: PATH 0 rebind remains an `identity` surface). onboard stops dispatching. The Python SDK onboarding methods now call `start_session` and unwrap the envelope, so Python SDK callers need no action; the Elixir SDK is transport-level, so its callers that pass `onboard` to `Transport.call_tool/4` must pass `start_session` instead (its `Identity.from_onboard/1` decoder reads the envelope either way).

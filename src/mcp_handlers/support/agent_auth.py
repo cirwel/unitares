@@ -370,7 +370,7 @@ def require_agent_id(arguments: Dict[str, Any]) -> Tuple[str, Optional[TextConte
         if _partc_mode == "strict":
             return None, (
                 "No agent_id provided and no session-bound identity. "
-                "Call onboard(force_new=true) per v2 ontology — a fresh session "
+                "Call start_session(force_new=true) per v2 ontology — a fresh session "
                 "onboards fresh with no parent. Declare parent_agent_id only for a "
                 "real causal event: a dispatched child (spawn_reason='subagent' or "
                 "'dispatch') or a handoff from an exited prior session "
