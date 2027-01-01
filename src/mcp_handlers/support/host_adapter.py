@@ -1,12 +1,14 @@
 """Strong-heterogeneous inference host adapter — subscription-CLI models via the orchestrator.
 
 This wires the `codex:host-adapter` / `claude:host-adapter` /
-`antigravity:host-adapter` registry entries (see ``inference_registry.py``) into a
+`antigravity:host-adapter` / `hermes:host-adapter` / `muse:host-adapter` /
+`grok:host-adapter` registry entries (see ``inference_registry.py``) into a
 *working* path. It does NOT add a metered model-API dependency (CLAUDE.md
 execution-cost policy): it drives the operator's **subscription-auth CLIs** —
 Codex app-server with a ``codex exec`` compatibility fallback (ChatGPT
-subscription, ``~/.codex/auth.json``), ``claude -p`` (Claude subscription), and
-Antigravity ``agy -p`` (Google subscription, via ``antigravity_cli_client.py``). Provider-reported usage and cost metadata are preserved when the
+subscription, ``~/.codex/auth.json``), ``claude -p`` (Claude subscription),
+Antigravity ``agy -p`` (Google subscription, via ``antigravity_cli_client.py``),
+Hermes, Muse Code, and Grok Build (via ``grok_cli_client.py``). Provider-reported usage and cost metadata are preserved when the
 CLI exposes them; subscription-backed does not mean zero-cost.
 
 Architecture (the load-bearing decision): strong models run for *minutes*, so they
@@ -153,6 +155,21 @@ _HOST_COMMANDS = {
         'exec "$HA_PYTHON" "$HA_HERMES_CLIENT" </dev/null',
         "zhipu_hermes",
     ),
+    "muse:host-adapter": (
+        "muse",
+        # The client owns the empty workspace, --prompt-file, allowlisted
+        # environment, and read-only muse exec flags; see muse_cli_client.py.
+        'exec "$HA_PYTHON" "$HA_MUSE_CLIENT" </dev/null',
+        "meta_muse",
+    ),
+    "grok:host-adapter": (
+        "python3",
+        # The client owns the empty workspace and a tools=[] Grok Build SDK
+        # run; see grok_cli_client.py. HA_CLI is the interpreter that can
+        # import cursor_sdk, which may differ from the server's HA_PYTHON.
+        'exec "$HA_CLI" "$HA_GROK_CLIENT" </dev/null',
+        "xai_grok",
+    ),
 }
 
 #: host_id -> the launch profile scripts/ops/orchestrator-profiles.py writes.
@@ -161,6 +178,8 @@ _HOST_PROFILES = {
     "claude:host-adapter": "host.claude",
     "antigravity:host-adapter": "host.antigravity",
     "hermes:host-adapter": "host.hermes",
+    "muse:host-adapter": "host.muse",
+    "grok:host-adapter": "host.grok",
 }
 
 #: Hosts that can read a project (``project_dir``). agy has no file access that
@@ -169,7 +188,9 @@ PROJECT_READING_HOSTS = frozenset({"claude:host-adapter", "codex:host-adapter"})
 
 #: Profiles whose client takes the caller's deadline (HA_TIMEOUT_S). The
 #: codex profile has none: its max_runtime_ms is the backstop.
-_PROFILES_WITH_TIMEOUT = frozenset({"host.claude", "host.antigravity", "host.hermes"})
+_PROFILES_WITH_TIMEOUT = frozenset({
+    "host.claude", "host.antigravity", "host.hermes", "host.muse", "host.grok",
+})
 
 #: The profiles' HA_TIMEOUT_S pattern allows three digits.
 _PROFILE_TIMEOUT_MAX_S = 999
@@ -180,10 +201,14 @@ _CLI_ENV_OVERRIDES = {
     # Shared with the dialectic reviewer's Antigravity backend.
     "antigravity:host-adapter": "UNITARES_ANTIGRAVITY_CLI",
     "hermes:host-adapter": "UNITARES_HERMES_CLI",
+    "muse:host-adapter": "UNITARES_MUSE_CLI",
+    "grok:host-adapter": "UNITARES_GROK_CLI",
 }
 
 _ANTIGRAVITY_RESULT_SCHEMA = "unitares.antigravity_cli_result.v1"
 _HERMES_RESULT_SCHEMA = "unitares.hermes_cli_result.v1"
+_MUSE_RESULT_SCHEMA = "unitares.muse_cli_result.v1"
+_GROK_RESULT_SCHEMA = "unitares.grok_cli_result.v1"
 
 #: Unknown disabled-host names already warned about, so a typo logs once per
 #: process rather than on every availability probe.
@@ -201,6 +226,10 @@ _HOST_ALIASES = {
     "nous": "hermes:host-adapter",
     "glm": "hermes:host-adapter",
     "zhipu": "hermes:host-adapter",
+    "muse": "muse:host-adapter",
+    "meta": "muse:host-adapter",
+    "grok": "grok:host-adapter",
+    "xai": "grok:host-adapter",
     # Not "gemini": UNITARES_DIALECTIC_REVIEWER_HOST=gemini means the external
     # OpenAI-compatible reviewer, and the two must not share a name.
 }
@@ -261,6 +290,10 @@ def _configured_cli_override(host_id: str) -> str:
         return os.environ.get("UNITARES_ANTIGRAVITY_CLI", "").strip()
     if host_id == "hermes:host-adapter":
         return os.environ.get("UNITARES_HERMES_CLI", "").strip()
+    if host_id == "muse:host-adapter":
+        return os.environ.get("UNITARES_MUSE_CLI", "").strip()
+    if host_id == "grok:host-adapter":
+        return os.environ.get("UNITARES_GROK_CLI", "").strip()
     return ""
 
 
@@ -272,6 +305,39 @@ def _configured_hermes_provider() -> str:
 def _configured_hermes_model() -> str:
     """Default model for hermes:host-adapter (empty -> client default 'z-ai/glm-5.3')."""
     return os.environ.get("UNITARES_HERMES_MODEL", "").strip()
+
+
+def grok_sdk_available(python: Optional[str] = None) -> bool:
+    """Whether ``python`` can import the optional Grok Build SDK under ``-I``.
+
+    Launch profiles run the Grok client as ``python -I``, so a user-site
+    install that ``find_spec`` can see must not count as available.
+    """
+    interpreter = python or sys.executable
+    try:
+        import subprocess
+        completed = subprocess.run(
+            [interpreter, "-I", "-c", "import cursor_sdk"],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+        return completed.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _resolve_grok_python() -> Optional[str]:
+    """Grok consult runs through cursor_sdk, not a grok CLI binary."""
+    override = _configured_cli_override("grok:host-adapter")
+    if override:
+        expanded = os.path.abspath(os.path.expanduser(override))
+        if _is_executable(expanded) and grok_sdk_available(expanded):
+            return expanded
+        return None
+    if grok_sdk_available():
+        return os.path.abspath(sys.executable)
+    return None
 
 
 def resolve_host_cli(host_id: str) -> Optional[str]:
@@ -303,6 +369,9 @@ def resolve_host_cli(host_id: str) -> Optional[str]:
             venv_text = str(venv_bin)
             if _is_executable(venv_text):
                 return os.path.abspath(venv_text)
+
+    if host_id == "grok:host-adapter":
+        return _resolve_grok_python()
 
     discovered = shutil.which(cli)
     if discovered:
@@ -360,24 +429,25 @@ def orchestrator_profiles_enabled() -> bool:
     )
 
 
-#: The Codex, Claude, Antigravity and Hermes adapters are an operator extension,
-#: not part of the default install: they run through the agent orchestrator
-#: (elixir/agent_orchestrator, launchd only), which no Compose service starts.
+#: The Codex, Claude, Antigravity, Hermes, Muse and Grok adapters are an operator
+#: extension, not part of the default install: they run through the agent
+#: orchestrator (elixir/agent_orchestrator, launchd only), which no Compose
+#: service starts.
 HOST_ADAPTER_EXTENSION = "agent_orchestrator"
 HOST_ADAPTER_EXTENSION_NOTE = (
     "Operator extension, off on a default install: the Codex, Claude, "
-    "Antigravity and Hermes adapters run through the agent orchestrator, which "
-    "the default install does not start. It serves delegate_inference and "
-    "consult(effort='thorough'). An operator turns it on by running the "
-    "orchestrator, setting UNITARES_HOST_ADAPTER_ENABLED=1 and "
-    "AGENT_ORCHESTRATOR_BEARER_TOKEN, and putting an authenticated CLI on PATH."
+    "Antigravity, Hermes, Muse and Grok adapters run through the agent "
+    "orchestrator, which the default install does not start. It serves "
+    "delegate_inference and consult(effort='thorough'). An operator turns it "
+    "on by running the orchestrator, setting UNITARES_HOST_ADAPTER_ENABLED=1 "
+    "and AGENT_ORCHESTRATOR_BEARER_TOKEN, and putting an authenticated CLI on PATH."
 )
 
 
 _DIRECT_NOTE = (
-    "This server runs the Codex, Claude, Antigravity and Hermes adapters "
-    "itself, through the command-line tools signed in on its machine. They "
-    "serve delegate_inference and consult(effort='thorough'). "
+    "This server runs the Codex, Claude, Antigravity, Hermes, Muse and Grok "
+    "adapters itself, through the command-line tools signed in on its machine. "
+    "They serve delegate_inference and consult(effort='thorough'). "
     "other_models in its settings.toml turns them on or off; "
     "UNITARES_HOST_ADAPTER_ENABLED (1 or 0) wins over the file."
 )
@@ -816,6 +886,75 @@ def _extract_hermes_result(output_lines: List[str]) -> tuple[str, Dict[str, Any]
     }
 
 
+def _extract_envelope_result(
+    output_lines: List[str],
+    *,
+    schema: str,
+    source: str,
+    reporting: str,
+    unavailable: str,
+) -> tuple[str, Dict[str, Any]]:
+    """Unwrap a one-shot client's JSON envelope (Muse, Grok)."""
+    payload: Dict[str, Any] = {}
+    for candidate in reversed(_codex_jsonl_payloads(output_lines)):
+        if candidate.get("schema") == schema:
+            payload = candidate
+            break
+    if not payload and output_lines:
+        for start in range(len(output_lines) - 1, -1, -1):
+            if not output_lines[start].lstrip().startswith("{"):
+                continue
+            for end in range(len(output_lines), start, -1):
+                joined = "".join(output_lines[start:end]).strip()
+                if not joined.endswith("}"):
+                    continue
+                try:
+                    value = json.loads(joined)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(value, dict) and value.get("schema") == schema:
+                    payload = value
+                    break
+            if payload:
+                break
+    if not payload:
+        return "", {
+            "models_used": [],
+            "provider_errors": [f"{source} client printed no result envelope"],
+            "warnings": [],
+        }
+    response = payload.get("response")
+    tokens = payload.get("tokens")
+    if not isinstance(tokens, dict):
+        tokens = {}
+    total_tokens = tokens.get("total")
+    if not isinstance(total_tokens, int):
+        total_tokens = sum(
+            v for k, v in tokens.items()
+            if k in ("input", "output") and isinstance(v, int)
+        )
+    model = payload.get("model")
+    model_used = model.strip() if isinstance(model, str) and model.strip() else None
+    models_used = [model_used] if model_used else []
+    error = payload.get("error")
+    warnings: List[str] = []
+    if not model_used:
+        warnings.append(f"{source} did not report an exact model identifier")
+    return (response if isinstance(response, str) else ""), {
+        "model_used": model_used,
+        "models_used": models_used,
+        "model_provider": payload.get("provider"),
+        "model_reporting_status": reporting if model_used else unavailable,
+        "provider_usage": tokens,
+        "tokens_used": total_tokens if isinstance(total_tokens, int) else 0,
+        "duration_api_ms": payload.get("duration_ms"),
+        "finish_reason": payload.get("status"),
+        "provider_thread_id": payload.get("session_id"),
+        "provider_errors": [error] if isinstance(error, str) and error else [],
+        "warnings": warnings,
+    }
+
+
 def extract_cli_result(
     output_lines: List[str],
     *,
@@ -829,6 +968,16 @@ def extract_cli_result(
         return _extract_antigravity_result(output_lines)
     if family == "zhipu_hermes":
         return _extract_hermes_result(output_lines)
+    if family == "meta_muse":
+        return _extract_envelope_result(
+            output_lines, schema=_MUSE_RESULT_SCHEMA, source="Muse CLI",
+            reporting="reported_by_muse_json", unavailable="unavailable_from_muse_json",
+        )
+    if family == "xai_grok":
+        return _extract_envelope_result(
+            output_lines, schema=_GROK_RESULT_SCHEMA, source="Grok Build",
+            reporting="reported_by_grok_json", unavailable="unavailable_from_grok_json",
+        )
     if family != "anthropic_claude":
         return _extract_text(output_lines, family=family), {"warnings": []}
 
@@ -975,6 +1124,12 @@ def _raw_spawn_spec(
             "HA_HERMES_CLIENT": str(
                 Path(__file__).with_name("hermes_cli_client.py")
             ),
+            "HA_MUSE_CLIENT": str(
+                Path(__file__).with_name("muse_cli_client.py")
+            ),
+            "HA_GROK_CLIENT": str(
+                Path(__file__).with_name("grok_cli_client.py")
+            ),
             # Ahead of invoke_host_adapter's await window, so a hung or over-budget agy/hermes
             # is reported by the client's own envelope rather than surfacing
             # as an await timeout on a child that is still running.
@@ -1005,6 +1160,9 @@ def _raw_spawn_spec(
             "ANTHROPIC_API_KEY": "",
             "ANTHROPIC_AUTH_TOKEN": "",
             "OPENAI_API_KEY": "",
+            "META_API_KEY": "",
+            "XAI_API_KEY": "",
+            "CURSOR_API_KEY": "",
         },
         "lease": False,  # read-only advisor lane, no presence/lineage
         # Orchestrator backstop.
@@ -1202,7 +1360,7 @@ def _terminal_result(
             adapter_error = "Claude CLI reported an error result" + (
                 f": {detail}" if detail else ""
             )
-    elif family in ("openai_codex", "google_antigravity", "zhipu_hermes"):
+    elif family in ("openai_codex", "google_antigravity", "zhipu_hermes", "meta_muse", "xai_grok"):
         provider_errors = provider_metadata.get("provider_errors")
         if isinstance(provider_errors, list) and provider_errors:
             adapter_ok = False
@@ -1210,6 +1368,8 @@ def _terminal_result(
                 "openai_codex": "Codex app-server",
                 "google_antigravity": "Antigravity CLI",
                 "zhipu_hermes": "Hermes CLI",
+                "meta_muse": "Muse CLI",
+                "xai_grok": "Grok Build",
             }[family]
             adapter_error = f"{source} reported: {provider_errors[-1]}"
     if adapter_ok and terminal_answer_error:

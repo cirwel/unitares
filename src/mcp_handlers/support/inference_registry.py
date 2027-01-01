@@ -2,8 +2,8 @@
 
 Exposes what the server can route today: the synchronous local hosts (Ollama, HF
 via ``call_model``) plus the strong-heterogeneous subscription-CLI hosts (Codex,
-Claude, Antigravity) served ASYNCHRONOUSLY via the agent-orchestrator
-(``host_adapter.py``).
+Claude, Antigravity, Hermes, Muse, Grok) served ASYNCHRONOUSLY via the
+agent-orchestrator (``host_adapter.py``).
 It does not store credentials; availability is probed live (socket / resolved CLI /
 opt-in flag). The strong hosts are an operator extension (the agent
 orchestrator, not started by the default install), gated by
@@ -457,6 +457,63 @@ def _static_hosts() -> list[InferenceHost]:
                 "or UNITARES_HERMES_CLI), and AGENT_ORCHESTRATOR_BEARER_TOKEN where "
                 "the orchestrator runs it. Exact provider-reported model IDs, token "
                 "usage, and latency are returned as evidence."
+            ),
+        ),
+        InferenceHost(
+            host_id="muse:host-adapter",
+            display_name="Muse host adapter",
+            provider_kind="muse_host_adapter",
+            transport="host_adapter",
+            configured=host_adapter_lane_configured(),
+            extension=HOST_ADAPTER_EXTENSION,
+            available=host_adapter_available("muse:host-adapter"),
+            cooldown=host_availability.cooldown("muse:host-adapter"),
+            privacy_class="operator_authorized_external",
+            cost_class="subscription_backed",
+            accountability_class="tool_evidence",
+            capabilities=["reasoning", "review", "summarize"],
+            models=["muse"],
+            implementation_status="active",
+            accepts_host_id_from=["delegate_inference", "consult"],
+            notes=(
+                "Agent-callable through consult or delegate_inference. Read-only "
+                "Muse Code (`muse exec --json --preset empty`, default "
+                "`muse-wonder-1.0`, meta family) runs in an empty temporary "
+                "workspace with shell, writes, web tools and MCP disabled, via "
+                "the agent-orchestrator (or, under the `unitares` command, by "
+                "this server itself). Requires UNITARES_HOST_ADAPTER_ENABLED=1, "
+                "an authenticated muse CLI (PATH, ~/.local/bin/muse, or "
+                "UNITARES_MUSE_CLI), and AGENT_ORCHESTRATOR_BEARER_TOKEN where "
+                "the orchestrator runs it. Provider-reported model IDs and token "
+                "usage are returned as evidence when Muse emits them."
+            ),
+        ),
+        InferenceHost(
+            host_id="grok:host-adapter",
+            display_name="Grok host adapter",
+            provider_kind="grok_host_adapter",
+            transport="host_adapter",
+            configured=host_adapter_lane_configured(),
+            extension=HOST_ADAPTER_EXTENSION,
+            available=host_adapter_available("grok:host-adapter"),
+            cooldown=host_availability.cooldown("grok:host-adapter"),
+            privacy_class="operator_authorized_external",
+            cost_class="subscription_backed",
+            accountability_class="tool_evidence",
+            capabilities=["reasoning", "review", "summarize"],
+            models=["grok"],
+            implementation_status="active",
+            accepts_host_id_from=["delegate_inference", "consult"],
+            notes=(
+                "Agent-callable through consult or delegate_inference. Read-only "
+                "Grok Build (optional `cursor_sdk`, default `grok-4.7`, xai "
+                "family) runs with no tools in an empty temporary workspace via "
+                "the agent-orchestrator (or, under the `unitares` command, by "
+                "this server itself). Requires UNITARES_HOST_ADAPTER_ENABLED=1, "
+                "the Grok Build SDK importable by the server Python (or "
+                "UNITARES_GROK_CLI pointing at such an interpreter), a saved "
+                "Grok Build login, and AGENT_ORCHESTRATOR_BEARER_TOKEN "
+                "where the orchestrator runs it."
             ),
         ),
     ]

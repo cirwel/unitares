@@ -126,6 +126,18 @@ _THOROUGH_HOST_ROUTES = {
         "hermes_host_adapter",
         "operator_authorized_external",
     ),
+    "muse:host-adapter": (
+        "agent_orchestrator",
+        "muse:host-adapter",
+        "muse_host_adapter",
+        "operator_authorized_external",
+    ),
+    "grok:host-adapter": (
+        "agent_orchestrator",
+        "grok:host-adapter",
+        "grok_host_adapter",
+        "operator_authorized_external",
+    ),
 }
 
 _STANDARD_HOST_ROUTES = {
@@ -354,6 +366,12 @@ def _family_of(value: Any) -> str | None:
         return "google"
     if any(m in text for m in ("zhipu", "z-ai", "zai", "chatglm")) or "glm" in tokens:
         return "zhipu"
+    if any(m in text for m in ("grok", "xai", "x-ai")):
+        return "xai"
+    if any(m in text for m in ("muse-wonder", "muse-ember", "muse-spark", "muse-code")) or (
+        tokens & {"muse", "meta"}
+    ):
+        return "meta"
     return None
 
 

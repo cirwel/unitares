@@ -24,7 +24,9 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     "host.claude" => "claude_cli_client.py",
     "host.codex" => "codex_app_server_client.py",
     "host.antigravity" => "antigravity_cli_client.py",
-    "host.hermes" => "hermes_cli_client.py"
+    "host.hermes" => "hermes_cli_client.py",
+    "host.muse" => "muse_cli_client.py",
+    "host.grok" => "grok_cli_client.py"
   }
   @council ["council.claude", "council.codex", "council.agy"]
   @build "build.claude"
@@ -80,6 +82,31 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     print(json.dumps({"type": "result", "session_id": "local-hermes-1", "exit_code": 0,
                       "text": json.dumps(report),
                       "tokens": {"input": 10, "output": 5, "total": 15}, "duration_ms": 42}))
+    """,
+    "host.muse" => """
+    import json, os, sys
+    args = sys.argv[1:]
+    qpath = args[args.index("--prompt-file") + 1]
+    with open(qpath, encoding="utf-8") as fh:
+        prompt_text = fh.read()
+    model = args[args.index("--model") + 1]
+    report = {"prompt": prompt_text, "argv": args,
+              "env": sorted(os.environ), "cwd": os.getcwd()}
+    print(json.dumps({"payload_type": "run.terminal.completed",
+                      "stream": {"id": "sess-muse"},
+                      "payload": {"kind": "run_terminal", "terminal": "completed",
+                                  "text": json.dumps(report)}}))
+    print(json.dumps({"payload_type": "run.usage",
+                      "payload": {"kind": "run_usage",
+                                  "models": [{"model": model, "input_tokens": 10,
+                                              "output_tokens": 5, "cached_tokens": 0,
+                                              "reasoning_tokens": 0}]}}))
+    """,
+    # Grok's client talks to cursor_sdk, not HA_CLI. The stand-in is unused
+    # unless a later test injects the SDK; the profile still has to load.
+    "host.grok" => """
+    import sys
+    sys.exit(0)
     """,
     # One stand-in for the three council CLIs: codex's sandbox probe must
     # confine, and every lane reports its arguments, standard input,
@@ -689,6 +716,25 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       refute "--help inspect" in report["argv"]
       refute "ANTHROPIC_API_KEY" in report["env"]
       refute "AGENT_ORCHESTRATOR_BEARER_TOKEN" in report["env"]
+      refute File.exists?(report["cwd"])
+    end
+
+    test "host.muse passes prompt via --prompt-file with tools disabled" do
+      result =
+        run_profile("host.muse", %{"HA_PROMPT" => "--help inspect", "HA_TIMEOUT_S" => "20"})
+
+      assert result["exit_status"] == 0
+      envelope = result["output"] |> Enum.join() |> Jason.decode!()
+      assert envelope["schema"] == "unitares.muse_cli_result.v1"
+      assert envelope["status"] == "SUCCESS"
+      assert envelope["model"] == "muse-wonder-1.0"
+      report = Jason.decode!(envelope["response"])
+      assert String.starts_with?(report["prompt"], "--help inspect")
+      assert "--preset" in report["argv"]
+      assert "empty" in report["argv"]
+      assert "--disable-shell" in report["argv"]
+      refute "--help inspect" in report["argv"]
+      refute "META_API_KEY" in report["env"]
       refute File.exists?(report["cwd"])
     end
   end

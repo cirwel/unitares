@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.14.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.15.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1880,3 +1880,14 @@ The tool is hidden: it is not in the default progressive `tools/list`, and
 clients reach it through `list_tools`, `describe_tool` and `use_tool`. The
 surface digest moves because a tool was added. No existing tool's input schema
 or reply changes, and 3.x clients need no action.
+
+## 3.15.0 (2026-12-31)
+
+Minor release adding `muse:host-adapter` (Muse Code, `meta` family) and `grok:host-adapter` (Grok Build, `xai` family) to `consult`, `delegate_inference`, and `list_inference_hosts`.
+
+- **Affected:**
+  - `list_inference_hosts` adds `muse:host-adapter` and `grok:host-adapter`. `provider_kind`'s parameter description lists `muse_host_adapter` and `grok_host_adapter`.
+  - `consult` accepts those host ids (auto-inferring `effort="thorough"`) and includes them in valid `host_ids`. Like Antigravity and Hermes, they answer from the brief and do not read a `project_dir`.
+  - `inference_config` raises `JOB_NAME_HOST_CAP["consult.thorough"]` to 6 so `consult.thorough` can list all six built-in thorough hosts.
+- **Compatibility:** additive. Existing callers are unchanged unless the operator adds the new hosts to `consult.thorough.prefer`. Without that job, an installed Muse CLI or importable Grok Build SDK joins the eligible thorough peers when adapters are enabled, so `consult(effort="thorough")` without `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED` when multiple peers are eligible.
+- **Client action:** none required. Callers wishing to consult Muse or Grok can pass the matching `host_id` with `privacy="cloud_allowed"`.

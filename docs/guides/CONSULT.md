@@ -101,17 +101,23 @@ response or check `list_inference_hosts`.
 Other servers, and which addresses count as local, are in
 [Choose a model](../manual/02-install.md#choose-a-model-optional).
 
-### Claude, Codex, Antigravity and Hermes
+### Claude, Codex, Antigravity, Hermes, Muse and Grok
 
 This uses the command-line tools you are already signed in to, on your existing
 plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
 family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
+Muse Code uses the `muse` CLI (`muse:host-adapter`, default `muse-wonder-1.0`).
+Grok uses the optional Grok Build SDK (`grok:host-adapter`, default `grok-4.7`)
+when `cursor_sdk` is importable in the interpreter the server or orchestrator
+runs (`pip install cursor-sdk`). A saved Grok Build login is enough; the consult
+lane does not take `CURSOR_API_KEY`.
 
 **With the one-command install (`uvx unitares`)**, check `list_inference_hosts`
-and sign in to the corresponding CLI on the server machine. Version 5.2.0
-supports `claude`, `codex` and `agy`. To consult Hermes, look for
-`hermes:host-adapter` (interface 3.11.0 or later). Hermes can connect as
-an MCP client independently of whether the server can ask it for advice.
+and sign in to the corresponding CLI on the server machine. Look for
+`claude:host-adapter`, `codex:host-adapter`, `antigravity:host-adapter`,
+`hermes:host-adapter`, `muse:host-adapter` and `grok:host-adapter`. Hermes,
+Muse and Grok can connect as MCP clients independently of whether the server
+can ask them for advice.
 
 Set `other_models = false` in the server's `settings.toml`
 to disable consultations through these CLIs. `uvx unitares status` shows the file path while the server runs.
@@ -182,8 +188,8 @@ consult(brief="...", purpose="critique", host_id="codex:host-adapter",
 - **Not under `/tmp` or `/var/tmp`.** Hosts are never given those.
 - **No git history.** Paste the diff if the question is about a change. A project
   that contains a bare repository or a separate git directory is refused.
-- **Antigravity and Hermes cannot read a project.** Asked alongside the others in
-  `host_ids`, they answer from the brief.
+- **Antigravity, Hermes, Muse and Grok cannot read a project.** Asked alongside
+  the others in `host_ids`, they answer from the brief.
 
 Each consultation's audit record says whether the host had the `brief` or a
 `project`, and which one. A call in which no host was started says `brief`.

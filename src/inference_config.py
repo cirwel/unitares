@@ -34,7 +34,7 @@ SUPPORTED_VERSION = 1
 
 # --- vocabularies (proposal 2.3, 2.4) ---------------------------------------
 
-FAMILIES: tuple[str, ...] = ("anthropic", "openai", "google", "meta", "zhipu", "unknown")
+FAMILIES: tuple[str, ...] = ("anthropic", "openai", "google", "meta", "zhipu", "xai", "unknown")
 _OTHER_FAMILY = re.compile(r"^other:[a-z0-9][a-z0-9-]{0,39}$")
 EGRESS_CLASSES: tuple[str, ...] = ("public_only", "agent_work", "operator_private")
 DECLARED_KINDS: tuple[str, ...] = ("openai_http", "cli")
@@ -47,7 +47,7 @@ JOB_MODES: Mapping[str, str] = {
     "pr_review": "collect_families",
 }
 JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
-JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 4}
+JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 6}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
     "cannot_read_project",
@@ -64,6 +64,8 @@ BUILTIN_DEFAULT_FAMILY: Mapping[str, str] = {
     "codex:host-adapter": "openai",
     "antigravity:host-adapter": "google",
     "hermes:host-adapter": "zhipu",
+    "muse:host-adapter": "meta",
+    "grok:host-adapter": "xai",
 }
 _BUILTIN_FIELDS = {"enabled", "family"}
 _COMMON_DECLARED = {"kind", "model", "family", "egress_class", "may_approve", "enabled", "timeout_s"}
@@ -156,6 +158,10 @@ def _infer_family_from_model(value: str) -> str:
         return "meta"
     if any(tok in lowered for tok in ("zhipu", "glm", "z-ai", "zai", "chatglm")):
         return "zhipu"
+    if any(tok in lowered for tok in ("grok", "xai", "x-ai")):
+        return "xai"
+    if any(tok in lowered for tok in ("muse-wonder", "muse-ember", "muse-spark", "muse")):
+        return "meta"
     return "unknown"
 
 

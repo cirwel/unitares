@@ -90,7 +90,7 @@ def test_defaults_without_a_file_name():
     ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
      " hf:router] }\n", "jobs.dialectic_reviewer.prefer", "at most 3"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
-     " hermes:host-adapter, hf:router] }\n", "jobs.consult.thorough.prefer", "at most 4"),
+     " hermes:host-adapter, muse:host-adapter, grok:host-adapter, hf:router] }\n", "jobs.consult.thorough.prefer", "at most 6"),
 ])
 def test_each_error_names_where_it_failed(text, where, needle):
     with pytest.raises(ic.InferenceConfigError) as exc:
@@ -105,6 +105,17 @@ def test_consult_thorough_accepts_four_builtin_hosts():
         "    prefer: [claude:host-adapter, codex:host-adapter, antigravity:host-adapter, hermes:host-adapter]\n"
     )
     assert len(cfg.jobs["consult.thorough"].prefer) == 4
+
+
+def test_xai_is_a_known_family_for_the_grok_builtin():
+    assert "xai" in ic.FAMILIES
+    cfg = ic.parse_text(
+        "version: 1\nhosts:\n  grok:host-adapter: { family: xai }\n"
+        "jobs:\n  consult.thorough:\n"
+        "    prefer: [grok:host-adapter]\n"
+    )
+    assert cfg.hosts["grok:host-adapter"].family == "xai"
+    assert ic.host_family("grok:host-adapter", {}) == "xai"
 
 
 def test_hermes_default_family_follows_env_override_unless_declared(tmp_path):
