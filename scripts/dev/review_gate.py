@@ -987,11 +987,12 @@ def comment_record(comment: dict) -> Record | None:
     return rec
 
 
-# A full scale or an explicit reference to label syntax is an example (#3884).
+# Only exempt the full scale and negative observations about line prefixes (#3884).
 # Backticks alone prove nothing: "escalated to `[P1]`" still requires full review.
 _LABEL_EXAMPLE = re.compile(
     r"`\[P0\]/\[P1\]/\[P2\]/\[P3\]`|"
-    r"\b(?:starts?|begins?) with (?:a )?`\[P[01]\]` (?:label|badge)\b")
+    r"\b[Nn]o (?:example |prompt )?line (?:starts|begins) with (?:a )?"
+    r"`\[P[01]\]` (?:label|badge)\b")
 _QUOTED_TITLE = re.compile(r"^(?: {4}| {0,3}\t|[ \t#*\-]*>)")
 _NESTED_FENCE = re.compile(r"^(?:[ \t>*+\-]|\d+[.)])*(?:`{3,}|~{3,})")
 

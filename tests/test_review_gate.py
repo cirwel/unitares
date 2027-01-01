@@ -6062,6 +6062,9 @@ def test_full_rounds_deduplicate_receipts_and_exclude_failed_fix_dispositions():
     (1, "[P3] Minor\nEscalated to `[P1]` after testing.", False),
     (1, "[P2] Minor\nSeverity is `[P0]`.", False),
     (1, "[P3] Minor\nPossible `[P0]/[P1]` issue.", False),
+    (1, "[P3] Minor\nOn re-reading, this should start with a `[P1]` label.", False),
+    (1, "[P3] Minor\nThis line starts with a `[P0]` badge.", False),
+    (1, "[P3] Minor\nNo example line starts with a `[P1]` label. Escalated to [P0].", False),
     (1, "[P2] Minor\n2. `[P1]` unusual title", False),
     (1, "[P0] Serious\nVerified `[P3]` example.", False),
 ])
@@ -6076,11 +6079,12 @@ def test_followup_severity_evidence(n, text, eligible):
     ("[P2] Second", True), ("Second mentions [P2] only in prose", False),
     ("[P1] Serious", False), ("Unclassified\n[P2] Example", False),
     ("[P3] Minor\nEscalated to `[P1]`.", False),
+    ("[P3] Minor\nThis should start with a `[P1]` label.", False),
 ])
 def test_followup_requires_minor_title_per_native_comment(second, eligible):
     head = "a" * 40
     review, inline = _codex_review(1, head, "2026-10-13T20:00:00Z", findings=["P3", "P2"])
-    inline[0]["body"] += "\nThe example starts with a `[P1]` label."
+    inline[0]["body"] += "\nNo example line starts with a `[P1]` label."
     inline[1]["body"] = second
     records = rg.native_records([], [review], inline, [], "old", head).records
     fix = full_record("new", "CLEAN", 0, False, "claude", scope="fix",
