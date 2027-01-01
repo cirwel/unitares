@@ -436,7 +436,7 @@ That makes the observation unfalsifiable in one direction:
 the gate's own reasoning: a policy artifact read as evidence about work. State 3 (*not recorded,
 and by design cannot be*) presented as state 4 (*genuinely absent*).
 
-**Where it propagates.** `beam-wave-3-handler-dispatch.md:15` and
+**Where it propagates.** `beam-wave-3-handler-dispatch.md` §"Why criterion 8 is halted today" and
 `../archive/wave-3-go-decision-2026-08-16.md` both say the (D) halt "is satisfied by its first clause
 alone" **on exactly this observation** — the latter citing `git log --all` across 245 remote
 branches and a GitHub API 404 as two independent verifications. They are not independent; they

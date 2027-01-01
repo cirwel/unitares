@@ -30,7 +30,7 @@ socket-coupled". This RFC's v0.3.5 change note ([earlier text](https://github.co
 reducibility verdicts and the halt/reopen decision remain the operator-led red-team's". The repo
 asserts both that the red-team ran and that it has not. ⛔Adjudicate this before reading criterion 8
 either way — the cited artifact is in neither `master` nor any branch.
-⛔**Corrected 2026-08-22.** The worksheet is named at `:305`, not `:210` (`:210` is the V0.4
+⛔**Corrected 2026-08-22** (line numbers in the [earlier text](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-wave-3-handler-dispatch.md)). The worksheet is named at `:305`, not `:210` (`:210` is the V0.4
 historical status line and names no worksheet), and it is
 `docs/handoffs/wave-3-state-ownership-redteam-**prep**-2026-06-28.md` — which v0.3.5 explicitly
 calls *prep*, not the red-team. (D)'s named artifact is `wave-3-state-ownership-redteam-<date>.md`.
@@ -189,7 +189,7 @@ These are §5 (dialectic) rows. (D)'s eight surfaces are §3.1 rows A–H, a dif
 ⛔The live worry is larger: **if §5 rotted this badly, §3.1's cites
 deserve the same audit before any (D) reading** — and that audit has not been run.
 
-## Why the (γ) cut was shelved (V0.5, 2026-08-16)
+## V0.5 STATUS CORRECTION (2026-08-16) — why the (γ) cut was shelved
 
 ⚠️ This retires **a cut, not the wave.** ⛔It is not licence to file Wave 3 as settled, to read "not built" as "not wanted", or to demand a fresh justification before anyone resumes. Demand-gating a standing commitment measures the absence of the unbuilt thing.
 
@@ -233,7 +233,7 @@ Sequencing, safest-first — each runs **alongside** Python and changes nothing 
 
 > **What evidence would update us away from porting handler dispatch + identity middleware + dialectic resolution to BEAM?**
 
-Per `feedback_substrate-migration-status-quo-bias.md` and the symmetric warning in `beam-footprint-roadmap-v0.md` §"Why Read A, not Read B", both substrate enthusiasm and substrate resistance are biases. The disconfirmers below name what would actually halt Wave 3, with each threshold anchored to a measurement source.
+Per `feedback_substrate-migration-status-quo-bias.md` and the symmetric warning in `beam-footprint-roadmap-v0.md` §"Why Read A, not Read B" ([earlier text](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-footprint-roadmap-v0.md)), both substrate enthusiasm and substrate resistance are biases. The disconfirmers below name what would actually halt Wave 3, with each threshold anchored to a measurement source.
 
 The bias discipline lives in two places: (i) every threshold names its measurement source, and the gate halts if the source is missing; (ii) every new substrate cost the RFC introduces (PG queries, advisory locks, GenServer calls) is counted against disconfirmer (B)'s boundary-cost budget rather than treated as free. Item (ii) is what v0.3 corrects relative to v0.2.
 
@@ -354,7 +354,7 @@ complete.
 | E | Continuity token (HMAC over agent_uuid + chh + exp + iat + sid + opv); actual fields: `v`, `opv`, `sid`, `aid`, `mf`, `ch`, `iat`, `exp` | `session.py:176-220` | `session.py` (`create_continuity_token` at onboard) | Cryptographic — token string IS source | Stays Python OR moves to BEAM — orthogonal | No rollback contract |
 | F | Onboard PIN (Redis-keyed `onboard_pin:{ip_ua_fingerprint}` with model scoping; a pin-matched onboard resume needs ownership proof: a public `agent_id` or bare `agent_uuid` beside the pin is refused with `resume_proof_required` (`identity/credential_issuance.py`, #2681; superseded the earlier agent_id-as-proof invariant)) | `session.py:769-797` (`lookup_onboard_pin` with `_PIN_REDIS_TIMEOUT = 0.5s` at line 28) | `session.py` (`set_onboard_pin` SETEX, 30m TTL) | Redis (TTL 30m); pin-resume refusal locked by contract test (`TestStrictModePinResumeNeedsProof`) | Shadow ≥1 cycle then flip; the port must keep the pin-resume refusal | Shadow then flip |
 | G | Agent metadata cache (`mcp_server.agent_metadata[uuid]`) | `agent_auth.py:59-134, :151, :309-549` (`require_registered_agent` body) | `background_tasks.py:343` (`background_metadata_load`) | PostgreSQL `core.agents` canonical; in-memory dict is read-side cache | BEAM-native ETS cache via single-writer GenServer (§10). Reads from any BEAM handler are `:ets.lookup`. Python compute paths receive metadata as request payload from BEAM, never read directly | No rollback contract — read-mostly |
-| H | Identity honesty gates (`identity_strict_mode`, `ipua_pin_check_mode`) | `identity_step.py:384-474` (reads via `config.governance_config.identity_strict_mode()` at `:628`), `agent_auth.py:271-293, 312-315` | **CURRENT: `config.governance_config.identity_strict_mode()` / `ipua_pin_check_mode()` (env/config functions).** ⚠ The previously-listed `core.feature_flags` PG row + §10 FeatureFlagWriter is the *target* (post-§10) state — `core.feature_flags` does **not exist** in the live DB (verified 2026-06-28); the FeatureFlagWriter + table are **unbuilt Wave-3 §10 work** | CURRENT: config/env function. TARGET: PG durable + ETS canonical-live | BEAM target mirrors flag check from ETS — but note this surface is **net-new durable state introduced by the port**, not a reduction of existing coordination (today it is a config-function read) | Direct flip via flag write (target); converge within reconciliation interval (slow cadence: 5min) |
+| H | Identity honesty gates (`identity_strict_mode`, `ipua_pin_check_mode`) | `identity_step.py:384-474` (reads via `config.governance_config.identity_strict_mode()` at `:628`), `agent_auth.py:271-293, 312-315` | **CURRENT: `config.governance_config.identity_strict_mode()` / `ipua_pin_check_mode()` (env/config functions).** ⚠ The previously-listed `core.feature_flags` PG row + §10 FeatureFlagWriter is the *target* (post-§10) state — `core.feature_flags` does **not exist** in the live DB (verified 2026-06-28); the FeatureFlagWriter + table are **unbuilt Wave-3 §10 work** | CURRENT: config/env function. TARGET: PG durable + ETS canonical-live | BEAM target mirrors flag check from ETS — but note this surface is **net-new durable state introduced by the port**, not a reduction of existing coordination (today it is a config-function read); ⛔count it on the introduces-coordination side of disconfirmer (B), not the removes-tax side | Direct flip via flag write (target); converge within reconciliation interval (slow cadence: 5min) |
 | I | **(CANDIDATE 9th — pending (D) red-team confirmation)** Substrate-anchored-UUID / UDS-peer-attestation gate | `resolution.py` PATH 2.8 (`grep -n "PATH 2.8"`); per-request `peer_pid` via `context.get_session_signals()` | n/a (read-gate; refuses HTTP token-resume for substrate-anchored UUIDs) | `core.substrate_claims` (exists live, 2026-06-28) + **OS-kernel peer-credential attestation** via `src/substrate/verification.py::verify_substrate_claim(peer_pid)` → `read_service_label(peer_pid)` | **Likely IRREDUCIBLE** — kernel UDS peer-cred attestation is intrinsically bound to the OS process/socket boundary; moving the gate to a BEAM GenServer would require replicating the UDS peer-cred check at the BEAM boundary (verbatim disconfirmer (D) thesis). Closes the Hermes-incident HTTP-token leak | No clean cutover if irreducible — the attestation cannot be a copyable token/payload by design |
 
 ### 3.2 Rollback procedure
@@ -410,7 +410,7 @@ a binding implementation spec. Council confirms before implementation gate.
 *(Audited v0.3.3 — compute micro-benchmarked against the PR #599 crossing
 baseline; every row below is invoked INSIDE a §5.6 compute bundle, so its
 crossing cost is amortized. Rows whose callers are §5.1 coordination moved to
-§5.3; see the v0.3.3 changelog and the committed audit summary.)*
+§5.3; see the v0.3.3 change note ([earlier text](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-wave-3-handler-dispatch.md)) and the committed audit summary.)*
 
 | File:line | Function | Why computation (measured compute) |
 |-----------|----------|------------------|
@@ -435,7 +435,7 @@ Their crossing rides the synthesis-finalize surface (§5.1) at the implementatio
 | `dialectic_protocol.py:899-986` | `check_hard_limits` | **PORTS to BEAM** (v0.3.3; was §5.2), gated on regex-dialect golden tests (Python `re` vs Erlang `re`/PCRE) over the safety corpus | Production caller is the synthesis finalize path — handlers:1434 inside `handle_submit_synthesis` (§5.1); 2.5 µs compute. This IS the docstring's resolution-accept gate. (§5.1's stale line map previously mis-attributed it to reassign — refresh ranges at the gate) |
 | `dialectic_protocol.py:350-376` | `Resolution.compute_signature` | **PORTS to BEAM** (v0.3.3; was §5.2), gated on golden-vector **byte-parity** (see canonical_payload row) | Callers are finalize coordination (§5.1; protocol 893-894); HMAC is `:crypto.mac(:hmac, :sha256, …)` native (0.9 µs compute). Fallback if parity proves brittle: one bundled `sign_resolution` compute mode (1 crossing/session) |
 | `dialectic_protocol.py:250-265` | `DialecticMessage.sign` | **Legacy — removal candidate at the gate** (v0.3.3; was §5.2). NOT in the canonical_payload parity cluster: it signs a different object via its own JSON serialization | Zero live call sites (uncapped sweep 2026-06-10; sole reference is the protocol:791 docstring describing the replaced pre-v2 pattern) |
-| `dialectic_protocol.py:331-347` | `Resolution.canonical_payload` | **PORTS to BEAM** (v0.3.3; was "stays Python utility") — THE load-bearing parity risk: signatures are HMACs over `json.dumps`-canonicalized bytes; the Elixir port must be byte-identical (key order, escaping, separators) or stored v2 signatures break. Gate: golden-vector parity tests (§8 golden discipline extended to signature vectors) | Pure (1.7 µs) but byte-contract-bearing |
+| `dialectic_protocol.py:331-347` | `Resolution.canonical_payload` | **PORTS to BEAM** (v0.3.3; was "stays Python utility") — THE load-bearing parity risk: signatures are HMACs over `json.dumps`-canonicalized bytes; the Elixir port must be byte-identical (key order, escaping, separators) or stored v2 signatures break. Gate: golden-vector parity tests (§8 golden discipline extended to signature vectors) | Pure (1.7 µs) but byte-contract-bearing ⛔The golden corpus must include the three False-returning verification cases: `signature_version==1` rows, empty signature, empty api_key. |
 | `dialectic_protocol.py:318-329` | `Resolution.hash` | **PORTS to BEAM** (v0.3.3; was "stays Python utility") | Callers are `execute_resolution` (§5.1; resolution.py 153/195); `:crypto.hash` native; same parity-gate family (3.3 µs) |
 | `dialectic_protocol.py:378-410` | `Resolution.verify_signatures` | **DUAL** (v0.3.3): BEAM verifies at runtime; Python RETAINS verification for archival/audit reads of stored v1/v2 resolutions | Verification must outlive the port for the stored-resolution history |
 | `mcp_handlers/support/condition_parser.py` | `apply_condition` | **Moves under §5.1** (v0.3.3; was §5.2 "stateless") | `async`, takes `mcp_server`, mutates agent state (resolution.py:59) — coordination glue, not computation |
@@ -477,7 +477,7 @@ POST /v1/dialectic/compute
 }
 ```
 
-(Note: v0.2 listed `compare_timeout` as a third mode; v0.3 drops it because the timestamp comparison ports to BEAM per §5.3. A third `sign_resolution` mode is added ONLY if the §5.3 signing-parity fallback is taken — see the v0.3.3 changelog item 16.)
+(Note: v0.2 listed `compare_timeout` as a third mode; v0.3 drops it because the timestamp comparison ports to BEAM per §5.3. A third `sign_resolution` mode is added ONLY if the §5.3 signing-parity fallback is taken — see the §5.3 `compute_signature` row.)
 
 Response: `{"result": {...}, "elapsed_ms": <int>, "cache_hit": <bool>}`.
 
@@ -498,7 +498,7 @@ CREATE TABLE audit.coordination_measurements (
     ts          TIMESTAMPTZ NOT NULL,
     event_id    UUID NOT NULL DEFAULT gen_random_uuid(),
     service     TEXT NOT NULL CHECK (service IN ('sentinel','governance_mcp','lease_plane','vigil','chronicler','watcher')),
-    event_type  TEXT NOT NULL CHECK (event_type ~ '^(measurement|telemetry)(\.[a-z_]+)+$'),
+    event_type  TEXT NOT NULL CHECK (event_type ~ '^(measurement|telemetry)(\.[a-z0-9_]+)+$'),  -- as shipped in migration 041; [a-z_]+ rejected 503_emission
     agent_id    TEXT,
     payload     JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload) = 'object'),
     context     JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(context) = 'object'),
@@ -828,8 +828,8 @@ Two named ETS tables, each owned by a single GenServer that is the only writer:
 **Read path (any BEAM handler):**
 ```elixir
 case :ets.lookup(:agent_baselines, agent_id) do
-  [{^agent_id, baseline}] -> baseline
-  [] -> nil  # cold; trigger BaselineWriter.warm/1 for this agent
+  [{^agent_id, baseline}] -> {:ok, baseline}
+  [] -> :cold  # never nil (§10.2 contract); trigger BaselineWriter.warm/1 for this agent
 end
 ```
 O(1), lock-free, no PG round-trip. Microsecond latency.
@@ -906,8 +906,8 @@ CREATE TABLE core.feature_flags (
 );
 
 INSERT INTO core.feature_flags (key, value) VALUES
-    ('identity_strict_mode', 'false'),
-    ('ipua_pin_check_mode',  'enforced');
+    ('identity_strict_mode', 'log'),     -- config accepts off|log|strict
+    ('ipua_pin_check_mode',  'strict');
 ```
 
 **No version column needed** — ETS holds the live value; PG is the durable canonical written on every flag mutation. Concurrent-safe write via `UPDATE core.feature_flags SET value = $1, updated_at = now(), updated_by = $2 WHERE key = $3`. The single-writer GenServer (FeatureFlagWriter) serializes flag mutations in BEAM; the UPDATE is atomic at PG layer for the single-row case.
@@ -956,7 +956,7 @@ Each criterion names its measurement source. If any source is missing at gate, g
 10. **(F / dialectic-quality gate)** session-resolution rate regression ≤5% AND reviewer-reassignment rate increase ≤20% vs baseline. Baseline (mean + σ) computed from trailing 30 days of `core.dialectic_sessions`; pinned in this §11 prior to implementation start (prereq PR #9). Gate halts if baseline volume insufficient (<30 sessions in window).
     - **2026-06-11 pin (prereq PR #9):** the trailing 30-day window held 1 session, so (F) halted on its own volume haltspec. The reassignment rate had no event stream, so `_apply_reviewer_reassignment` began emitting `dialectic_reviewer_reassigned`.
     - ⛔**The reassignment half is unpinnable until reassignments occur.** Measured 2026-08-22: zero `dialectic_reviewer_reassigned` rows all-time, and two reassignments in the whole dialectic history (2026-04-19, 2026-04-30). A "≤20% increase" test cannot run against a zero baseline, so the smaller gate must supply a different reassignment measure or rest (F) on the resolution-rate half alone. Waiting for n=30 sessions does not fix this metric.
-    - **Emission gap closed in code 2026-08-22.** The sweeper `auto_resolve_stuck_sessions` wrote reviewer changes directly and emitted nothing. Both producers now emit through `src/mcp_handlers/dialectic/events.py::emit_reviewer_reassigned`, tagged `source="request"` and `source="sweeper"`. ⛔The two paths were not merged: their write sequences differ, and routing one through the other would be a behavioural change. ⛔A clean reassignment window starts at a recorded deploy, never at a merge; the gate records its own window start (gate §7 step 2).
+    - **Emission gap closed in code 2026-08-22.** The sweeper `auto_resolve_stuck_sessions` wrote reviewer changes directly and emitted nothing. Both producers now emit through `src/mcp_handlers/dialectic/events.py::emit_reviewer_reassigned`, tagged `source="request"` and `source="sweeper"`. ⛔The two paths were not merged: their write sequences differ, and routing one through the other would be a behavioural change. ⛔A clean reassignment window starts at a recorded deploy of that change, never at a merge, and process-start time is not a proxy (the service restarts independently of deploys). ⛔Whoever deploys it records the wall-clock time, the deployed commit and the denominator-filter predicate before the reassignment half is pinned; until then no reassignment window has started and no row may be counted. As of the gate's §4 R3, none has been recorded; the gate's §7 step 2 record starts W_pre, which covers reaps only.
     - **Resolution-rate half (2026-08-19, #1689).** `status` conflates three endings. Trailing 30 days, n=47: canary 22 (exclude via `core.agents.label LIKE 'canary_dialectic%'` joined on `a.id = d.paused_agent_id`; `trigger_source` is `'manual'` on every row and partitions nothing), awaiting facilitation 14, resolved 11, failed 0. `src/dialectic_outcomes.py` is the single classifier and `DialecticDB.get_outcome_breakdown()` the reader. The honest rate is 11/11 on a denominator of 11, below the floor. ⛔**Do not re-pin until the resolved+failed denominator alone reaches 30.**
 11. **Operator-led behavioral parity.** Existing Watcher / Sentinel / SDK clients hit governance MCP with no behavioral diff; REST contract preserved per §7.2 byte-equivalence definition.
 12. **Test-class green.** ExUnit + Python + integration + golden-response-parity classes all green at gate.
@@ -967,18 +967,17 @@ Each criterion names its measurement source. If any source is missing at gate, g
 
 Criteria 2, 3 and 5 are **exit** criteria, evaluated after build, shadow soak and cutover. They are unmet, not unreachable, and they are not what kept Wave 3 from starting. (An audit draft called the gate circular and proposed restating them against the §8 shadow window; review refuted it, because the restatement was weaker.) ⛔The `0 rows` in criteria 3 and 5 mean *unmeasured*, not *clean*.
 
-The start was blocked by two entry criteria, both closed by operator action:
+The start was blocked by two entry criteria, both answered by operator action:
 
-- **8, (D) state ownership.** It fired: a genuine 9th surface, UDS `peer_pid` kernel attestation behind `core.substrate_claims`. The V0.6 ratification (2026-08-22) removed identity middleware from Wave 3, so (D) has no subject.
+- **8, (D) state ownership.** It fired: a genuine 9th surface, UDS `peer_pid` kernel attestation behind `core.substrate_claims`. The V0.6 ratification (2026-08-22) removed identity middleware from Wave 3, so (D) is ⛔**dissolved for this scope, not cleared**: the halt on the original scope stands, and the red-team artifact contradiction is still owed (gate §6.4).
 - **9, (E) opportunity cost.** The artifact it required is [`wave-3-go-decision-2026-08-16.md`](../archive/wave-3-go-decision-2026-08-16.md) and its §1 Calendar reasoning.
 
 | # | Already satisfied |
 |---|---|
 | 1 | Wave 2 closed per its 2026-05-08 handoff (cited, not re-verified here) |
 | 4 | (A.1) ODE math measured at 0.8% of `process_agent_update` p99 (artifact 2026-06-03): does not fire |
-| 7 | (C) desk spike run; `hermes_mcp 0.14.1` stalled, replaced by `anubis-mcp` (re-pin in §0 (C)): not production-disqualifying |
 
-Criterion 6 halts *because the Python path improved* (trailing-7-day p99 was 795ms on 2026-08-16); the gate's §6.2 ruling (2026-08-29) retains it as telemetry. Criterion 10 is read in its own entry above.
+⛔Criterion 7 still halts: the desk spike found nothing production-disqualifying (`hermes_mcp 0.14.1` stalled, replaced by `anubis-mcp`, §0 (C)), but only a hands-on streaming spike discharges it (gate §4). Criterion 6 halts *because the Python path improved* (trailing-7-day p99 was 795ms on 2026-08-16); the gate's §6.2 ruling (2026-08-29) retains it as telemetry. Criterion 10 is read in its own entry above.
 
 ---
 
@@ -1039,7 +1038,7 @@ Per disconfirmer (E): if these ten + their council passes consume more than (Wav
 
 ## §15 Council pass on v0.3
 
-The three-lane v0.3 council (architect, code reviewer, live verifier) returned three CONCERNs and no BLOCK ([PR #457](https://github.com/cirwel/unitares/pull/457)); its findings landed as v0.3.1 and v0.3.2. The rule stands for any later redraft: a BLOCK calls for a new version, not another amendment fold, and a new bias signature means the substrate question itself needs re-litigation.
+The three-lane v0.3 council (architect, code reviewer, live verifier) returned three CONCERNs and no BLOCK ([PR #457](https://github.com/cirwel/unitares/pull/457)); its findings landed as v0.3.1 and v0.3.2. Parent V0.4 retired the escalation rule ("a new bias signature → relitigate the substrate question") for the substrate decision; bias signatures remain design-review signal on this RFC, and a BLOCK calls for a new version, not another amendment fold.
 
 ---
 

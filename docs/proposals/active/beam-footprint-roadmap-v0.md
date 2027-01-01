@@ -6,7 +6,7 @@
 
 **How to read this.** The V0.4 RESOLUTION governs; the V0.3 RESOLUTION is the original migration commit and inherits the v0.1 cut below. Council passes apply to technical scope (each wave's RFC), not to the migration call, which is an operator decision.
 
-**Earlier text.** The roadmap before this condensation is at [commit `20cf4efe9`](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-footprint-roadmap-v0.md). It holds the v0.3.1 to v0.3.4 amendments and council folds, the superseded V0.2 and V0.1 destinations, the 2026-05-04 falsifying-measurement amendment, the v0 control-plane cut, the Read A versus Read B cost analysis, the per-wave v0.1 specifications and the source lists. The sections the V0.4 block cites by letter (V0.3.1 §B2, §B3, §B4, §C2, §C3) are there; their substance is specified in [`beam-wave-3-handler-dispatch.md`](beam-wave-3-handler-dispatch.md) §2 to §5 and its owed council passes, and Stop sign #4 is carried in §Stop signs below.
+**Earlier text.** The roadmap before this condensation is at [commit `20cf4efe9`](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-footprint-roadmap-v0.md). It holds the v0.3.1 to v0.3.4 amendments and council folds, the superseded V0.2 and V0.1 destinations, the 2026-05-04 falsifying-measurement amendment, the v0 control-plane cut, the Read A versus Read B cost analysis, the per-wave v0.1 specifications and the source lists. The V0.4 block cites V0.3.1 §B2, §B3, §B4, §C2 and §C3. §B3's rule binds every wave RFC and is kept in §"Rules binding on every wave RFC" below; §B4 was its Wave 1 instance. For Wave 3, §B2, §C2 and §C3 are specified in [`beam-wave-3-handler-dispatch.md`](beam-wave-3-handler-dispatch.md) §2, §5 and §4, and Stop sign #4 is carried in §Stop signs below.
 
 ## Wave status
 
@@ -20,6 +20,19 @@
 | — | Check-in intake on BEAM ([`checkin-intake-on-beam-v0.md`](checkin-intake-on-beam-v0.md)) | Stages 0 and 1 authorised 2026-12-24 |
 
 Lease-plane resident Phase B is open (PR #476, 2026-05-20). Lease RPC latency and the ODE step are recorded and persisted to `metrics.series` (PRs #480, #481).
+
+## Rules binding on every wave RFC
+
+**State ownership and rollback during transition (V0.3.1 §B3, 2026-05-05).** Every migrating surface has a Python predecessor holding state. For each one, the wave's RFC MUST cover:
+
+- **Single source of truth per state surface** during the transition window (Python-side, BEAM-side, or shadow-mode dual-write with one canonical reader).
+- **Cutover semantics** — direct flip / shadow-mode-then-flip / dual-write-then-converge. Default presumption: shadow mode for ≥1 cycle of meaningful traffic before flip.
+- **State format compatibility** — if BEAM writes the same on-disk file, the schema MUST be backwards-compatible with the Python reader OR a documented migration shim is provided. Default: BEAM does NOT modify the Python-readable format until Wave-N+1 explicitly changes the canonical reader.
+- **Rollback procedure** — named launchctl/systemd command sequence, state-file restoration step, and explicit acknowledgement of which side keeps writing during the rollback window.
+
+**REST surface preservation.** Watcher, Sentinel, Vigil, the SDK and external partners reach governance MCP over REST (for example `post_finding` → `/api/findings`). Any port, and Read B in particular, must preserve that surface byte for byte at the boundary, or every Python agent silently breaks. The work is not free.
+
+**Wave 3 inventory: `dialectic/session.py` (V0.3.1a, 2026-05-07).** `dialectic/handlers.py::list_dialectic_sessions` and `::get_dialectic_session` belong on Wave 3's `@mcp_tool` port list, with `session.py::load_session_as_dict` and `session.py::list_all_sessions` as the functions to port (or replace with BEAM-side reads of the same tables through Postgrex). Their raw asyncpg awaits carry the substrate-tax shape; do not wrap them in `run_in_executor` in the meantime, because that is the workaround-stacking V0.3 committed past.
 
 ---
 
@@ -173,6 +186,59 @@ The "stays Python under v0.1" column is **conditional**, not permanent. Specific
 **KG retrieval placement.** KG retrieval stays Python: the query runs inside PostgreSQL whatever the caller's substrate (Apache AGE was retired in #3759), and the Python wrapper is a thin layer that does not coordinate. The handler bodies that call it port with Wave 3, so the measured in-handler amplification is expected to come down to the boundary cost of one call per KG query. That is a falsifiable prediction; Wave 3's exit criteria require "no new substrate-tax pattern at the Python-handler-body boundary".
 
 **`load_metadata_async(force=True)`.** Wave 2 audited the ~24 remaining call sites site by site (PR #354): drop `force=True` where the use is a read-only fleet overview, keep it where the use needs post-write read consistency, or replace it with a single-agent fetch.
+
+## Wave 0 prerequisite: incident-rate instrumentation
+
+The original draft cited "asyncpg/anyio incident rate trends up/down" as a falsification trigger. **There is no incident-rate measurement infrastructure in the repo.** Reviewer council finding (confirmed): no metrics-series row, no Chronicler schema, no structured event class for coordination-class failures. The triggers in the original draft were performative.
+
+Wave 0 of this roadmap, before any port: emit structured events on coordination-class failures (asyncpg connect errors, anyio task-group cancellations, executor pool exhaustion, MCP handler timeouts) and persist them in a Chronicler-readable form. Without Wave 0, no later wave's "exit criterion" can be honestly evaluated and no Read B trigger can fire on evidence rather than vibes.
+
+Wave 0 is small: a structured-event emitter in the existing Python services + a Chronicler row schema + a dashboard panel. Days of work, not weeks.
+
+### Event envelope (defined upfront, not evolved)
+
+Schemas are cheaper to design before code than after. Wave 0 commits to a stable JSONB envelope with these required fields, not ad-hoc structured logs:
+
+| Field | Type | Required | Purpose |
+|---|---|---|---|
+| `event_id` | UUID | yes | replay/dedup key |
+| `timestamp` | ISO 8601 UTC | yes | ordering and audit |
+| `service` | enum (`sentinel`, `governance_mcp`, `lease_plane`, `vigil`, `chronicler`, `watcher`) | yes | originator |
+| `event_type` | dotted enum (`coordination_failure.asyncpg_connect_error`, `coordination_failure.anyio_cancellation`, `coordination_failure.executor_pool_exhaustion`, `coordination_failure.mcp_handler_timeout`, …) | yes | category — extensible by namespace, never by ad-hoc string |
+| `agent_id` | UNITARES UUID | optional | when the event is agent-attributable |
+| `payload` | JSONB | yes | event-type-specific structure (defined per event_type, not free-form) |
+| `context` | JSONB | yes | `git_commit`, `service_pid`, `running_since`, `host` — facts about the emitter, not the event |
+
+The envelope persists in a single `audit.coordination_events` table (not per-service tables — single replay surface). Wave 0's Chronicler row schema is this envelope's projection into `metrics.series`.
+
+Stability discipline: `event_type` extends by adding new dotted namespaces, never by reusing or renaming existing ones. `payload` shape per `event_type` is documented at the time the event_type lands. This is the contract Wave 1+ will rely on; getting it ad-hoc and refactoring later is the avoidable mistake.
+
+## Wave 1 — Sentinel (re-justified on substrate-fit grounds)
+
+Shipped ([`beam-wave-1-sentinel.md`](../archive/beam-wave-1-sentinel.md)). The motivation was substrate fit, not a bug fix: a continuous fleet monitor with rule-based anomaly detection is the GenServer-per-rule-under-DynamicSupervisor shape, and OTP supervision contains failures launchd cannot.
+
+### Exit criterion (gated by Wave 0)
+
+Sentinel-on-BEAM has been the production fleet monitor for **≥ 14 days continuous** with:
+
+- zero coordination-class incidents in the Wave-0 instrumentation feed (not "trends down" — zero, attributable);
+- alarm rule parity with the Python implementation (every alarm fires the same way, verified by the existing `tests/test_sentinel_*` suite re-pointed at the BEAM endpoint);
+- supervision tree absorbs at least one induced fault (kill a worker, supervisor restarts, no manual intervention);
+- the operator does not declare success on enthusiasm — the 14-day window and the Wave 0 incident-feed must both hold before Wave 1 closes.
+
+The last bullet is the architect council's stop-sign #1, promoted from a footnote into the exit criterion.
+
+## Wave 2 — force=True cleanup + lease-integration boundary hardening + Wave 0 schema extension
+
+Shipped. Its scope items are cited by code (`src/coordination_events.py`, `src/coordination_failure_emit.py`):
+
+1. **`force=True` cleanup across all remaining ~24 sites — shipped by PR #354 (`297bf4f4`).** The audit covered `src/mcp_handlers/dialectic/handlers.py`, `dialectic/resolution.py`, `dialectic/auto_resolve.py`, `lifecycle/operations.py`, `lifecycle/mutation.py`, `lifecycle/resume.py`, `support/condition_parser.py`, `admin/handlers.py`, `identity/handlers.py`, and `agent_loop_detection.py`. Future sites still receive one of three treatments:
+   - **Drop force=True** (PR #350 pattern) where the use is read-only-fleet-overview-shaped — the in-memory cache is fresh enough.
+   - **Replace with `load_monitor_state(agent_id)` in executor** where only one agent's state needs freshness post-mutation. Cheaper than a fleet reload.
+   - **Keep force=True with explicit comment justification** where the use is post-write-consistency-shaped (mutation handler reloading to confirm the write landed) AND the consistency requirement is real (i.e., the next read MUST see the just-written state). These are the legitimate cache-coherence patterns. The Wave 2 audit makes them explicit.
+2. **Lease-integration boundary hardening.** Wave 1's Sentinel-on-BEAM speaks to governance MCP via REST. Wave 2 hardens that boundary — versioned contracts, error translation, supervised health — before Wave 3's larger handler-dispatch port takes the boundary as load-bearing. (This survives the architect council C1 ordering question because Wave 3 will reuse Wave 2's REST-contract work, just on the BEAM side after handler dispatch ports; the contract definition itself is reusable.)
+3. **Wave 0 schema extension** (folded from architect council C4): add the `coordination_failure.beam_python_boundary.*` event_type namespace before Wave 3, so Wave 3's exit criterion #3 ("no new substrate-tax pattern at the Python-handler-body boundary") is measurable. Per v0's "Stability discipline" rule, this extends by adding a new dotted namespace, never by reusing existing ones.
+4. **Tactical: `audit.coordination_events` routing fix.** The dedicated table exists with the correct schema but is empty (events go to `audit.events` via `coordination_failure_emit.py`). Dual-writing to both tables — without removing the existing audit.events path — restores the dedicated replay surface v0's Wave 0 envelope specified, without breaking the Wave 1 exit criterion's existing query. This is a Wave 2 task only because it's adjacent to the boundary work; could ship sooner if convenient.
 
 ## MCP SDK gate (v0.1)
 
