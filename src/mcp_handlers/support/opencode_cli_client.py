@@ -164,8 +164,9 @@ def _remaining_s(deadline: float) -> int:
 def _on_signal(signum: int, _frame: object) -> None:
     proc = _ACTIVE_PROC
     captured = ""
-    if proc is not None and proc.poll() is None:
-        _stop(proc)
+    if proc is not None:
+        if proc.poll() is None:
+            _stop(proc)
         try:
             captured, _ = proc.communicate(timeout=KILL_GRACE_S)
         except Exception:  # noqa: BLE001
