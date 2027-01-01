@@ -990,6 +990,19 @@ update-branch loop (`unitares-governance-plugin` uses manual
     checks pass or head advances past the retried head. `BEHIND` failures
     without an active retry on that head update onto `master` and re-run;
     still-failing `merge-retried` PRs stay skipped across base moves.
+  - **Failures `master` shares:** when every failing check on a PR is also
+    failing on the `master` commit the tick judges against (the newest
+    finished, non-skipped run of each name, read with `filter=all`; a
+    failing status context is matched against the base's commit statuses), the PR
+    waits for `master` (first for its other checks to finish, and ahead of
+    the macOS infra lane): no re-run, no update, no `merge-retried`. One it
+    already carries comes off, at most once per approval, so a flaky `master`
+    cannot cycle it. It is recorded `automation_broken`/`base-red`, never
+    adoptable, with one notice per head; `ready-when-validated` drafts get the
+    same. A PR whose own checks pass (such as the fix) still arms. Matching is
+    by check name, so a PR's own failure inside a check `master` also fails
+    shows only once `master` is green. An unreadable `master` falls back to
+    the rule above.
   - **Unassigned macOS runner starvation** (`macos platform tests` cancelled
     with no runner, no steps, `"was not acquired by Runner"` annotation, all
     other jobs passed/skipped; verified by
