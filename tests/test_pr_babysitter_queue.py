@@ -2719,6 +2719,27 @@ def test_an_old_declaration_nobody_pinned_must_be_renewed(tmp_path: Path) -> Non
     assert "was never pinned" in out
 
 
+def _review_cap_check(tmp_path: Path, body: str, *, sha: str = "sha1", pr_num: int = 1,
+                      capability: bool = True, conclusion: str = "success",
+                      title: str = "clean (codex, antigravity)") -> None:
+    import hashlib
+    body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    marker = f"<!-- unitares-review-check body_sha256={body_sha} capability={'1' if capability else '0'} -->"
+    d = tmp_path / "gh"
+    d.mkdir(exist_ok=True)
+    (d / f"checkruns_{sha}.json").write_text(json.dumps({
+        "check_runs": [{
+            "name": "review",
+            "external_id": f"unitares-review:{pr_num}:{sha}",
+            "status": "completed",
+            "conclusion": conclusion,
+            "started_at": "2026-01-01T00:00:00Z",
+            "completed_at": "2026-01-01T00:01:00Z",
+            "output": {"title": title, "summary": f"{title}\n\n{marker}"},
+        }]
+    }))
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -2728,6 +2749,7 @@ def test_an_old_declaration_nobody_pinned_must_be_renewed(tmp_path: Path) -> Non
 )
 def test_a_capability_draft_on_a_two_family_path_is_promoted(tmp_path: Path, body: str) -> None:
     _review_policy(tmp_path, "f")
+    _review_cap_check(tmp_path, body)
     calls, _ = _run(tmp_path, [_declared(body=body)], timelines={1: _declaration()})
     assert calls == PROMOTE
 
@@ -2738,10 +2760,11 @@ def test_a_capability_draft_outside_two_family_paths_or_waived_is_not_promoted(t
     assert "outside two-family review paths" in out
 
     _review_policy(tmp_path, "f")
-    _review_title(
+    _review_cap_check(
         tmp_path,
-        "second family waived by the operator (2 changed line(s) on f; have: openai): tiny",
+        "Classification: capability",
         sha="sha1",
+        title="second family waived by the operator (2 changed line(s) on f; have: openai): tiny",
     )
     calls, out = _run(tmp_path, [_declared(body="Classification: capability")], timelines={1: _declaration()})
     assert calls == []
@@ -3887,3 +3910,86 @@ def test_queued_prs_do_not_defer_review_request_and_cannot_deadlock_recovery(tmp
     )
     calls, _ = _run(tmp_path, [already_labelled], timelines={1: _declaration()})
     assert calls == []
+
+
+@pytest.mark.parametrize("review", ["NEUTRAL", None])
+def test_unlisted_capability_pr_is_not_armed_without_passing_review(tmp_path: Path, review: str | None) -> None:
+    checks = [] if review is None else [_check("review", review, run=5)]
+    pr = _pr(1, head="aaa", body="Adds a tool.\n\nClassification: capability\n", review=None, checks=checks)
+    calls, out = _run(tmp_path, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls if "--auto" in c]
+    assert "required on a capability PR" in out
+    if review == "NEUTRAL":
+        assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+    else:
+        assert calls == []
+
+
+def test_unlisted_pr_reclassified_to_capability_mid_tick_is_not_armed(tmp_path: Path) -> None:
+    # Snapshot shows `Classification: fix` with a passing review (single-family
+    # on a fix PR), while the live pre-arm read shows `Classification: capability`.
+    pr = _pr(1, head="aaa", body="Fixes bug.\n\nClassification: fix\n", review="SUCCESS")
+    (tmp_path / "gh").mkdir()
+    (tmp_path / "gh" / "prs_live.json").write_text(
+        json.dumps([{**pr, "body": "Adds a tool.\n\nClassification: capability\n"}])
+    )
+    calls, out = _run(tmp_path, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls if "--auto" in c]
+    assert "#1 became classified as capability since this tick began" in out
+
+
+def test_capability_pr_requires_review_check_matching_current_body_before_arming(tmp_path: Path) -> None:
+    cap_body = "Adds a tool.\n\nClassification: capability\n"
+    fix_body = "Fixes bug.\n\nClassification: fix\n"
+    pr = _pr(1, head="aaa", body=cap_body, review="SUCCESS")
+
+    # 1. Reclassified fix -> capability BEFORE the tick's initial snapshot:
+    # review=SUCCESS on the head only evaluated the old `fix` body (capability=0),
+    # so the queue must NOT arm it even though snapshot and live bodies match.
+    d_stale = tmp_path / "stale_fix_review"
+    d_stale.mkdir()
+    _review_cap_check(d_stale, fix_body, sha="aaa", capability=False)
+    calls_stale, out_stale = _run(d_stale, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls_stale if "--auto" in c]
+    assert "has not yet evaluated the current capability PR body" in out_stale
+
+    # 2. Already-armed PR reclassified to capability with stale fix review is disarmed.
+    d_armed = tmp_path / "armed_stale"
+    d_armed.mkdir()
+    _review_cap_check(d_armed, fix_body, sha="aaa", capability=False)
+    pr_armed = _pr(1, head="aaa", body=cap_body, review="SUCCESS", armed_min_ago=10)
+    calls_armed, out_armed = _run(d_armed, [pr_armed], compares={"aaa": PLAIN}, arms={1: 10}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert calls_armed and calls_armed[0] == "pr merge 1 -R o/r --disable-auto"
+    assert "has not yet evaluated the current capability PR body" in out_armed
+
+    # 3. Body edit on a capability PR mid-tick defers arming even when snapshot check matched.
+    d1 = tmp_path / "edited"
+    (d1 / "gh").mkdir(parents=True)
+    _review_cap_check(d1, cap_body, sha="aaa", capability=True)
+    (d1 / "gh" / "prs_live.json").write_text(
+        json.dumps([{**pr, "body": cap_body + "\nEdited mid-tick.\n"}])
+    )
+    calls, out = _run(d1, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls if "--auto" in c]
+    assert "#1 body changed on a capability PR since this tick began" in out
+
+    # 4. Unchanged capability PR whose review check evaluated THIS body under capability=1 arms.
+    d2 = tmp_path / "unchanged"
+    d2.mkdir()
+    _review_cap_check(d2, cap_body, sha="aaa", capability=True)
+    calls_ok, _ = _run(d2, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert any("--auto" in c for c in calls_ok)
+
+
+def test_capability_body_marker_format_matches_review_gate() -> None:
+    import sys
+    repo_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo_root / "scripts" / "dev"))
+    import review_gate as rg
+    body = "Adds a tool.\n\nClassification: capability\n"
+    marker = rg.review_check_body_marker(body, capability=True)
+    script = (repo_root / "scripts" / "ops" / "pr-babysitter.sh").read_text()
+    assert 'marker="<!-- unitares-review-check body_sha256=${body_sha} capability=1 -->"' in script
+    assert marker.startswith("<!-- unitares-review-check body_sha256=")
+    assert marker.endswith(" capability=1 -->")
+

@@ -1315,7 +1315,7 @@ def _lookup_for(writer: str, started: datetime, settled: datetime) -> dict:
 @pytest.mark.parametrize("backend", sorted(GRAPHS))
 @pytest.mark.parametrize("writer", [BOUND_UUID, ANON_WRITER])
 async def test_the_store_lookup_lists_exactly_this_writers_rows_in_the_window(
-    live_postgres_backend, backend, writer
+    live_postgres_backend, backend, writer, no_live_embeddings
 ):
     if writer == ANON_WRITER:
         writer = _anonymous_writer()

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""vigil-hygiene — weekly branch hygiene sweep.
+"""Branch hygiene sweep.
 
-Runs once per week via launchd. Prunes [gone] local branches only after
+Intended to be scheduled externally (for example via cron or a deployment-owned
+launchd plist). Prunes [gone] local branches only after
 checking that their commits are merged or patch-equivalent, removes their
 worktrees (when clean), and deletes origin branches whose commits are all
 squash-merged. Reports HOLD branches with unique commits for human salvage
@@ -474,7 +475,7 @@ def _sweep_inner(repo: Path, dry_run: bool = True) -> SweepReport:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="vigil-hygiene weekly branch sweep")
+    parser = argparse.ArgumentParser(description="Weekly branch hygiene sweep")
     parser.add_argument(
         "--repo",
         default=os.environ.get("UNITARES_REPO", str(Path(__file__).resolve().parents[3])),

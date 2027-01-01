@@ -464,6 +464,230 @@ class TestRunKgAudit:
 
 # =============================================================================
 # Tests: handle_audit_knowledge_graph (MCP handler)
+class TestAuditExclusions:
+    """exclude_types / exclude_tags shape top_stale before it is cut."""
+
+    @staticmethod
+    def _graph():
+        mirrors = [
+            _make_discovery(id=f"mirror-{i}", age_days=300 - i, tags=["source-claude-memory", "host"])
+            for i in range(5)
+        ]
+        rules = [_make_discovery(id=f"rule-{i}", type="rule", age_days=200 - i) for i in range(3)]
+        notes = [_make_discovery(id=f"note-{i}", age_days=100 - i) for i in range(2)]
+        return _make_mock_graph({"open": mirrors + rules + notes})
+
+    @staticmethod
+    async def _audit(graph, **kwargs):
+        with patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, return_value=graph):
+            from src.knowledge_graph_lifecycle import run_kg_audit
+            return await run_kg_audit(scope="open", **kwargs)
+
+    @pytest.mark.asyncio
+    async def test_without_exclusions_old_rows_fill_the_list(self):
+        result = await self._audit(self._graph(), top_n=3)
+        assert [e["id"] for e in result["top_stale"]] == ["mirror-0", "mirror-1", "mirror-2"]
+        assert result["top_stale_matching_total"] == 10
+        assert result["top_stale_truncated"] is True
+        # Always present, so a caller can tell this server reads exclusions.
+        assert result["top_stale_exclusions"] == {
+            "excluded_count": 0, "applied_types": [], "applied_tags": [],
+        }
+
+    @pytest.mark.asyncio
+    async def test_exclusions_apply_before_the_cut(self):
+        """The rows behind the excluded ones are reached, however short the list."""
+        result = await self._audit(
+            self._graph(), top_n=3,
+            exclude_types=["Rule"], exclude_tags=["source-*-memory"],
+        )
+        assert [e["id"] for e in result["top_stale"]] == ["note-0", "note-1"]
+        assert result["top_stale_matching_total"] == 2
+        assert result["top_stale_truncated"] is False
+        assert result["top_stale_exclusions"] == {
+            "excluded_count": 8, "applied_types": ["rule"], "applied_tags": ["source-*-memory"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_counts_add_up_and_buckets_still_include_excluded_rows(self):
+        graph = self._graph()
+        plain = await self._audit(graph, top_n=3)
+        filtered = await self._audit(
+            graph, top_n=1, exclude_types=["rule"], exclude_tags=["source-*-memory", "host"],
+        )
+        assert filtered["buckets"] == plain["buckets"]
+        assert filtered["total_audited"] == plain["total_audited"] == 10
+        # A row matching two filters is counted once.
+        assert filtered["top_stale_exclusions"]["excluded_count"] == 8
+        assert (
+            filtered["top_stale_matching_total"]
+            + filtered["top_stale_exclusions"]["excluded_count"]
+            == filtered["buckets"]["stale"] + filtered["buckets"]["candidate_for_archive"]
+        )
+        assert filtered["top_stale_truncated"] is True
+
+    @pytest.mark.asyncio
+    async def test_exact_tag_and_wildcard_tag(self):
+        graph = _make_mock_graph({"open": [
+            _make_discovery(id="exact", age_days=90, tags=["operator-decision"]),
+            _make_discovery(id="near", age_days=80, tags=["operator-decision-pending"]),
+            _make_discovery(id="hermes", age_days=70, tags=["hermes-memory-mirror"]),
+            _make_discovery(id="codex", age_days=60, tags=["Source-Codex-Memory"]),
+        ]})
+        result = await self._audit(
+            graph, top_n=10, exclude_tags=["operator-decision", "source-*-memory"]
+        )
+        assert [e["id"] for e in result["top_stale"]] == ["near", "hermes"]
+
+    @pytest.mark.parametrize("pattern, tag, expected", [
+        ("source-*-memory", "source-claude-memory", True),
+        ("source-*-memory", "source--memory", True),
+        ("source-*-memory", "source-memory", False),
+        ("source-*-memory", "xsource-a-memory", False),
+        ("source-*-memory", "source-a-memory-x", False),
+        ("a*b*c", "a-b-b-c", True),
+        ("a*b*c", "acb", False),
+        ("*-memory", "claude-memory", True),
+        ("slug-*", "slug-", True),
+        ("a?c*", "abc", False),
+        ("a?c*", "a?cd", True),
+        ("x[1]*", "x1", False),
+        ("x[1]*", "x[1]y", True),
+        ("a.c*", "abc", False),
+        ("ab*ab", "ab", False),
+        ("ab*ab", "abab", True),
+    ])
+    def test_star_is_the_only_wildcard_and_matches_a_whole_tag(self, pattern, tag, expected):
+        from src.knowledge_graph_lifecycle import _star_match
+        assert _star_match(pattern, tag) is expected
+
+    def test_matching_a_long_tag_against_many_stars_is_quick(self):
+        import time
+        from src.knowledge_graph_lifecycle import _star_match
+        started = time.perf_counter()
+        assert _star_match("a*" * 60 + "b", "a" * 128) is False
+        assert time.perf_counter() - started < 0.5
+
+    @pytest.mark.parametrize("name, bad", [
+        ("exclude_types", "rule"),
+        ("exclude_types", {"rule": 1}),
+        ("exclude_types", ["rule", 3]),
+        ("exclude_types", ["rule", "  "]),
+        ("exclude_types", ["x" * 129]),
+        ("exclude_types", [f"t{i}" for i in range(51)]),
+        ("exclude_types", ["ru*"]),
+        ("exclude_tags", "source-*-memory"),
+        ("exclude_tags", [None]),
+        ("exclude_tags", [""]),
+        ("exclude_tags", ["*"]),
+        ("exclude_tags", ["***"]),
+        ("exclude_tags", [" * "]),
+        ("exclude_tags", [f"t{i}" for i in range(51)]),
+    ])
+    @pytest.mark.asyncio
+    async def test_an_unusable_exclusion_is_refused_not_dropped(self, name, bad):
+        from src.knowledge_graph_lifecycle import AuditExclusionError
+        with pytest.raises(AuditExclusionError):
+            await self._audit(self._graph(), top_n=3, **{name: bad})
+
+    @pytest.mark.asyncio
+    async def test_empty_or_absent_exclusions_exclude_nothing(self):
+        for value in (None, [], ()):
+            result = await self._audit(
+                self._graph(), top_n=3, exclude_types=value, exclude_tags=value
+            )
+            assert result["top_stale_matching_total"] == 10
+            assert result["top_stale_exclusions"]["excluded_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_values_are_normalized_and_repeated_stars_collapse(self):
+        result = await self._audit(
+            self._graph(), top_n=10,
+            exclude_types=[" Rule ", "rule"], exclude_tags=["SOURCE-**-memory"],
+        )
+        assert result["top_stale_exclusions"] == {
+            "excluded_count": 8, "applied_types": ["rule"], "applied_tags": ["source-*-memory"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_rows_with_malformed_tags_are_not_excluded_and_do_not_raise(self):
+        odd = _make_discovery(id="odd", age_days=90)
+        odd.tags = [None, 5]
+        untyped = _make_discovery(id="untyped", age_days=80)
+        untyped.type = None
+        result = await self._audit(
+            _make_mock_graph({"open": [odd, untyped]}),
+            top_n=10, exclude_types=["rule"], exclude_tags=["a*"],
+        )
+        assert [e["id"] for e in result["top_stale"]] == ["odd", "untyped"]
+
+    @staticmethod
+    async def _handle(arguments, graph=None, audit=None):
+        from src.mcp_handlers.knowledge.handlers import handle_audit_knowledge_graph
+        with patch("src.mcp_handlers.context.get_context_resolved_agent_id",
+                   return_value="test-agent"):
+            if audit is not None:
+                with patch("src.knowledge_graph_lifecycle.run_kg_audit", audit):
+                    result = await handle_audit_knowledge_graph(arguments)
+            else:
+                with patch("src.knowledge_graph.get_knowledge_graph",
+                           new_callable=AsyncMock, return_value=graph):
+                    result = await handle_audit_knowledge_graph(arguments)
+        return json.loads(result[0].text if hasattr(result[0], "text") else result[0])
+
+    @pytest.mark.asyncio
+    async def test_handler_passes_exclusions_through(self):
+        mock_audit = AsyncMock(return_value={
+            "timestamp": "", "scope": "open", "total_audited": 0,
+            "buckets": {}, "top_stale": [], "model_assessment": None, "thresholds": {},
+        })
+        await self._handle({
+            "scope": "open", "top_n": 100,
+            "exclude_types": ["rule"], "exclude_tags": ["source-*-memory"],
+        }, audit=mock_audit)
+        assert mock_audit.call_args.kwargs["exclude_types"] == ["rule"]
+        assert mock_audit.call_args.kwargs["exclude_tags"] == ["source-*-memory"]
+
+    @pytest.mark.asyncio
+    async def test_handler_refuses_an_unusable_exclusion(self):
+        parsed = await self._handle(
+            {"scope": "open", "exclude_tags": ["*"]}, graph=self._graph()
+        )
+        assert parsed.get("success") is False
+        assert "Invalid audit exclusion" in parsed.get("error", "")
+        assert "audit" not in parsed
+
+    @pytest.mark.asyncio
+    async def test_handler_marks_truncation_by_the_serializer_cap(self):
+        """Asked for more than the response can carry, the list is cut again
+        after the audit's own cut; the flag has to say so."""
+        graph = _make_mock_graph({"open": [
+            _make_discovery(id=f"n{i}", age_days=400 - i) for i in range(130)
+        ]})
+        parsed = await self._handle({"scope": "open", "top_n": 500}, graph=graph)
+        audit = parsed["audit"]
+        assert audit["top_stale_matching_total"] == 130
+        assert audit["top_stale_truncated"] is True
+        assert sum(1 for e in audit["top_stale"] if isinstance(e, dict)) == 100
+
+        parsed = await self._handle({"scope": "open", "top_n": 100}, graph=_make_mock_graph({
+            "open": [_make_discovery(id=f"n{i}", age_days=400 - i) for i in range(100)]
+        }))
+        assert parsed["audit"]["top_stale_truncated"] is False
+
+    def test_schema_declares_the_exclusions_for_audit(self):
+        from src.mcp_handlers.schemas.knowledge import KnowledgeParams
+        params = KnowledgeParams(
+            action="audit", exclude_types=["rule"], exclude_tags=["source-*-memory"]
+        )
+        assert params.exclude_types == ["rule"]
+        assert params.exclude_tags == ["source-*-memory"]
+        with pytest.raises(Exception):
+            KnowledgeParams(action="audit", exclude_types=[f"t{i}" for i in range(51)])
+        with pytest.raises(Exception):
+            KnowledgeParams(action="audit", exclude_tags="source-*-memory")
+
+
 # =============================================================================
 
 class TestHandleAuditKnowledgeGraph:
@@ -527,6 +751,8 @@ class TestHandleAuditKnowledgeGraph:
             top_n=5,
             use_model=True,
             agent_id="test-agent",
+            exclude_types=None,
+            exclude_tags=None,
         )
 
     @pytest.mark.asyncio
@@ -567,6 +793,8 @@ class TestHandleAuditKnowledgeGraph:
             top_n=10,
             use_model=False,
             agent_id=None,
+            exclude_types=None,
+            exclude_tags=None,
         )
 
     @pytest.mark.asyncio

@@ -8,22 +8,34 @@ servers, BEAM residents, or any cleanup request from the operator.
 Before the final response, if you created actionable KG findings this session,
 revisit at most three of your own still-open bugs, questions or improvements.
 Use the UUID returned by this process's `start_session` (not a display name,
-predecessor or harness account), and the existing read:
+predecessor or harness account). Under default progressive advertisement,
+`knowledge` and `update_finding` are invoked via `use_tool`:
 
-~~~text
-knowledge(action="search", agent_id_filter="<this process UUID>",
-          status="open", limit=10, include_details=false, response_mode="lean")
-~~~
+```json
+use_tool({
+  "tool_name": "knowledge",
+  "arguments": {
+    "action": "search",
+    "agent_id_filter": "<this process UUID>",
+    "status": "open",
+    "limit": 10,
+    "include_details": false,
+    "response_mode": "lean"
+  }
+})
+```
 
-Open details for candidates you can assess. If addressed, use the existing
-`update_finding` with a closure class and evidence; `fix_verified` needs both
-deployment and a positive observation, so a merged PR alone is insufficient.
-Otherwise keep it open with a brief unresolved condition or artifact pointer
-when that adds information. Permanent insights, decisions and ordinary notes
-may legitimately stay open. This is a bounded reminder, not a quota or an
-extra check-in. If you wrote no actionable findings, the graph is unavailable,
-or the remaining claims cannot be verified now, continue closeout; do not
-mint an identity just for this reminder or automatically archive anything.
+Open details for candidates you can assess. If addressed, close via
+`use_tool(tool_name="update_finding", arguments={"discovery_id": "...", "status": "resolved", "closure_class": "fix_verified", "closure_evidence": {"deployed": "...", "observed": "..."}, "resolution_notes": "..."})`
+(passing structured `closure_evidence`: `{"deployed", "observed"}` for
+`fix_verified` — a merged PR alone is insufficient until deployed and positively
+observed — or `{"window", "instrument_check"}` for `unobserved`). Otherwise keep
+it open with a brief unresolved condition or artifact pointer when that adds
+information. Permanent insights, decisions and ordinary notes may legitimately
+stay open. This is a bounded reminder, not a quota or an extra check-in. If you
+wrote no actionable findings, the graph is unavailable, or the remaining claims
+cannot be verified now, continue closeout; do not mint an identity just for this
+reminder or automatically archive anything.
 
 First run a non-mutating check:
 

@@ -83,7 +83,7 @@ Beyond per-line edits, two structural issues will prevent a fresh install:
    - `db/postgres/README.md:30` (instructional, but no Intel alternative shown)
 
    On an Intel Mac the prefix is `/usr/local/opt/postgresql@17/bin`. **Fix:** replace each with `PG_BIN="$(brew --prefix postgresql@17)/bin"`. The `chronicler.plist.template:48` PATH already covers both prefixes — pattern to follow.
-3. **Apache AGE has no Homebrew formula.** `db/postgres/README.md` walks through `git clone apache/age && make && make install` against `pg_config`. Real failure modes: Xcode CLT missing; `bison`/`flex` versions mismatch; AGE tag not pinned to a known-good against PG 17. The install playbook needs to pin AGE 1.7.0 explicitly and surface build failures with a link to the AGE issue tracker.
+3. ~~**Apache AGE has no Homebrew formula.**~~ ✅ **Resolved (AGE retired).** Plain PostgreSQL 17 with standard contrib extensions (`pgcrypto`, `pg_trgm`; optional `pgvector` for `bge-m3`/HNSW) is the sole canonical knowledge graph backend, storing edges in `knowledge.discovery_edges`. Apache AGE is retired and no longer required to build or run UNITARES (see [PLAYBOOK.md](PLAYBOOK.md)).
 
 ---
 
@@ -112,7 +112,7 @@ These appear in the audit but need no change. Listed so future audits don't re-f
 | Port `8767` | Governance MCP (Mac) — `src/mcp_server.py`, dashboards, all governance clients | Canonical governance port |
 | Port `8766` | Anima MCP (Pi) — `scripts/ops/health_watchdog.sh`, plus skill docs | Canonical anima/Lumen port; lives on a different host |
 | Port `8768` | Gateway MCP (Mac) — `src/gateway/constants.py`, `src/gateway_server.py` | Reduced-surface proxy (6 tools vs the full governance catalog on 8767) for weak external clients; same host as 8767 but **different process** |
-| `claude-ai_UNITARES` and `unitares-governance` MCP names | MCP client configs across plugin repos | Stable IDs that external clients persist; renaming churns user state |
+| `claude-ai_UNITARES` and older `unitares-governance` MCP server names (new installs use `unitares`) | MCP client configs across plugin repos | Stable IDs that external clients persist; renaming churns user state |
 
 **The pattern that will trip a future agent:** they'll see `8767` everywhere in governance code and `8766` in one watchdog line, "fix" the watchdog to `8767`, and silently break the anima health check. Reference the `DEFINITIVE_PORTS.md` table before changing any port literal.
 

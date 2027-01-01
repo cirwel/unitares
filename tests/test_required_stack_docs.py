@@ -18,7 +18,12 @@ from src.db.postgres_backend import REQUIRED_EXTENSIONS
 REPO = Path(__file__).resolve().parent.parent
 
 # How the contract docs' Stack section names each extension.
-_STACK_NAMES = {"age": "AGE", "vector": "pgvector"}
+_STACK_NAMES = {"pgcrypto": "pgcrypto", "pg_trgm": "pg_trgm"}
+
+
+def test_retired_and_optional_extensions_are_not_required():
+    assert "age" not in REQUIRED_EXTENSIONS
+    assert "vector" not in REQUIRED_EXTENSIONS
 
 
 @pytest.mark.parametrize("ext", REQUIRED_EXTENSIONS)

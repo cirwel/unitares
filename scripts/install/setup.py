@@ -29,6 +29,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
@@ -96,9 +97,10 @@ _REMEDIATION_NOTES = {
         "creation and ownership-marking commands in docs/install/PLAYBOOK.md "
         "before applying bootstrap. Use migrations for an existing installation.",
     "pg_extensions":
-        "AGE + pgvector require a database superuser. Homebrew PostgreSQL makes "
-        "the current macOS user the local superuser; it does not create a "
-        "postgres role by default.",
+        "Creating PostgreSQL extensions (pgcrypto, pg_trgm; optional pgvector) "
+        "requires a database superuser. Homebrew PostgreSQL makes the current "
+        "macOS user the local superuser; it does not create a postgres role by "
+        "default.",
     "redis_continuity":
         "The server can boot without Redis only in degraded local-only mode. "
         "That is suitable for a demo, not production session continuity.",
@@ -140,8 +142,8 @@ def _build_migrations_command() -> str:
     """Return the canonical fresh-database bootstrap command.
 
     The bootstrap script owns the non-trivial ordering between base schemas,
-    migrations, partition functions, and the AGE graph. Reconstructing that
-    order here previously created a second, incomplete install path.
+    migrations, and partition functions. Reconstructing that order here
+    previously created a second, incomplete install path.
     """
     return "./scripts/install/bootstrap_postgres.sh --dry-run"
 
@@ -277,6 +279,38 @@ def detect_clients(home: Path) -> dict[str, dict]:
 DEFAULT_DB_URL = "postgresql://localhost:5432/governance"
 
 
+MCP_SERVER_NAME = "unitares"
+# Name this wizard printed before; clients may still have an entry under it.
+OLD_MCP_SERVER_NAME = "unitares-governance"
+
+
+def old_entry_note(config_path: str, fmt: str) -> str:
+    """Advice when the client's config still has an entry under the old name.
+
+    Two entries for one server connect twice, so the old one should be renamed
+    rather than left beside the new snippet. A config that is missing or cannot
+    be read or parsed gives no advice.
+    """
+    try:
+        text = Path(config_path).read_text(encoding="utf-8")
+        if fmt == "json":
+            servers = json.loads(text).get("mcpServers", {})
+        elif fmt == "toml":
+            servers = tomllib.loads(text).get("mcp_servers", {})
+        else:
+            return ""
+        found = OLD_MCP_SERVER_NAME in servers
+    except (OSError, ValueError, AttributeError, TypeError):
+        return ""
+    if not found:
+        return ""
+    return (
+        f"This file already has an entry named {OLD_MCP_SERVER_NAME}, the old name. "
+        f"Rename or replace it instead of adding a second one, and update any "
+        f"permission rules that use the old name."
+    )
+
+
 def build_snippet(
     client: str,
     config_path: str,
@@ -306,7 +340,7 @@ def build_snippet(
     elif fmt == "json":
         snippet = json.dumps(
             {
-                "unitares-governance": {
+                MCP_SERVER_NAME: {
                     "command": "python3",
                     "args": [server_path],
                     "env": env,
@@ -325,10 +359,10 @@ def build_snippet(
             f'{k} = "{_toml_str(v)}"' for k, v in env.items()
         )
         snippet = (
-            f"[mcp_servers.unitares-governance]\n"
+            f"[mcp_servers.{MCP_SERVER_NAME}]\n"
             f'command = "python3"\n'
             f'args = ["{_toml_str(server_path)}"]\n\n'
-            f"[mcp_servers.unitares-governance.env]\n"
+            f"[mcp_servers.{MCP_SERVER_NAME}.env]\n"
             f"{env_lines}\n"
         )
     else:
@@ -340,6 +374,7 @@ def build_snippet(
         client=client,
         config_path=config_path,
         snippet=snippet,
+        note=old_entry_note(config_path, fmt),
     )
 
 
@@ -486,6 +521,8 @@ def render_text(result: dict, use_color: bool) -> str:
         for item in by_phase[3]:
             lines.append(f"\n# Client: {item.client}")
             lines.append(f"# Paste into: {item.config_path}")
+            if item.note:
+                lines.append(f"# Note: {item.note}")
             lines.append(item.snippet)
 
     if result["doctor_final"]:

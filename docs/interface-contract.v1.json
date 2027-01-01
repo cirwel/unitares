@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.11.0",
+  "version": "3.14.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "67e6f82c4a2f43733e1281015fa880407ca10216587851ce79954cb633049857",
+  "surface_sha256": "fd1fa8ac78d85a4848d39c7761ccd6b3d12772c0a2e051e2aa592b5cf73f6167",
   "capabilities": [
     {
       "name": "start_session",
@@ -400,7 +400,7 @@
       "name": "knowledge",
       "implementation": "knowledge",
       "kind": "canonical_tool",
-      "input_schema_sha256": "27e20f84ebff6dd2a97ba650d0b912da3451692f8016b4a5598cdf5cc71206aa",
+      "input_schema_sha256": "faf8f5b515d19c97ed3937eb2f693d5ad5283240a8bc5d428f567b5c6cf5bd8b",
       "transport_names": {
         "mcp_streamable_http": "knowledge",
         "rest_v1_tools": "knowledge",
@@ -592,6 +592,17 @@
         "mcp_streamable_http": "record_progress_pulse",
         "rest_v1_tools": "record_progress_pulse",
         "stdio": "record_progress_pulse"
+      }
+    },
+    {
+      "name": "agent_mail",
+      "implementation": "agent_mail",
+      "kind": "canonical_tool",
+      "input_schema_sha256": "b2c3940d190bf3d4d026d402493f87c09ffb562acffe3be2912491b8261c4a39",
+      "transport_names": {
+        "mcp_streamable_http": "agent_mail",
+        "rest_v1_tools": "agent_mail",
+        "stdio": "agent_mail"
       }
     }
   ],

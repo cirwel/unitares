@@ -2,7 +2,7 @@
 
 The primitive itself is covered by test_seed_genesis_from_parent.py.
 This file covers the fire-and-forget helper in mcp_handlers.identity.handlers
-that the onboard flow schedules alongside the SPAWNED edge task.
+that the onboard flow schedules alongside the R1 score task.
 """
 
 from unittest.mock import AsyncMock, patch

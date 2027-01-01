@@ -979,7 +979,7 @@ class TestIssue165HealthCapabilitySplit:
              patch("src.db.get_db", return_value=mock_db), \
              patch("src.embeddings.embeddings_available", return_value=False), \
              patch("src.knowledge_graph.backend_supports_semantic_search", return_value=True), \
-             patch("src.knowledge_graph.selected_backend_name", return_value="age"), \
+             patch("src.knowledge_graph.selected_backend_name", return_value="postgres"), \
              patch("src.calibration_db.calibration_health_check_async",
                    new_callable=AsyncMock,
                    return_value={"status": "healthy", "backend": "postgres"}), \
@@ -1067,7 +1067,7 @@ class TestIssue165HealthCapabilitySplit:
              patch("src.db.get_db", return_value=mock_db), \
              patch("src.embeddings.embeddings_available", return_value=False), \
              patch("src.knowledge_graph.backend_supports_semantic_search", return_value=True), \
-             patch("src.knowledge_graph.selected_backend_name", return_value="age"), \
+             patch("src.knowledge_graph.selected_backend_name", return_value="postgres"), \
              patch("src.calibration_db.calibration_health_check_async",
                    new_callable=AsyncMock,
                    return_value={"status": "healthy", "backend": "postgres"}), \
@@ -1087,6 +1087,9 @@ class TestIssue165HealthCapabilitySplit:
         assert kg["semantic_search_reachable"] is False
         assert "warning" not in kg
         assert "full-text search" in kg["note"]
+        assert "UNITARES_EMBEDDING_RUNTIME=numpy" in kg["note"]
+        assert "docker-compose.full.yml" in kg["note"]
+        assert "the Docker quickstart's default" not in kg["note"]
 
         telemetry = data["checks"]["telemetry"]
         assert telemetry["status"] == "no_data_yet"
@@ -1214,7 +1217,7 @@ class TestIssue165HealthCapabilitySplit:
              patch("src.db.get_db", return_value=mock_db), \
              patch("src.embeddings.embeddings_available", return_value=True), \
              patch("src.knowledge_graph.backend_supports_semantic_search", return_value=True), \
-             patch("src.knowledge_graph.selected_backend_name", return_value="age"), \
+             patch("src.knowledge_graph.selected_backend_name", return_value="postgres"), \
              patch("src.calibration_db.calibration_health_check_async",
                    new_callable=AsyncMock,
                    return_value={"status": "healthy", "backend": "postgres"}), \

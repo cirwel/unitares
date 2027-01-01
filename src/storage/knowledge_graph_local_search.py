@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -29,6 +30,8 @@ logger = get_logger(__name__)
 TABLE = "core.discovery_embeddings"
 BACKFILL_BATCH = 16
 RETRY_DELAYS_S = (2, 10, 60, 300)  # The last one repeats.
+_VECTOR_REFRESH_MIN_INTERVAL_SECONDS = 5.0
+_monotonic = time.monotonic
 
 
 def _text(summary: Optional[str], details: Optional[str]) -> str:
@@ -47,6 +50,13 @@ def _decode_vector(raw: Any) -> Optional[np.ndarray]:
     return vec if vec.size > 0 else None
 
 
+def _row_updated_at(row: Any) -> Optional[datetime]:
+    """Read ``updated_at`` from an asyncpg Record or dict safely."""
+    if isinstance(row, dict):
+        return row.get("updated_at")
+    return row["updated_at"] if "updated_at" in row.keys() else None
+
+
 class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
     """The unified PostgreSQL backend using pure-NumPy in-memory vectors."""
 
@@ -54,12 +64,19 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
     # 256 tokens, so FTS RRF covers exact identifiers and longer technical text.
     fuses_long_queries = True
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        refresh_interval_seconds: float = _VECTOR_REFRESH_MIN_INTERVAL_SECONDS,
+    ) -> None:
         super().__init__()
         self._vectors: Dict[str, np.ndarray] = {}
+        self._vector_revisions: Dict[str, Optional[datetime]] = {}
         self._missed: set[str] = set()  # Findings whose last refresh failed.
         self._catching_up = False
         self._column_is_vector: Optional[bool] = None
+        self._refresh_interval_seconds: float = max(0.0, float(refresh_interval_seconds))
+        self._last_refresh_monotonic: Optional[float] = None
 
     async def load(self) -> None:
         await super().load()
@@ -121,13 +138,83 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         db = await self._get_db()
         async with db.acquire() as conn:
             rows = await conn.fetch(
-                f"SELECT discovery_id, embedding FROM {TABLE} WHERE model_name = $1",
+                f"SELECT discovery_id, embedding, updated_at FROM {TABLE} WHERE model_name = $1",
                 local_embedding_model.VECTOR_LABEL,
             )
         for row in rows:
             vec = _decode_vector(row["embedding"])
             if vec is not None:
-                self._vectors.setdefault(row["discovery_id"], vec)
+                did = row["discovery_id"]
+                if did not in self._vectors:
+                    self._vectors[did] = vec
+                    self._vector_revisions[did] = _row_updated_at(row)
+
+    async def _refresh_vectors_from_db(self, *, force: bool = True) -> None:
+        """Diff per-ID ``(discovery_id, updated_at)`` metadata and fetch changed vectors.
+
+        Step 1 reads only lightweight ``(discovery_id, updated_at)`` pairs (zero
+        vector payload transferred when nothing changed), drops IDs deleted from
+        PostgreSQL, and identifies any missing or revision-changed IDs (immune
+        to out-of-order embedding completion across processes). Step 2 fetches
+        embeddings only for those stale/missing IDs. Strictly non-fatal: any DB
+        error falls back to cached ``self._vectors``.
+
+        When called from ``semantic_search`` with ``force=False``, skips the
+        metadata query if a refresh succeeded within
+        ``self._refresh_interval_seconds`` (default 5s) so burst queries do not
+        repeatedly scan ``core.discovery_embeddings``. Cold loads
+        (``_last_refresh_monotonic is None``) and direct ``force=True`` calls
+        always refresh.
+        """
+        if (
+            not force
+            and self._last_refresh_monotonic is not None
+            and self._refresh_interval_seconds > 0.0
+            and (_monotonic() - self._last_refresh_monotonic) < self._refresh_interval_seconds
+        ):
+            return
+        try:
+            db = await self._get_db()
+            async with db.acquire() as conn:
+                meta_rows = await conn.fetch(
+                    f"SELECT discovery_id, updated_at FROM {TABLE} WHERE model_name = $1",
+                    local_embedding_model.VECTOR_LABEL,
+                )
+                db_revs: Dict[str, Optional[datetime]] = {
+                    row["discovery_id"]: _row_updated_at(row)
+                    for row in meta_rows
+                }
+                stale_ids = [
+                    did
+                    for did, rev in db_revs.items()
+                    if did not in self._vectors
+                    or self._vector_revisions.get(did) != rev
+                ]
+                for did in [k for k in list(self._vectors) if k not in db_revs]:
+                    self._vectors.pop(did, None)
+                    self._vector_revisions.pop(did, None)
+                if not stale_ids:
+                    self._last_refresh_monotonic = _monotonic()
+                    return
+                vec_rows = await conn.fetch(
+                    f"""
+                    SELECT discovery_id, embedding, updated_at
+                    FROM {TABLE}
+                    WHERE model_name = $1
+                      AND discovery_id = ANY($2::text[])
+                    """,
+                    local_embedding_model.VECTOR_LABEL,
+                    stale_ids,
+                )
+            for row in vec_rows:
+                vec = _decode_vector(row["embedding"])
+                if vec is not None:
+                    did = row["discovery_id"]
+                    self._vectors[did] = vec
+                    self._vector_revisions[did] = _row_updated_at(row)
+            self._last_refresh_monotonic = _monotonic()
+        except Exception as exc:  # noqa: BLE001 - search falls back to cached vectors
+            logger.debug("Incremental vector refresh failed; using cached vectors: %s", exc)
 
     async def _backfill(self) -> None:
         db = await self._get_db()
@@ -191,6 +278,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                         row["revision"],
                     )
             self._vectors[discovery_id] = vector
+            self._vector_revisions[discovery_id] = row["revision"]
             self._missed.discard(discovery_id)
         except Exception as exc:  # noqa: BLE001 - the saved finding stands
             logger.warning("No vector for %s (%s) yet: %s", discovery_id, op, exc)
@@ -236,18 +324,25 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
             created_before=created_before,
             filters=filters,
         )
-        ids = [found for found in list(self._vectors) if found in allowed]
-        if not ids:
+        if not allowed:
+            return []
+        await self._refresh_vectors_from_db(force=False)
+        snapshot = [
+            (found, vec)
+            for found, vec in list(self._vectors.items())
+            if found in allowed
+        ]
+        if not snapshot:
             return []
 
         # More than asked for, because links, age and status reorder them below.
-        candidates = len(ids) if exclude_orphans else max(4 * limit, 100)
+        candidates = len(snapshot) if exclude_orphans else max(4 * limit, 100)
 
         def rank() -> List[tuple[str, float]]:
             wanted = local_embedding_model.get_model().encode(query)
-            scores = np.stack([self._vectors[found] for found in ids]) @ wanted
+            scores = np.stack([vec for _, vec in snapshot]) @ wanted
             best = np.argsort(-scores, kind="stable")[:candidates]
-            return [(ids[i], float(scores[i])) for i in best if scores[i] >= floor]
+            return [(snapshot[i][0], float(scores[i])) for i in best if scores[i] >= floor]
 
         try:
             scored = await asyncio.to_thread(rank)

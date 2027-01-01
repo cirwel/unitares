@@ -49,7 +49,7 @@ def test_bootstrap_matches_docker_schema_order() -> None:
     assert position("schema.sql") < position("003_dialectic_messages.sql")
     assert position("030_lease_plane_aborted_event.sql") < position("partitions.sql")
     assert position("partitions.sql") < position("031_r1_provisional_lineage.sql")
-    assert position("graph_schema.sql") < position("031_r1_provisional_lineage.sql")
+    assert not any(line.endswith("graph_schema.sql") for line in lines)
 
     expected = {
         path.name

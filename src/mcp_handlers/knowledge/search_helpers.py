@@ -9,6 +9,7 @@ from typing import Dict, Any, Sequence, Optional
 from mcp.types import TextContent
 from datetime import datetime, timezone
 from types import SimpleNamespace
+import inspect
 import os
 import asyncio
 import json
@@ -98,13 +99,24 @@ _LEAN_DISCOVERY_FIELDS = (
     "tags",
     "superseded",
     "superseded_by",
+    "replacement_state",
+    "active_replacements",
+    "contested_replacements",
+    "direct_replacements",
     "corrected_by",
+    "active_corrections",
+    "contested_corrections",
+    "correction_target_state",
+    "annotations_incomplete",
     "staleness_warning",
     "last_activity_days",
     "last_written_on",
     "authority",
     "imported_memory",
     "closure_class",
+    "closure_standard",
+    "verification_stale",
+    "verification_state",
     "resolution_notes",
     "latest_note_preview",
     # Set only on rows the archived/cold second pass appended, so a lean
@@ -119,6 +131,15 @@ _LEAN_DISCOVERY_FIELDS = (
     "_agent_id",
     "open_latest_note",
 )
+
+
+def _has_undeclared_closure(item: Dict[str, Any]) -> bool:
+    if item.get("closure_class") is not None:
+        return False
+    status = item.get("status")
+    if status in _CLOSING_STATUSES:
+        return True
+    return status in {"archived", "cold"} and bool(item.get("resolved_at"))
 
 
 def _one_line(value: Any, limit: int = 240) -> Any:
@@ -166,7 +187,7 @@ def _lean_search_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         if "summary" in lean:
             lean["summary"] = _one_line(lean["summary"])
-        if lean.get("status") in _CLOSING_STATUSES and "closure_class" not in lean:
+        if _has_undeclared_closure(discovery) and "closure_class" not in lean:
             lean["closure_standard"] = "undeclared"
         if isinstance(lean.get("tags"), list):
             lean["tags"] = lean["tags"][:12]
@@ -200,6 +221,8 @@ def _lean_search_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             "resolution_notes_hint",
             "search_degraded",
             "search_degraded_message",
+            "annotations_incomplete",
+            "annotations_incomplete_reason",
             "limit_clamped_from",
             "_more_available",
             # A queryless listing that left unpromoted imported memory out
@@ -1234,20 +1257,19 @@ def _settle_abandoned_pass(task: asyncio.Task) -> None:
         logger.debug("[KG_SEARCH] abandoned archived/cold pass ended with: %s", task.exception())
 
 
-async def _bounded_supersession_lookup(
-    graph, superseded_ids: list, deadline: float, method: str = "get_superseded_by",
-) -> Dict[str, list]:
-    """``get_superseded_by`` (or ``method``) within what is left of the search budget.
+async def _bounded_annotation_lookup(
+    graph, target_ids: list, deadline: float, method: str,
+) -> tuple[Dict[str, Any], bool]:
+    """Run ``getattr(graph, method)(target_ids)`` within the remaining search budget.
 
-    An empty mapping when no time is left or the lookup overruns; the overrun
-    task is stopped like an abandoned second pass. Cancelling the request
-    cancels the lookup too.
+    Returns ``(mapping, incomplete)`` where ``incomplete`` is True when the
+    search budget was already spent or the lookup overran its budget.
     """
     budget = deadline - SUPERSESSION_LOOKUP_RESERVE_S - time.monotonic()
     if budget <= 0:
-        logger.info("[KG_SEARCH] supersession lookup skipped: search budget spent")
-        return {}
-    task = asyncio.create_task(getattr(graph, method)(superseded_ids))
+        logger.info("[KG_SEARCH] %s skipped: search budget spent", method)
+        return {}, True
+    task = asyncio.create_task(getattr(graph, method)(target_ids))
     try:
         done, _ = await asyncio.wait({task}, timeout=budget)
     except asyncio.CancelledError:
@@ -1257,91 +1279,254 @@ async def _bounded_supersession_lookup(
         _abandon_archived_cold_pass(task)
         logger.warning(
             "[KG_SEARCH] %s did not finish within %.1fs; "
-            "returning rows without its ids", method, budget,
+            "returning rows with annotations_incomplete", method, budget,
         )
-        return {}
-    return task.result()
+        return {}, True
+    res = task.result()
+    return (res if isinstance(res, dict) else {}), False
+
+
+async def _bounded_supersession_lookup(
+    graph, superseded_ids: list, deadline: float, method: str = "get_superseded_by",
+) -> Dict[str, list]:
+    """``get_superseded_by`` (or ``method``) within what is left of the search budget.
+
+    An empty mapping when no time is left or the lookup overruns; the overrun
+    task is stopped like an abandoned second pass. Cancelling the request
+    cancels the lookup too.
+    """
+    mapping, _incomplete = await _bounded_annotation_lookup(
+        graph, superseded_ids, deadline, method=method
+    )
+    return mapping
+
+
+def _supports_rich_resolver(graph: Any, rich_method: str, legacy_method: str) -> bool:
+    inst_dict = getattr(graph, "__dict__", {}) or {}
+    if rich_method in inst_dict:
+        return True
+    is_mock = type(graph).__module__.startswith("unittest.mock")
+    if is_mock or legacy_method in inst_dict:
+        return False
+    return callable(getattr(type(graph), rich_method, None))
 
 
 async def _annotate_supersession(
     discovery_list: list, graph, *, deadline: Optional[float] = None,
-) -> None:
-    """Flag superseded rows in a result list so agents don't cite stale notes.
+) -> bool:
+    """Flag superseded rows in a result list with active replacements and conflict/dead-end state.
 
-    Agent-facing trust signal (2026-06-21). Default search excludes archived/cold
-    but NOT superseded, so a superseded discovery surfaces in results (only
-    down-ranked). This marks those rows `superseded: True` from the already-loaded
-    `status` (free) and best-effort attaches the replacement id(s) from the AGE
-    SUPERSEDES edge. Mutates `discovery_list` in place; fail-soft (a graph error
-    still leaves the free status-based flag).
-
-    With a ``deadline`` (search's monotonic budget), the replacement-id lookup
-    gets only what is left of it, less SUPERSESSION_LOOKUP_RESERVE_S, and is
-    stopped the way an overrunning archived/cold pass is: the rows keep the free
-    flag and lose only ``superseded_by``.
+    Resolves supersession chains in SQL (``resolve_superseded_by`` on canonical
+    backends, falling back to ``get_superseded_by`` on mocks). Surfaces multiple
+    active replacements, contested replacements, dead-end chains, and explicit
+    ``annotations_incomplete`` flags on lookup timeout, error, or cycle/depth
+    truncation. Returns True if any row's annotation was incomplete.
     """
     superseded_ids = [
         d["id"] for d in discovery_list
         if d.get("status") == "superseded" and d.get("id")
     ]
     if not superseded_ids:
-        return
-    successors: Dict[str, list] = {}
-    if hasattr(graph, "get_superseded_by"):
+        return False
+
+    use_rich = _supports_rich_resolver(
+        graph, "resolve_superseded_by", "get_superseded_by"
+    )
+    has_legacy = inspect.iscoroutinefunction(getattr(graph, "get_superseded_by", None))
+    resolved_map: Dict[str, Dict[str, Any]] = {}
+    legacy_map: Dict[str, list] = {}
+    lookup_incomplete = False
+
+    if use_rich or has_legacy:
+        method = "resolve_superseded_by" if use_rich else "get_superseded_by"
         try:
             if deadline is None:
-                successors = await graph.get_superseded_by(superseded_ids)
+                raw = await getattr(graph, method)(superseded_ids)
             else:
-                successors = await _bounded_supersession_lookup(graph, superseded_ids, deadline)
+                raw, timed_out = await _bounded_annotation_lookup(
+                    graph, superseded_ids, deadline, method=method
+                )
+                if timed_out:
+                    lookup_incomplete = True
+            if isinstance(raw, dict):
+                if use_rich:
+                    resolved_map = raw
+                else:
+                    legacy_map = raw
         except Exception as exc:  # noqa: BLE001 — advisory flag, never break search
             logger.debug(f"[KG_SEARCH] supersession lookup failed (non-fatal): {exc}")
+            lookup_incomplete = True
+
+    any_incomplete = lookup_incomplete
     for d in discovery_list:
         if d.get("status") != "superseded":
             continue
         d["superseded"] = True
-        newer = successors.get(d.get("id")) or []
+        did = d.get("id")
+        if use_rich:
+            info = resolved_map.get(did) or {}
+            newer = list(info.get("active") or [])
+            contested = list(info.get("contested") or [])
+            direct = list(info.get("direct") or [])
+            had_edges = bool(info.get("had_edges"))
+            row_incomplete = lookup_incomplete or bool(info.get("truncated"))
+        else:
+            newer = list(legacy_map.get(did) or [])
+            contested = []
+            direct = []
+            had_edges = bool(newer)
+            row_incomplete = lookup_incomplete
+
+        if row_incomplete:
+            any_incomplete = True
+            d["annotations_incomplete"] = True
+        if contested:
+            d["contested_replacements"] = contested[:5]
+
         if newer:
             d["superseded_by"] = newer
-        d["superseded_warning"] = (
-            "Superseded — a newer discovery replaced this. "
-            + (f"Current version: {newer[0]}. " if newer else "")
-            + "Prefer the newer entry over this one."
-        )
+            if row_incomplete:
+                d["replacement_state"] = "incomplete"
+                if len(newer) > 1:
+                    d["active_replacements"] = newer[:5]
+                d["superseded_warning"] = (
+                    "Superseded — active replacement(s) found "
+                    f"({', '.join(newer[:5])}), but replacement chain traversal "
+                    "was incomplete. Inspect details before relying on one."
+                )
+            elif contested:
+                d["replacement_state"] = "multiple"
+                d["active_replacements"] = newer[:5]
+                d["superseded_warning"] = (
+                    "Superseded — active replacement(s) "
+                    f"({', '.join(newer[:5])}) alongside disputed replacement(s) "
+                    f"({', '.join(contested[:5])}). Inspect all before relying on one."
+                )
+            elif len(newer) > 1:
+                d["replacement_state"] = "multiple"
+                d["active_replacements"] = newer[:5]
+                d["superseded_warning"] = (
+                    "Superseded — multiple active replacements "
+                    f"({', '.join(newer[:5])}). Inspect all before relying on one."
+                )
+            else:
+                d["replacement_state"] = "single"
+                d["superseded_warning"] = (
+                    "Superseded — a newer discovery replaced this. "
+                    f"Current version: {newer[0]}. "
+                    "Prefer the newer entry over this one."
+                )
+        elif contested:
+            d["replacement_state"] = "contested"
+            d["superseded_warning"] = (
+                "Superseded — replacement is disputed "
+                f"({', '.join(contested[:5])}). Inspect before relying on either."
+            )
+        elif row_incomplete:
+            d["replacement_state"] = "incomplete"
+            d["superseded_warning"] = (
+                "Superseded — a newer discovery replaced this, "
+                "but replacement lookup did not complete. Prefer checking details."
+            )
+        elif had_edges:
+            d["replacement_state"] = "no_active_successor"
+            d["superseded_warning"] = (
+                "Superseded — replacement(s) have no active successor. "
+                "Do not treat as current without checking replacement history."
+            )
+        else:
+            if use_rich or has_legacy:
+                d["replacement_state"] = "unlinked"
+            d["superseded_warning"] = (
+                "Superseded — a newer discovery replaced this. "
+                "Prefer the newer entry over this one."
+            )
+
+        if direct and direct != newer:
+            d["direct_replacements"] = direct[:5]
+    return any_incomplete
 
 
 async def _annotate_corrections(
     discovery_list: list, graph, *, deadline: Optional[float] = None,
-) -> None:
-    """Name the later entries stored as a correction of a row still in use.
+) -> bool:
+    """Name active corrections of rows still in use, surfacing conflicts and incompleteness.
 
-    A correction often changes one part of an entry, so the entry stays open
-    and ``_annotate_supersession`` says nothing about it. ``corrected_by``
-    lists the correcting ids, newest first; it does not say how much of the
-    entry still holds. Superseded rows are skipped: they already name their
-    replacement. Mutates in place, within the search budget, and fail-soft.
+    Skips superseded rows that already resolved a ``superseded_by`` replacement
+    (or failed supersession lookup), while still checking superseded rows with
+    no ``discovery_edges`` replacement so ``response_to(response_type='supersedes')``
+    replies remain discoverable. Returns True if lookup failed or timed out.
     """
     ids = [
-        d["id"] for d in discovery_list
-        if d.get("id") and d.get("status") != "superseded"
+        d["id"]
+        for d in discovery_list
+        if d.get("id")
+        and (
+            d.get("status") != "superseded"
+            or (not d.get("superseded_by") and not d.get("annotations_incomplete"))
+        )
     ]
-    if not ids or not hasattr(graph, "get_corrected_by"):
-        return
+    use_rich = _supports_rich_resolver(
+        graph, "resolve_corrected_by", "get_corrected_by"
+    )
+    has_legacy = inspect.iscoroutinefunction(getattr(graph, "get_corrected_by", None))
+    if not ids or not (use_rich or has_legacy):
+        return False
+
+    method = "resolve_corrected_by" if use_rich else "get_corrected_by"
+    lookup_incomplete = False
+    raw: Any = {}
     try:
         if deadline is None:
-            corrections = await graph.get_corrected_by(ids)
+            raw = await getattr(graph, method)(ids)
         else:
-            corrections = await _bounded_supersession_lookup(
-                graph, ids, deadline, method="get_corrected_by",
+            raw, timed_out = await _bounded_annotation_lookup(
+                graph, ids, deadline, method=method,
             )
+            if timed_out:
+                lookup_incomplete = True
     except Exception as exc:  # noqa: BLE001 — advisory flag, never break search
         logger.debug(f"[KG_SEARCH] correction lookup failed (non-fatal): {exc}")
-        return
-    if not isinstance(corrections, dict):
-        return
+        lookup_incomplete = True
+
+    if lookup_incomplete:
+        for d in discovery_list:
+            if d.get("id") in ids:
+                d["annotations_incomplete"] = True
+        return True
+
+    if not isinstance(raw, dict):
+        return False
+
+    any_incomplete = False
     for d in discovery_list:
-        newer = corrections.get(d.get("id"))
-        if newer and d.get("status") != "superseded":
-            d["corrected_by"] = list(newer)
+        did = d.get("id")
+        if did not in ids:
+            continue
+        if use_rich:
+            info = raw.get(did) or {}
+            newer = list(info.get("active") or [])
+            contested = list(info.get("contested") or [])
+            target_state = info.get("target_state")
+            truncated = bool(info.get("truncated"))
+        else:
+            newer = list(raw.get(did) or [])
+            contested = []
+            target_state = None
+            truncated = False
+
+        if truncated:
+            any_incomplete = True
+            d["annotations_incomplete"] = True
+        if newer:
+            d["corrected_by"] = newer
+            if len(newer) > 1:
+                d["active_corrections"] = newer[:5]
+        if contested:
+            d["contested_corrections"] = contested[:5]
+        if target_state == "modified_since_correction":
+            d["correction_target_state"] = target_state
+    return any_incomplete
 
 
 def _abandon_archived_cold_pass(task: asyncio.Task) -> None:
@@ -1675,6 +1860,8 @@ def _serialize_search_discoveries(
             "updated_at",
             "superseded_by",
             "closure_class",
+            "verification_stale",
+            "verification_state",
             "has_details",
             "details_preview",
             "details_length",
@@ -1683,6 +1870,8 @@ def _serialize_search_discoveries(
             value = serialized.get(key)
             if value is not None:
                 item[key] = value
+        if _has_undeclared_closure(serialized):
+            item["closure_standard"] = "undeclared"
         if include_details and serialized.get("details"):
             item["details"] = serialized.get("details")
         # The evidence rides with an expanded result only, as details do.

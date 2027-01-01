@@ -3,8 +3,9 @@
 
 Runs the numbered SQL files in ``db/postgres/migrations/`` whose version is on
 disk but not yet recorded in ``core.schema_migrations``, in version order,
-through ``psql`` — exactly as a human would by hand (``psql -f``), into the same
-table. It is a governed *executor* for the existing migration convention, **not
+through ``psql`` — as a human would by hand (``psql -f``), into the same
+table, after one statement that puts Apache AGE's schema on the search path
+where a database has it (``GRAPH_SEARCH_PATH_SQL``). It is a governed *executor* for the existing migration convention, **not
 a new migration layer**: it owns no version table of its own and changes no
 apply semantics. Drift *detection* stays owned by ``unitares_doctor.py``; this
 tool imports the doctor's source/registry parsers so the two never diverge.
@@ -146,6 +147,28 @@ def file_for_version(version: int) -> Path | None:
     return matches[0] if matches else None
 
 
+# Run in the migration's own session, before its file. Apache AGE keeps the
+# operators for its graph ids in ag_catalog; a migration that joins graph tables
+# fails without it on the search path (089 did: "operator does not exist:
+# ag_catalog.graphid = ag_catalog.graphid") and passes on a test database that
+# has no graph. Last on the path, so it shadows nothing the file already
+# resolved. Does nothing where the schema is absent or already on the path.
+GRAPH_SEARCH_PATH_SQL = """
+DO $do$
+BEGIN
+    IF to_regnamespace('ag_catalog') IS NOT NULL
+       AND NOT ('ag_catalog' = ANY (current_schemas(true))) THEN
+        PERFORM set_config(
+            'search_path',
+            concat_ws(', ', NULLIF(btrim(current_setting('search_path')), ''), 'ag_catalog'),
+            false
+        );
+    END IF;
+END
+$do$;
+""".strip()
+
+
 def apply_file(db_url: str, path: Path) -> bool:
     """Run one migration file through psql, stopping on the first SQL error.
 
@@ -154,9 +177,13 @@ def apply_file(db_url: str, path: Path) -> bool:
     cannot run inside a single transaction. Resolve psql's repo-relative
     includes from this checkout, independent of the caller's working directory,
     and disable startup files so they cannot redirect or inject migration SQL.
+
+    One statement runs first in the same session: it adds ``ag_catalog`` to the
+    end of the search path where that schema exists (``GRAPH_SEARCH_PATH_SQL``).
     """
     proc = subprocess.run(
-        ["psql", db_url, "-X", "-v", "ON_ERROR_STOP=1", "-q", "-f", str(path.resolve())],
+        ["psql", db_url, "-X", "-v", "ON_ERROR_STOP=1", "-q",
+         "-c", GRAPH_SEARCH_PATH_SQL, "-f", str(path.resolve())],
         capture_output=True, text=True, cwd=REPO_ROOT,
     )
     if proc.stdout.strip():

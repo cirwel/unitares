@@ -647,6 +647,22 @@
       }, () => null);
     },
 
+    async fileClaims() {
+      return withFallback(async () => {
+        const op = operatorToken();
+        const result = await authFetch("/v1/file-claims", {
+          cache: "no-store", headers: op ? { "X-Unitares-Operator": op } : {},
+        });
+        if (result && Array.isArray(result.claims) && result.claims.every((c) =>
+          c && typeof c.path === "string" && typeof c.holder === "string" &&
+          typeof c.reason === "string" && Number.isFinite(Date.parse(c.expires_at))
+        )) return { claims: result.claims, has_more: result.has_more === true };
+        const totals = result && result.totals;
+        if (totals && Number.isInteger(totals.files) && Number.isInteger(totals.holders)) return { totals };
+        return null;
+      }, () => S().fileClaims || null);
+    },
+
     async activity() {
       return withFallback(async () => {
         const [ev, act, runtime] = await Promise.all([

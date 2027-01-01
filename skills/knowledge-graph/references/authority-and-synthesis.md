@@ -1,8 +1,10 @@
 # Memory Authority, Promotion Receipts, and Topic Synthesis
 
-Reference companion to `skills/knowledge-graph/SKILL.md`. Load when promoting
-imported memory (`knowledge(action="promote")`), verifying
-`provenance.transition_receipt`, running `knowledge(action="synthesize")`, or
+Reference companion to `skills/knowledge-graph/SKILL.md`. Under default
+progressive advertisement, invoke `knowledge` actions via
+`use_tool(tool_name="knowledge", arguments={...})`. Load when promoting
+imported memory (`action="promote"`), verifying
+`provenance.transition_receipt`, running `action="synthesize"`, or
 diagnosing anonymous vs. strict-identity KG write handling.
 
 ## Memory Authority Tiers
@@ -27,17 +29,20 @@ Default search is authority-aware (retrieval preference, not a truth verdict):
   attaches a server-authored receipt that ordinary `store` arguments cannot
   forge.
 
-## Promoting Imported Memory (`knowledge(action="promote")`)
+## Promoting Imported Memory (`action="promote"`)
 
-```
-knowledge(
-  action: "promote",
-  discovery_id: "<imported-memory-id>",
-  evidence_ids: ["<native-finding-id>"],
-  summary: "Bounded claim accepted after verification",
-  verification_basis: "Repository configuration and integration test agree",
-  decision_standard: "At least one non-memory artifact independently supports it"
-)
+```json
+use_tool({
+  "tool_name": "knowledge",
+  "arguments": {
+    "action": "promote",
+    "discovery_id": "<imported-memory-id>",
+    "evidence_ids": ["<native-finding-id>"],
+    "summary": "Bounded claim accepted after verification",
+    "verification_basis": "Repository configuration and integration test agree",
+    "decision_standard": "At least one non-memory artifact independently supports it"
+  }
+})
 ```
 
 - Requires a caller-owned registered identity, refuses self-corroboration by
