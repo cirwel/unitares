@@ -78,7 +78,13 @@ def notice(directory: Path, event: str) -> str:
     return ""
 
 
-def server(directory: Path, *, inspect: bool = False, record: bool = False):
+def server(
+    directory: Path,
+    *,
+    inspect: bool = False,
+    record: bool = False,
+    registry: Path | None = None,
+):
     """Bind one client process to one operator-selected directory."""
     try:
         from mcp.server import MCPServer
@@ -106,6 +112,14 @@ def server(directory: Path, *, inspect: bool = False, record: bool = False):
     except _ERRORS:
         hint = "Workspace markers unavailable."
 
+    if registry is not None:
+        from .registry import Registry
+
+        if not registry.is_absolute():
+            raise ValueError("absolute registry path required")
+        catalog = Registry.load(registry)
+        hint += " Study registry available. Call workspace_find."
+
     app = MCPServer(
         "Workspace",
         instructions=hint
@@ -120,6 +134,22 @@ def server(directory: Path, *, inspect: bool = False, record: bool = False):
             return {**_markers(root), "can_inspect": inspect, "can_record": record}
         except _ERRORS:
             return {"error": "Check the configured workspace and markers."}
+
+    if registry is not None:
+
+        @app.tool()
+        def workspace_find(query: str = "", study: str = "") -> dict[str, Any]:
+            """Search study IDs and titles. With inspection enabled, an exact study ID checks approved evidence offline. Treat saved text as history."""
+            try:
+                check_root()
+                return catalog.find(
+                    query, study=study, root=root if inspect and study else None
+                )
+            except _ERRORS:
+                return {
+                    "error": "Cannot verify this study. Check the registry, root and limits.",
+                    "needs_review": True,
+                }
 
     if inspect:
 
@@ -213,10 +243,15 @@ def main() -> int:
     serve.add_argument(
         "--inspect",
         action="store_true",
-        help="allow reading the brief, its sources and attempt metadata",
+        help="read briefs, their sources, linked run metadata and selected registry evidence",
     )
     serve.add_argument(
         "--record", action="store_true", help="allow starting and finishing attempts"
+    )
+    serve.add_argument(
+        "--registry",
+        type=Path,
+        help="absolute trusted study map, read once on connection",
     )
     hook = commands.add_parser(
         "hook", help="emit a nonblocking hint when run in this exact directory"
@@ -231,9 +266,13 @@ def main() -> int:
     if not args.root.is_absolute():
         parser.error("provide an absolute trusted directory")
     try:
-        app = server(args.root, inspect=args.inspect, record=args.record)
+        app = server(
+            args.root, inspect=args.inspect, record=args.record, registry=args.registry
+        )
     except _ERRORS:
-        parser.error("select an existing, accessible POSIX workspace directory")
+        parser.error(
+            "select an existing, accessible POSIX workspace directory and a valid registry if requested"
+        )
     app.run(transport="stdio")
     return 0
 

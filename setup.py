@@ -27,7 +27,7 @@ class build_under_one_name(build_py):
             (built / name).rename(inside / name)
         # Keep the per-client bridge independent of the separately released SDK.
         sdk = Path(__file__).parent / "agents" / "sdk" / "src" / "unitares_sdk"
-        for module in ("workspace.py", "studies.py", "workspace_agent.py"):
+        for module in ("workspace.py", "studies.py", "registry.py", "workspace_agent.py"):
             shutil.copyfile(sdk / module, inside / "src" / "_workspace" / module)
 
 
