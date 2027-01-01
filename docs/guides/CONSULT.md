@@ -106,8 +106,8 @@ Other servers, and which addresses count as local, are in
 This uses the command-line tools you are already signed in to, on your existing
 plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
 family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
-Muse uses the `muse` CLI. Grok uses the optional Grok Build SDK when
-`cursor_sdk` is importable; see [inference hosts](../operations/inference-hosts-reference.md).
+Muse uses the `muse` CLI. Grok uses the SDK in the `host.grok` interpreter;
+set `UNITARES_GROK_CLI` if needed. See [inference hosts](../operations/inference-hosts-reference.md).
 
 **With the one-command install (`uvx unitares`)**, check `list_inference_hosts`
 and sign in to the corresponding CLI. Hermes, Muse and Grok can use MCP

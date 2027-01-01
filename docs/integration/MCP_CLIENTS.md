@@ -10,9 +10,9 @@ are needed for tool calls. Each fresh, unbound agent calls
 `client_session_id` and passes it on later writes. It calls `sync_state` at a
 meaningful milestone. Tool calls alone don't forward client events.
 
-A plugin can supply skills. Optional hooks can forward events.
-A tunnel or reverse proxy only gives the server a public address. The gateway
-exposes fewer tools.
+A plugin can supply skills and a connection. Optional hooks or a host adapter
+can forward events. A tunnel or reverse proxy only gives the server a public
+address. The gateway exposes fewer tools.
 
 ## Routes
 
@@ -50,13 +50,13 @@ registers the tools. Cursor desktop uses stdio or the [local URL](T3_CODE.md).
 Use just one connection per client. If you switch to the bundled local
 connection, remove only the entry created by the setup prompt with
 `claude mcp remove unitares -s user` or `codex mcp remove unitares`.
-Keep your own entry and disable the bundle if you need authentication
+Keep your own entry and disable the bundle for authentication
 or a custom endpoint.
 
 With both in Claude Code, the result depends on where your entry points
 ([Claude Code: scope precedence](https://code.claude.com/docs/en/mcp#scope-hierarchy-and-precedence)).
 An entry with the same URL as the plugin's connection replaces it: Claude Code
-connects once and tools keep your entry's name. An entry spelled differently
+connects once. An entry spelled differently
 (`127.0.0.1` for `localhost`) or the `uvx unitares` command connects alongside
 it, and every tool appears twice.
 
