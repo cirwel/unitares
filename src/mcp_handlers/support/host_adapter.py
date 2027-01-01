@@ -307,13 +307,33 @@ def _configured_hermes_model() -> str:
     return os.environ.get("UNITARES_HERMES_MODEL", "").strip()
 
 
+def _configured_muse_model() -> str:
+    """Default model for muse:host-adapter (empty -> client default 'muse-wonder-1.0')."""
+    return os.environ.get("UNITARES_MUSE_MODEL", "").strip()
+
+
+def _configured_grok_model() -> str:
+    """Default model for grok:host-adapter (empty -> client default 'grok-4.7')."""
+    return os.environ.get("UNITARES_GROK_MODEL", "").strip()
+
+
+_GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
+_GROK_SDK_PROBE_TTL_S = 30.0
+
+
 def grok_sdk_available(python: Optional[str] = None) -> bool:
     """Whether ``python`` can import the optional Grok Build SDK under ``-I``.
 
     Launch profiles run the Grok client as ``python -I``, so a user-site
-    install that ``find_spec`` can see must not count as available.
+    install that ``find_spec`` can see must not count as available. The
+    result is cached briefly so registry reads do not fork a Python process
+    on every call.
     """
-    interpreter = python or sys.executable
+    interpreter = os.path.abspath(python or sys.executable)
+    now = time.monotonic()
+    cached = _GROK_SDK_PROBE_CACHE.get(interpreter)
+    if cached is not None and now - cached[0] < _GROK_SDK_PROBE_TTL_S:
+        return cached[1]
     try:
         import subprocess
         completed = subprocess.run(
@@ -322,9 +342,11 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
             capture_output=True,
             timeout=10,
         )
-        return completed.returncode == 0
+        available = completed.returncode == 0
     except Exception:  # noqa: BLE001
-        return False
+        available = False
+    _GROK_SDK_PROBE_CACHE[interpreter] = (now, available)
+    return available
 
 
 def _resolve_grok_python() -> Optional[str]:
@@ -353,7 +375,7 @@ def resolve_host_cli(host_id: str) -> Optional[str]:
         return None
 
     override = _configured_cli_override(host_id)
-    if override:
+    if override and host_id != "grok:host-adapter":
         expanded = os.path.abspath(os.path.expanduser(override))
         return expanded if _is_executable(expanded) else None
 
@@ -1178,6 +1200,14 @@ def _raw_spawn_spec(
         if provider:
             spec["env"]["HA_DEFAULT_PROVIDER"] = provider
         default_model = _configured_hermes_model()
+        if default_model:
+            spec["env"]["HA_DEFAULT_MODEL"] = default_model
+    elif host_id == "muse:host-adapter":
+        default_model = _configured_muse_model()
+        if default_model:
+            spec["env"]["HA_DEFAULT_MODEL"] = default_model
+    elif host_id == "grok:host-adapter":
+        default_model = _configured_grok_model()
         if default_model:
             spec["env"]["HA_DEFAULT_MODEL"] = default_model
     if cd:

@@ -81,6 +81,77 @@ def test_grok_client_does_not_invent_a_served_model(monkeypatch):
     assert envelope["model"] is None
 
 
+def test_grok_client_ignores_cursor_api_key(monkeypatch):
+    seen = {}
+
+    class _AgentKey:
+        @staticmethod
+        def prompt(prompt, options):
+            seen["api_key"] = getattr(options, "api_key", None)
+            return _Result()
+
+    fake = types.ModuleType("cursor_sdk")
+    fake.Agent = _AgentKey
+    fake.AgentOptions = _Options
+    fake.LocalAgentOptions = _Local
+    monkeypatch.setitem(sys.modules, "cursor_sdk", fake)
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run({
+        "HA_PROMPT": "advise",
+        "HA_MODEL": "grok-4.7",
+        "CURSOR_API_KEY": "cursor_should_not_be_used",
+    }, out=out, err=err)
+    assert rc == 0, err.getvalue()
+    assert seen["api_key"] is None
+
+
+def test_grok_client_times_out(monkeypatch):
+    class _Slow:
+        @staticmethod
+        def prompt(prompt, options):
+            import time
+            time.sleep(2)
+            return _Result()
+
+    fake = types.ModuleType("cursor_sdk")
+    fake.Agent = _Slow
+    fake.AgentOptions = _Options
+    fake.LocalAgentOptions = _Local
+    monkeypatch.setitem(sys.modules, "cursor_sdk", fake)
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run({"HA_PROMPT": "advise", "HA_TIMEOUT_S": "1"}, out=out, err=err)
+    assert rc == 124
+    envelope = json.loads(out.getvalue())
+    assert envelope["status"] == "ERROR"
+    assert envelope["model"] is None
+    assert "timed out" in envelope["error"]
+
+
+def test_grok_override_requires_an_sdk_interpreter(monkeypatch, tmp_path):
+    fake = tmp_path / "python-no-sdk"
+    fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("UNITARES_GROK_CLI", str(fake))
+    ha._GROK_SDK_PROBE_CACHE.clear()
+    assert ha.resolve_host_cli("grok:host-adapter") is None
+
+
+def test_raw_spawn_forwards_grok_default_model(monkeypatch):
+    monkeypatch.setenv("UNITARES_GROK_MODEL", "grok-4.7")
+    spec = ha._raw_spawn_spec(
+        "grok:host-adapter",
+        'exec "$HA_CLI" "$HA_GROK_CLIENT" </dev/null',
+        "/usr/bin/python3",
+        "advise",
+        timeout_s=30,
+        sandbox="read-only",
+        cd=None,
+        model=None,
+    )
+    assert spec["env"]["HA_DEFAULT_MODEL"] == "grok-4.7"
+    assert spec["env"]["CURSOR_API_KEY"] == ""
+
+
 def test_grok_client_refuses_missing_sdk(monkeypatch):
     monkeypatch.delitem(sys.modules, "cursor_sdk", raising=False)
     monkeypatch.setattr(gc, "_load_sdk", lambda: (_ for _ in ()).throw(

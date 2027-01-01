@@ -8,8 +8,7 @@ uses). There is no standalone ``grok`` consult CLI. The client:
 * uses a fresh empty temporary directory, refused if a parent holds ``.git``,
   ``.agents``, or ``AGENTS.md``;
 * does not load project, user or plugin settings;
-* reads ``CURSOR_API_KEY`` from the client environment when the orchestrator
-  bound it; otherwise the SDK uses a saved Grok Build login.
+* uses a saved Grok Build login. The consult lane blanks ``CURSOR_API_KEY``.
 
 Prints exactly one JSON line with schema ``unitares.grok_cli_result.v1``.
 ``cursor_sdk`` is imported only inside this client, never by the server.
@@ -17,6 +16,7 @@ Prints exactly one JSON line with schema ``unitares.grok_cli_result.v1``.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -91,7 +91,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
         prompt = environ.get("HA_PROMPT", "")
         if not prompt.strip():
             raise Refusal("HA_PROMPT is empty")
-        timeout_s(environ)
+        budget = timeout_s(environ)
         model = resolve_model(environ)
         sdk = _load_sdk()
     except Refusal as refusal:
@@ -117,7 +117,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
                 "schema": RESULT_SCHEMA,
                 "status": "ERROR",
                 "response": "",
-                "model": model,
+                "model": None,
                 "provider": "xai",
                 "session_id": None,
                 "tokens": {},
@@ -135,18 +135,37 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             "tools": [],
             "local": sdk.LocalAgentOptions(cwd=workspace, setting_sources=[]),
         }
-        api_key = (environ.get("CURSOR_API_KEY") or "").strip()
-        if api_key:
-            options_kwargs["api_key"] = api_key
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            result = sdk.Agent.prompt(prompt + TEXT_ONLY, sdk.AgentOptions(**options_kwargs))
+            future = pool.submit(
+                sdk.Agent.prompt, prompt + TEXT_ONLY, sdk.AgentOptions(**options_kwargs)
+            )
+            result = future.result(timeout=budget)
+        except concurrent.futures.TimeoutError:
+            pool.shutdown(wait=False, cancel_futures=True)
+            msg = f"Grok Build timed out after {budget}s"
+            _emit(out, {
+                "schema": RESULT_SCHEMA,
+                "status": "ERROR",
+                "response": "",
+                "model": None,
+                "provider": "xai",
+                "session_id": None,
+                "tokens": {},
+                "duration_ms": None,
+                "exit_code": 124,
+                "error": msg,
+            })
+            err.write(f"grok_cli_client: {msg}\n")
+            return 124
         except Exception as exc:  # noqa: BLE001 - SDK errors become the envelope
+            pool.shutdown(wait=False, cancel_futures=True)
             msg = str(exc).strip() or exc.__class__.__name__
             _emit(out, {
                 "schema": RESULT_SCHEMA,
                 "status": "ERROR",
                 "response": "",
-                "model": model,
+                "model": None,
                 "provider": "xai",
                 "session_id": None,
                 "tokens": {},
@@ -156,6 +175,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             })
             err.write(f"grok_cli_client: {msg}\n")
             return 1
+        pool.shutdown(wait=True)
 
         status = str(getattr(result, "status", "") or "")
         text = getattr(result, "result", None)
@@ -164,7 +184,12 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
         served_model = served.strip() if isinstance(served, str) and served.strip() else None
         agent_id = getattr(result, "agent_id", None) or getattr(result, "id", None)
         ok = status in ("finished", "complete", "completed", "") and bool(response.strip())
-        error = None if ok else (f"Grok Build run ended as {status}" if status else "Grok Build returned an empty response")
+        if ok:
+            error = None
+        elif not response.strip():
+            error = "Grok Build returned an empty response"
+        else:
+            error = f"Grok Build run ended as {status}" if status else "Grok Build returned an empty response"
         _emit(out, {
             "schema": RESULT_SCHEMA,
             "status": "SUCCESS" if ok else "ERROR",

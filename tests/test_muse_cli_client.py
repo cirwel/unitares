@@ -90,6 +90,18 @@ PY
     assert "Do not run commands" in captured_data["prompt"]
 
 
+def test_muse_empty_terminal_is_an_error_with_a_reason():
+    parsed = mc.parse_exec_jsonl("\n".join([
+        json.dumps({
+            "payload_type": "run.terminal.completed",
+            "payload": {"kind": "run_terminal", "terminal": "", "text": "hello"},
+        }),
+    ]))
+    assert parsed["has_terminal"] is True
+    assert parsed["terminal"] == ""
+    assert parsed["error"]
+
+
 def test_muse_host_family_schema_and_profile():
     assert ic.BUILTIN_DEFAULT_FAMILY["muse:host-adapter"] == "meta"
     assert co._family_of("muse-wonder-1.0") == "meta"

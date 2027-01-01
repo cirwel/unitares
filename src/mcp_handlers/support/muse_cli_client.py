@@ -213,8 +213,8 @@ def parse_exec_jsonl(stdout: str) -> dict[str, Any]:
             if isinstance(text, str):
                 terminal_text = text
             reason = payload.get("reason")
-            if terminal and terminal != "completed":
-                error = str(reason or f"Muse run ended as {terminal}")
+            if terminal != "completed":
+                error = str(reason or f"Muse run ended as {terminal or 'unknown'}")
 
     response = terminal_text or "".join(deltas)
     return {
@@ -326,7 +326,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
                 "schema": RESULT_SCHEMA,
                 "status": "ERROR",
                 "response": "",
-                "model": model,
+                "model": None,
                 "provider": "meta",
                 "session_id": None,
                 "tokens": {},
@@ -350,7 +350,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
                 "schema": RESULT_SCHEMA,
                 "status": "ERROR",
                 "response": "",
-                "model": model,
+                "model": None,
                 "provider": "meta",
                 "session_id": None,
                 "tokens": {},
@@ -373,6 +373,8 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             error = _error_headline(stderr or "") or f"Muse CLI exited with status {effective_exit}"
         elif not error and not parsed["has_terminal"]:
             error = "Muse CLI stream ended without a terminal completion"
+        elif not error and parsed["has_terminal"] and parsed["terminal"] != "completed":
+            error = f"Muse run ended as {parsed['terminal'] or 'unknown'}"
         elif not error and not str(parsed["response"]).strip():
             error = "Muse CLI returned an empty response"
 
