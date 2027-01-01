@@ -5,7 +5,7 @@ discovering omitted capabilities via `list_tools`/`describe_tool`/`use_tool`,
 checking unauthenticated diagnostic behavior, choosing between `consult` and
 `dialectic`, or handling `knowledge_changes` pointers.
 
-## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.14.0)
+## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 5.0.0)
 
 Interface contract 1.13.0 and later separates the complete negotiated catalog
 from the initial transport advertisement. MCP, REST, and stdio start with a
@@ -32,7 +32,7 @@ Discovery and dispatch helpers:
   from the initial listing through its normal identity, validation,
   authorization, routing, timeout, response, and telemetry paths.
 
-Operators requiring all 53 schemas up front (45 registered tools + 8 workflow
+Operators requiring all 50 schemas up front (43 registered tools + 7 workflow
 aliases) can set `UNITARES_TOOL_ADVERTISEMENT=full` (legacy
 `GOVERNANCE_TOOL_MODE` is ignored). Prefer primary workflow names; raw
 implementations remain callable for compatibility. Older servers may advertise a

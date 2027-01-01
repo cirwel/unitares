@@ -365,13 +365,6 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "idempotentHint": False,
         "openWorldHint": True,
     },
-    "start_session": {
-        "title": "Mint Agent Identity",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": False,
-    },
     "identity": {
         # An argument-less call mints a fresh agent rather than reporting one.
         "title": "Resolve Or Mint Session Identity",

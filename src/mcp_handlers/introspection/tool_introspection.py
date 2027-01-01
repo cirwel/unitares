@@ -1193,6 +1193,25 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                         },
                         context={"tool_name": requested_tool_name, "router": router, "action": action},
                     )]
+                if not routes:
+                    from ..decorators import get_tool_definition
+
+                    if get_tool_definition(tool_name) is not None:
+                        pass
+                    else:
+                        # Neither registered nor alias nor router action nor a
+                        # decorator definition: pruned names keep schema
+                        # models internally, but describe must not teach a
+                        # call that dispatch refuses.
+                        return [error_response(
+                            f"Unknown tool: {requested_tool_name}",
+                            error_code="TOOL_NOT_FOUND",
+                            recovery={
+                                "action": "Call list_tools to see available tool names",
+                                "related_tools": ["list_tools"],
+                            },
+                            context={"tool_name": requested_tool_name},
+                        )]
         stability = get_tool_stability(tool_name).value
 
         from src.tool_descriptions import TOOL_DESCRIPTIONS

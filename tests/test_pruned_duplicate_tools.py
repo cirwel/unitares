@@ -20,6 +20,8 @@ from pathlib import Path
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
+import pytest
+
 import src.mcp_handlers  # noqa: F401  registers every @mcp_tool handler
 from src.interface_contract import build_interface_contract
 from src.mcp_handlers.decorators import get_tool_registry
@@ -45,6 +47,24 @@ def test_retired_names_are_absent_from_the_interface_contract():
     names = {cap["name"] for cap in contract["capabilities"]}
     for name in RETIRED:
         assert name not in names, f"{name} still in interface contract"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", RETIRED)
+async def test_pruned_names_are_not_describable(name):
+    import json
+
+    from src.mcp_handlers.introspection.tool_introspection import handle_describe_tool
+
+    result = await handle_describe_tool({"tool_name": name})
+    parsed = json.loads(result[0].text)
+    assert parsed["success"] is False
+
+
+def test_tool_annotations_have_no_shadowed_start_session():
+    from src.tool_annotations import TOOL_ANNOTATIONS
+
+    assert TOOL_ANNOTATIONS["start_session"]["title"] == "Start Governed Session"
 
 
 def test_survivors_remain_dispatchable():

@@ -211,18 +211,27 @@ def test_session_injection_membership_is_the_decided_eight():
     assert not TOOLS_NEEDING_SESSION_INJECTION.actions
 
 
+def test_no_alias_points_at_a_path0_name():
+    """PATH 0 is keyed on the invoked name on purpose (council, 2026-09-13).
+
+    The promoted-name guard lives in
+    test_promoted_start_session_takes_middleware_path0. This guard covers
+    the other half: if a workflow alias ever resolves to identity or
+    start_session again, the invoked-name check would silently change that
+    alias's identity posture, so introducing one must be deliberate.
+    """
+    from src.mcp_handlers.tool_stability import list_all_aliases
+
+    for alias, canonical in list_all_aliases().items():
+        assert canonical not in ("identity", "start_session"), (
+            f"{alias} resolves to {canonical}, which takes middleware PATH 0; "
+            "adding an alias of a PATH 0 name changes its identity posture"
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias", ["sync_state"])
-async def test_aliases_do_not_take_middleware_path0(alias, monkeypatch):
-    """Keyed on the invoked name on purpose (council, 2026-09-13).
-
-    Extending middleware PATH 0 to aliases changes identity posture on installs
-    not running strict identity, so it needs its own decision. The remaining
-    workflow aliases (this one stands for the set) must keep bypassing PATH 0
-    even though their canonical twins take it. (start_session left this set
-    when it was promoted to the canonical registration; the promoted-name
-    guard lives in test_promoted_start_session_takes_middleware_path0.)
-    """
+async def test_aliases_of_onboard_and_identity_do_not_take_middleware_path0(alias, monkeypatch):
     monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
     victim = "99999999-9999-4999-8999-999999999999"
     db = AsyncMock()

@@ -37,6 +37,9 @@ class ToolUsageTracker:
     # Tools that have been removed/deprecated and should be filtered from stats
     # (the 2025-11-28 hard-removal summary is not kept in the public tree)
     REMOVED_TOOLS = {
+        'onboard',
+        'call_model',
+        'search_knowledge_graph',
         'store_knowledge',
         'retrieve_knowledge',
         'search_knowledge',

@@ -604,8 +604,8 @@ def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[T
                         "5. Then call this tool again"
                     ],
                     "naming_suggestions": naming_guidance,
-                    "onboarding_sequence": ["onboard", "identity", "process_agent_update", "list_tools"],
- "tip": "onboard registers the current process-instance with governance — for the full v2 ontology"
+                    "onboarding_sequence": ["start_session", "identity", "process_agent_update", "list_tools"],
+ "tip": "start_session registers the current process-instance with governance — for the full v2 ontology"
                 }
             )
 
