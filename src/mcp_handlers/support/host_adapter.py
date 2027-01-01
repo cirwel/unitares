@@ -317,7 +317,7 @@ def _configured_grok_model() -> str:
     return os.environ.get("UNITARES_GROK_MODEL", "").strip()
 
 
-_GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool, float]] = {}
+_GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool, float, bool]] = {}
 _GROK_SDK_PROBE_TTL_S = 300.0
 _GROK_SDK_TIMEOUT_TTL_S = 30.0
 # Discovery tools time out at 5s; keep the SDK import probe inside that budget.
@@ -326,20 +326,39 @@ _GROK_SDK_TIMEOUT_TTL_S = 30.0
 _GROK_SDK_PROBE_TIMEOUT_S = 4.0
 
 
-def grok_sdk_available(python: Optional[str] = None) -> bool:
+def _grok_probe_interpreter(python: Optional[str] = None) -> str:
+    return os.path.abspath(python or sys.executable)
+
+
+def grok_sdk_probe_timed_out(python: Optional[str] = None) -> bool:
+    """Whether the cached Grok SDK probe for ``python`` ended in a timeout."""
+    cached = _GROK_SDK_PROBE_CACHE.get(_grok_probe_interpreter(python))
+    if cached is None:
+        return False
+    now = time.monotonic()
+    return cached[3] and now - cached[0] < cached[2]
+
+
+def grok_sdk_available(python: Optional[str] = None, *, force: bool = False) -> bool:
     """Whether ``python`` can import the optional Grok Build SDK under ``-I``.
 
     Launch profiles run the Grok client as ``python -I``, so a user-site
     install that ``find_spec`` can see must not count as available. The
     result is cached briefly so registry reads do not fork a Python process
-    on every call.
+    on every call. A call path passes ``force=True`` after a cached timeout
+    so a slow import is retried instead of reported as a missing SDK.
     """
-    interpreter = os.path.abspath(python or sys.executable)
+    interpreter = _grok_probe_interpreter(python)
     now = time.monotonic()
     cached = _GROK_SDK_PROBE_CACHE.get(interpreter)
-    if cached is not None and now - cached[0] < cached[2]:
+    if (
+        not force
+        and cached is not None
+        and now - cached[0] < cached[2]
+    ):
         return cached[1]
     ttl = _GROK_SDK_PROBE_TTL_S
+    timed_out = False
     try:
         import subprocess
         completed = subprocess.run(
@@ -356,7 +375,8 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
             # A slow import is not a missing SDK. Cache the miss only briefly
             # so registry reads do not pay the full probe on every call.
             ttl = _GROK_SDK_TIMEOUT_TTL_S
-    _GROK_SDK_PROBE_CACHE[interpreter] = (now, available, ttl)
+            timed_out = True
+    _GROK_SDK_PROBE_CACHE[interpreter] = (now, available, ttl, timed_out)
     return available
 
 
@@ -368,10 +388,12 @@ def _resolve_grok_python() -> Optional[str]:
         if not os.path.isabs(expanded):
             return None
         expanded = os.path.abspath(expanded)
-        if _is_executable(expanded) and grok_sdk_available(expanded):
+        if _is_executable(expanded) and grok_sdk_available(
+            expanded, force=grok_sdk_probe_timed_out(expanded)
+        ):
             return expanded
         return None
-    if grok_sdk_available():
+    if grok_sdk_available(force=grok_sdk_probe_timed_out()):
         return os.path.abspath(sys.executable)
     return None
 
@@ -1577,15 +1599,30 @@ async def invoke_host_adapter(
         override = _CLI_ENV_OVERRIDES[host_id]
         if host_id == "grok:host-adapter":
             pinned = _configured_cli_override(host_id)
-            error = (
-                f"cursor_sdk is not importable under -I by UNITARES_GROK_CLI ({pinned}); "
-                "point it at an interpreter that can import cursor_sdk"
+            probed = (
+                os.path.abspath(os.path.expanduser(pinned))
                 if pinned
-                else (
+                else None
+            )
+            if grok_sdk_probe_timed_out(probed):
+                error = (
+                    "Grok SDK probe timed out; retry the call"
+                    if not pinned
+                    else (
+                        f"Grok SDK probe timed out for UNITARES_GROK_CLI ({pinned}); "
+                        "retry the call"
+                    )
+                )
+            elif pinned:
+                error = (
+                    f"cursor_sdk is not importable under -I by UNITARES_GROK_CLI ({pinned}); "
+                    "point it at an interpreter that can import cursor_sdk"
+                )
+            else:
+                error = (
                     "cursor_sdk is not importable under -I by the server Python; "
                     "install cursor-sdk or set UNITARES_GROK_CLI to an interpreter that can"
                 )
-            )
         else:
             error = f"CLI '{cli}' not found or not executable; set {override}"
         return {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import types
 
@@ -176,6 +177,26 @@ def test_grok_client_keeps_a_result_that_finishes_as_the_budget_expires(monkeypa
     assert rc == 0, err.getvalue()
     envelope = json.loads(out.getvalue())
     assert envelope["status"] == "SUCCESS"
+
+
+def test_timed_out_grok_probe_is_retried_on_resolve(monkeypatch):
+    calls = {"count": 0}
+
+    def _probe(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise subprocess.TimeoutExpired(cmd="python", timeout=4)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _probe)
+    ha._GROK_SDK_PROBE_CACHE.clear()
+    assert ha.grok_sdk_available() is False
+    assert ha.grok_sdk_probe_timed_out() is True
+    assert ha.grok_sdk_available() is False
+    assert calls["count"] == 1
+    assert ha.resolve_host_cli("grok:host-adapter") == os.path.abspath(sys.executable)
+    assert calls["count"] == 2
+    assert ha.grok_sdk_probe_timed_out() is False
 
 
 def test_grok_override_must_be_absolute(monkeypatch):
