@@ -274,6 +274,7 @@ def build_identity_signature_payload(
     client_hint: Optional[str] = None,
     model_type: Optional[str] = None,
     proof_origin: Optional[str] = None,
+    was_archived: bool = False,
 ) -> Dict[str, Any]:
     """Build the shared caller ``agent_signature`` identity envelope.
 
@@ -309,6 +310,7 @@ def build_identity_signature_payload(
             session_resolution_source=session_resolution_source,
             identity_status=identity_status,
             identity_resolution_outcome=identity_resolution_outcome,
+            was_archived=was_archived,
             client_hint=client_hint,
             model_type=model_type,
             proof_origin=proof_origin,
@@ -371,6 +373,7 @@ def build_identity_signature_payload(
 _ROUTINE_CONTINUITY_CLAIMS = frozenset({
     "resumed_by_explicit_session",
     "resumed_by_continuity_token",
+    "resumed_archived_identity_reactivated",
     "fresh_uuid_minted_by_force_new",
     "fresh_uuid_minted",
 })
@@ -385,9 +388,9 @@ def _signature_is_routine(
     A caller-proven strong binding is the expected state. A weak, medium or
     server-inferred binding is not, and a rejected runtime-provenance value
     (#1872) is diagnostic, so either keeps the full record. So does a
-    continuity_claim outside the explicit-session, continuity-token and fresh-
-    mint allowlist. The production signature caller currently supplies neither
-    identity status nor resolution outcome, so its claims describe the binding
+    continuity_claim outside the explicit-session, continuity-token, archive
+    reactivation and fresh-mint allowlist. The production signature caller
+    supplies neither identity status nor resolution outcome, so its claims describe the binding
     source; the broader check remains fail-closed for callers that do supply
     those fields.
     """
@@ -459,6 +462,7 @@ def build_onboard_response_data(
         agent_id=response_agent_id,
         display_name=agent_label,
         session_resolution_source=continuity_source,
+        was_archived=was_archived,
         identity_status=identity_status,
         identity_resolution_outcome=identity_resolution_outcome,
         client_hint=client_hint,
@@ -769,6 +773,7 @@ def build_identity_response_context(
     runtime_provenance: Optional[Mapping[str, Any]] = None,
     proof_origin: Optional[str] = None,
     provenance_detail: bool = True,
+    was_archived: bool = False,
 ) -> Dict[str, Any]:
     """Build S22 response annotation for identity/onboard payloads.
 
@@ -798,6 +803,7 @@ def build_identity_response_context(
     identity_assurance = _identity_assurance_from_source(source_key, proof_origin)
     continuity_claim = _continuity_claim(
         source_key,
+        was_archived=was_archived,
         identity_status=identity_status,
         identity_resolution_outcome=identity_resolution_outcome,
     )
@@ -1058,6 +1064,7 @@ def _continuity_claim(
     *,
     identity_status: Optional[str],
     identity_resolution_outcome: Optional[str],
+    was_archived: bool = False,
 ) -> str:
     outcome = _normalize_source(identity_resolution_outcome)
     status = _normalize_source(identity_status)
@@ -1081,7 +1088,7 @@ def _continuity_claim(
         return "resumed_by_transport_session"
     if source_key == "pinned_onboard_session":
         return "resumed_by_recent_onboard_pin"
-    if status == "reactivated":
+    if status == "reactivated" or was_archived:
         return "resumed_archived_identity_reactivated"
     if status == "resumed":
         return "resumed_source_unknown"

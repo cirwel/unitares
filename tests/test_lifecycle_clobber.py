@@ -1380,11 +1380,12 @@ class TestCircuitBreakerPersistsRuntimeState:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("replace", [False, True])
-    async def test_pause_storage_failure_stays_local_and_skips_auto_recovery(self, replace):
+    @pytest.mark.parametrize("outage", [None, "unversioned", "invalidated"])
+    async def test_pause_storage_failure_stays_local_and_skips_auto_recovery(self, replace, outage, monkeypatch):
         from src import agent_loop_detection as ald
-        from src import agent_storage
+        from src import agent_metadata_persistence as persistence, agent_storage
 
-        meta = make_agent_meta(status="active")
+        meta = make_meta(status="active") if outage == "unversioned" else make_agent_meta(status="active")
         meta.recent_update_timestamps = []
         meta.recent_decisions = []
         meta.loop_cooldown_until = None
@@ -1401,9 +1402,17 @@ class TestCircuitBreakerPersistsRuntimeState:
 
         cache = {AGENT_ID: meta}
 
+        read = AsyncMock(side_effect=ConnectionError("database unavailable"))
+        monkeypatch.setattr(persistence, "_read_agent_metadata", read)
+        monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
+        if outage:
+            mock_db.increment_update_count.side_effect = ConnectionError("database unavailable")
+
         async def fail_pause(*args, **kwargs):
             if replace:
                 cache[AGENT_ID] = make_agent_meta(loop_cooldown_until=None)
+            if outage == "invalidated":
+                persistence.mark_registry_change(AGENT_ID)
             raise RuntimeError("database unavailable")
 
         with patch.object(ald, "agent_metadata", cache), \
@@ -1428,6 +1437,9 @@ class TestCircuitBreakerPersistsRuntimeState:
                     AGENT_ID, "test-key", {"task_type": "mixed"}
                 )
 
+        read.assert_not_awaited()
+        if replace:
+            assert meta.status == "active"
         meta = cache[AGENT_ID]
         assert meta.status == "paused"
         assert meta.paused_at

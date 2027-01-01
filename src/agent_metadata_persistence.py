@@ -577,10 +577,11 @@ def _track_read(agent_id: str | None = None):
         del _refresh_changes[token]
 
 
-def mark_registry_change(agent_id: str) -> None:
-    """Invalidate snapshots, never replay a write on top of a different row."""
+def mark_registry_change(agent_id: str, *, exclude: _Refresh | None = None) -> None:
+    """Invalidate other observations without invalidating a writer's own guard."""
     for read in list(_refresh_changes.values()):
-        read.invalidate(agent_id)
+        if read is not exclude:
+            read.invalidate(agent_id)
 
 
 @dataclass

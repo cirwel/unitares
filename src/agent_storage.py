@@ -274,7 +274,7 @@ async def update_agent(
     await _ensure_db_ready()
     db = get_db()
 
-    from src.agent_metadata_persistence import track_registry_write
+    from src.agent_metadata_persistence import mark_registry_change, track_registry_write
 
     with track_registry_write(agent_id) as write:
         # Update core.agents
@@ -289,6 +289,8 @@ async def update_agent(
                 spawn_reason=spawn_reason,
             ):
                 return False
+            if not defer_publication:
+                mark_registry_change(agent_id, exclude=write.read)
 
         # Update core.identities metadata
         metadata_updates = {}
@@ -303,12 +305,16 @@ async def update_agent(
         if metadata_updates:
             if not await db.update_identity_metadata(agent_id, metadata_updates, merge=True):
                 return False
+            if not defer_publication:
+                mark_registry_change(agent_id, exclude=write.read)
 
         # Update status if provided
         if status is not None:
             disabled_at = datetime.now(timezone.utc) if status in ("archived", "deleted") else None
             if not await db.update_identity_status(agent_id, status, disabled_at):
                 return False
+            if not defer_publication:
+                mark_registry_change(agent_id, exclude=write.read)
     if status is not None and not defer_publication and await write.can_publish():
         # S21-b §3: mirror PG status into the in-memory dict so the auth
         # check doesn't return stale-positive (live verification's 67-row

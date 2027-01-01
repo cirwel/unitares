@@ -1547,3 +1547,32 @@ async def test_evicted_null_version_cannot_be_mistaken_for_a_cold_start(monkeypa
         cache.clear()
     assert not await write.can_publish(cold_fill=SimpleNamespace(_registry_version=1))
     assert not cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [("notes", "archive requested"), ("tags", ["updated"]), ("purpose", "new")])
+async def test_refresh_rereads_committed_metadata_only_update(monkeypatch, field, value):
+    from src import agent_metadata_persistence as p, agent_storage
+
+    db = AsyncMock()
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    cache = {"agent": live}
+    fresh = deepcopy(live)
+    fresh._registry_version = 2
+    setattr(fresh, field, value)
+    read = AsyncMock(return_value=fresh)
+
+    async def snapshot():
+        old = deepcopy(live)
+        assert await agent_storage.update_agent("agent", **{field: value})
+        setattr(live, field, value)
+        return {"agent": old}
+
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr(p, "_load_metadata_from_postgres_async", snapshot)
+    monkeypatch.setattr(p, "_read_agent_metadata", read)
+    monkeypatch.setattr(p, "_hydrate_metadata_cache_async", AsyncMock())
+    await p.load_metadata_async(force=True)
+    read.assert_awaited_once_with("agent")
+    assert getattr(cache["agent"], field) == value

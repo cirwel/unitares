@@ -742,7 +742,9 @@ async def execute_admitted_update_async(
             # disagreement and refuses rather than minting an active no-op.
             # A refresh can publish while storage is awaited. Its row may
             # already contain this exact pause, even followed by a resume.
-            unchanged = reused_pause_generation or await pause_write.can_publish()
+            # Reconcile only a committed write. A failed write must still
+            # apply the local hold without rereading (and evicting) its target.
+            unchanged = not durable_pause_applied or await pause_write.can_publish()
             current = agent_metadata.get(agent_id)
             pause_seen = pause_event in (getattr(current, "lifecycle_events", None) or [])
             publish = unchanged and not pause_seen
@@ -764,9 +766,9 @@ async def execute_admitted_update_async(
                     accepted = accept_committed_pause(agent_id, meta, pause_event, observed_token=observed_token)
                     publish = publish and accepted
             else:
-                if reused_pause_generation:
-                    mark_registry_change(agent_id)
                 publish = publish and meta.paused_at in (None, cache_pause_token)
+                if reused_pause_generation or publish:
+                    mark_registry_change(agent_id)
             if publish:
                 meta_state = getattr(meta, "__dict__", {})
                 ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")

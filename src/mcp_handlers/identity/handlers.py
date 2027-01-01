@@ -3102,7 +3102,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                             # A differing row is the result of the registry reread.
                             _restored_meta = get_mcp_server().agent_metadata.get(agent_uuid)
                             if not published:
-                                _reactivation_superseded = True
+                                locked_status = _restored_status
                                 _restored_status = getattr(_restored_meta, "status", "deleted")
                                 if _restored_status in ("archived", "deleted"):
                                     return error_response(
@@ -3113,9 +3113,19 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                                         error_code="REACTIVATION_SUPERSEDED",
                                         error_category="state_error",
                                     )
-                                # A split active row still carries a pause hold.
-                                if _restored_status == "active" and _restored_meta.paused_at is not None:
+                                # The registry reads only the identity. It cannot
+                                # prove a hold on core.agents has been released.
+                                if _restored_meta.paused_at is not None:
                                     _restored_status = "paused"
+                                elif locked_status == "paused" and _restored_status in ("active", "waiting_input"):
+                                    try:
+                                        binding = await db.read_authoritative_pause_binding(agent_uuid)
+                                    except Exception as exc:
+                                        logger.warning("[ONBOARD] Cannot confirm release: %s", type(exc).__name__)
+                                        binding = {}
+                                    if binding.get("status") != _restored_status:
+                                        _restored_status = "paused"
+                                _reactivation_superseded = _restored_status != locked_status
                         finally:
                             # The transaction committed even if the follow-up read failed.
                             try:

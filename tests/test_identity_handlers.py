@@ -4035,7 +4035,7 @@ class TestHandleOnboardV2:
     @pytest.mark.parametrize("reactivated", [
         True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived",
         "cache_failure", "cold_failure", "paused", "later_pause", "deleted", "split_hold", "later_active",
-        "unchanged_snapshot", "waiting_input",
+        "unchanged_snapshot", "waiting_input", "agent_only_pause", "waiting_token", "waiting_agent_pause",
     ])
     async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated, verbose):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
@@ -4056,7 +4056,8 @@ class TestHandleOnboardV2:
             outcome = "active"
         sync_failure = reactivated in ("cache_failure", "cold_failure")
         unavailable = reactivated in ("rearchived", "deleted", "unchanged_snapshot")
-        held = reactivated in ("paused", "later_pause", "split_hold")
+        split_pause = reactivated in ("agent_only_pause", "waiting_token", "waiting_agent_pause")
+        held = split_pause or reactivated in ("paused", "later_pause", "split_hold")
         raced = sync_failure or unavailable or held or reactivated in ("cold", "warm", "later_active", "waiting_input")
         if raced:
             if reactivated in ("cold", "cold_failure"):
@@ -4074,7 +4075,7 @@ class TestHandleOnboardV2:
                     return "active"
                 if reactivated == "cold_failure":
                     return "active"
-                if reactivated in ("paused", "later_active"):
+                if split_pause or reactivated in ("paused", "later_active"):
                     return "paused"
                 # A refresh read the original archive, then finished before
                 # the reactivation transaction returned to this handler.
@@ -4088,6 +4089,13 @@ class TestHandleOnboardV2:
                 row.status, row.response_completed = "waiting_input", True
             elif reactivated == "rearchived":
                 row.status, row.archived_at = "archived", "later"
+            elif split_pause:
+                row.status = "active" if reactivated == "agent_only_pause" else "waiting_input"
+                if reactivated == "waiting_token":
+                    row.paused_at = "2026-12-31T22:00:00Z"
+                mock_db.read_authoritative_pause_binding.side_effect = RuntimeError("durable agent status copies disagree")
+            elif reactivated == "later_active":
+                mock_db.read_authoritative_pause_binding.return_value = {"status": "active", "pause_token": None}
             elif held:
                 row.status = "active" if reactivated == "split_hold" else "paused"
                 row.paused_at = "2026-12-31T22:00:00Z"
@@ -4161,6 +4169,15 @@ class TestHandleOnboardV2:
                 assert "resume" in data["next_step"]
                 assert patch_onboard_deps.agent_metadata[test_uuid] is row
                 assert row.response_completed
+                return
+            if split_pause:
+                assert data["success"] and not data["auto_resumed"]
+                assert data["status"] == "paused"
+                assert "self_recovery" in data["next_step"]
+                assert "self_recovery" in data["recovery"]["action"]
+                assert "next_calls" not in data and "self_recovery" in data["welcome"]
+                if verbose:
+                    assert data["identity_context"]["identity_status"] == "paused"
                 return
             if held or reactivated == "later_active":
                 assert data["success"] and data["auto_resumed"] is False
