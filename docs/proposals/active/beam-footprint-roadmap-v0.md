@@ -189,7 +189,7 @@ The "stays Python under v0.1" column is **conditional**, not permanent. Specific
 
 ## Wave 0 prerequisite: incident-rate instrumentation
 
-**Shipped.** The emitter in `src/coordination_failure_emit.py` writes each coordination failure to both `audit.events` and `audit.coordination_events`. The two paragraphs below describe the gap as it stood on 2026-05-03; the envelope and its stability discipline are the live contract.
+**Shipped.** The emitter in `src/coordination_failure_emit.py` writes each coordination failure to both `audit.events` and `audit.coordination_events`. The two paragraphs below describe the gap as it stood on 2026-05-03; the envelope (as amended by later migrations, such as 072 for `service`) and its stability discipline are the live contract.
 
 The original draft cited "asyncpg/anyio incident rate trends up/down" as a falsification trigger. **There is no incident-rate measurement infrastructure in the repo.** Reviewer council finding (confirmed): no metrics-series row, no Chronicler schema, no structured event class for coordination-class failures. The triggers in the original draft were performative.
 
@@ -205,7 +205,7 @@ Schemas are cheaper to design before code than after. Wave 0 commits to a stable
 |---|---|---|---|
 | `event_id` | UUID | yes | replay/dedup key |
 | `timestamp` | ISO 8601 UTC | yes | ordering and audit |
-| `service` | enum (`sentinel`, `governance_mcp`, `lease_plane`, `vigil`, `chronicler`, `watcher`) | yes | originator |
+| `service` | lowercase identifier `^[a-z][a-z0-9_]{0,62}$` (migration 072 replaced the original six-name enum; which services exist is deployment configuration) | yes | originator |
 | `event_type` | dotted enum (`coordination_failure.asyncpg_connect_error`, `coordination_failure.anyio_cancellation`, `coordination_failure.executor_pool_exhaustion`, `coordination_failure.mcp_handler_timeout`, …) | yes | category — extensible by namespace, never by ad-hoc string |
 | `agent_id` | UNITARES UUID | optional | when the event is agent-attributable |
 | `payload` | JSONB | yes | event-type-specific structure (defined per event_type, not free-form) |
