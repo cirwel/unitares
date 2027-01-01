@@ -560,3 +560,18 @@ def test_a_move_plus_a_new_file_at_the_old_name_is_read_by_path(tmp_path: Path):
     assert "<!-- changelog-coverage-exempt: #71 no-user-effect -->" in section
     assert "<!-- #70: a different helper moves and nothing ships to users. -->" in section
     assert f"<!-- #71: {WHY} -->" in section
+
+
+def test_an_uncommitted_fragment_reusing_a_released_name_names_no_pr(tmp_path: Path):
+    root, git = _git_checkout(tmp_path)
+    (root / "docs" / "changelog.d" / "exempt-helper.md").write_text(
+        f"no-user-effect: {WHY}\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: helper (#9)")
+    git("rm", "-q", "docs/changelog.d/exempt-helper.md")
+    git("commit", "-q", "-m", "chore(release): fold 1.1.0 (#10)")
+    (root / "docs" / "changelog.d" / "exempt-helper.md").write_text(
+        "no-user-effect: a new helper nobody has committed yet moves nothing.\n", encoding="utf-8")
+    result = _run(root)
+    assert result.returncode == 1
+    assert "cannot be written" in result.stderr

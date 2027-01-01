@@ -114,7 +114,7 @@ class Exemption:
                 f"<!-- {refs}: {self.why} -->"]
 
 
-def fragment_origins(root: Path, paths: list[str]) -> dict[str, int | None]:
+def fragment_origins(root: Path, paths: list[str], ref: str = "HEAD") -> dict[str, int | None]:
     """For each fragment path, the PR that first added it (None when no commit
     that added it names a PR).
 
@@ -125,7 +125,8 @@ def fragment_origins(root: Path, paths: list[str]) -> dict[str, int | None]:
     one, stays its own, and so does an entry rewritten under a new name.
     (`git log --follow` pairs a new file with an older one of similar text
     and names the older file's PR.) `changelog_entry.py` reads renames the
-    same way.
+    same way. A file deleted before any add is found was written after the
+    history walked (an uncommitted file reusing an old name), so it has none.
     """
     origins: dict[str, int | None] = {path: None for path in paths}
     if not paths or not (root / ".git").exists():
@@ -133,7 +134,7 @@ def fragment_origins(root: Path, paths: list[str]) -> dict[str, int | None]:
     proc = subprocess.run(
         ["git", "-C", str(root), "log", "--first-parent", "--diff-merges=first-parent",
          f"--find-renames={RENAME_SIMILARITY}", "--name-status", "--format=%x00%s",
-         "--", FRAGMENT_DIR.as_posix()],
+         ref, "--", FRAGMENT_DIR.as_posix()],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
@@ -144,13 +145,17 @@ def fragment_origins(root: Path, paths: list[str]) -> dict[str, int | None]:
             break
         subject, _, changes = block.partition("\n")
         added: set[str] = set()
+        deleted: set[str] = set()
         renamed: dict[str, str] = {}  # new name -> old name, within this commit
         for line in changes.splitlines():
             fields = line.split("\t")
             if fields[0].startswith("A") and len(fields) == 2:
                 added.add(fields[1])
+            elif fields[0].startswith("D") and len(fields) == 2:
+                deleted.add(fields[1])
             elif fields[0].startswith("R") and len(fields) == 3:
                 renamed[fields[2]] = fields[1]
+                deleted.add(fields[1])
         # Decide each file from the commit's state as a whole: a rename into a
         # name wins over an add of the name it left.
         for current, name in list(tracked.items()):
@@ -159,6 +164,8 @@ def fragment_origins(root: Path, paths: list[str]) -> dict[str, int | None]:
             elif name in added:
                 match = MERGE_PR.match(subject) or TRAILING_PR.search(subject)
                 origins[current] = int(match.group(1)) if match else None
+                del tracked[current]
+            elif name in deleted:
                 del tracked[current]
     return origins
 

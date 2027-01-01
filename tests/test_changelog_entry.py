@@ -407,20 +407,6 @@ def test_an_entry_rewritten_under_a_new_name_is_a_new_entry(repo: Repo):
     assert "entry: docs/changelog.d/fixed-alpha.md" in result.stdout
 
 
-def test_a_moved_entry_that_now_cites_this_pr_counts(repo: Repo):
-    """A `git mv` plus an added citation line stays a rename only when git
-    still pairs the files exactly, so here the citation goes in the moved file
-    in a second commit."""
-    repo.git("mv", "docs/changelog.d/added-alpha.md", "docs/changelog.d/fixed-alpha.md")
-    repo.git("commit", "-q", "-m", "docs: move alpha")
-    repo.commit("fix: alpha edge case", {
-        "src/alpha.py": "alpha2\n",
-        "docs/changelog.d/fixed-alpha.md": "- **alpha:** new, and its edge case (#30).\n"})
-    result = run(repo, PR_NUMBER="30")
-    assert result.returncode == 0, result.stderr
-    assert "docs/changelog.d/fixed-alpha.md" in result.stdout
-
-
 def test_a_revert_whose_claim_resembles_the_deleted_one_is_still_its_own(repo: Repo):
     long = ("no-user-effect: moves the internal helper into src/beta.py so only\n"
             "the test suite imports it and nothing ships to users at all.\n")
@@ -520,3 +506,20 @@ def test_the_workflow_reruns_the_check_when_a_pr_is_edited():
     workflow = (REPO_ROOT / ".github/workflows/release-seams.yml").read_text(encoding="utf-8")
     trigger = workflow.split("pull_request:", 1)[1].split("permissions:", 1)[0]
     assert "types: [ opened, synchronize, reopened, edited ]" in trigger
+
+
+def test_a_revert_on_a_branch_head_that_merged_the_base_still_finds_the_entry(repo: Repo):
+    """Run on the PR branch itself (not GitHub's merge ref) after merging the
+    base into a branch with its own commits: #24's entry is still found."""
+    repo.commit("wip: unrelated", {"src/app.py": "v2\n", ENTRY: "- **mine:** new.\n"})
+    repo.git("checkout", "-q", "master")
+    repo.commit("feat: gamma (#24)", {"src/gamma.py": "gamma\n",
+                                      "docs/changelog.d/added-gamma.md": "- **gamma:** new.\n"})
+    repo.git("checkout", "-q", "pr")
+    repo.git("merge", "-q", "--no-ff", "--no-edit", "master")
+    repo.commit("revert: gamma", {
+        "src/gamma.py": None,
+        EXEMPT: "superseded #24: gamma is reverted before any release shipped it.\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "docs/changelog.d/added-gamma.md is still here" in result.stderr

@@ -77,6 +77,14 @@ def changes(base: str) -> list[tuple[str, str]]:
     return rows
 
 
+def pr_renames(base: str) -> list[tuple[str, str]]:
+    """(old, new) for each fragment the pull request moved with `git mv`."""
+    out = _git("diff", "--name-status", f"--find-renames={assemble.RENAME_SIMILARITY}",
+               base, "HEAD", "--", FRAGMENT_DIR).stdout
+    return [(fields[1], fields[2]) for fields in (line.split("\t") for line in out.splitlines())
+            if fields[0].startswith("R") and len(fields) == 3]
+
+
 def fragment_changes(base: str) -> list[tuple[str, str]]:
     """(status, path) under docs/changelog.d/, exact renames detected.
 
@@ -139,14 +147,20 @@ def unreleased_merge(number: int, base_ref: str) -> str | None:
     return None
 
 
-def fragments_of(number: int) -> list[str]:
-    """Fragments at HEAD, entries and exemptions alike, that #number wrote,
-    followed through any later rename."""
+def fragments_of(number: int, base: str, base_ref: str) -> list[str]:
+    """Fragments at HEAD, entries and exemptions alike, that #number wrote.
+
+    Origins come from the base branch's history, where #number merged, so
+    the answer is the same on GitHub's merge ref and on a branch head that
+    merged the base. A fragment this PR moved is looked up by its old name.
+    """
     out = _git("ls-tree", "-r", "--name-only", "HEAD", "--", FRAGMENT_DIR,
                check=False).stdout
-    paths = [path for path in out.splitlines() if not path.endswith("/README.md")]
-    origins = assemble.fragment_origins(REPO_ROOT, paths)
-    return sorted(path for path, origin in origins.items() if origin == number)
+    at_head = [path for path in out.splitlines() if not path.endswith("/README.md")]
+    moved = {new: old for old, new in pr_renames(base)}
+    on_base = {path: moved.get(path, path) for path in at_head}
+    origins = assemble.fragment_origins(REPO_ROOT, sorted(set(on_base.values())), ref=base_ref)
+    return sorted(path for path, name in on_base.items() if origins.get(name) == number)
 
 
 def _summary(lines: list[str]) -> None:
@@ -240,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
                         "not merge after the last release: a revert of a released "
                         "change is a change users see, so it needs an entry")
                     continue
-                kept = fragments_of(supersedes)
+                kept = fragments_of(supersedes, base, args.base)
                 if kept:
                     problems.append(
                         f"{path} declares #{supersedes} superseded, but its fragment "
