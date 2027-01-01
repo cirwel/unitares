@@ -42,7 +42,7 @@ def main() -> int:
 
     onboarded = _call(
         args.url,
-        "onboard",
+        "start_session",
         {
             "name": "DialecticDispatcher",
             "force_new": True,

@@ -338,7 +338,7 @@ def main() -> int:
 
     banner("1. onboard a synthetic agent")
     onboard = call(
-        "onboard",
+        "start_session",
         {"name": "quick-demo-agent", "model_type": "resident_agent", "force_new": True},
     )
     session = onboard["client_session_id"]

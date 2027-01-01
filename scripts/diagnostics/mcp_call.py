@@ -30,7 +30,7 @@ DEFAULT_URL = "http://127.0.0.1:8767"
 SESSION_CACHE_DIR = ".unitares"
 SESSION_CACHE_PREFIX = "session"
 SESSION_CACHE_SUFFIX = ".json"
-SESSION_CACHE_SKIP_TOOLS = {"onboard", "start_session"}
+SESSION_CACHE_SKIP_TOOLS = {"start_session"}
 AUTO_LINEAGE_TOOLS = {"process_agent_update", "sync_state"}
 
 
@@ -234,7 +234,7 @@ def maybe_retry_with_lineage(
         "spawn_reason": "new_session",
         "response_mode": "minimal",
     }
-    onboard_result = call_tool(base_url, "onboard", onboard_args)
+    onboard_result = call_tool(base_url, "start_session", onboard_args)
     onboard_payload = onboard_result.get("result")
     if not isinstance(onboard_payload, dict) or not onboard_payload.get("success"):
         return result

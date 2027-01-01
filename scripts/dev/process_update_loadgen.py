@@ -100,7 +100,7 @@ def _call_tool(
 def _onboard_worker(args: argparse.Namespace, index: int) -> tuple[str, str] | None:
     result = _call_tool(
         url=args.url,
-        name="onboard",
+        name="start_session",
         arguments={
             "force_new": True,
             "spawn_reason": args.spawn_reason,

@@ -147,7 +147,7 @@ def database() -> dict:
 
 
 def onboard(name: str) -> tuple[str | None, str | None, dict]:
-    result = call("onboard", {"name": name, "force_new": True})
+    result = call("start_session", {"name": name, "force_new": True})
     return first(result, "uuid"), first(result, "client_session_id"), result
 
 
@@ -316,7 +316,7 @@ def lineage_graph(state: dict) -> dict:
     relational parent_agent_id / spawn_reason row in PostgreSQL core.identities."""
     if not state.get("uuid"):
         return {"ok": False, "error": "no identity"}
-    r = call("onboard", {"name": "matrix-child", "force_new": True,
+    r = call("start_session", {"name": "matrix-child", "force_new": True,
                          "parent_agent_id": state["uuid"], "spawn_reason": "subagent"})
     child_uuid = first(r, "uuid")
     if failed(r) or not child_uuid:
