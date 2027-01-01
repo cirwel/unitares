@@ -1,0 +1,1 @@
+- **README:** Shorten the quickstart and clarify how file claims, edit leases, consultation, and reported outcomes work.

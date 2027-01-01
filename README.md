@@ -18,25 +18,15 @@ One shared record for your AI coding agents: what each one found, what is still 
 
 </div>
 
-## The problem
-
-AI coding agents keep separate conversations and private memories. That can cause problems when you run several agents or start a new session.
-
-- Two sessions edit the same file at once.
-- A new session chases a bug that an earlier one already ruled out.
-- A reviewer's objection stays in an old chat that the next session never reads.
-
 ## What UNITARES does
 
-UNITARES is a server you run yourself. Your agents share one record through it and coordinate through it, whichever tool or model they use.
+UNITARES is a self-hosted server that gives coding agents a shared record across sessions and clients over MCP and HTTP.
 
-- **Shared findings.** Agents save what they found with its evidence. A wrong finding links forward to its correction, so later sessions get the current one.
-- **File claims.** On [servers with `file_claim`](docs/manual/02-install.md#file-claims-and-edit-leases), an agent [announces planned edits and sees who else is working on a file](docs/guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work). Claims don't block edits; [edit leases](#connect-your-agent) add an automatic check.
-- **Reviews that last.** An agent opens a review that another agent or a configured model answers. Objections and open conditions stay attached to the work across restarts until they are resolved.
-- **Second opinions.** An agent [asks one to three other models](#ask-another-model) what is wrong with a plan and gets each answer back separately.
-- **Results on record.** Test, build and task results are stored with the work, under the agent process that reported them.
-
-A new session looks up what earlier ones found, what is still open, and how things turned out. UNITARES speaks MCP and plain HTTP.
+- **Shared findings.** Save findings with evidence and link outdated findings to their corrections.
+- **File claims.** On [servers with `file_claim`](docs/manual/02-install.md#file-claims-and-edit-leases), announce planned edits and see who else has claimed a file.
+- **Reviews that last.** Keep review objections and open conditions attached to the work across sessions.
+- **Second opinions.** Ask configured models to critique a plan or diff and read their answers separately.
+- **Results on record.** Attribute test, build, and task reports to the reporting session and track the evidence behind each report.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-preview-dark.png">
@@ -45,15 +35,17 @@ A new session looks up what earlier ones found, what is still open, and how thin
 
 ## Install
 
-**Connect once per client, without hooks.** Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on macOS, Linux or Windows inside WSL. For local MCP, use command `uvx` with the single argument `unitares`. The first client starts the server on demand. Later clients share it. For a running local server, you can instead enter `http://localhost:8767/mcp/`.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on macOS, Linux, or WSL. Run the command below to start UNITARES and print the dashboard address. [Check what your version supports](docs/manual/02-install.md#what-your-version-supports).
 
-Run the command below to start the server and see the dashboard address. [Check what your version supports](docs/manual/02-install.md#what-your-version-supports). If setup lists several clients by number, enter the numbers you want (for example, `1,3`), type `all`, or press Enter to skip. At a yes/no prompt, Enter accepts every client named. Answer `n` to skip. If your version has no prompt, use the manual commands below.
-
-**Already using the governance plugin in Claude Code or Codex?** Leave that client unselected. Skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
+**Already using the governance plugin in Claude Code or Codex?** Leave that client unselected and skip `claude mcp add` or `codex mcp add` for it. The [plugin](https://github.com/cirwel/unitares-governance-plugin#install) supplies the connection.
 
 ```bash
 uvx unitares
 ```
+
+If setup lists clients by number, select them with a list such as `1,3`, type `all`, or press Enter to skip. At a yes/no prompt, Enter accepts every client named. Answer `n` to skip.
+
+To connect manually without hooks, set the MCP command to `uvx` with argument `unitares`, or connect to a running server at `http://localhost:8767/mcp/`.
 
 <details><summary>Manual setup — run only the command for your client</summary>
 
@@ -73,59 +65,33 @@ codex mcp add unitares -- uvx unitares
 hermes mcp add unitares --command uvx --args unitares
 ```
 
+OpenCode 2.6+
+
 ```bash
 opencode mcp add --global unitares -- uvx unitares
 ```
 
 </details>
 
-**Try it in two sessions:** ask one new agent session *"Save a note in UNITARES saying hello from session one."* In another session, ask *"What notes are in UNITARES?"* You can also open the dashboard address `uvx unitares` printed.
+**Try it in two sessions:** Ask one agent to save a finding in UNITARES, then ask a fresh session to look it up.
 
-`uvx unitares status` shows where your data and settings live. `uvx unitares stop` stops the server and keeps your data. Plugins do not start the server, so run `uvx unitares` again after a reboot if you rely on a plugin connection. See the [install guide](docs/manual/02-install.md) for search downloads, updates and Docker.
+Use `uvx unitares status` to locate your data and settings, and `uvx unitares stop` to stop the server. See the [install guide](docs/manual/02-install.md) for updates, Docker, and plugin startup.
 
 ## Connect your agent
 
-Use one connection per client. [Find your client and setup instructions](docs/integration/MCP_CLIENTS.md#routes). Shared memory, reviews, milestone check-ins (`sync_state`) and, where available, `file_claim` work without plugins, hooks or polling.
+[Find your client and setup instructions](docs/integration/MCP_CLIENTS.md#routes). Custom agents can use the [Python SDK](agents/sdk/README.md) or follow the [MCP walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md). Core features work without a paid model API.
 
-| You use | How to connect |
-|---|---|
-| Claude Code or Codex | Use [direct MCP](#install), or the [governance plugin](https://github.com/cirwel/unitares-governance-plugin#install) for MCP plus skills. |
-| Any local MCP client | Set the [stdio command or local URL](#install). |
-| T3 Code | [Add one connection for the environment or project](docs/integration/T3_CODE.md). |
-| ChatGPT or another hosted client | Connect to a [reachable HTTPS endpoint](docs/integration/REMOTE_CONNECTORS.md). |
-| Your own agent or an OpenAI-compatible client | Use the [Python SDK](agents/sdk/README.md), [HTTP API or optional proxy](docs/integration/MCP_CLIENTS.md). |
-
-**Optional automation.** [Edit hooks](docs/integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle) block a supported edit while another session holds a short lease. The local server offers leases by default, even without a `file_claim` tool. Plain MCP and shell edits skip the check, and edits go ahead if the lease service is unreachable.
-
-Without a plugin, point any agent at the [lifecycle skill](skills/governance-lifecycle/SKILL.md), or see the [two-session JSON walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) when building a custom client. No paid model API is required.
+File claims announce intent. The local server offers leases by default, and you can enable [Edit hooks](docs/integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle) to block supported edits while another session holds a lease and the lease service is reachable.
 
 ## Ask another model
 
-Ask your agent to *"consult another model on this plan"* (or call `consult`), and a different model critiques the plan, diff or assumption in the same session.
+Ask your agent to call `consult` for a second opinion. Run `list_inference_hosts` to check which providers are available. Calls default to local routing. Cloud hosts require `privacy="cloud_allowed"`.
 
-- **One to three at once.** Run `list_inference_hosts` to see which providers are configured and available. Answers come back separately, so you see where they disagree.
-- **Local by default.** Questions go to a local model server you run, such as Ollama (with `uvx unitares`, name the model on the call). Outside models answer only when the call sets `privacy="cloud_allowed"`.
-- **Uses what you already have.** You can run a local model or use a supported subscription. Calls count toward your plan’s limits.
+The one-command install can use supported signed-in CLI tools or a local model. With Docker, it asks a local model you configure. [See setup and an example](docs/guides/CONSULT.md).
 
-**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask supported command-line tools already signed in on your machine or a local model. With Docker, it asks a local model you configure.
+## How results are recorded
 
-## Reports are graded, not trusted
-
-An agent can say its work succeeded and be wrong. UNITARES keeps what an agent claims apart from what was checked.
-
-- **A claim stays a claim.** An agent's report of its own result is recorded as a self-report with low evidence weight, references or not. Higher grades go to results the server observed or received from outside the agent, such as CI or a human. An agent cannot raise its own grade.
-- **Every write has an author.** By default the server refuses a write it cannot tie to a session identity.
-- **Self-rated drift is not scored.** An agent's own estimate of how far it has drifted is kept for context and left out of its check-in score.
-
-The [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) sets out what this protects against.
-
-## Good to know
-
-- **You own it.** UNITARES runs on your machine or server, and you keep the record.
-- **It complements your tools.** It works alongside Git, issue trackers, handoff notes, evals and guardrails.
-- **Advisory by default.** UNITARES records and recommends. Your agents keep their own models, tools and loops.
-- **Not a message bus.** Agents see each other's work on their next call or search, and UNITARES does not wake an idle agent. For live peer messaging, run A2A or a message bus alongside it.
-- **Actively developed.** One independent researcher maintains it and releases often. [Open an issue](https://github.com/cirwel/unitares/issues) when something is unclear.
+Writes require a session identity by default. The server records an agent’s own result as a self-report and tracks evidence from sources such as CI separately. UNITARES works alongside Git, issue trackers, handoff notes, and existing review tools. [Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md).
 
 ## Learn more
 
@@ -141,20 +107,4 @@ The [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) sets out what this 
 
 ## Citation and license
 
-Kenny Wang ([ORCID 0009-0006-7544-2374](https://orcid.org/0009-0006-7544-2374)),
-CIRWEL Systems. See [`CITATION.cff`](CITATION.cff) for the versioned software citation:
-
-```bibtex
-@software{wang2026unitares,
-  author = {Wang, Kenny},
-  title  = {{UNITARES}: Accountability infrastructure for long-running AI agents},
-  year   = {2026},
-  url    = {https://github.com/cirwel/unitares}
-}
-```
-
-For the companion v6 paper on the Feb–Apr 2026 EISV state-estimation study
-(not a specification of the full system), cite DOI
-[10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159).
-
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Use [CITATION.cff](CITATION.cff) to cite the software. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for Apache 2.0 license terms.
