@@ -2,5 +2,4 @@
 # Checked by scripts/dev/check_proposals_length.py. Lower an entry when its file
 # shrinks (run the script with --lower); never raise one or add a new file here.
 # Format: <max lines> <repo-relative path>
-863 docs/proposals/active/beam-verbs-as-contract-capabilities-v0.md
 1047 docs/proposals/active/beam-wave-3-handler-dispatch.md
