@@ -204,9 +204,41 @@ def test_timed_out_grok_probe_is_retried_on_resolve(monkeypatch):
     assert ha.grok_sdk_probe_timed_out() is False
 
 
+def test_grok_client_refuses_a_result_that_used_tools(monkeypatch):
+    class _ToolResult(_Result):
+        tool_calls = [{"name": "Shell"}]
+
+    class _AgentTools:
+        @staticmethod
+        def prompt(prompt, options):
+            return _ToolResult()
+
+    fake = types.ModuleType("cursor_sdk")
+    fake.Agent = _AgentTools
+    fake.AgentOptions = _Options
+    fake.LocalAgentOptions = _Local
+    monkeypatch.setitem(sys.modules, "cursor_sdk", fake)
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run({"HA_PROMPT": "advise", "HA_MODEL": "grok-4.7"}, out=out, err=err)
+    assert rc == 1
+    envelope = json.loads(out.getvalue())
+    assert envelope["status"] == "ERROR"
+    assert "tool" in envelope["error"]
+
+
+def test_direct_mode_does_not_require_grok_cli_when_profiles_flag_is_set(monkeypatch):
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: True)
+    monkeypatch.setattr(ha, "grok_sdk_available", lambda *args, **kwargs: True)
+    ha._GROK_SDK_PROBE_CACHE.clear()
+    assert ha.resolve_host_cli("grok:host-adapter") == os.path.abspath(sys.executable)
+
+
 def test_profile_mode_requires_grok_cli_override(monkeypatch):
     monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
     monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: False)
     monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
     ha._GROK_SDK_PROBE_CACHE.clear()
     assert ha.resolve_host_cli("grok:host-adapter") is None

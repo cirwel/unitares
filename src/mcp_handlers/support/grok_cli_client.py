@@ -237,9 +237,19 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
         served = getattr(result, "model", None)
         served_model = served.strip() if isinstance(served, str) and served.strip() else None
         agent_id = getattr(result, "agent_id", None) or getattr(result, "id", None)
-        ok = status in ("finished", "complete", "completed", "") and bool(response.strip())
+        used_tools = any(
+            getattr(result, name, None)
+            for name in ("tool_calls", "tools_used", "tool_events", "tools")
+        )
+        ok = (
+            status in ("finished", "complete", "completed", "")
+            and bool(response.strip())
+            and not used_tools
+        )
         if ok:
             error = None
+        elif used_tools:
+            error = "Grok Build used a tool"
         elif status not in ("finished", "complete", "completed", ""):
             error = f"Grok Build run ended as {status}"
         else:
