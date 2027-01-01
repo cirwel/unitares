@@ -834,7 +834,7 @@ def _authorization() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
-async def _join(port: int) -> None:
+async def _join(port: int, workspace=None) -> None:
     """Pass MCP messages between this agent's stdio and the shared server."""
     import anyio
     from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
@@ -856,6 +856,11 @@ async def _join(port: int) -> None:
                 if isinstance(message, Exception):
                     continue
                 try:
+                    if workspace is not None:
+                        reply = await workspace.from_client(message)
+                        if reply is not None:
+                            await to_agent.send(reply)
+                            continue
                     await to_server.send(message)
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     failure.append("the server closed the connection")
@@ -868,6 +873,8 @@ async def _join(port: int) -> None:
                     failure.append(str(message) or type(message).__name__)
                     break
                 try:
+                    if workspace is not None:
+                        workspace.from_server(message)
                     await to_agent.send(message)
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     break  # The agent is gone; nobody is left to tell.
@@ -1003,8 +1010,15 @@ def _connection(target: str | list[str], port: int) -> tuple[bool, str]:
     words = _display_command(target) if isinstance(target, str) else target
     if words:
         command = [Path(words[0]).name, *words[1:]]
-        if command in (["uvx", "unitares"], ["unitares"]):
-            return True, "stdio, starts or joins UNITARES"
+        for prefix in (["uvx", "unitares"], ["unitares"]):
+            if command[:len(prefix)] != prefix:
+                continue
+            args = command[len(prefix):]
+            root = [arg for arg in args if arg not in {"--workspace-inspect", "--workspace-record"}]
+            if len(root) == 1 and root[0].startswith("--workspace="):
+                root = root[0].split("=", 1)
+            if not args or (len(root) == 2 and root[0] == "--workspace" and Path(root[1]).is_absolute()):
+                return True, "stdio, starts or joins UNITARES"
     return False, ""
 
 
@@ -1481,7 +1495,7 @@ def _installed_version() -> str:
 
 def cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="unitares",
+        prog="unitares", allow_abbrev=False,
         description="Run UNITARES, or connect an agent to it. With no command it does whichever is needed.",
     )
     # `serve` is what the launcher runs for itself; it is accepted but not listed.
@@ -1495,7 +1509,27 @@ def cli_main(argv: list[str] | None = None) -> int:
         "connect: start the server if needed, detect installed agents, and offer to connect any missing ones.",
     )
     parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
+    parser.add_argument("--workspace", type=Path, metavar="ROOT",
+                        help="stdio only: add local workspace status for one trusted absolute directory")
+    parser.add_argument("--workspace-inspect", action="store_true",
+                        help="also let this client read the brief and check sources offline")
+    parser.add_argument("--workspace-record", action="store_true",
+                        help="also let this client record local study attempts")
     args = parser.parse_args(argv)
+    workspace = None
+    if args.workspace is None and (args.workspace_inspect or args.workspace_record):
+        parser.error("workspace permissions require --workspace ROOT")
+    if args.workspace is not None:
+        if args.command or sys.stdin.isatty():
+            parser.error("use --workspace only in an MCP client's stdio command")
+        if not args.workspace.is_absolute():
+            parser.error("--workspace requires an absolute directory")
+        from src.workspace_bridge import WorkspaceBridge
+
+        try:
+            workspace = WorkspaceBridge(args.workspace, inspect=args.workspace_inspect, record=args.workspace_record)
+        except (ValueError, OSError, RuntimeError):
+            parser.error("select an existing, accessible POSIX workspace directory")
     try:
         if fcntl is None:
             raise LocalInstallError("Windows is not supported yet; run it inside WSL, or use the Docker install")
@@ -1527,7 +1561,7 @@ def cli_main(argv: list[str] | None = None) -> int:
             return code
         import anyio
 
-        anyio.run(_join, port)
+        anyio.run(_join, port, workspace)
         return 0
     except LocalInstallError as exc:
         print(f"unitares: {exc}", file=sys.stderr)
