@@ -10,6 +10,7 @@ import os
 import json
 import secrets
 import base64
+import hashlib
 from datetime import datetime
 
 from src.logging_utils import get_logger
@@ -229,17 +230,36 @@ def verify_agent_ownership(agent_id: str, api_key: str, session_bound: bool = Fa
 
     meta = agent_metadata[agent_id]
     stored_key = meta.api_key
+    stored_hash = getattr(meta, "api_key_hash", None)
 
-    if not stored_key:
+    # A reloaded entry has no plaintext (the registry never returns it), so
+    # the durable hash must stand in; only an agent with neither is keyless.
+    if not stored_key and not stored_hash:
         return True, None
 
     if not isinstance(api_key, str) or not api_key:
         return False, "API key is required and must be a non-empty string"
 
-    if not secrets.compare_digest(api_key, stored_key):
+    if stored_key:
+        matched = secrets.compare_digest(api_key, stored_key)
+    else:
+        matched = _matches_stored_hash(api_key, stored_hash)
+    if not matched:
         return False, "Invalid API key. This agent_id belongs to another identity."
 
     return True, None
+
+
+def _matches_stored_hash(api_key: str, stored_hash: str) -> bool:
+    """Match ``core.verify_api_key``: SHA-256 hex, SHA-256 base64, or the
+    legacy rows that store the key itself."""
+    digest = hashlib.sha256(api_key.encode()).digest()
+    candidates = (digest.hex(), base64.b64encode(digest).decode(), api_key)
+    matched = False
+    for candidate in candidates:
+        # Compare against every form so timing does not reveal which matched.
+        matched |= secrets.compare_digest(candidate, stored_hash)
+    return matched
 
 
 def require_agent_auth(agent_id: str, arguments: dict, enforce: bool = False) -> tuple[bool, TextContent | None]:
@@ -261,7 +281,7 @@ def require_agent_auth(agent_id: str, arguments: dict, enforce: bool = False) ->
 
     meta = agent_metadata[agent_id]
 
-    if meta.api_key is None:
+    if meta.api_key is None and not getattr(meta, "api_key_hash", None):
         if enforce:
             return False, TextContent(
                 type="text",
