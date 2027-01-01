@@ -111,7 +111,7 @@ class StartSessionParams(AgentIdentityMixin):
             "parent_agent_id promotes the call to force_new=true (even if "
             "force_new was omitted or false) so lineage declarations always "
             "mint a fresh child (#2670). An arg-less "
-            "onboard() with no proof signal is refused under strict identity "
+            "start_session() with no proof signal is refused under strict identity "
             "(the default) with lineage_declaration_required: pass "
             "force_new=true for a fresh identity. A server with "
             "STRICT_IDENTITY_REQUIRED=false sets force_new=true for that call "

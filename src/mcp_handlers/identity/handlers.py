@@ -1179,7 +1179,7 @@ async def _try_resume_by_agent_uuid_direct(
                 (
                     "Bare agent_uuid resume is not permitted. Include "
                     "continuity_token (bound to this UUID) or call "
-                    "identity(force_new=true) / onboard(force_new=true) to create a new identity."
+                    "identity(force_new=true) / start_session(force_new=true) to create a new identity."
                 ),
                 recovery={
                     "reason": "bare_uuid_resume_denied",
@@ -1440,11 +1440,11 @@ async def _try_resume_by_session_key(
         payload.update({
             "archived": True,
             "resumed": False,
-            "message": f"Session maps to archived agent '{label or agent_id}'. Use onboard() to reactivate or force_new=true for a fresh identity.",
+            "message": f"Session maps to archived agent '{label or agent_id}'. Use start_session() to reactivate or force_new=true for a fresh identity.",
             "hint": "start_session() will auto-reactivate this agent. force_new=true creates a new one.",
             "options": {
-                "reactivate": "Call onboard() to resume this archived agent",
-                "fresh": "Call identity(force_new=true) or onboard(force_new=true) for a new identity"
+                "reactivate": "Call start_session() to resume this archived agent",
+                "fresh": "Call identity(force_new=true) or start_session(force_new=true) for a new identity"
             }
         })
         return _identity_success_for_request(arguments, payload, agent_uuid=agent_uuid), existing_identity
@@ -2503,7 +2503,7 @@ def _s13_freshness_gate(arguments: Dict[str, Any]):
                 "instead of defaulting to force_new=true"
             )
             return success_response(strict_identity_refusal_payload(
-                "onboard",
+                "start_session",
                 status="lineage_declaration_required",
                 hint=(
                     "Bare start_session() is ambiguous — pass "
@@ -2772,11 +2772,11 @@ def _onboard_unproven_resume_refusal(agent_uuid: Optional[str]) -> Optional[Sequ
     issuable, basis = credentials_issuable(agent_uuid)
     if issuable:
         return None
-    log_withheld("onboard", agent_uuid, basis)
+    log_withheld("start_session", agent_uuid, basis)
     from src.mcp_handlers.identity_bootstrap import strict_identity_refusal_payload
 
     return success_response(strict_identity_refusal_payload(
-        "onboard",
+        "start_session",
         status="resume_proof_required",
         hint=(
             "This onboard would resume an existing agent that the call was "
@@ -2919,7 +2919,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         _caller_token_for_resume = None
     if _caller_token_for_resume and not force_new:
         return _continuity_token_resume_rejected(
-            tool="onboard",
+            tool="start_session",
             token_str=_caller_token_for_resume,
         )
     if _caller_token_for_resume:
@@ -3021,7 +3021,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                         strict_identity_refusal_payload,
                     )
                     return success_response(strict_identity_refusal_payload(
-                        "onboard",
+                        "start_session",
                         status="lineage_declaration_required",
                         hint=(
                             "Bare start_session() is ambiguous — pass "
@@ -3890,7 +3890,7 @@ def _harness_onboarding_refusal():
         "identities only (policy basis=%s)",
         basis,
     )
-    return success_response(harness_onboarding_declined_payload("onboard"))
+    return success_response(harness_onboarding_declined_payload("start_session"))
 
 
 async def _forget_unpersisted_identity(agent_uuid: Any, session_key: str) -> None:

@@ -143,7 +143,7 @@ RECOVERY_PATTERNS = {
         "workflow": [
             "1. Call identity(client_session_id='...') to inspect the current binding",
             "2. If this is the same live process, rebind with identity(agent_uuid=..., continuity_token=..., resume=true); a token alone is not accepted",
-            "3. For a fresh process, call onboard(force_new=true) and use parent_agent_id for lineage"
+            "3. For a fresh process, call start_session(force_new=true) and use parent_agent_id for lineage"
         ]
     },
     "session_mismatch": {
@@ -152,7 +152,7 @@ RECOVERY_PATTERNS = {
         "workflow": [
             "1. Call identity(client_session_id='...') to check your resolved identity",
             "2. Ensure client_session_id or continuity_token matches your active session",
-            "3. If mismatch persists, call onboard(force_new=true) and declare parent_agent_id when inheriting work",
+            "3. If mismatch persists, call start_session(force_new=true) and declare parent_agent_id when inheriting work",
             "4. Retry your request with the resolved binding"
         ]
     },
@@ -180,7 +180,7 @@ RECOVERY_PATTERNS = {
         "workflow": [
             "1. Call identity(client_session_id='...') to verify your identity",
             "2. Check if operation requires specific permissions",
-            "3. Some operations require registered agent (call onboard() first)",
+            "3. Some operations require registered agent (call start_session() first)",
             "4. Retry after verifying permissions"
         ]
     }

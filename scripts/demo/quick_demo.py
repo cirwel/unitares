@@ -344,7 +344,7 @@ def main() -> int:
     session = onboard["client_session_id"]
     print(f"   agent_uuid       = {onboard.get('uuid') or onboard.get('agent_uuid')}")
     print(f"   client_session   = {session}")
-    print(f"   thread           = {(onboard.get('welcome') or (onboard.get('raw_governance') or {}).get('welcome', '')).rsplit(' ', 1)[-1]}")
+    print(f"   thread           = {(onboard.get('state_summary') or {}).get('thread_id') or onboard.get('agent_uuid', '')[:8]}")
 
     banner("2. six check-ins (clean → drift → confusion)")
     for i, (text, complexity, confidence) in enumerate(TRAJECTORY, 1):

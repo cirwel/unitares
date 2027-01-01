@@ -63,7 +63,7 @@ def test_capability_schema_hashes_match_public_definitions():
     ("hidden_name", "also_hidden"),
     [
         ("health_check", set()),
-        ("start_session", set()),
+        ("process_agent_update", {"sync_state"}),
     ],
 )
 def test_hidden_schema_backed_tools_and_their_aliases_stay_out_of_every_catalog(

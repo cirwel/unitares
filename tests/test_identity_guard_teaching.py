@@ -213,13 +213,15 @@ def test_session_injection_membership_is_the_decided_eight():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias", ["sync_state"])
-async def test_aliases_of_onboard_and_identity_do_not_take_middleware_path0(alias, monkeypatch):
+async def test_aliases_do_not_take_middleware_path0(alias, monkeypatch):
     """Keyed on the invoked name on purpose (council, 2026-09-13).
 
     Extending middleware PATH 0 to aliases changes identity posture on installs
-    not running strict identity, so it needs its own decision. (start_session
-    left this set when it was promoted to the canonical registration; it
-    takes the canonical PATH 0 now, like identity.)
+    not running strict identity, so it needs its own decision. The remaining
+    workflow aliases (this one stands for the set) must keep bypassing PATH 0
+    even though their canonical twins take it. (start_session left this set
+    when it was promoted to the canonical registration; the promoted-name
+    guard lives in test_promoted_start_session_takes_middleware_path0.)
     """
     monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
     victim = "99999999-9999-4999-8999-999999999999"
