@@ -80,6 +80,7 @@ LOCAL_PREFIXES = frozenset({
 })
 
 _ACTIVE_PROC: subprocess.Popen | None = None
+_SIGNAL_CLEANUP: dict[str, Any] = {}
 
 
 class Refusal(Exception):
@@ -108,8 +109,9 @@ def resolve_model(environ: dict[str, str]) -> str:
     raw = (environ.get("HA_MODEL") or "").strip() or (
         environ.get("HA_DEFAULT_MODEL") or ""
     ).strip()
-    model = raw or DEFAULT_MODEL
-    if not MODEL_PATTERN.fullmatch(model):
+    allowed = (environ.get("HA_DEFAULT_MODEL") or "").strip() or DEFAULT_MODEL
+    model = raw or allowed
+    if not MODEL_PATTERN.fullmatch(model) or not MODEL_PATTERN.fullmatch(allowed):
         raise Refusal("HA_MODEL is not a valid model name")
     prefix = model.split("/", 1)[0].lower()
     if prefix in LOCAL_PREFIXES or model.lower().startswith("local-"):
@@ -117,6 +119,8 @@ def resolve_model(environ: dict[str, str]) -> str:
     tokens = {tok for tok in re.split(r"[^a-z0-9]+", model.lower()) if tok}
     if "deepseek" not in tokens:
         raise Refusal("HA_MODEL must name a hosted DeepSeek model")
+    if model != allowed:
+        raise Refusal("HA_MODEL must match the operator OpenCode model")
     return model
 
 
@@ -159,8 +163,23 @@ def _remaining_s(deadline: float) -> int:
 
 def _on_signal(signum: int, _frame: object) -> None:
     proc = _ACTIVE_PROC
+    captured = ""
     if proc is not None and proc.poll() is None:
         _stop(proc)
+        try:
+            captured, _ = proc.communicate(timeout=KILL_GRACE_S)
+        except Exception:  # noqa: BLE001
+            captured = ""
+    cleanup = _SIGNAL_CLEANUP
+    session_ids = parse_opencode_events(captured or "").get("session_ids") or []
+    if cleanup.get("cli") and session_ids:
+        delete_sessions(
+            cleanup["cli"], session_ids, cleanup.get("env") or {},
+            cleanup.get("cwd") or ".", timeout=5,
+        )
+    out = cleanup.get("out")
+    if out is not None:
+        _emit(out, _error_envelope("OpenCode CLI was stopped", 128 + signum))
     raise SystemExit(128 + signum)
 
 
@@ -677,6 +696,10 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             err.write(f"opencode_cli_client: {msg}\n")
             return 127
         _ACTIVE_PROC = proc
+        _SIGNAL_CLEANUP.clear()
+        _SIGNAL_CLEANUP.update({
+            "cli": cli, "env": child_env, "cwd": workspace, "out": out,
+        })
 
         try:
             stdout, stderr = proc.communicate(timeout=run_timeout)

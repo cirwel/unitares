@@ -267,6 +267,12 @@ def test_non_deepseek_opencode_model_is_refused():
     assert oc.resolve_model({"HA_MODEL": "opencode/deepseek-v4.1-flash-free"}) == (
         "opencode/deepseek-v4.1-flash-free"
     )
+    try:
+        oc.resolve_model({"HA_MODEL": "openrouter/deepseek/deepseek-r1"})
+    except oc.Refusal as refusal:
+        assert "operator" in str(refusal)
+    else:
+        raise AssertionError("paid DeepSeek provider override was accepted")
 
 
 def test_installed_opencode_accepts_locked_consult_config(tmp_path):
