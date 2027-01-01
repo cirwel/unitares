@@ -123,13 +123,20 @@ def test_grok_client_times_out(monkeypatch):
     fake.AgentOptions = _Options
     fake.LocalAgentOptions = _Local
     monkeypatch.setitem(sys.modules, "cursor_sdk", fake)
+    monkeypatch.setenv("CURSOR_API_KEY", "cursor_should_stay_stripped_on_timeout")
+    saved = dict(os.environ)
     out, err = io.StringIO(), io.StringIO()
-    rc = gc.run({"HA_PROMPT": "advise", "HA_TIMEOUT_S": "1"}, out=out, err=err)
-    assert rc == 124
-    envelope = json.loads(out.getvalue())
-    assert envelope["status"] == "ERROR"
-    assert envelope["model"] is None
-    assert "timed out" in envelope["error"]
+    try:
+        rc = gc.run({"HA_PROMPT": "advise", "HA_TIMEOUT_S": "1"}, out=out, err=err)
+        assert rc == 124
+        envelope = json.loads(out.getvalue())
+        assert envelope["status"] == "ERROR"
+        assert envelope["model"] is None
+        assert "timed out" in envelope["error"]
+        assert os.environ.get("CURSOR_API_KEY") is None
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 def test_grok_override_requires_an_sdk_interpreter(monkeypatch, tmp_path):
@@ -168,9 +175,54 @@ def test_grok_client_refuses_missing_sdk(monkeypatch):
     assert json.loads(out.getvalue())["status"] == "ERROR"
 
 
+def test_ollama_lookup_does_not_probe_the_grok_sdk(monkeypatch):
+    probed = {"count": 0}
+    real = ha.grok_sdk_available
+
+    def _count(*args, **kwargs):
+        probed["count"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
+    monkeypatch.setenv("AGENT_ORCHESTRATOR_BEARER_TOKEN", "tok")
+    monkeypatch.setattr(ha, "grok_sdk_available", _count)
+    ha._GROK_SDK_PROBE_CACHE.clear()
+    host = reg.get_inference_host("ollama:local")
+    assert host is not None and host["host_id"] == "ollama:local"
+    listed = reg.list_inference_hosts(provider_kind="ollama", include_unconfigured=True)
+    assert [item["host_id"] for item in listed] == ["ollama:local"]
+    routed = reg.host_for_routed_provider("ollama")
+    assert routed["host_id"] == "ollama:local"
+    assert probed["count"] == 0
+    grok = reg.get_inference_host("grok:host-adapter")
+    assert grok is not None and grok["host_id"] == "grok:host-adapter"
+    assert probed["count"] >= 1
+
+
+def test_grok_missing_sdk_error_names_the_override(monkeypatch, tmp_path):
+    fake = tmp_path / "python-no-sdk"
+    fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_GROK_CLI", str(fake))
+    ha._GROK_SDK_PROBE_CACHE.clear()
+
+    async def _invoke():
+        return await ha.invoke_host_adapter("grok:host-adapter", "advise", timeout_s=5)
+
+    import asyncio
+    result = asyncio.run(_invoke())
+    assert result["ok"] is False
+    assert "UNITARES_GROK_CLI" in result["error"]
+    assert str(fake) in result["error"]
+    assert "server Python" not in result["error"]
+
+
 def test_grok_host_family_schema_and_profile():
     assert ic.BUILTIN_DEFAULT_FAMILY["grok:host-adapter"] == "xai"
     assert co._family_of("grok-4.7") == "xai"
+    assert co._family_of("vertexai") is None
+    assert co._family_of("xai") == "xai"
     params = ConsultParams(brief="Review this", host_id="grok:host-adapter", privacy="cloud_allowed")
     assert params.effort == "thorough"
     hosts = {h["host_id"]: h for h in reg.list_inference_hosts(include_unconfigured=True)}

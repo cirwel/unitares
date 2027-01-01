@@ -94,11 +94,16 @@ def _load_sdk() -> Any:
 
 def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.stderr) -> int:
     saved_environ = dict(os.environ)
+    rc: int | None = None
     try:
-        return _run(environ, out, err)
+        rc = _run(environ, out, err)
+        return rc
     finally:
-        os.environ.clear()
-        os.environ.update(saved_environ)
+        # A timeout leaves the SDK worker running in this process. Restoring
+        # the stripped environment would put secrets back under that thread.
+        if rc != 124:
+            os.environ.clear()
+            os.environ.update(saved_environ)
 
 
 def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
@@ -128,7 +133,12 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
         err.write(f"grok_cli_client: {refusal}\n")
         return refusal.code
 
-    with tempfile.TemporaryDirectory(prefix="unitares-grok-lane-") as root:
+    tmp = tempfile.TemporaryDirectory(
+        prefix="unitares-grok-lane-", ignore_cleanup_errors=True
+    )
+    root = tmp.name
+    timed_out = False
+    try:
         if not _isolated(root):
             msg = "the temporary directory is inside a project (a parent holds .git, .agents, or AGENTS.md)"
             _emit(out, {
@@ -184,6 +194,7 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
                 err.write(f"grok_cli_client: {msg}\n")
                 return 1
             pool.shutdown(wait=False, cancel_futures=True)
+            timed_out = True
             msg = f"Grok Build timed out after {budget}s"
             _emit(out, {
                 "schema": RESULT_SCHEMA,
@@ -198,6 +209,8 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
                 "error": msg,
             })
             err.write(f"grok_cli_client: {msg}\n")
+            out.flush()
+            err.flush()
             return 124
         except Exception as exc:  # noqa: BLE001 - SDK errors become the envelope
             pool.shutdown(wait=False, cancel_futures=True)
@@ -244,6 +257,11 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
             **({"error": error} if error else {}),
         })
         return 0 if ok else 1
+    finally:
+        # A hung SDK thread still has cwd=workspace. Leave the directory for
+        # process exit rather than racing rmtree against that worker.
+        if not timed_out:
+            tmp.cleanup()
 
 
 def main() -> int:

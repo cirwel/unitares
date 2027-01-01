@@ -319,6 +319,8 @@ def _configured_grok_model() -> str:
 
 _GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
 _GROK_SDK_PROBE_TTL_S = 300.0
+# Discovery tools time out at 5s; keep the SDK import probe inside that budget.
+_GROK_SDK_PROBE_TIMEOUT_S = 3.0
 
 
 def grok_sdk_available(python: Optional[str] = None) -> bool:
@@ -340,7 +342,7 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
             [interpreter, "-I", "-c", "import cursor_sdk"],
             check=False,
             capture_output=True,
-            timeout=10,
+            timeout=_GROK_SDK_PROBE_TIMEOUT_S,
         )
         available = completed.returncode == 0
     except Exception as exc:  # noqa: BLE001
@@ -561,9 +563,11 @@ def host_adapter_available(host_id: str) -> bool:
         return False
     if host_availability.cooldown(host_id) is not None:
         return False
-    if resolve_host_cli(host_id) is None:
+    # Cheap checks first: a Grok SDK import probe must not run when nothing
+    # can launch the adapter.
+    if not _can_run_commands():
         return False
-    return _can_run_commands()
+    return resolve_host_cli(host_id) is not None
 
 
 # The bare marker line ``codex exec`` prints immediately before the assistant
@@ -1563,16 +1567,24 @@ async def invoke_host_adapter(
         cli_path = resolve_host_cli(host_id)
     if cli_path is None:
         override = _CLI_ENV_OVERRIDES[host_id]
+        if host_id == "grok:host-adapter":
+            pinned = _configured_cli_override(host_id)
+            error = (
+                f"cursor_sdk is not importable under -I by UNITARES_GROK_CLI ({pinned}); "
+                "point it at an interpreter that can import cursor_sdk"
+                if pinned
+                else (
+                    "cursor_sdk is not importable under -I by the server Python; "
+                    "install cursor-sdk or set UNITARES_GROK_CLI to an interpreter that can"
+                )
+            )
+        else:
+            error = f"CLI '{cli}' not found or not executable; set {override}"
         return {
             "ok": False,
             "host_id": host_id,
             "dispatch_phase": dispatch_phase,
-            "error": (
-                "cursor_sdk is not importable under -I by the server Python; "
-                "install cursor-sdk or set UNITARES_GROK_CLI to an interpreter that can"
-                if host_id == "grok:host-adapter"
-                else f"CLI '{cli}' not found or not executable; set {override}"
-            ),
+            "error": error,
         }
     if host_id == "codex:host-adapter":
         # A cold probe runs codex subprocesses with their own 20s timeouts, so

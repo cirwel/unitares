@@ -494,7 +494,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
             return _endpoint_not_local_outcome(requested_endpoint, "local")
 
     if host_id:
-        host = get_inference_host(str(host_id))
+        host = await asyncio.to_thread(get_inference_host, str(host_id))
         if host is None:
             return InferenceOutcome.failed(
                 f"Inference host '{host_id}' is not registered",
@@ -865,7 +865,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         else:
             routed_via = "direct"
 
-        host = host_for_routed_provider(provider)
+        host = await asyncio.to_thread(host_for_routed_provider, provider)
         finish_reason = getattr(response.choices[0], "finish_reason", None)
         if not isinstance(finish_reason, str):
             finish_reason = None
@@ -1006,7 +1006,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # provider: an unresolved one names no route.
         route_details: dict[str, Any] = {}
         if provider in ("ollama", "hf"):
-            routed_host = host_for_routed_provider(provider)
+            routed_host = await asyncio.to_thread(host_for_routed_provider, provider)
             route_details = {
                 "host_id": routed_host.get("host_id"),
                 "provider_kind": routed_host.get("provider_kind"),

@@ -105,6 +105,8 @@ def test_muse_empty_terminal_is_an_error_with_a_reason():
 def test_muse_host_family_schema_and_profile():
     assert ic.BUILTIN_DEFAULT_FAMILY["muse:host-adapter"] == "meta"
     assert co._family_of("muse-wonder-1.0") == "meta"
+    assert co._family_of("amuse") is None
+    assert co._family_of("museum") is None
     params = ConsultParams(brief="Review this", host_id="muse:host-adapter", privacy="cloud_allowed")
     assert params.effort == "thorough"
     hosts = {h["host_id"]: h for h in reg.list_inference_hosts(include_unconfigured=True)}

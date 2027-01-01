@@ -141,11 +141,17 @@ class LoadResult:
     path: str | None = None
 
 
+def _model_tokens(value: str) -> set[str]:
+    """Split a model or provider name on non-alphanumeric boundaries."""
+    return {tok for tok in re.split(r"[^a-z0-9]+", value) if tok}
+
+
 def _infer_family_from_model(value: str) -> str:
     """Infer a known model family from a configured model or provider name."""
     lowered = value.strip().lower()
     if not lowered:
         return "unknown"
+    tokens = _model_tokens(lowered)
     if any(tok in lowered for tok in ("anthropic", "claude")):
         return "anthropic"
     if any(tok in lowered for tok in ("openai", "gpt", "codex")) or re.search(
@@ -158,11 +164,20 @@ def _infer_family_from_model(value: str) -> str:
         return "meta"
     if any(tok in lowered for tok in ("zhipu", "glm", "z-ai", "zai", "chatglm")):
         return "zhipu"
-    if any(tok in lowered for tok in ("grok", "xai", "x-ai")):
+    if "grok" in tokens or "xai" in tokens or "x-ai" in lowered:
         return "xai"
-    if any(tok in lowered for tok in ("muse-wonder", "muse-ember", "muse-spark", "muse")):
+    if "muse" in tokens or any(
+        marker in lowered for marker in ("muse-wonder", "muse-ember", "muse-spark")
+    ):
         return "meta"
     return "unknown"
+
+
+_BUILTIN_MODEL_ENV: Mapping[str, str] = {
+    "hermes:host-adapter": "UNITARES_HERMES_MODEL",
+    "muse:host-adapter": "UNITARES_MUSE_MODEL",
+    "grok:host-adapter": "UNITARES_GROK_MODEL",
+}
 
 
 def _builtin_default_family(host_id: str, environ: Mapping[str, str] | None = None) -> str:
@@ -170,15 +185,18 @@ def _builtin_default_family(host_id: str, environ: Mapping[str, str] | None = No
 
     Hermes is a multi-provider harness whose shipped default model is
     ``z-ai/glm-5.3`` (``zhipu``), even when ``UNITARES_HERMES_PROVIDER`` is
-    switched to another provider. When an operator overrides
-    ``UNITARES_HERMES_MODEL`` without declaring an explicit ``family`` in the
-    hosts file, derive the family from that configured model rather than
-    silently retaining ``zhipu`` and defeating caller-family exclusion.
+    switched to another provider. Muse and Grok likewise run whatever model
+    ``UNITARES_MUSE_MODEL`` / ``UNITARES_GROK_MODEL`` names. When an operator
+    overrides one of those models without declaring an explicit ``family`` in
+    the hosts file, derive the family from that configured model rather than
+    silently retaining the shipped default and defeating caller-family
+    exclusion.
     """
-    if host_id != "hermes:host-adapter":
+    env_name = _BUILTIN_MODEL_ENV.get(host_id)
+    if env_name is None:
         return BUILTIN_DEFAULT_FAMILY[host_id]
     env = os.environ if environ is None else environ
-    model = (env.get("UNITARES_HERMES_MODEL") or "").strip()
+    model = (env.get(env_name) or "").strip()
     if model:
         return _infer_family_from_model(model)
     return BUILTIN_DEFAULT_FAMILY[host_id]
@@ -422,7 +440,7 @@ _cache: dict[str, Any] = {"key": None, "result": None}
 def load(environ: Mapping[str, str] | None = None) -> LoadResult:
     """Load the operator's inference hosts file, or the shipped defaults when none is named.
 
-    Cached on the file's path, size, mtime, permissions, and Hermes model/provider overrides.
+    Cached on the file's path, size, mtime, permissions, and Hermes/Muse/Grok model overrides.
     """
     raw_path = ((os.environ if environ is None else environ).get(HOSTS_FILE_ENV) or "").strip()
     if not raw_path:
@@ -433,12 +451,15 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
         return LoadResult("error", None, InferenceConfigError("file", f"path {raw_path!r} is not usable ({exc})"),
                           path=raw_path)
     env = os.environ if environ is None else environ
-    hermes_model_key = (env.get("UNITARES_HERMES_MODEL") or "").strip()
+    model_override_key = tuple(
+        (env.get(name) or "").strip()
+        for name in ("UNITARES_HERMES_MODEL", "UNITARES_MUSE_MODEL", "UNITARES_GROK_MODEL")
+    )
     try:
         info = path.stat()
         # Permissions and owner are part of the key, so a chmod that fixes (or
         # breaks) the file takes effect without a restart.
-        key = (str(path), info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid, hermes_model_key)
+        key = (str(path), info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid, model_override_key)
     except (OSError, ValueError):
         key = None
     if key is not None and _cache["key"] == key:

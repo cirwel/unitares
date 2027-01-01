@@ -366,7 +366,7 @@ def _family_of(value: Any) -> str | None:
         return "google"
     if any(m in text for m in ("zhipu", "z-ai", "zai", "chatglm")) or "glm" in tokens:
         return "zhipu"
-    if any(m in text for m in ("grok", "xai", "x-ai")):
+    if "grok" in tokens or "xai" in tokens or "x-ai" in text:
         return "xai"
     if any(m in text for m in ("muse-wonder", "muse-ember", "muse-spark", "muse-code")) or (
         tokens & {"muse", "meta"}

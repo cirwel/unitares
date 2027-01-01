@@ -256,17 +256,39 @@ def _local_models(configured: str) -> list[str]:
     return [configured] if configured else []
 
 
-def _static_hosts() -> list[InferenceHost]:
+def _host_needed(
+    host_id: str,
+    provider_kind: str,
+    *,
+    only: str | None,
+    kind: str | None,
+) -> bool:
+    """Whether this registry read needs the named host's live probes."""
+    if only is not None and host_id != only:
+        return False
+    if kind is not None and provider_kind != kind:
+        return False
+    return True
+
+
+def _static_hosts(
+    *,
+    only: str | None = None,
+    provider_kind: str | None = None,
+) -> list[InferenceHost]:
     ollama_model = default_local_model()
     # A switched-off endpoint is not contacted, not even to learn it is up.
     local_on = inference_config.host_switched_off("ollama:local") is None
-    local_models = _local_models(ollama_model) if local_on else []
+    need_ollama = _host_needed(
+        "ollama:local", "ollama", only=only, kind=provider_kind
+    )
+    local_models = _local_models(ollama_model) if local_on and need_ollama else []
     hf_configured = _hf_token_present()
     hf_cooldown = host_availability.cooldown("hf:router")
     # The record describes the configured endpoint, not the loopback default:
     # an endpoint that classifies external is neither local nor free.
     local_route_is_local = classify_endpoint(model_base_url()).is_local
-    return [
+    hosts = [
         InferenceHost(
             host_id="ollama:local",
             display_name="Ollama local",
@@ -276,7 +298,7 @@ def _static_hosts() -> list[InferenceHost]:
             # named, a call must pass one explicitly; models is then empty and
             # the notes say so.
             configured=True,
-            available=local_on and _ollama_available(),
+            available=local_on and need_ollama and _ollama_available(),
             privacy_class="local" if local_route_is_local else "external",
             cost_class="local_free" if local_route_is_local else "unknown",
             accountability_class="tool_evidence",
@@ -343,7 +365,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("codex:host-adapter"),
+            available=(
+                host_adapter_available("codex:host-adapter")
+                if _host_needed(
+                    "codex:host-adapter",
+                    "codex_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("codex:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -378,7 +409,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("claude:host-adapter"),
+            available=(
+                host_adapter_available("claude:host-adapter")
+                if _host_needed(
+                    "claude:host-adapter",
+                    "claude_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("claude:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -406,7 +446,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("antigravity:host-adapter"),
+            available=(
+                host_adapter_available("antigravity:host-adapter")
+                if _host_needed(
+                    "antigravity:host-adapter",
+                    "antigravity_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("antigravity:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -436,7 +485,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("hermes:host-adapter"),
+            available=(
+                host_adapter_available("hermes:host-adapter")
+                if _host_needed(
+                    "hermes:host-adapter",
+                    "hermes_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("hermes:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -466,7 +524,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("muse:host-adapter"),
+            available=(
+                host_adapter_available("muse:host-adapter")
+                if _host_needed(
+                    "muse:host-adapter",
+                    "muse_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("muse:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -495,7 +562,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("grok:host-adapter"),
+            available=(
+                host_adapter_available("grok:host-adapter")
+                if _host_needed(
+                    "grok:host-adapter",
+                    "grok_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("grok:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -517,17 +593,27 @@ def _static_hosts() -> list[InferenceHost]:
             ),
         ),
     ]
+    if only is not None:
+        hosts = [host for host in hosts if host.host_id == only]
+    if provider_kind is not None:
+        hosts = [host for host in hosts if host.provider_kind == provider_kind]
+    return hosts
 
 
-
-def _base_hosts() -> list[InferenceHost]:
+def _base_hosts(
+    *,
+    only: str | None = None,
+    provider_kind: str | None = None,
+) -> list[InferenceHost]:
     """The registry's hosts, each with its family from the shared vocabulary.
 
     The two HTTP hosts read as unavailable while the operator's hosts file
     stops them; the CLI hosts' callers check the file themselves.
+    ``only`` / ``provider_kind`` skip live probes for hosts the caller will
+    discard, so a local Ollama read does not import-probe the Grok SDK.
     """
     hosts = []
-    for host in _static_hosts():
+    for host in _static_hosts(only=only, provider_kind=provider_kind):
         host = replace(host, family=inference_config.host_family(host.host_id))
         if host.provider_kind in ("ollama", "hf"):
             off = inference_config.host_switched_off(host.host_id)
@@ -559,16 +645,14 @@ def list_inference_hosts(
     include_unconfigured: bool = False,
     provider_kind: str | None = None,
 ) -> list[dict[str, Any]]:
-    hosts = _base_hosts()
-    if provider_kind:
-        hosts = [host for host in hosts if host.provider_kind == provider_kind]
+    hosts = _base_hosts(provider_kind=provider_kind)
     if not include_unconfigured:
         hosts = [host for host in hosts if host.configured]
     return [host.to_dict() for host in hosts]
 
 
 def get_inference_host(host_id: str) -> dict[str, Any] | None:
-    for host in _base_hosts():
+    for host in _base_hosts(only=host_id):
         if host.host_id == host_id:
             return host.to_dict()
     return None
@@ -582,7 +666,7 @@ def host_for_routed_provider(provider: str) -> dict[str, Any]:
 
     # Defensive fallback for future providers not yet in the static registry.
     return replace(
-        _base_hosts()[0],
+        _base_hosts(only="ollama:local")[0],
         host_id=f"{provider}:direct",
         display_name=f"{provider} direct",
         provider_kind=provider,

@@ -118,6 +118,35 @@ def test_xai_is_a_known_family_for_the_grok_builtin():
     assert ic.host_family("grok:host-adapter", {}) == "xai"
 
 
+def test_family_inference_uses_token_boundaries_for_xai_and_muse():
+    assert ic._infer_family_from_model("grok-4.7") == "xai"
+    assert ic._infer_family_from_model("xai/grok-4") == "xai"
+    assert ic._infer_family_from_model("vertexai/deepseek-r1") == "unknown"
+    assert ic._infer_family_from_model("muse-wonder-1.0") == "meta"
+    assert ic._infer_family_from_model("amuse") == "unknown"
+    assert ic._infer_family_from_model("museum") == "unknown"
+
+
+def test_grok_and_muse_default_family_follow_env_override_unless_declared(tmp_path):
+    assert ic.host_family("grok:host-adapter", {}) == "xai"
+    assert ic.host_family("muse:host-adapter", {}) == "meta"
+    assert ic.host_family(
+        "grok:host-adapter", {"UNITARES_GROK_MODEL": "anthropic/claude-opus-4-6"}
+    ) == "anthropic"
+    assert ic.host_family(
+        "muse:host-adapter", {"UNITARES_MUSE_MODEL": "openai/gpt-5.4"}
+    ) == "openai"
+    assert ic.host_family(
+        "hermes:host-adapter", {"UNITARES_HERMES_MODEL": "vertexai/deepseek-r1"}
+    ) == "unknown"
+
+    cfg_path = _write(tmp_path, "version: 1\nhosts:\n  grok:host-adapter: { family: other:acme }\n")
+    assert ic.host_family(
+        "grok:host-adapter",
+        {ic.HOSTS_FILE_ENV: str(cfg_path), "UNITARES_GROK_MODEL": "anthropic/claude-opus-4-6"},
+    ) == "other:acme"
+
+
 def test_hermes_default_family_follows_env_override_unless_declared(tmp_path):
     assert ic.host_family("hermes:host-adapter", {}) == "zhipu"
     assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "openai/gpt-5.4"}) == "openai"
