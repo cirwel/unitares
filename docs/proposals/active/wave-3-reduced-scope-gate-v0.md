@@ -351,7 +351,7 @@ integration).
   unchanged and now better evidenced (five releases in late July 2026 plus a major in August is
   decisive against "no maintainer responsiveness"), but **desk evidence cannot discharge
   criterion 7**, which requires a hands-on streaming spike. Full refresh in
-  `beam-wave-3-handler-dispatch.md` §v0.3.5 item 3.
+  `beam-wave-3-handler-dispatch.md` §0 (C); the original v0.3.5 item 3 is at [commit `20cf4efe9`](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-wave-3-handler-dispatch.md).
 
 ---
 
