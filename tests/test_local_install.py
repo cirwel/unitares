@@ -172,26 +172,68 @@ def test_a_named_port_joins_the_server_there_instead_of_starting_a_second_store(
     (1001, False),  # Another person's: their findings are not mine to read or add to.
     (0, True),      # Docker publishes its port as root.
     (999, True),    # A system account.
+    (60000, False), (1_200_000_001, False),  # People too: directory services number accounts this high.
 ])
 def test_another_persons_server_is_joined_only_when_its_port_is_named(
     tmp_path, monkeypatch, answering_server, uid, joins
 ):
     port = answering_server(READY)
-    table = (
-        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
-        f"   0: 0100007F:{port:04X} 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1002 0 1\n"
-        f"   1: 0100007F:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  {uid} 0 1\n"
-    )
-    real = Path.read_text
-    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (
-        table if str(self) == "/proc/net/tcp" else "" if str(self) == "/proc/net/tcp6" else real(self, *a, **k)
-    ))
-    monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", 1000)
-    monkeypatch.setattr(local_install.os, "getuid", lambda: 1000)
+    _listeners(monkeypatch, port, ("127.0.0.1", uid))
     monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
     assert local_install.running_port(tmp_path) == (port if joins else None)
     monkeypatch.setenv("UNITARES_LOCAL_PORT", str(port))
     assert local_install.running_port(tmp_path) == port
+
+
+def _listeners(monkeypatch, port, *listeners):
+    """What the kernel lists for account 1000: these addresses and owners, and one open connection."""
+    def row(address, uid, state="0A"):
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return (f"   0: {local_install._kernel_address(family, address)}:{port:04X} 00000000:0000 {state}"
+                f" 00000000:00000000 00:00000000 00000000  {uid} 0 1\n")
+
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+    tables = {
+        "/proc/net/tcp": header + row("127.0.0.1", 1002, "01")
+        + "".join(row(address, uid) for address, uid in listeners if ":" not in address),
+        "/proc/net/tcp6": header + "".join(row(address, uid) for address, uid in listeners if ":" in address),
+    }
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: tables.get(str(self)) or real(self, *a, **k))
+    monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", 1000)
+    monkeypatch.setattr(local_install.os, "getuid", lambda: 1000)
+
+
+@pytest.mark.parametrize("listeners, someone_else", [
+    ([("127.0.0.1", 1001), ("::1", 1000)], True),  # Mine is not the one that answers.
+    ([("127.0.0.1", 1000), ("::1", 1001)], False),
+    ([("127.0.0.1", 1001), ("192.0.2.7", 1000)], True),
+    ([("0.0.0.0", 1001), ("::", 1000)], True),
+    ([("::", 1001)], True),  # One socket for both families.
+    ([("::ffff:127.0.0.1", 1001)], True),
+    ([("::1", 1001)], False),
+    ([], False),
+])
+def test_the_owner_is_read_from_the_listener_that_answers(monkeypatch, listeners, someone_else):
+    _listeners(monkeypatch, 8767, *listeners)
+    assert local_install._belongs_to_someone_else(8767) is someone_else
+
+
+@pytest.mark.skipif(not Path("/proc/net/tcp").exists(), reason="only Linux lists who owns a listener")
+@pytest.mark.parametrize("family, address", [
+    (socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::"),
+])
+def test_the_kernel_writes_addresses_the_way_they_are_compared(monkeypatch, family, address):
+    try:
+        listener = socket.create_server((address, 0), family=family)
+    except OSError:
+        pytest.skip("no IPv6 here")
+    with listener:
+        port = listener.getsockname()[1]
+        me = os.getuid()
+        monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", 0)
+        monkeypatch.setattr(local_install.os, "getuid", lambda: me + 1)
+        assert local_install._belongs_to_someone_else(port) is True
 
 
 def test_a_named_port_is_used_or_refused_never_swapped(tmp_path, monkeypatch, answering_server):

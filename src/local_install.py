@@ -159,23 +159,42 @@ def _own_port(home: Path) -> int | None:
     return None
 
 
+def _kernel_address(family: int, address: str) -> str:
+    """An address as /proc/net/tcp and tcp6 write it: 32-bit words in this machine's byte order."""
+    packed = socket.inet_pton(family, address)
+    words = (packed[at:at + 4] for at in range(0, len(packed), 4))
+    return "".join(f"{int.from_bytes(word, sys.byteorder):08X}" for word in words)
+
+
+# Which listener answers a connection to 127.0.0.1, the address every check and
+# agent here uses: the one bound to it, else one on every address.
+_ANSWERS_LOOPBACK = tuple(_kernel_address(family, address) for family, address in (
+    (socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::ffff:127.0.0.1"),
+    (socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::ffff:0.0.0.0"), (socket.AF_INET6, "::"),
+))
+
+
 def _belongs_to_someone_else(port: int) -> bool:
     """Whether another person's account runs the server on this port.
 
-    Only Linux says who owns a listener. A server run by root (Docker) or by a
-    system account is this machine's own, and root is not kept out of anything.
+    Only Linux says who owns a listener. A server run by root (Docker) or by an
+    account numbered below people's is this machine's own, and root is not kept
+    out of anything. People's accounts have no upper limit: directory services
+    number them in the millions.
     """
     me = os.getuid()
     if me == 0:
         return False
-    owners = set()
+    owners: dict[str, int] = {}
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         with contextlib.suppress(OSError, ValueError, IndexError):
             for line in Path(table).read_text(encoding="ascii").splitlines()[1:]:
                 field = line.split()
-                if field[3] == "0A" and int(field[1].rsplit(":", 1)[1], 16) == port:  # 0A: listening
-                    owners.add(int(field[7]))
-    return bool(owners) and all(uid != me and _FIRST_PERSON_UID <= uid < 60000 for uid in owners)
+                address, _, number = field[1].rpartition(":")
+                if field[3] == "0A" and int(number, 16) == port:  # 0A: listening
+                    owners[address] = int(field[7])
+    owner = next((owners[address] for address in _ANSWERS_LOOPBACK if address in owners), None)
+    return owner is not None and owner != me and owner >= _FIRST_PERSON_UID
 
 
 def running_port(home: Path) -> int | None:
