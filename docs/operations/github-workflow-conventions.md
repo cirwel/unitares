@@ -1181,7 +1181,7 @@ Three server-side workflows detect silent loss and file/update a deduped
 | Readiness-only authority | Mark unlabeled draft ready, leave unlabeled; await separate verified queue-entry grant + revalidation |
 | Post-label push, >15m late retarget, conflict resolution, or `second_family_paths` 3-way overlap | Revalidate, then `gh pr edit <n> --remove-label approved-to-merge` and `gh pr edit <n> --add-label approved-to-merge` (clean base merges on already-pinned `master` PRs carry automatically) |
 | Tempted to stack a 3rd PR | Fold into the one below |
-| 10th+ total review cycle | Reassess scope and recurring findings (advisory, non-blocking) |
+| 3rd, 5th and 10th+ full review cycles | Follow the [scope reminders](#round-cap) for reassessment and the PR decision (advisory, non-blocking) |
 | Docs/tests-only, skipping PR | `./scripts/dev/ship.sh --direct "msg"` |
 
 ## Per-entrypoint mapping

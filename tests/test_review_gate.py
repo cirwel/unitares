@@ -8475,7 +8475,9 @@ def test_advisory_count_runs_a_full_review_past_three_cycles(repo, monkeypatch, 
     _posted, ran = _advisory_full_review(repo, monkeypatch)
     assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=True)) == 0
     assert ran
-    assert "budget exhausted" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[review] After 3 full cycles, reassess scope." in out
+    assert "budget exhausted" not in out
 
 
 def test_advisory_count_does_not_hold_a_review_on_unknown_history(repo, monkeypatch, capsys):
