@@ -1,0 +1,1 @@
+- Antigravity now receives the same severity instructions as the other built-in reviewers. Missing severity labels still require a full review. The review command and CI check remind owners to reassess scope after three full cycles and document their decision after five.

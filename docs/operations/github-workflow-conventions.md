@@ -485,12 +485,18 @@ off**, exhaustive review and credit overage off.
 
 Full-cycle count is **advisory** — no count blocks a review
 (`ROUND_CAP_ENABLED` in `scripts/dev/review_gate.py` restores the legacy
-3-cycle cap). `review` displays the cycle count and adds a convergence warning
-at **10 total cycles** prompting scope reassessment. Keep reviewing while
-rounds find and fix real issues; stop when they stop (rebutted/repeated points
-are disposed, not re-reviewed). Provider cooldown/retry limits, open
-P0/P1/security findings, mandatory family coverage, and CI remain authoritative;
-cycle counts never turn an unreviewed diff into a pass.
+3-cycle cap). After **3 full cycles**, the delivery owner checks whether
+recurring findings point to a design problem. At **5**, record the decision
+to simplify, split, or continue and why in the PR summary. Replace stale
+progress notes and link review records for history. At **10**, the convergence
+warning repeats the scope check. These reminders need no operator approval.
+
+Batch fixes for regressions and violations of the intended behavior. For
+unrelated pre-existing minor defects, verify the same failure on the base,
+track it separately and cite that evidence in a reasoned disposition. A
+change that exposes or worsens a defect still needs attention here. Rebut
+invalid or repeated findings with evidence. Open P0/P1 or security findings,
+provider limits, required family coverage and CI remain authoritative.
 
 - **Cycle accounting:** Starts on the first completed full review and includes
   up to one other distinct model family on the same revision. Repeating a
