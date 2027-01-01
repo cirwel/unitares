@@ -1657,7 +1657,7 @@ class ListInferenceHostsParams(AgentIdentityMixin):
         description=(
             "Optional provider kind filter, e.g. ollama, hf, codex_host_adapter, "
             "claude_host_adapter, antigravity_host_adapter, hermes_host_adapter, "
-            "muse_host_adapter, grok_host_adapter."
+            "muse_host_adapter, grok_host_adapter, opencode_host_adapter."
         ),
     )
 

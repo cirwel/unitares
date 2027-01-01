@@ -389,7 +389,7 @@ def parse_opencode_events(stdout: str) -> dict[str, Any]:
     error: str | None = None
     stream_error: str | None = None
     step_count = 0
-    saw_stop = False
+    last_finish_reason = ""
     open_step = False
 
     for line in (stdout or "").splitlines():
@@ -422,9 +422,7 @@ def parse_opencode_events(stdout: str) -> dict[str, Any]:
         elif etype == "step_finish":
             step_count += 1
             open_step = False
-            reason = str(part.get("reason") or "").strip().lower()
-            if reason == "stop":
-                saw_stop = True
+            last_finish_reason = str(part.get("reason") or "").strip().lower()
         elif etype == "error" and error is None:
             raw_error = event.get("error") or event.get("message") or event
             if isinstance(raw_error, dict):
@@ -440,7 +438,7 @@ def parse_opencode_events(stdout: str) -> dict[str, Any]:
         "session_ids": session_ids,
         "tools": tools,
         "error": error or stream_error,
-        "completed": saw_stop and not open_step and step_count >= 1,
+        "completed": last_finish_reason == "stop" and not open_step and step_count == 1,
     }
 
 

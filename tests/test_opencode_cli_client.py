@@ -87,6 +87,18 @@ def test_parse_opencode_events_reads_text_and_stop():
     assert parsed["completed"] is True
 
 
+def test_later_incomplete_step_is_not_completed():
+    stdout = "\n".join([
+        json.dumps({"type": "step_start", "sessionID": "ses_1"}),
+        json.dumps({"type": "text", "sessionID": "ses_1", "part": {"text": "hello"}}),
+        json.dumps({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "stop"}}),
+        json.dumps({"type": "step_start", "sessionID": "ses_1"}),
+        json.dumps({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "length"}}),
+    ])
+    parsed = oc.parse_opencode_events(stdout)
+    assert parsed["completed"] is False
+
+
 def test_opencode_client_runs_read_only_consult(tmp_path):
     captured = tmp_path / "captured.json"
     fake = _make_fake_opencode(tmp_path, _locked_debug_shim(captured))
