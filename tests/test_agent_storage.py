@@ -2403,3 +2403,22 @@ async def test_sweep_archive_restores_durable_pause_and_allows_recovery(monkeypa
             assert await conn.fetchval(version, key) == completed
         finally:
             await _cleanup(conn, key)
+
+
+@pytest.mark.asyncio
+async def test_archive_refused_keeps_live_agent_and_monitor(monkeypatch):
+    from src import agent_metadata_persistence as p, agent_storage
+    from src.mcp_handlers.lifecycle.helpers import _archive_one_agent
+
+    db = _mock_db()
+    db.update_identity_status.return_value = False
+    meta = MagicMock(_registry_version=1, status="active")
+    monitors = {"agent": object()}
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr(p, "agent_metadata", {"agent": meta})
+    with p._track_read() as read:
+        assert not await _archive_one_agent("agent", meta, "inactive", monitors=monitors)
+    assert not read.generations
+    assert meta.status == "active" and "agent" in monitors
+    db.update_agent_fields.assert_not_awaited()
+    meta.add_lifecycle_event.assert_not_called()

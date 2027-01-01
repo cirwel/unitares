@@ -193,14 +193,17 @@ async def _expire_pause_durably(
         )
         return False
 
-    if not await write.can_publish():
-        # This traversal cannot grant admission using the old generation.
-        return False
-
+    # Audit and recovery guidance describe the durable result even if
+    # a competing change prevents us from publishing it to the cache.
     if not resume.get("applied"):
-        # A concurrent durable transition won. Reconcile only facts the locked
-        # read proved; never clear a newer pause generation from stale cache.
+        logger.warning(
+            "[pause-ttl] durable pause expiry refused (%s); keeping cache paused",
+            resume.get("reason") or "unknown",
+        )
         if resume.get("reason") == "pause_generation_superseded":
+            # A newer generation supersedes the old refusal. Only adopt its
+            # token if both durable copies agree and our observation still holds.
+            _clear_ttl_recovery_refusal(meta, original_paused_at)
             current_token = resume.get("current_pause_token")
             if (
                 resume.get("agent_status") == "paused"
@@ -208,59 +211,48 @@ async def _expire_pause_durably(
                 and isinstance(current_token, str)
                 and current_token.strip()
                 and getattr(meta, "paused_at", None) == original_paused_at
+                and await write.can_publish()
             ):
                 meta.paused_at = current_token
-            _clear_ttl_recovery_refusal(meta, original_paused_at)
-        elif resume.get("reason") in {
-            "durable_identity_missing",
-            "operator_reconciliation_required",
-            "terminal_agent_status",
-        }:
+        else:
             _record_ttl_recovery_refusal(
                 meta,
                 pause_token=original_paused_at,
                 resume=resume,
             )
-        logger.warning(
-            "[pause-ttl] durable pause expiry refused (%s); keeping cache paused",
-            resume.get("reason") or "unknown",
-        )
         return False
 
     _clear_ttl_recovery_refusal(meta, original_paused_at)
-    if resume.get("already_active") or resume.get("repaired_stale_pause_token"):
+    reconciled = resume.get("already_active") or resume.get("repaired_stale_pause_token")
+    if reconciled:
         logger.warning(
             "[pause-ttl] reconciled stale cache pause against active durable "
             "state (paused_at=%s)%s",
             original_paused_at,
             " (sync path)" if sync_path else "",
         )
-        if (
-            getattr(meta, "status", None) == "paused"
-            and getattr(meta, "paused_at", None) == original_paused_at
-        ):
-            from src.agent_metadata_persistence import publish_pause_release
+    else:
+        logger.warning(
+            "[pause-ttl] auto-expired stale pause (paused_at=%s); categorizer will "
+            "re-evaluate%s",
+            original_paused_at,
+            " (sync path)" if sync_path else "",
+        )
+        _emit_audit(agent_uuid, original_paused_at)
 
-            return publish_pause_release(
-                agent_uuid, meta, original_paused_at, None,
-                clear_id=lifecycle_event["timestamp"] if resume.get("repaired_stale_pause_token") else None,
-            )
-        return getattr(meta, "status", None) != "paused"
-
-    logger.warning(
-        "[pause-ttl] auto-expired stale pause (paused_at=%s); categorizer will "
-        "re-evaluate%s",
-        original_paused_at,
-        " (sync path)" if sync_path else "",
-    )
-    _emit_audit(agent_uuid, original_paused_at)
+    if not await write.can_publish():
+        # This traversal cannot grant admission using the old generation.
+        return False
     if (
         getattr(meta, "status", None) == "paused"
         and getattr(meta, "paused_at", None) == original_paused_at
     ):
         from src.agent_metadata_persistence import publish_pause_release
 
-        return publish_pause_release(agent_uuid, meta, original_paused_at, lifecycle_event)
+        return publish_pause_release(
+            agent_uuid, meta, original_paused_at, None if reconciled else lifecycle_event,
+            clear_id=lifecycle_event["timestamp"] if resume.get("repaired_stale_pause_token") else None,
+        )
     # Another process published a newer cache pause while the transaction was
     # in flight. The old durable generation did expire, but this traversal must
     # still respect the newer local pause.

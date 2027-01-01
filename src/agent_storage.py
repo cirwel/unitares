@@ -516,23 +516,27 @@ async def archive_agent(
         datetime.fromisoformat(archived_at) if archived_at
         else datetime.now(timezone.utc)
     )
-    from src.agent_metadata_persistence import track_registry_write
+    from src.agent_metadata_persistence import mark_registry_change, track_registry_write
 
     with track_registry_write(agent_id) as write:
-        await db.update_identity_status(
+        if not await db.update_identity_status(
             agent_id=agent_id,
             status="archived",
             disabled_at=disabled_at,
-        )
+        ):
+            return False
+        mark_registry_change(agent_id, exclude=write.read)
 
         if hasattr(db, "update_agent_fields"):
             # Write archived_at alongside status so core.agents stays
             # self-consistent (previously the timestamp landed only in
             # core.identities.disabled_at + audit.events, leaving
             # core.agents.archived_at NULL).
-            await db.update_agent_fields(
+            if not await db.update_agent_fields(
                 agent_id=agent_id, status="archived", archived_at=disabled_at
-            )
+            ):
+                return False
+            mark_registry_change(agent_id, exclude=write.read)
 
     if await write.can_publish():
         # S21-b §3
@@ -559,7 +563,7 @@ async def delete_agent(agent_id: str) -> bool:
     await _ensure_db_ready()
     db = get_db()
 
-    from src.agent_metadata_persistence import track_registry_write
+    from src.agent_metadata_persistence import mark_registry_change, track_registry_write
 
     with track_registry_write(agent_id) as write:
         persisted = await db.update_identity_status(
@@ -569,9 +573,11 @@ async def delete_agent(agent_id: str) -> bool:
         )
         if not persisted:
             return False
+        mark_registry_change(agent_id, exclude=write.read)
         if hasattr(db, "update_agent_fields"):
             if not await db.update_agent_fields(agent_id=agent_id, status="deleted"):
                 return False
+            mark_registry_change(agent_id, exclude=write.read)
 
     if await write.can_publish():
         # S21-b §3

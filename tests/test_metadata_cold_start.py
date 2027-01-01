@@ -1419,6 +1419,8 @@ async def test_ttl_expiry_cannot_clear_a_hold_after_registry_invalidation(monkey
     from src import agent_metadata_persistence as p
     from src.mcp_handlers.support.pause_ttl import _expire_pause_durably
 
+    audit = MagicMock()
+    monkeypatch.setattr("src.mcp_handlers.support.pause_ttl._emit_audit", audit)
     live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
     live.status, live.paused_at = "paused", "first"
     fresh = deepcopy(live)
@@ -1434,6 +1436,7 @@ async def test_ttl_expiry_cannot_clear_a_hold_after_registry_invalidation(monkey
     monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
     monkeypatch.setattr("src.agent_storage.expire_pause_if_token", expire)
     assert not await _expire_pause_durably("agent", live, "first")
+    audit.assert_called_once_with("agent", "first")
     assert cache["agent"] is fresh
     assert (fresh.status, fresh.paused_at) == ("paused", "second")
 
@@ -1576,3 +1579,78 @@ async def test_refresh_rereads_committed_metadata_only_update(monkeypatch, field
     await p.load_metadata_async(force=True)
     read.assert_awaited_once_with("agent")
     assert getattr(cache["agent"], field) == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [
+    "operator_reconciliation_required", "terminal_agent_status", "durable_identity_missing",
+])
+async def test_ttl_refusal_survives_an_unversioned_cache(monkeypatch, reason):
+    from src import agent_metadata_persistence as p
+    from src.mcp_handlers.support import pause_ttl
+
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live._registry_version = 0
+    live.status, live.paused_at = "paused", "first"
+    cache = {"agent": live}
+    audit = MagicMock()
+    read = AsyncMock(return_value=None)
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr(p, "_read_agent_metadata", read)
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
+    monkeypatch.setattr(pause_ttl, "_emit_audit", audit)
+    monkeypatch.setattr("src.agent_storage.expire_pause_if_token",
+                        AsyncMock(return_value={"applied": False, "reason": reason}))
+    assert not await pause_ttl._expire_pause_durably("agent", live, "first")
+    recovery = pause_ttl.paused_refusal_recovery(live, "agent")
+    assert recovery["durable_reconciliation"]["reason"] == reason
+    audit.assert_not_called()
+    read.assert_not_awaited()
+    assert cache["agent"] is live
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["archive_agent", "delete_agent"])
+@pytest.mark.parametrize("raises", [True, False])
+async def test_partial_status_write_invalidates_refresh_and_redis_fill(monkeypatch, method, raises):
+    from src import agent_metadata_persistence as p, agent_storage
+
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    cache = {"agent": live}
+    archived = deepcopy(live)
+    archived.status, archived._registry_version = "archived", 2
+    fresh = archived if method == "archive_agent" else None
+    read = AsyncMock(return_value=fresh)
+    db, redis = AsyncMock(), AsyncMock()
+    db.update_identity_status.return_value = True
+    db.update_agent_fields.return_value = False
+    if raises:
+        db.update_agent_fields.side_effect = RuntimeError("second write failed")
+
+    async def delayed_set(key, payload, ttl):
+        operation = getattr(agent_storage, method)(key)
+        if raises:
+            with pytest.raises(RuntimeError, match="second write failed"):
+                await operation
+        else:
+            assert not await operation
+        return True
+
+    async def snapshot():
+        stale = deepcopy(live)
+        assert not await p.cache_current_metadata(redis, cache, "agent", live)
+        return {"agent": stale}
+
+    redis.set.side_effect = delayed_set
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr(p, "_load_metadata_from_postgres_async", snapshot)
+    monkeypatch.setattr(p, "_read_agent_metadata", read)
+    monkeypatch.setattr(p, "_hydrate_metadata_cache_async", AsyncMock())
+    await p.load_metadata_async(force=True)
+    db.update_identity_status.assert_awaited_once()
+    db.update_agent_fields.assert_awaited_once()
+    redis.invalidate.assert_awaited_once_with("agent")
+    read.assert_awaited_once_with("agent")
+    assert cache.get("agent") is fresh
+    assert live.status == "active"

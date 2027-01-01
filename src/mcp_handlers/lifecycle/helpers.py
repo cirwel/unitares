@@ -241,11 +241,12 @@ async def _archive_one_agent(
     """
     archived_at = datetime.now(timezone.utc).isoformat()
     try:
-        await agent_storage.archive_agent(
+        if not await agent_storage.archive_agent(
             agent_id,
             archived_at=archived_at,
             lifecycle_event=reason,
-        )
+        ):
+            return False
     except Exception as e:
         logger.warning(
             "Could not persist archival: %s",
