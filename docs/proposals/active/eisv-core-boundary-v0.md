@@ -543,7 +543,7 @@ One `consult` (purpose `critique`, effort `thorough`, consultation `93fbdd25-aea
 - **Refusal capture (finding 10):** accepted at first, then reversed in part by the governed review (11.2, condition 5). Stage 1 records refusals only where the class is already known at an existing return point, with no added error-path work.
 - **Ownership enforcement (finding 13):** partially accepted. Stage 1 adds an import-boundary test; the module ownership map, mutation permissions and forbidden cross-store transaction checks belong to Stage 3.
 
-The omissions are addressed in 4.1, 4.5, 6, 7, 8.1, 8.2 and 9. **Pre-read capture repairs** are a separate hazard (9), left to their own check. The **complete estimator input inventory** is a deliverable of the first implementation issue (14), because producing it by reading the code now would be the unverified description the parity test exists to replace. The full disposition table is in the [earlier text](https://github.com/cirwel/unitares/blob/1b13f15/docs/proposals/active/eisv-core-boundary-v0.md#111-advisory-consult-architecture-and-science).
+The omissions are addressed in 4.1, 4.5, 6, 7, 8.1, 8.2 and 9. **Pre-read capture repairs** are a separate hazard (9), left to their own check. The **complete estimator input inventory** is a deliverable of the first implementation issue (14), because producing it by reading the code now would be the unverified description the parity test exists to replace. The full disposition table is in the [earlier text](https://github.com/cirwel/unitares/blob/1b13f15a1394854c3086b07ce23349267ccba898/docs/proposals/active/eisv-core-boundary-v0.md#111-advisory-consult-architecture-and-science).
 
 ### 11.2 Governed architecture review
 
