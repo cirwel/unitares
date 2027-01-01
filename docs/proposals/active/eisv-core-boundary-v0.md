@@ -586,11 +586,11 @@ stays unresolved pending the operator.
 
 ### 11.3 Pull-request review by Codex
 
-A Codex review of PR #2278 at commit `226cbdc6` returned five findings. Each was checked against the source; all five are accepted into the sections they name:
+A Codex review of PR #2278 at commit `226cbdc6` returned five findings. Each was checked against the source. Four are accepted in full and finding 3 in part, into the sections they name:
 
 1. The pre-read snapshot is **partial by construction**: `effective_dt`, raw tool-usage statistics and continuity metrics are locals inside `GovernanceMonitor.process_update`. Replays are `replayable: false`, parity cannot be exact on fields those inputs reach, and exact capture waits for post-horizon instrumentation (4.2, 12).
 2. Work inside the per-agent lock changes contention, and elapsed-time scaling depends on wall time, so Stage 1 does no work inside the lock (4.1, 7) and fixtures cover a saturating gap (8.1). Production equivalence is not claimed, which reinforces keeping the flag off on the read-feeding deployment (7).
-3. Per-identity checkpoints need an explicit legacy mapping (7). The finding's premise of several identity rows per `agent_id`, and of ties, does not hold: `core.identities.agent_id` is unique (`identities_agent_id_key`) and `core.agent_state` is unique on `(identity_id, recorded_at)`.
+3. **Partly accepted, corrected the same day.** Per-identity checkpoints need an explicit legacy mapping (7). The finding's premise of several identity rows per `agent_id`, and of ties, does not hold: `core.identities.agent_id` is unique (`identities_agent_id_key`) and `core.agent_state` is unique on `(identity_id, recorded_at)`.
 4. Phase 5 does not always mint one prediction per evidence row (explicit ids are reused, nothing is minted without confidence): corrected in 4.4, rules fixed in 4.6.
 5. Auto outcomes grade from the check-in's own confidence with no prediction id: the coupling table is corrected (1), and unbound grading is defined and assigned to the consuming assessor (4.6).
 

@@ -409,7 +409,7 @@ idempotency key — `send_message` omits `message_id` on insert
 same message twice.
 
 Neither gap is an argument for keeping the credential dance: the raw HTTP
-caller faces both today. Capability exposure does not by itself make retries routine: no `msg` adapter exists, the one existing BEAM caller is single-attempt by design (`_call_beam` in `src/wave3a_beam_proxy.py`: *"No retries — §3.2 is 'single attempt, hard timeout, fallback to Python.'"*), and the lease SDK retries only `held_by_other`, never an ambiguous timeout (`agents/sdk/src/unitares_sdk/lease_plane/client.py:301,312-313`).
+caller faces both today. Capability exposure does not by itself make retries routine: no `msg` adapter exists, the Wave 3a proxy's BEAM caller is single-attempt by design (`_call_beam` in `src/wave3a_beam_proxy.py`: *"No retries — §3.2 is 'single attempt, hard timeout, fallback to Python.'"*), and the lease SDK retries only `held_by_other`, never an ambiguous timeout (`agents/sdk/src/unitares_sdk/lease_plane/client.py:301,312-313`).
 
 The honest form of the argument is **conditional**: idempotency is required *if
 and when* ambiguous-result retries are promised to a caller. That is a choice
