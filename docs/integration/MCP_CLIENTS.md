@@ -12,7 +12,7 @@ meaningful milestone. Tool calls alone don't forward client events.
 
 A plugin can supply skills and a connection. Optional hooks or a host adapter
 can forward events. A tunnel or reverse proxy only gives the server a public
-address. The optional gateway exposes a smaller set of tools.
+address. The gateway exposes fewer tools.
 
 ## Routes
 
@@ -23,7 +23,7 @@ Nothing binds an identity or checks in for it.
 
 | Route | Use it for | Set up |
 |---|---|---|
-| One-command install (stdio) | Local MCP clients, including Claude Code, Codex, Gemini CLI, Antigravity, OpenCode and Hermes Agent | Set command `uvx` and argument `unitares` ([CLI commands](../../README.md#install)). The first agent starts the server and later clients share it. |
+| One-command install (stdio) | Local MCP clients, including Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, Hermes Agent, Cursor / Grok Build and Muse Code | Set command `uvx` and argument `unitares` ([CLI commands](../../README.md#install)). Later clients share the server. |
 | Direct MCP | Any Streamable HTTP MCP client, with a server already running | [Config below](#direct-mcp-configuration) |
 | T3 Code | Agents in the same T3 environment or project | [Choose a command or URL, verify the connection and try a handoff](T3_CODE.md) |
 | Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
@@ -43,20 +43,20 @@ Older versions may also load hooks. Check the installed version before
 upgrading if you rely on automatic leases or session tracking.
 
 For ChatGPT, the [portable skill package](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md)
-uses an existing app or hosted connector. Antigravity and Hermes can use
-direct MCP alone. In Hermes, `hermes mcp add unitares --command uvx --args unitares`
-registers the tools without installing the lifecycle adapter.
+uses an existing app or hosted connector. Antigravity, Hermes, Cursor / Grok Build
+and Muse Code can use direct MCP alone. In Hermes, `hermes mcp add unitares --command uvx --args unitares`
+registers the tools. Cursor desktop uses stdio or the [local URL](T3_CODE.md).
 
 Use just one connection per client. If you switch to the bundled local
 connection, remove only the entry created by the setup prompt with
 `claude mcp remove unitares -s user` or `codex mcp remove unitares`.
-Keep your own entry and disable the bundle if you need authentication
+Keep your own entry and disable the bundle for authentication
 or a custom endpoint.
 
 With both in Claude Code, the result depends on where your entry points
 ([Claude Code: scope precedence](https://code.claude.com/docs/en/mcp#scope-hierarchy-and-precedence)).
 An entry with the same URL as the plugin's connection replaces it: Claude Code
-connects once and tools keep your entry's name. An entry spelled differently
+connects once. An entry spelled differently
 (`127.0.0.1` for `localhost`) or the `uvx unitares` command connects alongside
 it, and every tool appears twice.
 

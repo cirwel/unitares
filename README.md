@@ -90,7 +90,7 @@ Use one connection per client. Shared memory, reviews, milestone check-ins (`syn
 | You use | How to connect |
 |---|---|
 | Claude Code or Codex | Use [direct MCP](#install), or the [governance plugin](https://github.com/cirwel/unitares-governance-plugin#install) for MCP plus skills. |
-| Antigravity, Hermes Agent, OpenCode, Gemini CLI or another local MCP client | Set the [stdio command or local URL](#install). |
+| Antigravity, Hermes Agent, Cursor / Grok Build, Muse Code, OpenCode, Gemini CLI or another local MCP client | Set the [stdio command or local URL](#install). |
 | T3 Code | [Add one connection for the environment or project](docs/integration/T3_CODE.md). |
 | ChatGPT or another hosted client | Connect to a [reachable HTTPS endpoint](docs/integration/REMOTE_CONNECTORS.md). |
 | Your own agent or an OpenAI-compatible client | Use the [Python SDK](agents/sdk/README.md), [HTTP API or optional proxy](docs/integration/MCP_CLIENTS.md). |
@@ -103,11 +103,11 @@ Without a plugin, point any agent at the [lifecycle skill](skills/governance-lif
 
 Ask your agent to *"consult another model on this plan"* (or call `consult`), and a different model critiques the plan, diff or assumption in the same session.
 
-- **One to three at once.** `list_inference_hosts` shows which of Claude, Codex, Antigravity, Hermes or a local model your server can ask. Answers come back separately, so you see where they disagree.
+- **One to three at once.** `list_inference_hosts` shows which of Claude, Codex, Antigravity, Hermes, Muse, Grok or a local model your server can ask. Answers come back separately.
 - **Local by default.** Questions go to a local model server you run, such as Ollama (with `uvx unitares`, name the model on the call). Outside models answer only when the call sets `privacy="cloud_allowed"`.
-- **Uses what you already have.** A local model, or your existing Claude, Codex, Antigravity and Hermes plans; calls count toward their limits.
+- **Uses what you already have.** A local model, or your existing Claude, Codex, Antigravity, Hermes, Muse and Grok plans; calls count toward their limits.
 
-**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask supported command-line tools already signed in on your machine or a local model. With Docker, it asks a local model you configure.
+**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask signed-in command-line tools or a local model. With Docker, it asks a local model you configure.
 
 ## Reports are graded, not trusted
 
