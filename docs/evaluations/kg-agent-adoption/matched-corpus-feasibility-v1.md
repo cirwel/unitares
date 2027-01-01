@@ -93,12 +93,12 @@ Material-source presence does not score answer quality, causal utility,
 adoption, generality or the full MCP service. Objective keys were frozen and
 source-bound; they have no independent gold-standard validation claim.
 
-The [stopped v0 protocol](../../proposals/archive/kg-agent-adoption-pilot-v0.md),
+The [stopped v0 protocol](https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/kg-agent-adoption-pilot-v0.md),
 original inputs, root misses, derived-source mismatch, audit-validation failure
 and later calibration contamination remain unchanged adverse evidence. This
 run used a separate corpus/task enrollment and does not repair that result.
 
-The [prospective protocol](../../proposals/archive/kg-agent-adoption-matched-corpus-v1.md)
+The [prospective protocol](https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/kg-agent-adoption-matched-corpus-v1.md)
 still requires a separate model-assisted enrollment and operator decisions for
 scientific thresholds, utility weights and stop rules before a scored study.
 Earlier temporary PostgreSQL test instances violated the repository policy;

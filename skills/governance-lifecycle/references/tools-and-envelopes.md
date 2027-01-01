@@ -5,7 +5,7 @@ discovering omitted capabilities via `list_tools`/`describe_tool`/`use_tool`,
 checking unauthenticated diagnostic behavior, choosing between `consult` and
 `dialectic`, or handling `knowledge_changes` pointers.
 
-## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.14.0)
+## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.15.0)
 
 Interface contract 1.13.0 and later separates the complete negotiated catalog
 from the initial transport advertisement. MCP, REST, and stdio start with a

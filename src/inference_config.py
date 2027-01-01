@@ -34,7 +34,7 @@ SUPPORTED_VERSION = 1
 
 # --- vocabularies (proposal 2.3, 2.4) ---------------------------------------
 
-FAMILIES: tuple[str, ...] = ("anthropic", "openai", "google", "meta", "zhipu", "unknown")
+FAMILIES: tuple[str, ...] = ("anthropic", "openai", "google", "meta", "zhipu", "xai", "unknown")
 _OTHER_FAMILY = re.compile(r"^other:[a-z0-9][a-z0-9-]{0,39}$")
 EGRESS_CLASSES: tuple[str, ...] = ("public_only", "agent_work", "operator_private")
 DECLARED_KINDS: tuple[str, ...] = ("openai_http", "cli")
@@ -47,7 +47,7 @@ JOB_MODES: Mapping[str, str] = {
     "pr_review": "collect_families",
 }
 JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
-JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 4}
+JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 6}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
     "cannot_read_project",
@@ -64,6 +64,8 @@ BUILTIN_DEFAULT_FAMILY: Mapping[str, str] = {
     "codex:host-adapter": "openai",
     "antigravity:host-adapter": "google",
     "hermes:host-adapter": "zhipu",
+    "muse:host-adapter": "meta",
+    "grok:host-adapter": "xai",
 }
 _BUILTIN_FIELDS = {"enabled", "family"}
 _COMMON_DECLARED = {"kind", "model", "family", "egress_class", "may_approve", "enabled", "timeout_s"}
@@ -141,9 +143,10 @@ class LoadResult:
 
 def _infer_family_from_model(value: str) -> str:
     """Infer a known model family from a configured model or provider name."""
-    lowered = value.strip().lower()
+    lowered = value.strip().lower().replace("_", "-")
     if not lowered:
         return "unknown"
+    alpha_tokens = {tok for tok in re.split(r"[^a-z]+", lowered) if tok}
     if any(tok in lowered for tok in ("anthropic", "claude")):
         return "anthropic"
     if any(tok in lowered for tok in ("openai", "gpt", "codex")) or re.search(
@@ -156,7 +159,20 @@ def _infer_family_from_model(value: str) -> str:
         return "meta"
     if any(tok in lowered for tok in ("zhipu", "glm", "z-ai", "zai", "chatglm")):
         return "zhipu"
+    if "grok" in alpha_tokens or "xai" in alpha_tokens or re.search(
+        r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])", lowered
+    ):
+        return "xai"
+    if "muse" in alpha_tokens:
+        return "meta"
     return "unknown"
+
+
+_BUILTIN_MODEL_ENV: Mapping[str, str] = {
+    "hermes:host-adapter": "UNITARES_HERMES_MODEL",
+    "muse:host-adapter": "UNITARES_MUSE_MODEL",
+    "grok:host-adapter": "UNITARES_GROK_MODEL",
+}
 
 
 def _builtin_default_family(host_id: str, environ: Mapping[str, str] | None = None) -> str:
@@ -164,15 +180,18 @@ def _builtin_default_family(host_id: str, environ: Mapping[str, str] | None = No
 
     Hermes is a multi-provider harness whose shipped default model is
     ``z-ai/glm-5.3`` (``zhipu``), even when ``UNITARES_HERMES_PROVIDER`` is
-    switched to another provider. When an operator overrides
-    ``UNITARES_HERMES_MODEL`` without declaring an explicit ``family`` in the
-    hosts file, derive the family from that configured model rather than
-    silently retaining ``zhipu`` and defeating caller-family exclusion.
+    switched to another provider. Muse and Grok likewise run whatever model
+    ``UNITARES_MUSE_MODEL`` / ``UNITARES_GROK_MODEL`` names. When an operator
+    overrides one of those models without declaring an explicit ``family`` in
+    the hosts file, derive the family from that configured model rather than
+    silently retaining the shipped default and defeating caller-family
+    exclusion.
     """
-    if host_id != "hermes:host-adapter":
+    env_name = _BUILTIN_MODEL_ENV.get(host_id)
+    if env_name is None:
         return BUILTIN_DEFAULT_FAMILY[host_id]
     env = os.environ if environ is None else environ
-    model = (env.get("UNITARES_HERMES_MODEL") or "").strip()
+    model = (env.get(env_name) or "").strip()
     if model:
         return _infer_family_from_model(model)
     return BUILTIN_DEFAULT_FAMILY[host_id]
@@ -416,7 +435,7 @@ _cache: dict[str, Any] = {"key": None, "result": None}
 def load(environ: Mapping[str, str] | None = None) -> LoadResult:
     """Load the operator's inference hosts file, or the shipped defaults when none is named.
 
-    Cached on the file's path, size, mtime, permissions, and Hermes model/provider overrides.
+    Cached on the file's path, size, mtime, permissions, and Hermes/Muse/Grok model overrides.
     """
     raw_path = ((os.environ if environ is None else environ).get(HOSTS_FILE_ENV) or "").strip()
     if not raw_path:
@@ -427,12 +446,15 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
         return LoadResult("error", None, InferenceConfigError("file", f"path {raw_path!r} is not usable ({exc})"),
                           path=raw_path)
     env = os.environ if environ is None else environ
-    hermes_model_key = (env.get("UNITARES_HERMES_MODEL") or "").strip()
+    model_override_key = tuple(
+        (env.get(name) or "").strip()
+        for name in ("UNITARES_HERMES_MODEL", "UNITARES_MUSE_MODEL", "UNITARES_GROK_MODEL")
+    )
     try:
         info = path.stat()
         # Permissions and owner are part of the key, so a chmod that fixes (or
         # breaks) the file takes effect without a restart.
-        key = (str(path), info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid, hermes_model_key)
+        key = (str(path), info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid, model_override_key)
     except (OSError, ValueError):
         key = None
     if key is not None and _cache["key"] == key:

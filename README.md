@@ -9,7 +9,7 @@
 
 One shared record for your AI coding agents: what each one found, what is still open, and which files are taken.
 
-**[Install in one command](#install)** · **[See a recorded example](https://cirwel.github.io/unitares/demo.html)** · **[Overview](https://cirwel.github.io/unitares/)**
+**[Install in one command](#install)** · **[Client compatibility](docs/integration/MCP_CLIENTS.md#routes)** · **[See a recorded example](https://cirwel.github.io/unitares/demo.html)** · **[Overview](https://cirwel.github.io/unitares/)**
 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
@@ -20,7 +20,7 @@ One shared record for your AI coding agents: what each one found, what is still 
 
 ## The problem
 
-AI coding agents — Claude Code, Codex, Antigravity, Gemini CLI, Hermes, or custom MCP/HTTP clients — each keep their own conversation and their own private memory. When you run more than one, or the same one across many sessions:
+AI coding agents keep separate conversations and private memories. That can cause problems when you run several agents or start a new session.
 
 - Two sessions edit the same file at once.
 - A new session chases a bug that an earlier one already ruled out.
@@ -85,12 +85,12 @@ opencode mcp add --global unitares -- uvx unitares
 
 ## Connect your agent
 
-Use one connection per client. Shared memory, reviews, milestone check-ins (`sync_state`) and, where the server lists `file_claim`, edit plans are ordinary tool calls. No plugin, hook scripts or polling service is needed.
+Use one connection per client. [Find your client and setup instructions](docs/integration/MCP_CLIENTS.md#routes). Shared memory, reviews, milestone check-ins (`sync_state`) and, where available, `file_claim` work without plugins, hooks or polling.
 
 | You use | How to connect |
 |---|---|
 | Claude Code or Codex | Use [direct MCP](#install), or the [governance plugin](https://github.com/cirwel/unitares-governance-plugin#install) for MCP plus skills. |
-| Antigravity, Hermes Agent, OpenCode, Gemini CLI or another local MCP client | Set the [stdio command or local URL](#install). |
+| Any local MCP client | Set the [stdio command or local URL](#install). |
 | T3 Code | [Add one connection for the environment or project](docs/integration/T3_CODE.md). |
 | ChatGPT or another hosted client | Connect to a [reachable HTTPS endpoint](docs/integration/REMOTE_CONNECTORS.md). |
 | Your own agent or an OpenAI-compatible client | Use the [Python SDK](agents/sdk/README.md), [HTTP API or optional proxy](docs/integration/MCP_CLIENTS.md). |
@@ -103,11 +103,11 @@ Without a plugin, point any agent at the [lifecycle skill](skills/governance-lif
 
 Ask your agent to *"consult another model on this plan"* (or call `consult`), and a different model critiques the plan, diff or assumption in the same session.
 
-- **One to three at once.** `list_inference_hosts` shows which of Claude, Codex, Antigravity, Hermes or a local model your server can ask. Answers come back separately, so you see where they disagree.
+- **One to three at once.** Run `list_inference_hosts` to see which providers are configured and available. Answers come back separately, so you see where they disagree.
 - **Local by default.** Questions go to a local model server you run, such as Ollama (with `uvx unitares`, name the model on the call). Outside models answer only when the call sets `privacy="cloud_allowed"`.
-- **Uses what you already have.** A local model, or your existing Claude, Codex, Antigravity and Hermes plans; calls count toward their limits.
+- **Uses what you already have.** You can run a local model or use a supported subscription. Calls count toward your plan’s limits.
 
-**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask supported command-line tools already signed in on your machine or a local model. With Docker, it asks a local model you configure.
+**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask signed-in command-line tools or a local model. With Docker, it asks a local model you configure.
 
 ## Reports are graded, not trusted
 

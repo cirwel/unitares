@@ -785,6 +785,8 @@ def test_spawn_spec_neutralises_console_api_credentials(monkeypatch):
     assert env["ANTHROPIC_API_KEY"] == ""
     assert env["ANTHROPIC_AUTH_TOKEN"] == ""
     assert env["OPENAI_API_KEY"] == ""
+    assert env["XAI_API_KEY"] == ""
+    assert env["CURSOR_API_KEY"] == ""
 
 
 def test_codex_spawn_spec_enables_instrumented_client_and_records_selection(monkeypatch):
@@ -1239,7 +1241,8 @@ def test_host_profiles_match_the_generator():
     document = generator.build_profiles(
         repo_root="/opt/unitares", python="/usr/bin/python3", user="op",
         claude_cli="/usr/bin/claude", codex_cli="/usr/bin/codex",
-        antigravity_cli="/usr/bin/agy", hermes_cli="/usr/bin/hermes")
+        antigravity_cli="/usr/bin/agy", hermes_cli="/usr/bin/hermes",
+        muse_cli="/usr/bin/muse", grok_cli="/usr/bin/python3")
 
     for host_id, name in ha._HOST_PROFILES.items():
         declared = document["profiles"][name]["vars"]
