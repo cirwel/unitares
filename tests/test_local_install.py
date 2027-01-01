@@ -797,6 +797,28 @@ def _leftover_server(home, code):
     return subprocess.Popen([sys.executable, str(script), *local_install._SERVER_OPTIONS, "1"], stdout=subprocess.PIPE)
 
 
+def test_a_new_server_ends_the_http_process_a_killed_one_left(short_home, monkeypatch):
+    """A later stop ends only the new server's own."""
+    left = _leftover_server(short_home, "import time; time.sleep(600)")
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(short_home))
+
+    class Started(Exception):
+        pass
+
+    def start(home):
+        raise Started
+
+    monkeypatch.setattr(local_install, "_database_package", start)
+    monkeypatch.setattr(local_install.signal, "signal", lambda *_: None)
+    try:
+        with pytest.raises(Started):
+            local_install.serve()
+        left.wait(timeout=10)
+    finally:
+        left.kill()
+        left.wait()
+
+
 def test_a_second_stop_waits_for_the_first_to_finish_after_a_crash(short_home):
     left = _leftover_server(short_home, (
         "import signal, sys, time\n"

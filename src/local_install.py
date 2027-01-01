@@ -750,6 +750,9 @@ def serve() -> int:
         # PGPORT, PGSSLMODE and the like are for the person's own databases.
         for name in [name for name in os.environ if name.startswith("PG")]:
             del os.environ[name]
+        # A killed server's HTTP process that no longer answers, or nobody would
+        # be starting. Its database is taken over, but this would be left for good.
+        _end_processes(home, _is_server, signal.SIGTERM, _PATIENCE_AT_START)
         pixeltable_pgserver = _database_package(home)
         home.chmod(0o700)
         # Check/prepare the socket root before read_settings or install_program
@@ -980,14 +983,31 @@ def _show_status(home: Path) -> int:
 
 # Seconds a leftover process gets to end when asked, and after a kill.
 _PATIENCE = (30.0, 5.0)
+_PATIENCE_AT_START = (5.0, 5.0)  # An agent is waiting for the new server.
 
 
-def _end_leftovers(home: Path) -> bool:
-    """End what this home's killed server left running; whether there was any.
+# A killed server leaves its HTTP process and its database running. They are
+# recognized by exactly the command that serve() and the database package start
+# them with in this home. Never by a recorded pid, which may belong to another
+# program by now, nor by the path alone, which an editor may have open.
+def _is_server(home: Path, command: list[str]) -> bool:
+    script = Path("".join(command[1:2])).parts
+    return (script[:-3] == (home / "app").parts and script[-3:-2] != ("..",)
+            and script[-2:] == ("src", "mcp_server.py") and command[2:5] == [*_SERVER_OPTIONS])
 
-    Its HTTP process and database outlive it. Both are recognized by the command
-    that starts them in this home, never by a recorded pid, which may belong to
-    another program by now. Holding the lock proves they have no server.
+
+def _is_database(home: Path, command: list[str]) -> bool:
+    # The package resolves links in the path it passes.
+    return (len(command) > 2 and Path(command[0]).name == "postgres" and command[1] == "-D"
+            and Path(command[2]).resolve() == (home / "database").resolve())
+
+
+def _end_processes(
+    home: Path, belongs: Callable[[Path, list[str]], bool], polite: signal.Signals, limits: tuple[float, float]
+) -> tuple[bool, list[int]]:
+    """End this home's leftovers of one kind: whether there were any, and the pids that survived.
+
+    Only for the holder of this home's lock, which proves that no server owns them.
     """
     import psutil
 
@@ -997,43 +1017,37 @@ def _end_leftovers(home: Path) -> bool:
             return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
         return False
 
-    # Exactly as serve() and the database package start them: an editor or a
-    # `tail` with the same path open is not one of them.
-    def is_server(command: list[str]) -> bool:
-        script = Path("".join(command[1:2])).parts
-        return (script[:-3] == (home / "app").parts and script[-3:-2] != ("..",)
-                and script[-2:] == ("src", "mcp_server.py") and command[2:5] == [*_SERVER_OPTIONS])
+    alive = [each for each in psutil.process_iter(["cmdline"]) if belongs(home, each.info["cmdline"] or [])]
+    found = bool(alive)
+    for ask, patience in zip((polite, signal.SIGKILL), limits):
+        for process in alive:
+            with contextlib.suppress(psutil.Error):
+                process.send_signal(ask)
+        deadline = time.monotonic() + patience
+        while (alive := [each for each in alive if still_there(each)]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    return found, [process.pid for process in alive]
 
-    def is_database(command: list[str]) -> bool:
-        # The package resolves links in the path it passes.
-        return (len(command) > 2 and Path(command[0]).name == "postgres" and command[1] == "-D"
-                and Path(command[2]).resolve() == (home / "database").resolve())
 
+def _end_leftovers(home: Path) -> bool:
+    """End what this home's killed server left running; whether there was any."""
     if not home.is_dir():
         return False
     # Another stop takes the lock's holder for a server and sends it SIGTERM.
     before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:
         with _only_server(home) as mine:
-            found, left = False, []
+            if not mine:
+                return False
             # The database goes last, and SIGINT is its orderly stop that does not wait for clients.
-            for belongs, polite in ((is_server, signal.SIGTERM), (is_database, signal.SIGINT)) if mine else ():
-                alive = [each for each in psutil.process_iter(["cmdline"]) if belongs(each.info["cmdline"] or [])]
-                found = found or bool(alive)
-                for ask, patience in zip((polite, signal.SIGKILL), _PATIENCE):
-                    for process in alive:
-                        with contextlib.suppress(psutil.Error):
-                            process.send_signal(ask)
-                    deadline = time.monotonic() + patience
-                    while (alive := [each for each in alive if still_there(each)]) and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                left += alive
-            if left:
+            served, server = _end_processes(home, _is_server, signal.SIGTERM, _PATIENCE)
+            stored, database = _end_processes(home, _is_database, signal.SIGINT, _PATIENCE)
+            if server or database:
                 raise LocalInstallError(
                     "UNITARES had crashed, and this is still running: process "
-                    + ", ".join(str(process.pid) for process in left)
+                    + ", ".join(map(str, server + database))
                 )
-            return found
+            return served or stored
     finally:
         signal.signal(signal.SIGTERM, before)
 
