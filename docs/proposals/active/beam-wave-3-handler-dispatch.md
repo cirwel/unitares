@@ -422,8 +422,12 @@ crossing cost is amortized. Rows whose callers are §5.1 coordination moved to
 
 *Calibration row removed (v0.3.3): `backfill_calibration_from_dialectic` is
 its own MCP tool, not a helper-crossing question;
-`update_calibration_from_dialectic`(+`_disagreement`) are imported-never-called
-— dead wiring to resolve before the implementation gate.*
+`update_calibration_from_dialectic`(+`_disagreement`) are **live-wired** in the
+synthesis-convergence path (`resolution_helpers.py::_finalize_converged_synthesis`,
+verified 2026-12-31), firing at most once per resolved session: production-rare,
+not dead. Their crossing rides the synthesis-finalize surface (§5.1) at the
+implementation PR; no pre-gate action. (A council refuted an earlier draft's
+"imported-never-called" reading as a head-capped-sweep artefact.)*
 
 ### 5.3 Boundary cases
 
