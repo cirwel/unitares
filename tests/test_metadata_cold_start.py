@@ -1415,16 +1415,19 @@ async def test_registry_write_reconciles_only_conflicting_rows(monkeypatch, race
 
 
 @pytest.mark.asyncio
-async def test_ttl_expiry_cannot_clear_a_hold_after_registry_invalidation(monkeypatch):
+@pytest.mark.parametrize("later_pause", [True, False])
+@pytest.mark.parametrize("check_gate", [True, False])
+async def test_ttl_expiry_after_registry_invalidation(monkeypatch, later_pause, check_gate):
     from src import agent_metadata_persistence as p
-    from src.mcp_handlers.support.pause_ttl import _expire_pause_durably
+    from src.mcp_handlers.support import pause_ttl
 
     audit = MagicMock()
     monkeypatch.setattr("src.mcp_handlers.support.pause_ttl._emit_audit", audit)
     live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
-    live.status, live.paused_at = "paused", "first"
+    token = "2026-01-01T00:00:01+00:00"
+    live.status, live.paused_at = "paused", token
     fresh = deepcopy(live)
-    fresh.paused_at = "second"
+    fresh.status, fresh.paused_at = ("paused", "second") if later_pause else ("active", None)
     cache = {"agent": live}
 
     async def expire(key, **kwargs):
@@ -1435,10 +1438,13 @@ async def test_ttl_expiry_cannot_clear_a_hold_after_registry_invalidation(monkey
     monkeypatch.setattr(p, "_read_agent_metadata", AsyncMock(return_value=fresh))
     monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
     monkeypatch.setattr("src.agent_storage.expire_pause_if_token", expire)
-    assert not await _expire_pause_durably("agent", live, "first")
-    audit.assert_called_once_with("agent", "first")
+    if check_gate:
+        assert await pause_ttl.maybe_auto_expire_pause_async("agent", live) is (not later_pause)
+    else:
+        assert await pause_ttl._expire_pause_durably("agent", live, token) is True
+    audit.assert_called_once_with("agent", token)
     assert cache["agent"] is fresh
-    assert (fresh.status, fresh.paused_at) == ("paused", "second")
+    assert (fresh.status, fresh.paused_at) == (("paused", "second") if later_pause else ("active", None))
 
 
 @pytest.mark.asyncio

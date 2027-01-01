@@ -233,6 +233,9 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
             caller_agent_id=caller_id,
         )
 
+    # Stage edits off the live entry until validation and persistence succeed.
+    changes: Dict[str, Any] = {}
+
     # Update status if provided (reactivation from archived)
     if "status" in arguments:
         new_status = arguments["status"]
@@ -246,8 +249,8 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
                 f"Agent is already '{getattr(meta, 'status', 'unknown')}', no status change needed.",
                 error_code="INVALID_STATUS_TRANSITION",
             )]
-        meta.status = "active"
-        meta.archived_at = None
+        changes["status"] = "active"
+        changes["archived_at"] = None
 
     # Update tags if provided
     if "tags" in arguments:
@@ -275,32 +278,33 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
                     ),
                 },
             )]
-        meta.tags = requested_tags
+        changes["tags"] = requested_tags
 
     # Update notes if provided
     if "notes" in arguments:
         append_notes = arguments.get("append_notes", False)
         if append_notes:
             timestamp = datetime.now(timezone.utc).isoformat()
-            meta.notes = f"{meta.notes}\n[{timestamp}] {arguments['notes']}" if meta.notes else f"[{timestamp}] {arguments['notes']}"
+            entry = f"[{timestamp}] {arguments['notes']}"
+            changes["notes"] = f"{meta.notes}\n{entry}" if meta.notes else entry
         else:
-            meta.notes = arguments["notes"]
+            changes["notes"] = arguments["notes"]
 
     # Update purpose if provided
     if "purpose" in arguments:
         purpose = arguments.get("purpose")
         if purpose is None:
             # Allow explicit null to clear purpose
-            meta.purpose = None
+            changes["purpose"] = None
         elif isinstance(purpose, str):
             purpose_str = purpose.strip()
-            meta.purpose = purpose_str if purpose_str else None
+            changes["purpose"] = purpose_str if purpose_str else None
 
     # Update preferences if provided (v2.5.0+)
     if "preferences" in arguments:
         prefs = arguments.get("preferences")
         if prefs is None:
-            meta.preferences = None
+            changes["preferences"] = None
         elif isinstance(prefs, dict):
             # Validate verbosity if present
             if "verbosity" in prefs:
@@ -310,24 +314,32 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
                         f"Invalid verbosity '{prefs['verbosity']}'. Valid options: {', '.join(valid_verbosity)}",
                         error_code="INVALID_PREFERENCE"
                     )]
-            meta.preferences = prefs
+            changes["preferences"] = prefs
 
     # PostgreSQL: Update metadata (single source of truth)
     try:
-        await agent_storage.update_agent(
+        saved = await agent_storage.update_agent(
             agent_id=agent_id,
-            status=getattr(meta, "status", None),
-            tags=meta.tags,
-            notes=meta.notes,
-            purpose=getattr(meta, "purpose", None),
+            status=changes.get("status", getattr(meta, "status", None)),
+            tags=changes.get("tags", meta.tags),
+            notes=changes.get("notes", meta.notes),
+            purpose=changes.get("purpose", getattr(meta, "purpose", None)),
             parent_agent_id=getattr(meta, "parent_agent_id", None),
             spawn_reason=getattr(meta, "spawn_reason", None),
         )
-        logger.debug("PostgreSQL: Updated metadata")
+    except Exception as exc:
+        logger.warning("PostgreSQL update_agent failed: %s", type(exc).__name__)
+        saved = False
 
-        await _invalidate_agent_cache(agent_id)
-    except Exception as e:
-        logger.warning(f"PostgreSQL update_agent failed: {e}", exc_info=True)
+    if not saved:
+        return [error_response(
+            "Agent metadata update was not saved in full. Reload the agent before retrying.",
+            error_code="METADATA_UPDATE_FAILED",
+        )]
+
+    for field, value in changes.items():
+        setattr(meta, field, value)
+    await _invalidate_agent_cache(agent_id)
 
     return success_response({
         "success": True,

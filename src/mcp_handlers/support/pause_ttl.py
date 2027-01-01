@@ -163,7 +163,7 @@ async def _expire_pause_durably(
     *,
     sync_path: bool = False,
 ) -> bool:
-    """Consume one exact stale pause, then publish the committed cache state."""
+    """Return the durable expiry result independently of local publication."""
     if not isinstance(original_paused_at, str) or not original_paused_at.strip():
         return False
 
@@ -248,23 +248,18 @@ async def _expire_pause_durably(
         )
         _emit_audit(agent_uuid, original_paused_at)
 
-    if not await write.can_publish():
-        # This traversal cannot grant admission using the old generation.
-        return False
     if (
-        getattr(meta, "status", None) == "paused"
+        await write.can_publish()
+        and getattr(meta, "status", None) == "paused"
         and getattr(meta, "paused_at", None) == original_paused_at
     ):
         from src.agent_metadata_persistence import publish_pause_release
 
-        return publish_pause_release(
+        publish_pause_release(
             agent_uuid, meta, original_paused_at, None if reconciled else lifecycle_event,
             clear_id=lifecycle_event["timestamp"] if resume.get("repaired_stale_pause_token") else None,
         )
-    # Another process published a newer cache pause while the transaction was
-    # in flight. The old durable generation did expire, but this traversal must
-    # still respect the newer local pause.
-    return getattr(meta, "status", None) != "paused"
+    return True
 
 
 async def maybe_auto_expire_pause_async(agent_uuid: str, meta: Any) -> bool:
@@ -279,7 +274,14 @@ async def maybe_auto_expire_pause_async(agent_uuid: str, meta: Any) -> bool:
         return False
 
     original_paused_at = meta.paused_at
-    return await _expire_pause_durably(agent_uuid, meta, original_paused_at)
+    if not await _expire_pause_durably(agent_uuid, meta, original_paused_at):
+        return False
+
+    # Expiring one generation cannot authorize a check-in through a newer hold.
+    from src.agent_metadata_persistence import agent_metadata
+
+    current = agent_metadata.get(agent_uuid)
+    return current is not None and current.status in ("active", "waiting_input")
 
 
 # ─── Sync entry point (check_agent_can_operate path) ───────────────────

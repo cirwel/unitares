@@ -2652,24 +2652,28 @@ class TestUpdateAgentMetadataEdgeCases:
             assert meta.purpose is None
 
     @pytest.mark.asyncio
-    async def test_update_postgres_failure_still_returns_success(self, server):
-        """Lines 741-744: PostgreSQL update failure is logged but doesn't block response."""
-        meta = make_agent_meta(notes="old")
+    @pytest.mark.parametrize("raises", [False, True])
+    async def test_update_postgres_failure_preserves_cached_fields(self, server, raises):
+        meta = make_agent_meta(tags=["old"], notes="old", purpose="old", status="archived")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.identity.shared.require_write_permission", return_value=(True, None)), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
-            mock_storage.update_agent = AsyncMock(side_effect=RuntimeError("PG down"))
+            mock_storage.update_agent = AsyncMock(return_value=False)
+            if raises:
+                mock_storage.update_agent.side_effect = RuntimeError("PG down")
             from src.mcp_handlers.lifecycle.handlers import handle_update_agent_metadata
             result = await handle_update_agent_metadata({
-                "agent_id": "agent-1", "notes": "new notes",
+                "agent_id": "agent-1", "tags": ["new"], "notes": "new notes",
+                "purpose": "new", "status": "active",
             })
             data = _parse(result)
-            # Still returns success since in-memory update worked
-            assert data["success"] is True
-            assert meta.notes == "new notes"
+            mock_storage.update_agent.assert_awaited_once()
+            assert data["success"] is False
+            assert "not saved" in data["error"]
+            assert (meta.tags, meta.notes, meta.purpose, meta.status) == (["old"], "old", "old", "archived")
 
 
 # ============================================================================

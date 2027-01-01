@@ -709,7 +709,11 @@ async def execute_admitted_update_async(
                         lifecycle_event=pause_event,
                     )
                     durable_pause_applied = bool(pause_result.get("applied"))
-                    if not durable_pause_applied:
+                    if durable_pause_applied:
+                        # Count the commit even if the cache loses or releases
+                        # this generation before we can broadcast a live trip.
+                        _governance_pause_timestamps.append(datetime.now(timezone.utc))
+                    else:
                         pause_persistence_error = (
                             pause_result.get("reason") or "pause_write_refused"
                         )
@@ -841,8 +845,9 @@ async def execute_admitted_update_async(
                     )
                 logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
 
-                # Telemetry: record governance pause timestamp
-                _governance_pause_timestamps.append(datetime.now(timezone.utc))
+                # New durable pauses were counted at commit.
+                if reused_pause_generation or not durable_pause_applied:
+                    _governance_pause_timestamps.append(datetime.now(timezone.utc))
 
                 # Broadcast circuit_breaker_trip event
                 try:

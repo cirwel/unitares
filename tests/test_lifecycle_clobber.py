@@ -1135,7 +1135,7 @@ class TestCircuitBreakerPersistsRuntimeState:
         assert result["enforcement"]["effect"] == expected.get(outcome)
         assert bool(result["enforcement"].get("reused_pause_generation")) is (outcome == "reused")
         assert not result.get("auto_recovery_initiated") and not result.get("circuit_breaker_triggered")
-        assert not ald._governance_pause_timestamps
+        assert ald.get_circuit_breaker_telemetry()["trips_1h"] == int(outcome == "applied")
         recovery.assert_not_called()
         broadcast.assert_not_called()
 
@@ -1345,11 +1345,11 @@ class TestCircuitBreakerPersistsRuntimeState:
         assert result["enforcement"]["actuation_id"] == event["actuation_id"]
         assert result["enforcement"]["applied_at"] == kwargs["pause_token"]
         assert result["enforcement"]["durable"] is True
+        assert len(trips) == 1
         if replacement == "failed_reread":
             assert AGENT_ID not in cache
             assert result["enforcement"]["applied"] and not result["auto_recovery_initiated"]
             assert result["decision"]["action"] == "pause"
-            assert not trips
             broadcast.assert_not_called()
             recovery.assert_not_called()
             return
@@ -1373,7 +1373,6 @@ class TestCircuitBreakerPersistsRuntimeState:
             assert compact["applied"] and not compact["auto_recovery_initiated"]
             assert "released" in compact["auto_recovery_note"]
             assert "self_recovery" not in str(result)
-            assert not trips
             mark.assert_not_called()
             broadcast.assert_not_called()
             recovery.assert_not_called()
