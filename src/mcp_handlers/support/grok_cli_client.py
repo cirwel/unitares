@@ -137,7 +137,6 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
         prefix="unitares-grok-lane-", ignore_cleanup_errors=True
     )
     root = tmp.name
-    timed_out = False
     try:
         if not _isolated(root):
             msg = "the temporary directory is inside a project (a parent holds .git, .agents, or AGENTS.md)"
@@ -174,11 +173,27 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
             if future is not None and future.done():
                 pool.shutdown(wait=True)
                 sdk_exc = future.exception()
-                msg = (
-                    (str(sdk_exc).strip() or sdk_exc.__class__.__name__)
-                    if sdk_exc is not None
-                    else "TimeoutError"
-                )
+                if sdk_exc is None:
+                    result = future.result()
+                else:
+                    msg = str(sdk_exc).strip() or sdk_exc.__class__.__name__
+                    _emit(out, {
+                        "schema": RESULT_SCHEMA,
+                        "status": "ERROR",
+                        "response": "",
+                        "model": None,
+                        "provider": "xai",
+                        "session_id": None,
+                        "tokens": {},
+                        "duration_ms": None,
+                        "exit_code": 1,
+                        "error": msg[:300],
+                    })
+                    err.write(f"grok_cli_client: {msg}\n")
+                    return 1
+            else:
+                pool.shutdown(wait=False, cancel_futures=True)
+                msg = f"Grok Build timed out after {budget}s"
                 _emit(out, {
                     "schema": RESULT_SCHEMA,
                     "status": "ERROR",
@@ -188,30 +203,13 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
                     "session_id": None,
                     "tokens": {},
                     "duration_ms": None,
-                    "exit_code": 1,
-                    "error": msg[:300],
+                    "exit_code": 124,
+                    "error": msg,
                 })
                 err.write(f"grok_cli_client: {msg}\n")
-                return 1
-            pool.shutdown(wait=False, cancel_futures=True)
-            timed_out = True
-            msg = f"Grok Build timed out after {budget}s"
-            _emit(out, {
-                "schema": RESULT_SCHEMA,
-                "status": "ERROR",
-                "response": "",
-                "model": None,
-                "provider": "xai",
-                "session_id": None,
-                "tokens": {},
-                "duration_ms": None,
-                "exit_code": 124,
-                "error": msg,
-            })
-            err.write(f"grok_cli_client: {msg}\n")
-            out.flush()
-            err.flush()
-            return 124
+                out.flush()
+                err.flush()
+                return 124
         except Exception as exc:  # noqa: BLE001 - SDK errors become the envelope
             pool.shutdown(wait=False, cancel_futures=True)
             msg = str(exc).strip() or exc.__class__.__name__
@@ -258,10 +256,10 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
         })
         return 0 if ok else 1
     finally:
-        # A hung SDK thread still has cwd=workspace. Leave the directory for
-        # process exit rather than racing rmtree against that worker.
-        if not timed_out:
-            tmp.cleanup()
+        # ignore_cleanup_errors is set, so a hung worker racing rmtree cannot
+        # block the timeout exit. os._exit skips TemporaryDirectory finalizers,
+        # so cleanup has to happen here.
+        tmp.cleanup()
 
 
 def main() -> int:

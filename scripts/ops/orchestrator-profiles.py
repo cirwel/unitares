@@ -290,7 +290,7 @@ def _python_imports_cursor_sdk(python: str) -> bool:
         import subprocess
         completed = subprocess.run(
             [python, "-I", "-c", "import cursor_sdk"],
-            check=False, capture_output=True, timeout=10,
+            check=False, capture_output=True, timeout=4,
         )
         return completed.returncode == 0
     except (OSError, subprocess.TimeoutExpired):

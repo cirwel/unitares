@@ -266,7 +266,7 @@ def _host_needed(
     """Whether this registry read needs the named host's live probes."""
     if only is not None and host_id != only:
         return False
-    if kind is not None and provider_kind != kind:
+    if kind and provider_kind != kind:
         return False
     return True
 
@@ -595,7 +595,7 @@ def _static_hosts(
     ]
     if only is not None:
         hosts = [host for host in hosts if host.host_id == only]
-    if provider_kind is not None:
+    if provider_kind:
         hosts = [host for host in hosts if host.provider_kind == provider_kind]
     return hosts
 
@@ -645,6 +645,8 @@ def list_inference_hosts(
     include_unconfigured: bool = False,
     provider_kind: str | None = None,
 ) -> list[dict[str, Any]]:
+    if isinstance(provider_kind, str):
+        provider_kind = provider_kind.strip() or None
     hosts = _base_hosts(provider_kind=provider_kind)
     if not include_unconfigured:
         hosts = [host for host in hosts if host.configured]

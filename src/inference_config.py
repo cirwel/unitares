@@ -164,7 +164,9 @@ def _infer_family_from_model(value: str) -> str:
         return "meta"
     if any(tok in lowered for tok in ("zhipu", "glm", "z-ai", "zai", "chatglm")):
         return "zhipu"
-    if "grok" in tokens or "xai" in tokens or "x-ai" in lowered:
+    if "grok" in tokens or "xai" in tokens or re.search(
+        r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])", lowered
+    ):
         return "xai"
     if "muse" in tokens or any(
         marker in lowered for marker in ("muse-wonder", "muse-ember", "muse-spark")

@@ -122,6 +122,8 @@ def test_family_inference_uses_token_boundaries_for_xai_and_muse():
     assert ic._infer_family_from_model("grok-4.7") == "xai"
     assert ic._infer_family_from_model("xai/grok-4") == "xai"
     assert ic._infer_family_from_model("vertexai/deepseek-r1") == "unknown"
+    assert ic._infer_family_from_model("vertex-ai/deepseek-r1") == "unknown"
+    assert ic._infer_family_from_model("x-ai/grok-4") == "xai"
     assert ic._infer_family_from_model("muse-wonder-1.0") == "meta"
     assert ic._infer_family_from_model("amuse") == "unknown"
     assert ic._infer_family_from_model("museum") == "unknown"

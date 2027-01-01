@@ -320,7 +320,9 @@ def _configured_grok_model() -> str:
 _GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
 _GROK_SDK_PROBE_TTL_S = 300.0
 # Discovery tools time out at 5s; keep the SDK import probe inside that budget.
-_GROK_SDK_PROBE_TIMEOUT_S = 3.0
+# The profile generator uses the same limit so a slow import cannot make one
+# side advertise Grok while the other caches it unavailable.
+_GROK_SDK_PROBE_TIMEOUT_S = 4.0
 
 
 def grok_sdk_available(python: Optional[str] = None) -> bool:
@@ -348,9 +350,10 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
     except Exception as exc:  # noqa: BLE001
         import subprocess
         if isinstance(exc, subprocess.TimeoutExpired):
-            available = False
-        else:
-            available = False
+            # A slow import is not a missing SDK. Do not cache the miss for
+            # five minutes; the next call can try again.
+            return False
+        available = False
     _GROK_SDK_PROBE_CACHE[interpreter] = (now, available)
     return available
 
@@ -359,7 +362,10 @@ def _resolve_grok_python() -> Optional[str]:
     """Grok consult runs through cursor_sdk, not a grok CLI binary."""
     override = _configured_cli_override("grok:host-adapter")
     if override:
-        expanded = os.path.abspath(os.path.expanduser(override))
+        expanded = os.path.expanduser(override)
+        if not os.path.isabs(expanded):
+            return None
+        expanded = os.path.abspath(expanded)
         if _is_executable(expanded) and grok_sdk_available(expanded):
             return expanded
         return None
