@@ -2412,6 +2412,7 @@ async def test_explicit_only_skips_initial_selection_and_failover(monkeypatch, h
             {"brief": "q", "effort": "thorough", "privacy": "cloud_allowed"}))
         assert parsed["success"] is True
         assert calls == [codex, agy]
+        assert [(s["host_id"], s["reason"]) for s in parsed["skipped"]] == [(claude, "explicit_only")]
         assert claude not in co._thorough_plan(None).peers
         assert co._thorough_plan("openai", reads_project=True).peers == ()
         calls.clear()
@@ -2427,6 +2428,7 @@ async def test_explicit_only_permits_pins_and_council_but_no_automatic_choice(mo
     args = {"brief": "q", "effort": "thorough", "privacy": "cloud_allowed"}
     blocked = _payload(await co.handle_consult(args))
     assert "CONSULT_NO_ELIGIBLE_HOST" in json.dumps(blocked)
+    assert "explicit_only" in json.dumps(blocked) and "Pass host_id" in json.dumps(blocked)
     assert calls == []
     assert _payload(await co.handle_consult(dict(args, host_id=hosts[0])))["success"]
     assert calls == [hosts[0]]

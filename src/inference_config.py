@@ -50,7 +50,7 @@ JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
 JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 4}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
-    "cannot_read_project",
+    "cannot_read_project", "explicit_only",
 )
 
 # Builtins stay in code (proposal 2.2); the file may switch one off, set its

@@ -69,7 +69,7 @@ jobs:
 
 | Job | Read by | Most hosts |
 |---|---|---|
-| `consult.thorough` | `consult`, which walks the list; `delegate_inference`, which takes the first enabled entry, does not skip the caller's family and never tries another host | 4 |
+| `consult.thorough` | Both tools skip `explicit_only` entries for automatic calls. `consult` walks the remaining list. `delegate_inference` takes the first enabled, supported entry regardless of family and never tries another host. | 4 |
 | `dialectic_reviewer` | the orchestrated dialectic reviewer | 3 |
 | `pr_review` | nothing yet; the review gate has its own settings | 4 |
 
@@ -81,6 +81,7 @@ To keep a host available by name while excluding it from automatic selection,
 list it under both `prefer` and `explicit_only` in the `consult.thorough` job.
 
 ```yaml
+version: 1
 jobs:
   consult.thorough:
     prefer: [claude:host-adapter, codex:host-adapter, antigravity:host-adapter]
@@ -98,6 +99,10 @@ Upgrade the server and orchestrator profile reader before adding the field.
 Older readers reject the file. Before rolling back either reader, remove the
 field. To keep the host out of automatic routing, also remove it from `prefer`
 in the same update. Older versions will then refuse a named consultation with it.
+If every preferred host requires a named request, keep the nonempty `prefer`
+list and set `enabled: false` on those hosts before downgrading. This also
+disables named calls and affects other jobs using those hosts. Postpone the
+downgrade if those calls must remain available.
 
 **Projects** (`projects:`) lists the git checkouts a `consult` host may read, by
 absolute path. None is listed by default. The rules are in

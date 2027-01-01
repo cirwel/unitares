@@ -94,7 +94,8 @@ record**. Privacy narrows the first.
   from automatic selection and failover. Automatic thorough consultation filters
   out the caller's family, disabled hosts and unsupported routes, then follows
   that order with the existing safe failover rules. Raw `delegate_inference`
-  uses its first enabled, supported entry and never retries another provider.
+  uses the first enabled, supported entry outside `explicit_only` and never
+  retries another provider.
   Without a declared preference, either tool selects automatically only when
   exactly one eligible host is configured and available; otherwise it returns
   setup guidance. An explicit `host_id` remains the caller's selection, subject
