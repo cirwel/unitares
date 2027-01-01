@@ -1,0 +1,1 @@
+- The review gate checks finding titles before allowing a focused follow-up. Examples of the full severity scale or label prefix in an explanation no longer force a full review. A label in prose cannot supply a missing title.
