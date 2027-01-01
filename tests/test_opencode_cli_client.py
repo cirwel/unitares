@@ -109,7 +109,7 @@ def test_parse_opencode_events_keeps_reported_tokens():
 
 
 def test_captured_opencode_debug_shapes_are_accepted(monkeypatch):
-    """Fixture copied from OpenCode 2.6.7 `debug config` / `debug agents`."""
+    """Hand-written fixture of the deny-all shapes the client writes and checks."""
     config = [{
         "type": "document",
         "info": {
