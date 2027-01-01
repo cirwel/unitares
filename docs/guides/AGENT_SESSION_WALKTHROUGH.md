@@ -21,7 +21,7 @@ completed.
 
 The rules behind each step are in
 [Integrating agents](../manual/04-integrating-agents.md) and the
-[identity ontology](../ontology/identity.md). Start with the lifecycle skill's
+[identity ontology](../ontology/identity.md#operational-contract). Start with the lifecycle skill's
 [six-rule field guide](../../skills/governance-lifecycle/SKILL.md#dont-panic-six-rules)
 when you need the compact version. Exact schemas come from `list_tools()` and
 `describe_tool()`.

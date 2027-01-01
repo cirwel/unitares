@@ -157,8 +157,9 @@ class TestInferenceHostRegistry:
             "hermes:host-adapter",
             "muse:host-adapter",
             "grok:host-adapter",
+            "opencode:host-adapter",
         }
-        assert parsed["count"] == 8
+        assert parsed["count"] == 9
         assert next(h for h in parsed["hosts"] if h["host_id"] == "ollama:local")["models"] == [
             "test-local:latest"
         ]

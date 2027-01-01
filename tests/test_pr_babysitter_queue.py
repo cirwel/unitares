@@ -361,6 +361,18 @@ def _commit(message: str, name: str = "Kenny Wang", email: str = "k@example.org"
     return {"commit": {"message": message, "author": {"name": name, "email": email}}}
 
 
+def _run_squash_functions(names: tuple[str, ...], command: str, *args: str) -> str:
+    """Run the production formatting functions without starting a queue tick."""
+    script = SCRIPT.read_text()
+    definitions = "\n".join(
+        script[script.index(f"{name}() {{"):].split("\n}\n", 1)[0] + "\n}"
+        for name in names
+    )
+    return subprocess.run(
+        ["bash", "-c", definitions + "\n" + command, "_", *args],
+        text=True, capture_output=True, check=True,
+    ).stdout
+
 
 # --- the queue -----------------------------------------------------------------
 
@@ -379,11 +391,13 @@ UNITARES agent: 11111111-2222-4333-8444-555555555555
     ]
 
 
-def test_the_last_model_signature_controls_the_squash_subject(tmp_path: Path) -> None:
+def test_the_last_model_signature_controls_the_squash_subject() -> None:
     body = "Model: claude-old\nnotes\nModel: claude-opus-5-5\nUNITARES agent: 11111111-2222-4333-8444-555555555555"
-    calls, _ = _run(tmp_path, [_pr(1, body=body)])
-    assert calls == [_arm(1, model="claude-opus-5-5",
-                          body=f"Model: claude-opus-5-5\nUNITARES agent: {AGENT}")]
+    formatted = _run_squash_functions(
+        ("squash_subject", "squash_signature"), 'squash_subject "$1"\nsquash_signature "$1"',
+        json.dumps({"number": 1, "title": "fix: example", "body": body}),
+    )
+    assert formatted == f"fix: example [model:claude-opus-5-5] (#1)\nModel: claude-opus-5-5\nUNITARES agent: {AGENT}\n"
 
 
 @pytest.mark.parametrize("changed", ["title", "model", "agent"])
@@ -429,13 +443,22 @@ def test_a_signed_legacy_arm_refreshes_once_with_an_accurate_reason(tmp_path: Pa
 
 @pytest.mark.parametrize(
     "model",
-    ["unavailable", "Gemini 3.1 Pro", "gpt-5] --admin", "<actual model identifier>"],
+    ["unavailable", "Gemini 3.1 Pro"],
 )
 def test_an_unusable_model_signature_keeps_githubs_default_subject(tmp_path: Path, model: str) -> None:
     body = f"Model: {model}\nUNITARES agent: {AGENT}"
     calls, _ = _run(tmp_path, [_pr(1, body=body)])
     expected = f"Model: unavailable\nUNITARES agent: {AGENT}" if model == "unavailable" else f"UNITARES agent: {AGENT}"
     assert calls == [_arm(1, body=expected)]
+
+
+@pytest.mark.parametrize("model", ["gpt-5] --admin", "<actual model identifier>"])
+def test_model_lines_with_invalid_characters_are_omitted(model: str) -> None:
+    formatted = _run_squash_functions(
+        ("squash_subject", "squash_signature"), 'squash_subject "$1"\nsquash_signature "$1"',
+        json.dumps({"number": 1, "title": "fix: example", "body": f"Model: {model}\nUNITARES agent: {AGENT}"}),
+    )
+    assert formatted == f"\nUNITARES agent: {AGENT}\n"
 
 
 def test_the_squash_body_lists_commits_credits_authors_and_ends_with_the_signature(tmp_path: Path) -> None:
@@ -479,35 +502,26 @@ def test_a_fix_prs_detection_record_lands_above_the_signature(tmp_path: Path) ->
     ))]
 
 
-def test_a_fenced_or_quoted_example_after_the_record_does_not_replace_it(tmp_path: Path) -> None:
-    _commits(tmp_path, 1, [_commit("fix: only")])
+def test_a_fenced_or_quoted_example_after_the_record_does_not_replace_it() -> None:
     body = ("Classification: fix\n\nDefect-in: #2831\nDetected-by: operator\n"
             "Detection-trigger: unprompted\nDetected-at: 2026-11-04\nDetection-record: none\n\n"
             "```text\nDetected-by: check:example\n```\n> Detected-at: 2020-01-01\n"
             "~~~~\nDefect-in: #1\n~~~\n~~~~\n\n"
             f"Model: gpt-5\nUNITARES agent: {AGENT}\n")
-    calls, _ = _run(tmp_path, [_pr(1, body=body)])
-    assert calls == [_arm(1, model="gpt-5", body=(
-        "* fix: only\n\n"
-        "---------\n\n"
+    signature = _run_squash_functions(("squash_signature",), 'squash_signature "$1"', json.dumps({"body": body}))
+    assert signature == (
         "Defect-in: #2831\nDetected-by: operator\nDetection-trigger: unprompted\n"
         "Detected-at: 2026-11-04\nDetection-record: none\n"
-        f"Model: gpt-5\nUNITARES agent: {AGENT}\n\n"
-        "Co-authored-by: Kenny Wang <k@example.org>"
-    ))]
+        f"Model: gpt-5\nUNITARES agent: {AGENT}\n"
+    )
 
 
-def test_the_co_author_credits_stay_a_trailer_block_git_can_parse(tmp_path: Path) -> None:
-    _commits(tmp_path, 1, [_commit("fix: only")])
-    script = SCRIPT.read_text()
-    funcs = "\n".join(script[script.index(f"{name}() {{"):].split("\n}\n", 1)[0] + "\n}"
-                      for name in ("squash_signature", "squash_body"))
-    out = subprocess.run(
-        ["bash", "-c", funcs + '\nsquash_body "$1" "$(squash_signature "$2")"', "_",
-         (tmp_path / "gh" / "commits_1.json").read_text(),
-         json.dumps({"body": f"Model: gpt-5\nUNITARES agent: {AGENT}"})],
-        text=True, capture_output=True, check=True,
-    ).stdout
+def test_the_co_author_credits_stay_a_trailer_block_git_can_parse() -> None:
+    out = _run_squash_functions(
+        ("squash_signature", "squash_body"), 'squash_body "$1" "$(squash_signature "$2")"',
+        json.dumps([_commit("fix: only")]),
+        json.dumps({"body": f"Model: gpt-5\nUNITARES agent: {AGENT}"}),
+    )
     parsed = subprocess.run(["git", "interpret-trailers", "--parse"], input="fix: x\n\n" + out,
                             text=True, capture_output=True, check=True).stdout
     assert parsed == "Co-authored-by: Kenny Wang <k@example.org>\n"

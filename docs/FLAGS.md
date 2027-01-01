@@ -272,6 +272,8 @@ ordinary install does not need them.
 | `UNITARES_MUSE_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_MUSE_MODEL` | `''` | Default model for muse:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_NX_FAIL_CLOSED` | `''` | read by _nx_fail_closed_enabled() | src/mcp_handlers/identity/persistence.py |
+| `UNITARES_OPENCODE_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_OPENCODE_MODEL` | `''` | Default model for opencode:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_OPERATOR_TOKEN` | `None (no reader fallback)` | read by main() | agents/github_observer/observer.py |
 | `UNITARES_ORCHESTRATOR_PROFILES` | `''` | Whether spawns go out as the orchestrator's launch profiles | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_ORCHESTRATOR_VOUCH` | `''` | Return whether the (inert, default-off) vouch path is enabled | src/substrate/vouch.py |

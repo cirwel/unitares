@@ -26,7 +26,8 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     "host.antigravity" => "antigravity_cli_client.py",
     "host.hermes" => "hermes_cli_client.py",
     "host.muse" => "muse_cli_client.py",
-    "host.grok" => "grok_cli_client.py"
+    "host.grok" => "grok_cli_client.py",
+    "host.opencode" => "opencode_cli_client.py"
   }
   @council ["council.claude", "council.codex", "council.agy"]
   @build "build.claude"
@@ -107,6 +108,35 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
     "host.grok" => """
     import sys
     sys.exit(0)
+    """,
+    "host.opencode" => """
+    import json, os, sys
+    args = sys.argv[1:]
+    deny = {"action": "*", "resource": "*", "effect": "deny"}
+    if args[:2] == ["--standalone", "debug"] and args[2] == "config":
+        print(json.dumps([{"info": {"share": "disabled", "permissions": [deny],
+            "instructions": [], "agents": {"consult": {"steps": 1, "permissions": [deny]}}}}]))
+        sys.exit(0)
+    if args[:2] == ["--standalone", "debug"] and args[2] == "agents":
+        print(json.dumps([{"id": "consult", "name": "consult", "steps": 1,
+            "permissions": [{"action": "*", "resource": "*", "effect": "allow"}, deny]}]))
+        sys.exit(0)
+    if args[:3] == ["--standalone", "session", "export"]:
+        print(json.dumps({"info": {"model": {"providerID": "opencode",
+            "modelID": "deepseek-v4.1-flash-free"}}}))
+        sys.exit(0)
+    if args[:3] == ["--standalone", "session", "delete"]:
+        sys.exit(0)
+    qpath = args[args.index("--file") + 1]
+    with open(qpath, encoding="utf-8") as fh:
+        prompt_text = fh.read()
+    report = {"prompt": prompt_text, "argv": args,
+              "env": sorted(os.environ), "cwd": os.getcwd()}
+    print(json.dumps({"type": "step_start", "sessionID": "ses_opencode"}))
+    print(json.dumps({"type": "text", "sessionID": "ses_opencode",
+                      "part": {"text": json.dumps(report)}}))
+    print(json.dumps({"type": "step_finish", "sessionID": "ses_opencode",
+                      "part": {"reason": "stop"}}))
     """,
     # One stand-in for the three council CLIs: codex's sandbox probe must
     # confine, and every lane reports its arguments, standard input,
@@ -737,6 +767,26 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       assert "--disable-shell" in report["argv"]
       refute "--help inspect" in report["argv"]
       refute "META_API_KEY" in report["env"]
+      refute "ANTHROPIC_API_KEY" in report["env"]
+      refute "AGENT_ORCHESTRATOR_BEARER_TOKEN" in report["env"]
+      refute File.exists?(report["cwd"])
+    end
+
+    test "host.opencode passes prompt via --file with tools denied" do
+      result =
+        run_profile("host.opencode", %{"HA_PROMPT" => "--help inspect", "HA_TIMEOUT_S" => "20"})
+
+      assert result["exit_status"] == 0
+      envelope = result["output"] |> Enum.join() |> Jason.decode!()
+      assert envelope["schema"] == "unitares.opencode_cli_result.v1"
+      assert envelope["status"] == "SUCCESS"
+      assert envelope["model"] == "opencode/deepseek-v4.1-flash-free"
+      report = Jason.decode!(envelope["response"])
+      assert String.starts_with?(report["prompt"], "--help inspect")
+      assert "--standalone" in report["argv"]
+      assert "--agent" in report["argv"]
+      assert "consult" in report["argv"]
+      refute "--help inspect" in report["argv"]
       refute "ANTHROPIC_API_KEY" in report["env"]
       refute "AGENT_ORCHESTRATOR_BEARER_TOKEN" in report["env"]
       refute File.exists?(report["cwd"])

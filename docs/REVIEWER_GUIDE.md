@@ -79,14 +79,14 @@ a proposal alone does not establish shipment.
 
 | Mechanism | Public entry points | Where to verify |
 |---|---|---|
-| Process identity and declared lineage | `start_session`, `identity` | [`identity/`](../src/mcp_handlers/identity/), [identity contract](ontology/identity.md) |
+| Process identity and declared lineage | `start_session`, `identity` | [`identity/`](../src/mcp_handlers/identity/), [identity contract](ontology/identity.md#operational-contract) |
 | Durable findings and retrieval | `store_finding`, `update_finding`, `search_shared_memory`, `knowledge` reads | [`knowledge/handlers.py`](../src/mcp_handlers/knowledge/handlers.py), [knowledge schema](../db/postgres/knowledge_schema.sql) |
 | Governed review | `request_review`, `dialectic` | [Review handlers](../src/mcp_handlers/dialectic/handlers.py), [protocol and resolution constraints](../src/dialectic_protocol.py) |
 | Outcomes and prediction binding | `record_result` | [Outcome handler](../src/mcp_handlers/observability/outcome_events.py), [captured binding](guides/AGENT_SESSION_WALKTHROUGH.md#6-grade-the-check-in-against-what-happened) |
 | Reconstruction | Knowledge and review reads, `export`, operator-gated `observe(action="outcome_evidence")` | [Capabilities and read boundaries](CAPABILITIES_AND_DEPLOYMENT.md#start-with-the-core-workflow), [export implementation](../src/mcp_handlers/introspection/export.py) |
 | Behavioral state and policy | `sync_state`, `check_working_state`, `self_recovery` | [Deployed EISV computation](EISV_COMPUTATION.md), [architecture](UNIFIED_ARCHITECTURE.md) |
 
-The [interface contract](INTERFACE_CONTRACT.md) maps workflow names to canonical
+The [interface contract](INTERFACE_CONTRACT.md#what-v1-guarantees) maps workflow names to canonical
 tools. Discover names with `list_tools(lite=true)` and schemas with
 `describe_tool`; use `use_tool` for tools omitted from the initial progressive
 listing. Legacy aliases have transport-specific support. PostgreSQL
@@ -174,7 +174,7 @@ python3 -m pytest tests/test_ablation_negative_controls.py \
 ```
 
 **With deployment data or the reproducibility kit**, first read the
-[outcome-grounding stop rule](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md)
+[outcome-grounding stop rule](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#summary)
 and [design audit](ontology/falsification-design-system-audit-2026-08-23.md).
 Between registered reads, only the support inventory is permitted here; it does
 not expose discrimination:

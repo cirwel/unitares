@@ -97,7 +97,7 @@ On every route:
   direct database, scoring, or private dispatcher path is part of it.
 
 The transport-neutral capability seam is the versioned
-[public interface contract](../INTERFACE_CONTRACT.md).
+[public interface contract](../INTERFACE_CONTRACT.md#what-v1-guarantees).
 
 ## Direct MCP configuration
 
@@ -182,6 +182,6 @@ authentication and what to check when nothing can connect.
 [Integrating agents](../manual/04-integrating-agents.md) owns what a client does
 next: the default workflow (§4.1), the identity rule (§4.2), the primary tools
 and their response shapes (§4.3), and handling a policy response (§4.4). The
-identity model is in [`identity.md`](../ontology/identity.md).
+identity model is in [`identity.md`](../ontology/identity.md#operational-contract).
 
 See also: [User Manual](../manual/README.md), [Operator Runbook](../operations/OPERATOR_RUNBOOK.md), [Troubleshooting](../guides/TROUBLESHOOTING.md).
