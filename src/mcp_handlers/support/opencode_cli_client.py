@@ -713,6 +713,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             except Exception:  # noqa: BLE001
                 pass
             parsed_abort = parse_opencode_events(captured or "")
+            _SIGNAL_CLEANUP["session_ids"] = list(parsed_abort["session_ids"])
             delete_sessions(
                 cli, parsed_abort["session_ids"], child_env, workspace,
                 timeout=max(1, min(10, _remaining_s(deadline) or 1)),
