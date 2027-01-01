@@ -4,10 +4,12 @@ A pull request that changes something a release user can observe adds **one
 new file** here instead of editing [`docs/CHANGELOG.md`](../CHANGELOG.md).
 Release users are operators, MCP, REST and SDK clients, plugin and skill
 users, and site readers. Agents working on this repository are not, so tests,
-CI, contributor tooling and design or study documents need no entry; the
-internal paths are listed in `INTERNAL_PREFIXES` and `INTERNAL_FILES` in
-[`scripts/ci/changelog_coverage.py`](../../scripts/ci/changelog_coverage.py),
-and every other path counts as shipped. Every PR used to write into
+CI, contributor check tools, and design or study documents need
+no entry. `is_internal()` in
+[`scripts/ci/changelog_coverage.py`](../../scripts/ci/changelog_coverage.py)
+decides: it names those paths (test directories included) and a few files a
+publish or the site build reads from among them, and counts every other path,
+`scripts/dev/` and `docs/operations/` included, as shipped. Every PR used to write into
 the same `## [Unreleased]` subsection, so each merge conflicted every other
 open PR with an entry, and resolving the conflict re-keyed its review. A new
 file with a unique name cannot conflict, and a base merge never touches it.
@@ -70,11 +72,12 @@ no-user-effect: the new test helper moves no installed file; only the suite impo
 ```
 
 A revert of a change merged since the last release uses
-`superseded #NNNN: <why>` and deletes that change's fragment. Use a slug that
+`superseded #NNNN: <why>` and must delete that change's entry in the same PR. Use a slug that
 names your change, not a generic one, so two open PRs cannot collide. The
 claim is in the diff for the reviewer, the check prints it beside the
-shipped paths it covers, and the release gate lists every `no-user-effect` on a
-shipped path for the release review. Nothing writes an exemption for you.
+shipped paths it covers, and the release gate lists each claim on a shipped
+path, with its sentence, for the release review to rule on. Nothing writes an
+exemption for you.
 
 ## At release
 

@@ -181,25 +181,30 @@ def fragment_paths(root: Path) -> list[Path]:
                   if p.is_file() and p.relative_to(directory).as_posix() not in NOT_FRAGMENTS)
 
 
-def _exemption(root: Path, path: Path, rel: str, problems: list[str]) -> Exemption | None:
-    text = " ".join(path.read_text(encoding="utf-8").split())
+def parse_exemption(text: str) -> tuple[str, int | None, str] | str:
+    """(reason, superseded PR or None, sentence) from an exemption body, or
+    the complaint. `changelog_entry.py` applies the same rules on the PR."""
+    text = " ".join(text.split())
     match = EXEMPTION.match(text)
     if not match:
-        problems.append(
-            f"{rel}: an exemption's body is `no-user-effect: <why>` or "
-            "`superseded #N: <why>`, one reason and one sentence")
-        return None
+        return ("an exemption's body is `no-user-effect: <why>` or "
+                "`superseded #N: <why>`, one reason and one sentence")
     reason, supersedes, why = match.group(1), match.group(2), match.group(3)
     if len(why) < MIN_REASON_CHARS:
-        problems.append(f"{rel}: say in a sentence what changed and why no "
-                        "release user can observe it")
-        return None
+        return "say in a sentence what changed and why no release user can observe it"
     if "--" in why:
-        problems.append(f"{rel}: the sentence may not contain `--`, which "
-                        "would end the HTML comment it is folded into")
+        return ("the sentence may not contain `--`, which would end the HTML "
+                "comment it is folded into")
+    return reason.split(" ")[0], int(supersedes) if supersedes else None, why
+
+
+def _exemption(root: Path, path: Path, rel: str, problems: list[str]) -> Exemption | None:
+    parsed = parse_exemption(path.read_text(encoding="utf-8"))
+    if isinstance(parsed, str):
+        problems.append(f"{rel}: {parsed}")
         return None
-    return Exemption(path, _fragment_pr(root, rel, follow=False),
-                     reason.split(" ")[0], int(supersedes) if supersedes else None, why)
+    reason, supersedes, why = parsed
+    return Exemption(path, _fragment_pr(root, rel, follow=False), reason, supersedes, why)
 
 
 def load_all(root: Path) -> tuple[list[Fragment], list[Exemption], list[str]]:

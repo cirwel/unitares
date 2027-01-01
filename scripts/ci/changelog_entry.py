@@ -18,11 +18,13 @@ A pull request passes when one of these holds:
   a follow-up joins the entry of the change it continues;
 - it adds an exemption, `docs/changelog.d/exempt-<slug>.md`, whose body is
   `no-user-effect: <why>`, or `superseded #A: <why>` for a revert of #A
-  merged since the last release. The claim sits in the diff, this check
-  prints it beside the shipped paths it covers, and the release cut lists
-  every `no-user-effect` on a shipped path for the release review;
+  merged since the base branch last changed VERSION, that deletes #A's
+  entry. The claim sits in the diff, this check prints it beside the shipped
+  paths it covers, and the release cut lists each one on a shipped path for
+  the release review to rule on;
 - its diff changes VERSION (the release pull request);
-- it is a dependabot bump the coverage gate excludes as inert;
+- it is a dependabot pull request, titled as one, whose bump the coverage
+  gate excludes as inert;
 - it was opened before this check landed on its base branch.
 
 It runs only for a `pull_request` event; any other event is a quiet pass.
@@ -56,7 +58,6 @@ FRAGMENT_DIR = "docs/changelog.d/"
 DEPENDABOT = "dependabot[bot]"
 THIS_CHECK = "scripts/ci/changelog_entry.py"
 SHOWN_PATHS = 15
-TAG_PATTERN = "v[0-9]*.[0-9]*.[0-9]*"
 
 
 def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -93,17 +94,40 @@ def opened_at() -> datetime | None:
         return None
 
 
-def merged_since_release(number: int, base: str) -> bool:
-    """True when #number merged onto the base after its newest release tag."""
-    tag = _git("describe", "--tags", "--abbrev=0", "--match", TAG_PATTERN, base,
+def unreleased_merge(number: int, base_ref: str) -> str | None:
+    """The commit that merged #number onto `base_ref` after the base last changed
+    VERSION, or None.
+
+    The release pull request changes VERSION and its tag lands on that commit,
+    so the last VERSION change marks the newest release, cut or tagged. With no
+    VERSION history to measure from (a shallow or tagless checkout), nothing
+    counts as unreleased: the revert needs an entry rather than passing open.
+    """
+    cut = _git("log", "-1", "--first-parent", "--format=%H", base_ref, "--", "VERSION",
                check=False).stdout.strip()
-    span = f"{tag}..{base}" if tag else base
-    out = _git("log", "--first-parent", "--format=%s", span, check=False).stdout
-    for subject in out.splitlines():
+    if not cut:
+        return None
+    out = _git("log", "--first-parent", "--format=%H%x09%s", f"{cut}..{base_ref}",
+               check=False).stdout
+    for line in out.splitlines():
+        sha, _, subject = line.partition("\t")
         match = coverage.MERGE_PR.match(subject) or coverage.TRAILING_PR.search(subject)
         if match and int(match.group(1)) == number:
-            return True
-    return False
+            return sha
+    return None
+
+
+def entries_added_by(sha: str) -> list[str]:
+    """The entry fragments (not exemptions) the merge `sha` added."""
+    out = _git("diff", "--name-only", "--diff-filter=A", "--no-renames", f"{sha}^1", sha,
+               "--", FRAGMENT_DIR, check=False).stdout
+    return [path for path in out.splitlines()
+            if not path.endswith("/README.md")
+            and not path[len(FRAGMENT_DIR):].startswith(f"{assemble.EXEMPT_SECTION}-")]
+
+
+def _exists_at_head(path: str) -> bool:
+    return _git("cat-file", "-e", f"HEAD:{path}", check=False).returncode == 0
 
 
 def _summary(lines: list[str]) -> None:
@@ -159,7 +183,9 @@ def main(argv: list[str] | None = None) -> int:
     title = os.environ.get("PR_TITLE", "")
     author = os.environ.get("PR_AUTHOR", "")
     held = None
-    if author == DEPENDABOT or os.environ.get("GITHUB_HEAD_REF", "").startswith("dependabot/"):
+    # Both tests, as the cut applies them: the author, which nobody else can
+    # set, and a bump title, which the cut requires before it excludes one.
+    if author == DEPENDABOT and coverage.DEPENDENCY_BUMP.match(title):
         held = coverage.bump_hold_reason_for(paths, title)
         if held is None:
             return _pass("dependabot bump the coverage gate excludes as inert — exempt")
@@ -186,18 +212,26 @@ def main(argv: list[str] | None = None) -> int:
         if section == assemble.EXEMPT_SECTION:
             if status != "A":
                 continue
-            text = " ".join(_show(path).split())
-            claim = assemble.EXEMPTION.match(text)
-            if not claim or len(claim.group(3)) < assemble.MIN_REASON_CHARS:
-                problems.append(f"{path} is not a valid exemption (see the "
-                                "`Changelog fragments are well-formed` step)")
+            parsed = assemble.parse_exemption(_show(path))
+            if isinstance(parsed, str):
+                problems.append(f"{path} is not a valid exemption: {parsed}")
                 continue
-            if claim.group(2) and not merged_since_release(int(claim.group(2)), base):
-                problems.append(
-                    f"{path} declares #{claim.group(2)} superseded, but #{claim.group(2)} "
-                    "did not merge after the last release: a revert of a released "
-                    "change is a change users see, so it needs an entry")
-                continue
+            reason, supersedes, why = parsed
+            text = f"{reason}{f' #{supersedes}' if supersedes else ''}: {why}"
+            if supersedes:
+                merge = unreleased_merge(supersedes, args.base)
+                if merge is None:
+                    problems.append(
+                        f"{path} declares #{supersedes} superseded, but #{supersedes} did "
+                        "not merge after the last release: a revert of a released "
+                        "change is a change users see, so it needs an entry")
+                    continue
+                kept = [entry for entry in entries_added_by(merge) if _exists_at_head(entry)]
+                if kept:
+                    problems.append(
+                        f"{path} declares #{supersedes} superseded, but its entry "
+                        f"{kept[0]} is still here; delete it in this pull request")
+                    continue
             claims.append((path, text))
         elif section in assemble.SECTIONS:
             if status == "A":
@@ -240,8 +274,8 @@ If nothing a release user can observe changed, add
 docs/changelog.d/exempt-<slug>.md containing one line:
     no-user-effect: <what changed, and why no operator, client, skill user or site reader can see it>
 A revert of a change merged since the last release may declare
-`superseded #A: <why>` instead. The release review reads every such claim
-against the diff.""", file=sys.stderr)
+`superseded #A: <why>` instead, and deletes that change's entry. The release
+review rules on every such claim against the diff.""", file=sys.stderr)
     _summary([f"Changes {len(shipped)} shipped path(s) with no changelog entry.",
               *(f"- {p}" for p in shipped[:SHOWN_PATHS]),
               *(f"- {problem}" for problem in problems),

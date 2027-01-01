@@ -7,6 +7,7 @@ Run the way CI runs it: as a subprocess against a throwaway repository with a
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -98,7 +99,7 @@ def test_an_added_entry_passes(repo: Repo):
     "agents/sdk/tests/test_client.py",
     "elixir/lease_plane/test/lease_test.exs",
     ".github/workflows/ci.yml",
-    "scripts/dev/review.sh",
+    "scripts/dev/check_fleet_identity_leak.py",
     "docs/proposals/active/idea.md",
     "AGENTS.md",
 ])
@@ -112,6 +113,12 @@ def test_internal_paths_need_no_entry(repo: Repo, path: str):
 @pytest.mark.parametrize("path", [
     ".github/workflows/publish-sdk.yml",
     ".github/workflows/promote-release.yml",
+    ".github/workflows/public-pages.yml",
+    ".github/workflows/review-gate.yml",
+    "scripts/dev/apply_migrations.py",
+    "scripts/dev/review_gate.py",
+    "scripts/ci/compat_published_row.py",
+    "tests/accountability_journey/incident-v0.json",
     "docs/operations/OPERATOR_RUNBOOK.md",
     "docs/public-site/index.md",
     "skills/knowledge-graph/SKILL.md",
@@ -177,15 +184,61 @@ def test_a_revert_of_an_unreleased_change_may_declare_it_superseded(repo: Repo):
 
 
 def test_a_revert_of_a_released_change_needs_an_entry(repo: Repo):
+    """#20 shipped in a release cut on master after this branch forked."""
     repo.git("checkout", "-q", "master")
+    repo.commit("chore(release): prepare 1.1.0 (#21)", {
+        "VERSION": "1.1.0\n", "docs/changelog.d/added-alpha.md": None})
     repo.git("tag", "-a", "v1.1.0", "-m", "v1.1.0")
     repo.git("checkout", "-q", "pr")
     repo.commit("revert: alpha", {
-        "src/alpha.py": None,
+        "src/alpha.py": None, "docs/changelog.d/added-alpha.md": None,
         EXEMPT: "superseded #20: alpha is reverted, it shipped in one point one.\n"})
     result = run(repo)
     assert result.returncode == 1
     assert "did not merge after the last release" in result.stderr
+
+
+def test_a_cut_but_untagged_release_counts_as_released(repo: Repo):
+    repo.git("checkout", "-q", "master")
+    repo.commit("chore(release): prepare 1.1.0 (#21)", {
+        "VERSION": "1.1.0\n", "docs/changelog.d/added-alpha.md": None})
+    repo.git("checkout", "-q", "pr")
+    repo.git("merge", "-q", "--no-edit", "master")
+    repo.commit("revert: alpha", {
+        "src/alpha.py": None,
+        EXEMPT: "superseded #20: alpha is reverted before the tag was pushed.\n"})
+    assert run(repo).returncode == 1
+
+
+def test_a_revert_must_delete_the_reverted_entry(repo: Repo):
+    repo.commit("revert: alpha", {
+        "src/alpha.py": None,
+        EXEMPT: "superseded #20: alpha is reverted before any release shipped it.\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "docs/changelog.d/added-alpha.md is still here" in result.stderr
+
+
+def test_an_exemption_with_a_double_hyphen_does_not_count(repo: Repo):
+    repo.commit("refactor: mine", {
+        "src/app.py": "v2\n",
+        EXEMPT: "no-user-effect: renames a helper -- nothing else changes at all.\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "may not contain `--`" in result.stderr
+
+
+def test_a_dependabot_branch_name_alone_is_not_an_exemption(repo: Repo):
+    repo.commit("build(deps-dev): bump tool from 1 to 2", {"pyproject.toml": "[project]\n"})
+    result = run(repo, GITHUB_HEAD_REF="dependabot/pip/tool-2", PR_AUTHOR="unitares-agents[bot]",
+                 PR_TITLE="build(deps-dev): bump tool from 1 to 2")
+    assert result.returncode == 1
+
+
+def test_a_retitled_dependabot_pr_is_not_an_exemption(repo: Repo):
+    repo.commit("fix: change the container command", {"Dockerfile": "CMD [\"serve\"]\n"})
+    result = run(repo, PR_AUTHOR="dependabot[bot]", PR_TITLE="fix: change the container command")
+    assert result.returncode == 1
 
 
 def test_an_entry_and_a_no_user_effect_claim_contradict(repo: Repo):
@@ -265,3 +318,55 @@ def test_the_workflow_runs_the_check_on_pull_requests_with_the_title_in_the_envi
     assert "python scripts/ci/changelog_entry.py" in step
     run_line = next(line for line in step.splitlines() if "run:" in line)
     assert "${{" not in run_line
+
+
+# --- the internal-path list against what users run ---------------------------
+
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+import changelog_coverage  # noqa: E402
+
+TRACKED = set(subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files"], capture_output=True,
+                             text=True, check=True).stdout.splitlines())
+SCRIPT_REF = re.compile(r"(?<![\w/.-])(scripts/[\w.-]+(?:/[\w.-]+)*)")
+
+
+def _user_facing_sources() -> list[str]:
+    """Files whose `scripts/...` references an operator, a site build or a publish runs."""
+    workflows = [f for f in TRACKED if f.startswith(".github/workflows/")
+                 and not changelog_coverage.is_internal(f)]
+    return sorted(workflows + [f for f in TRACKED if f == "scripts/unitares" or f.startswith(
+        ("scripts/install/", "docs/install/", "docs/manual/", "docs/guides/"))])
+
+
+def test_the_sources_cover_the_publishing_workflows():
+    sources = _user_facing_sources()
+    for workflow in ("publish-sdk.yml", "promote-release.yml", "public-pages.yml",
+                     "plugin-skill-sync.yml"):
+        assert f".github/workflows/{workflow}" in sources
+    assert "scripts/unitares" in sources
+
+
+def test_every_script_users_run_is_shipped():
+    """A script a shipped workflow, the CLI, the installer or the install, manual
+    and guide docs run must not be internal: a change to it would skip both gates."""
+    internal = {}
+    for source in _user_facing_sources():
+        text = (REPO_ROOT / source).read_text(encoding="utf-8", errors="replace")
+        for ref in SCRIPT_REF.findall(text):
+            ref = ref.rstrip(".")
+            if ref in TRACKED and changelog_coverage.is_internal(ref):
+                internal.setdefault(ref, source)
+    assert internal == {}, f"internal but run by users (path <- source): {internal}"
+
+
+def test_every_public_site_input_is_shipped():
+    workflow = (REPO_ROOT / ".github/workflows/public-pages.yml").read_text(encoding="utf-8")
+    block = workflow.split("paths:", 1)[1].split("workflow_dispatch", 1)[0]
+    inputs = [line.strip().strip("-").strip().strip('"').strip("'")
+              for line in block.splitlines() if line.strip().startswith("- ")]
+    assert inputs, "public-pages.yml lost its paths filter"
+    for entry in inputs:
+        literal = entry.split("*", 1)[0]
+        matches = [f for f in TRACKED if f == entry or (f.startswith(literal) and "*" in entry)]
+        for path in matches:
+            assert not changelog_coverage.is_internal(path), (entry, path)

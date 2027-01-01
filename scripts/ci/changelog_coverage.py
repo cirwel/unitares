@@ -136,24 +136,34 @@ EXEMPT_REASONS = {
     "covered-elsewhere",  # described under another entry's bullet
 }
 PR_REF = re.compile(r"#(\d+)")
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+# The sentence the assembler folds in below an exemption: `<!-- #N, #M: why -->`.
+EXEMPT_WHY = re.compile(r"<!--\s*((?:#\d+\s*,\s*)*#\d+):\s*(.*?)\s*-->", re.DOTALL)
 EXEMPT_LINE = re.compile(
     r"<!--\s*changelog-coverage-exempt:\s*#?(\d+)\s+([a-z-]+)\s*-->"
 )
 
-# Paths whose changes no operator, MCP, REST or SDK client, plugin or skill
-# user, or site reader can observe: tests, CI, contributor tooling, design and
-# study documents, and the rule files for agents working on this repository.
-# A pull request that changes nothing else needs no changelog entry, so the
-# release cut excludes it (counted and printed, like an inert dependency bump)
-# and `changelog_entry.py` asks it for nothing. Every other path counts as
-# shipped, a path added later included: an unlisted path asks for an entry,
-# never the reverse. docs/operations/ is shipped because it holds the operator
-# runbooks; its contributor documents are named one by one in INTERNAL_FILES.
+# Paths whose changes need no changelog entry: tests, CI, contributor check
+# tooling, design and study documents, and the rule files for agents
+# working on this repository. None of them changes what an operator, an MCP,
+# REST or SDK client, a plugin or skill user, or a site reader relies on. A
+# pull request that changes nothing else needs no entry, so the release cut
+# excludes it (listed and counted, like an inert dependency bump) and
+# `changelog_entry.py` asks it for nothing.
+#
+# The list is narrow on purpose. Every path it does not name counts as
+# shipped, a file added later included, so a mistake asks for an entry rather
+# than hiding a change. scripts/dev/ and docs/operations/ are shipped: they
+# hold the migration runner, `unitares_doctor`, the site builder, the review
+# gate and the operator runbooks beside contributor tools, so only those
+# tools are named here. SHIPPED_OVERRIDES wins over every rule below it, for what a shipped
+# workflow or the site build reads from an otherwise internal place, and
+# tests/test_changelog_entry.py checks it against those workflows.
 INTERNAL_PREFIXES = (
     ".github/",
     "tests/",
     "scripts/ci/",
-    "scripts/dev/",
+    "scripts/dev/check",
     "scripts/eval/",
     "scripts/git-hooks/",
     "docs/proposals/",
@@ -164,6 +174,7 @@ INTERNAL_PREFIXES = (
     "docs/changelog.d/",
     "formal/",
     "data/v7-fhat/",
+    # A restamp changes no skill, though the server reports the dates.
     "skills/.attestations/",
 )
 INTERNAL_FILES = {
@@ -176,21 +187,32 @@ INTERNAL_FILES = {
     "docs/operations/RELEASE_PROCESS.md",
     "docs/operations/github-workflow-conventions.md",
     "docs/operations/local-pr-review.md",
+    "scripts/dev/test-cache.sh",
+    "scripts/dev/changelog_assemble.py",
 }
 # A test directory anywhere: agents/sdk/tests/, elixir/<app>/test/.
 INTERNAL_DIRS = {"tests", "test"}
-# Workflows that build, publish or promote what users install are shipped,
-# although the rest of .github/ is not.
-SHIPPED_WORKFLOWS = (
+SHIPPED_OVERRIDES = (
+    # Workflows that build, publish or promote what users install or read.
     ".github/workflows/publish-",
     ".github/workflows/promote-release.",
     ".github/workflows/homebrew-",
+    ".github/workflows/public-pages.",
+    ".github/workflows/plugin-skill-sync.",
+    # The CI half of the review gate, whose records agents rely on.
+    ".github/workflows/review-gate.",
+    # Scripts promote-release.yml runs to rewrite published rows and pins.
+    "scripts/ci/compat_published_row.py",
+    "scripts/ci/compat_component_rows.py",
+    "scripts/ci/release_promotion_freshness.sh",
+    # Site input: the demo page is built from this incident.
+    "tests/accountability_journey/",
 )
 
 
 def is_internal(path: str) -> bool:
-    """True when a change to `path` is invisible to every user of a release."""
-    if path.startswith(SHIPPED_WORKFLOWS):
+    """True when a change to `path` needs no changelog entry (see above)."""
+    if path.startswith(SHIPPED_OVERRIDES):
         return False
     if path in INTERNAL_FILES or path.startswith(INTERNAL_PREFIXES):
         return True
@@ -489,7 +511,18 @@ def pending_fragments(anchor: str = "HEAD") -> list[str]:
 
 
 def cited_prs(section: str) -> set[int]:
-    return {int(n) for n in PR_REF.findall(section)}
+    """PR numbers the entry's prose names. A number inside an HTML comment (an
+    exemption line, or the sentence folded in below one) is not a citation."""
+    return {int(n) for n in PR_REF.findall(HTML_COMMENT.sub("", section))}
+
+
+def exemption_reasons(section: str) -> dict[int, str]:
+    """PR number -> the sentence folded in below its exemption, where there is one."""
+    found: dict[int, str] = {}
+    for refs, why in EXEMPT_WHY.findall(section):
+        for number in PR_REF.findall(refs):
+            found.setdefault(int(number), " ".join(why.split()))
+    return found
 
 
 def exempt_prs(section: str) -> tuple[dict[int, str], list[str]]:
@@ -594,14 +627,16 @@ def main() -> int:
     # A change to internal paths only (INTERNAL_PREFIXES) is excluded like an
     # inert bump: counted, printed, and decided by the paths, not by a claim.
     shipped: dict[int, list[str]] = {}
-    internal_only = 0
+    internal: list[int] = []
     for n in list(considered):
         paths = shipped_paths(changed_paths(merged_with_sha[n][1]))
         if paths:
             shipped[n] = paths
         else:
-            internal_only += 1
+            internal.append(n)
+            held.pop(n, None)
             del considered[n]
+    internal_only = len(internal)
     chores = sum(1 for s in merged.values() if RELEASE_CHORE.match(s))
     bumps = excluded_bumps
     cited = cited_prs(section)
@@ -628,15 +663,27 @@ def main() -> int:
             by_reason[reason] = by_reason.get(reason, 0) + 1
         print("[changelog-coverage] exemptions by reason: "
               + ", ".join(f"{reason} {count}" for reason, count in sorted(by_reason.items())))
-    # `no-user-effect` on a change to a shipped path is a claim the paths do
-    # not support, so the release review reads each one against its diff.
+    # Listed with a word before each number: prepare_release.py reads a line
+    # that starts with `#N` as an uncited PR.
+    if internal:
+        print(f"[changelog-coverage] {internal_only} internal-only change(s) excluded:")
+        for num in sorted(internal):
+            print(f"  internal: #{num}  {merged[num]}")
+    # A claim that a change to a shipped path has no user effect, or that a
+    # change was reverted, is what the paths cannot decide, so the release
+    # review rules on each one against its diff (RELEASE_PROCESS.md, step 4).
     claims = sorted(n for n, reason in exempt.items()
-                    if reason == "no-user-effect" and n in shipped)
+                    if reason in ("no-user-effect", "superseded") and n in shipped)
     if claims:
-        print(f"[changelog-coverage] {len(claims)} change(s) to shipped paths are "
-              "declared no-user-effect; the release review checks each:")
+        why = exemption_reasons(section)
+        print(f"[changelog-coverage] {len(claims)} exemption(s) on shipped paths "
+              "for the release review to rule on:")
         for num in claims:
-            print(f"  #{num}  {merged[num]}  [{shipped[num][0]}]")
+            paths = shipped[num]
+            print(f"  claimed: #{num} {exempt[num]}  {merged[num]}  "
+                  f"[{len(paths)} shipped path(s), first {paths[0]}]")
+            if num in why:
+                print(f"    why: {why[num]}")
 
     failed = bool(leftovers)
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 
 import subprocess
 import sys
@@ -297,19 +298,60 @@ def test_a_release_workflow_is_a_shipped_path(repo: Repo):
     assert "#12" in result.stdout
 
 
-def test_no_user_effect_on_a_shipped_path_is_listed_for_the_release_review(repo: Repo):
+def test_claims_on_shipped_paths_are_listed_for_the_release_review(repo: Repo):
     repo.commit("feat: alpha (#10)")
     repo.commit("refactor: beta (#12)", {"src/beta.py": "beta\n"})
     repo.commit("revert: gamma (#13)", {"src/gamma.py": "gamma\n"})
     _release(repo, cited=("- **things:** alpha (#10)\n\n"
                           "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: beta only renames a private helper inside the module. -->\n"
                           "<!-- changelog-coverage-exempt: #13 superseded -->"))
     result = _run(repo.path, COVERAGE)
     assert result.returncode == 0, result.stdout
     assert "exemptions by reason: no-user-effect 1, superseded 1" in result.stdout
-    assert "1 change(s) to shipped paths are declared no-user-effect" in result.stdout
-    assert "#12  refactor: beta (#12)  [src/beta.py]" in result.stdout
-    assert "#13  revert" not in result.stdout
+    assert "2 exemption(s) on shipped paths for the release review" in result.stdout
+    assert ("claimed: #12 no-user-effect  refactor: beta (#12)  "
+            "[1 shipped path(s), first src/beta.py]") in result.stdout
+    assert "why: beta only renames a private helper inside the module." in result.stdout
+    assert "claimed: #13 superseded" in result.stdout
+    # prepare_release.py reads any line starting `#N` as an uncited PR.
+    assert not [line for line in result.stdout.splitlines()
+                if re.match(r"^#\d+\s+", line.strip())]
+
+
+def test_internal_only_changes_are_listed_by_number(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("test: cover alpha (#12)", {"tests/test_alpha.py": "def test(): pass\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "internal: #12  test: cover alpha (#12)" in result.stdout
+    assert not [line for line in result.stdout.splitlines()
+                if re.match(r"^#\d+\s+", line.strip())]
+
+
+def test_a_number_inside_an_html_comment_is_not_a_citation(repo: Repo):
+    """An exemption's sentence may mention another PR without citing it."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("feat: beta (#11)", {"src/beta.py": "beta\n"})
+    repo.commit("refactor: gamma (#12)", {"src/gamma.py": "gamma\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: gamma renames the helper that #11 added. -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 1
+    assert "#11  feat: beta (#11)" in result.stdout
+
+
+def test_a_held_bump_to_internal_paths_only_is_not_also_counted_as_held(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("build(deps): bump pytest from 7.4.0 to 8.0.0 (#15)",
+                {"tests/requirements.txt": "pytest==8.0.0\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "1 internal-only change(s) excluded" in result.stdout
+    assert "0 dependency bump(s) held" in result.stdout
 
 
 def test_an_inert_dependency_bump_is_excluded_but_counted(repo: Repo):

@@ -76,10 +76,10 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    - For every uncited PR listed by `changelog_coverage.py`, either fold a bullet
      into `## [X.Y.Z]` or add a reviewed one-line exemption comment
      (`<!-- changelog-coverage-exempt: #NNNN <reason> -->`).
-   - Read each change `changelog_coverage.py` lists as a shipped path declared
-     `no-user-effect` against its diff, and write an entry for any that a
-     release user can observe. The independent review in step 4 checks the
-     same list.
+   - `changelog_coverage.py` lists each exemption on a shipped path, with its
+     sentence. Read each against its pull request's diff, write an entry for any
+     change a release user can observe, and paste the list into the release PR
+     body with a ruling on each line: kept, or overturned with the entry added.
    - Add the `- vX.Y.Z` prose bullet to [`docs/COMPATIBILITY.md`](../COMPATIBILITY.md)
      (`tests/test_compat_component_rows.py` requires it).
    - If `release_series_drift.py` reports `skills/` changes, mirror them with
@@ -93,7 +93,8 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    `NEEDS-QUICKSTART`, ensure the Docker quickstart runs on a Docker-capable host
    (or passes in the required CI workflow) and record the result in the PR body.
    Open the release PR, obtain independent cross-family review on the release
-   notes, version choice, and compatibility claims, and merge via the merge queue.
+   notes, version choice, compatibility claims and the exemption rulings from
+   step 3, and merge via the merge queue.
 5. **[Releasing agent] Tag the merged release commit immediately.**
    Run `unitares-github -- git fetch origin master`, then
    `python3 scripts/ops/prepare_release.py --after-merge --sha <merged-sha>`
