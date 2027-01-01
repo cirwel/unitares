@@ -1799,9 +1799,9 @@ Minor release adding `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous 
   - `list_inference_hosts` adds `hermes:host-adapter` (`provider_kind: "hermes_host_adapter"`, `family: "zhipu"` by default or derived from `UNITARES_HERMES_MODEL` unless declared in the hosts file, `extension: "agent_orchestrator"`), and `provider_kind`'s parameter description lists `hermes_host_adapter`.
   - `consult` accepts `host_id="hermes:host-adapter"` (auto-inferring `effort="thorough"`) and includes it in valid `host_ids` alongside `claude:host-adapter`, `codex:host-adapter`, and `antigravity:host-adapter`; `host_ids`'s full description names `hermes:host-adapter`. Like Antigravity, Hermes answers from the brief and does not read a `project_dir`.
   - `inference_config` adds `JOB_NAME_HOST_CAP["consult.thorough"] = 4` so `consult.thorough` can list all four built-in thorough hosts, while `JOB_HOST_CAP["first_answer"]` (and `dialectic_reviewer`) remains `3`.
-- **Compatibility:** additive. On servers with a `consult.thorough` job in the inference hosts file, existing callers are unchanged unless the operator adds `hermes:host-adapter` to `consult.thorough.prefer`. Without a `consult.thorough` job, an installed and available `hermes` CLI joins the eligible thorough peers (when adapters are enabled via `UNITARES_HOST_ADAPTER_ENABLED=1` or, in direct mode, `other_models` in `settings.toml`), so `consult(effort="thorough")` without an explicit `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED` when multiple peers are eligible.
-- **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and the overall `surface_sha256` move because `provider_kind`'s description changed. `consult`'s progressive brief schema is unchanged (39,168 / 39,200 B).
-- **Client action:** none required. Callers wishing to consult GLM-5.3 via Hermes Agent can pass `host_id="hermes:host-adapter"` (or include it in `host_ids`) with `privacy="cloud_allowed"`.
+- **Compatibility:** additive. Without a `consult.thorough` job, an available Hermes CLI can make unnamed thorough `consult` return `CONSULT_HOST_SELECTION_REQUIRED`.
+- **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and `surface_sha256` move. `consult`'s progressive brief schema is unchanged.
+- **Client action:** pass `host_id="hermes:host-adapter"` with `privacy="cloud_allowed"` to consult Hermes.
 
 ## 3.12.0 (2026-12-28)
 
@@ -1883,11 +1883,4 @@ or reply changes, and 3.x clients need no action.
 
 ## 3.15.0 (2026-12-31)
 
-Minor release adding `muse:host-adapter` (Muse Code, `meta` family) and `grok:host-adapter` (Grok Build, `xai` family) to `consult`, `delegate_inference`, and `list_inference_hosts`.
-
-- **Affected:**
-  - `list_inference_hosts` adds `muse:host-adapter` and `grok:host-adapter`. `provider_kind`'s parameter description lists `muse_host_adapter` and `grok_host_adapter`.
-  - `consult` accepts those host ids (auto-inferring `effort="thorough"`) and includes them in valid `host_ids`. Like Antigravity and Hermes, they answer from the brief and do not read a `project_dir`.
-  - `inference_config` raises `JOB_NAME_HOST_CAP["consult.thorough"]` to 6 so `consult.thorough` can list all six built-in thorough hosts.
-- **Compatibility:** additive for named `host_id` calls. Without a `consult.thorough` job, an installed Muse CLI or importable Grok Build SDK joins the eligible thorough peers when adapters are enabled, so `consult(effort="thorough")` without `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED`, and `delegate_inference` without `host_id` may return `INFERENCE_HOST_SELECTION_REQUIRED`, when multiple peers are eligible.
-- **Client action:** callers that relied on automatic thorough selection with exactly one peer may now need to pass `host_id` or configure `consult.thorough.prefer`. Callers wishing to consult Muse or Grok can pass the matching `host_id` with `privacy="cloud_allowed"`.
+Adds `muse:host-adapter` and `grok:host-adapter` to `consult`, `delegate_inference`, and `list_inference_hosts`. `consult.thorough` may list six hosts. Named `host_id` calls stay additive. Without `consult.thorough`, extra eligible peers can make unnamed thorough `consult` return `CONSULT_HOST_SELECTION_REQUIRED` and unnamed `delegate_inference` return `INFERENCE_HOST_SELECTION_REQUIRED`. Pass `host_id` or set `consult.thorough.prefer`.

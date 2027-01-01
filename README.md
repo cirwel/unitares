@@ -20,7 +20,7 @@ One shared record for your AI coding agents: what each one found, what is still 
 
 ## The problem
 
-AI coding agents — Claude Code, Codex, Antigravity, Gemini CLI, Hermes, Cursor / Grok Build, Muse Code, or custom MCP/HTTP clients — each keep their own conversation and their own private memory. When you run more than one, or the same one across many sessions:
+AI coding agents — Claude Code, Codex, Antigravity, Gemini CLI, Hermes, or custom MCP/HTTP clients — each keep their own conversation and their own private memory. When you run more than one, or the same one across many sessions:
 
 - Two sessions edit the same file at once.
 - A new session chases a bug that an earlier one already ruled out.
@@ -103,11 +103,11 @@ Without a plugin, point any agent at the [lifecycle skill](skills/governance-lif
 
 Ask your agent to *"consult another model on this plan"* (or call `consult`), and a different model critiques the plan, diff or assumption in the same session.
 
-- **One to three at once.** `list_inference_hosts` shows which of Claude, Codex, Antigravity, Hermes, Muse, Grok or a local model your server can ask. Answers come back separately, so you see where they disagree.
+- **One to three at once.** `list_inference_hosts` shows which of Claude, Codex, Antigravity, Hermes, Muse, Grok or a local model your server can ask. Answers come back separately.
 - **Local by default.** Questions go to a local model server you run, such as Ollama (with `uvx unitares`, name the model on the call). Outside models answer only when the call sets `privacy="cloud_allowed"`.
 - **Uses what you already have.** A local model, or your existing Claude, Codex, Antigravity, Hermes, Muse and Grok plans; calls count toward their limits.
 
-**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask supported command-line tools already signed in on your machine or a local model. With Docker, it asks a local model you configure.
+**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask signed-in command-line tools or a local model. With Docker, it asks a local model you configure.
 
 ## Reports are graded, not trusted
 

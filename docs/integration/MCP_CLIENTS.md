@@ -23,7 +23,7 @@ Nothing binds an identity or checks in for it.
 
 | Route | Use it for | Set up |
 |---|---|---|
-| One-command install (stdio) | Local MCP clients, including Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, Hermes Agent, Cursor / Grok Build and Muse Code | Set command `uvx` and argument `unitares` ([CLI commands](../../README.md#install)). The first agent starts the server and later clients share it. |
+| One-command install (stdio) | Local MCP clients, including Cursor / Grok Build and Muse Code | Set command `uvx` and argument `unitares` ([CLI commands](../../README.md#install)). Later clients share the server. |
 | Direct MCP | Any Streamable HTTP MCP client, with a server already running | [Config below](#direct-mcp-configuration) |
 | T3 Code | Agents in the same T3 environment or project | [Choose a command or URL, verify the connection and try a handoff](T3_CODE.md) |
 | Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
@@ -45,9 +45,7 @@ upgrading if you rely on automatic leases or session tracking.
 For ChatGPT, the [portable skill package](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md)
 uses an existing app or hosted connector. Antigravity, Hermes, Cursor / Grok Build
 and Muse Code can use direct MCP alone. In Hermes, `hermes mcp add unitares --command uvx --args unitares`
-registers the tools without installing the lifecycle adapter. Cursor desktop
-uses the local URL `http://localhost:8767/mcp/` when the server is already
-running; T3 Code uses the same connection for Grok Build threads.
+registers the tools. Cursor and T3 Code use the [local URL](T3_CODE.md).
 
 Use just one connection per client. If you switch to the bundled local
 connection, remove only the entry created by the setup prompt with
