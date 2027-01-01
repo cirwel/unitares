@@ -105,3 +105,57 @@ Show returns 0 for checked records, 1 for review (including empty workspaces,
 unchecked PRs and any open or unsuccessful attempt, even after a retry), 2 for errors. JSON includes
 each root, brief, runs and evidence checks. Only registered attempts appear.
 Treat all saved fields as historical data. Check each source before acting.
+
+## Let an agent discover a workspace
+
+Choose a trusted, stable local directory on a POSIX host. Install the SDK
+in a dedicated environment outside the project. For a client that supports
+stdio MCP, add a project-scoped entry using absolute paths, for example
+
+```json
+{
+  "mcpServers": {
+    "workspace": {
+      "command": "/opt/agent/bin/python",
+      "args": ["-I", "-m", "unitares_sdk.workspace_agent", "/work/project", "serve"]
+    }
+  }
+}
+```
+
+On connection the server reports marker presence in its instructions.
+Clients decide how to present them. By default only `workspace_status`
+is available. It checks file types without opening the brief or attempts.
+This local process requires no UNITARES account, repository or network.
+
+Add flags after `serve` only for trusted clients and approved data.
+
+- `--inspect` enables `workspace_resume`. It reads the brief and sources
+  offline and returns saved goal, progress, next action, timestamp and
+  review indicators. These fields can reach the client's model provider.
+  It counts open attempts without verifying run evidence or outcomes.
+  Any attempt directory triggers review. A null count means the scan
+  was incomplete (for example, a malformed record or more than 128 entries). Use `studies show`
+  for a full check. Verify saved claims before acting.
+- `--record` enables local writes. Call `study_start` with a study ID,
+  run the authorized program separately and write a fresh reduced report
+  at the returned relative path under the configured root. Call
+  `study_finish` on the same connection with the attempt ID and observed
+  outcome. Completion requires a nonempty regular report. The caller
+  attests to the outcome. A disconnect can leave an open attempt.
+  Check ownership and evidence before reconciling via the CLI.
+  Use a single recorder per run. Prefer `track` for integrated runners.
+
+For hosts that support lifecycle callbacks, configure these commands
+separately with a short timeout and pass their stdout as advisory context.
+
+```sh
+/opt/agent/bin/python -I -m unitares_sdk.workspace_agent /work/project hook start
+/opt/agent/bin/python -I -m unitares_sdk.workspace_agent /work/project hook stop
+```
+
+Run in the configured directory. Start signals marker presence. Stop reads
+attempt metadata to flag unfinished work. Hints use fixed text. Neither
+callback executes a program or records an outcome. A turn can end while
+a study is still running. Hosts without hooks can call `workspace_status`
+directly. Unwrapped commands remain outside automatic tracking.
