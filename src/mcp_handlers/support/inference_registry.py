@@ -586,8 +586,9 @@ def _static_hosts(
                 "family) runs with no tools in an empty temporary workspace via "
                 "the agent-orchestrator (or, under the `unitares` command, by "
                 "this server itself). Requires UNITARES_HOST_ADAPTER_ENABLED=1, "
-                "the Grok Build SDK importable by the server Python (or "
-                "UNITARES_GROK_CLI pointing at such an interpreter), a saved "
+                "the Grok Build SDK importable by the interpreter that runs "
+                "Grok (the server Python, or UNITARES_GROK_CLI; profile mode "
+                "requires UNITARES_GROK_CLI), a saved "
                 "Grok Build login, and AGENT_ORCHESTRATOR_BEARER_TOKEN "
                 "where the orchestrator runs it."
             ),

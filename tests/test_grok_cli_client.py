@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import types
 
@@ -88,7 +89,7 @@ def test_grok_client_ignores_cursor_api_key(monkeypatch):
     class _AgentKey:
         @staticmethod
         def prompt(prompt, options):
-            seen["api_key"] = getattr(options, "api_key", None)
+            seen["api_key"] = "api_key" in options.__dict__
             seen["environ"] = os.environ.get("CURSOR_API_KEY")
             return _Result()
 
@@ -105,7 +106,7 @@ def test_grok_client_ignores_cursor_api_key(monkeypatch):
         "CURSOR_API_KEY": "cursor_should_not_be_used",
     }, out=out, err=err)
     assert rc == 0, err.getvalue()
-    assert seen["api_key"] is None
+    assert seen["api_key"] is False
     assert seen["environ"] is None
     assert os.environ.get("CURSOR_API_KEY") == "cursor_should_not_be_used"
 
@@ -178,10 +179,110 @@ def test_grok_client_keeps_a_result_that_finishes_as_the_budget_expires(monkeypa
     assert envelope["status"] == "SUCCESS"
 
 
-def test_grok_override_must_be_absolute(monkeypatch):
-    monkeypatch.setenv("UNITARES_GROK_CLI", "relative/python")
+def test_timed_out_grok_probe_is_retried_on_resolve(monkeypatch):
+    calls = {"count": 0}
+
+    def _probe(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise subprocess.TimeoutExpired(cmd="python", timeout=4)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setattr(subprocess, "run", _probe)
+    ha._GROK_SDK_PROBE_CACHE.clear()
+    assert ha.grok_sdk_available() is False
+    assert ha.grok_sdk_probe_timed_out() is True
+    assert ha.grok_sdk_available() is False
+    assert calls["count"] == 1
+    assert ha.resolve_host_cli("grok:host-adapter") is None
+    assert calls["count"] == 1
+    assert ha.resolve_host_cli("grok:host-adapter", retry_timeout=True) == os.path.abspath(
+        sys.executable
+    )
+    assert calls["count"] == 2
+    assert ha.grok_sdk_probe_timed_out() is False
+
+
+def test_grok_client_refuses_a_result_that_used_tools(monkeypatch):
+    class _ToolResult(_Result):
+        tool_calls = [{"name": "Shell"}]
+
+    class _AgentTools:
+        @staticmethod
+        def prompt(prompt, options):
+            return _ToolResult()
+
+    fake = types.ModuleType("cursor_sdk")
+    fake.Agent = _AgentTools
+    fake.AgentOptions = _Options
+    fake.LocalAgentOptions = _Local
+    monkeypatch.setitem(sys.modules, "cursor_sdk", fake)
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run({"HA_PROMPT": "advise", "HA_MODEL": "grok-4.7"}, out=out, err=err)
+    assert rc == 1
+    envelope = json.loads(out.getvalue())
+    assert envelope["status"] == "ERROR"
+    assert "tool" in envelope["error"]
+
+
+def test_direct_mode_does_not_require_grok_cli_when_profiles_flag_is_set(monkeypatch):
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: True)
+    monkeypatch.setattr(ha, "grok_sdk_available", lambda *args, **kwargs: True)
+    ha._GROK_SDK_PROBE_CACHE.clear()
+    assert ha.resolve_host_cli("grok:host-adapter") == os.path.abspath(sys.executable)
+
+
+def test_profile_mode_requires_grok_cli_override(monkeypatch):
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: False)
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
     ha._GROK_SDK_PROBE_CACHE.clear()
     assert ha.resolve_host_cli("grok:host-adapter") is None
+
+    async def _invoke():
+        return await ha.invoke_host_adapter("grok:host-adapter", "advise", timeout_s=5)
+
+    import asyncio
+    result = asyncio.run(_invoke())
+    assert result["ok"] is False
+    assert "UNITARES_GROK_CLI" in result["error"]
+    assert "host.grok" in result["error"]
+
+
+def test_grok_override_must_be_absolute(monkeypatch):
+    monkeypatch.setenv("UNITARES_GROK_CLI", "relative/python")
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
+    ha._GROK_SDK_PROBE_CACHE.clear()
+    assert ha.resolve_host_cli("grok:host-adapter") is None
+
+    async def _invoke():
+        return await ha.invoke_host_adapter("grok:host-adapter", "advise", timeout_s=5)
+
+    import asyncio
+    result = asyncio.run(_invoke())
+    assert result["ok"] is False
+    assert "absolute path" in result["error"]
+    assert "relative/python" in result["error"]
+
+
+def test_grok_missing_override_path_is_named(monkeypatch, tmp_path):
+    missing = tmp_path / "no-such-python"
+    monkeypatch.setenv("UNITARES_GROK_CLI", str(missing))
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
+    ha._GROK_SDK_PROBE_CACHE.clear()
+
+    async def _invoke():
+        return await ha.invoke_host_adapter("grok:host-adapter", "advise", timeout_s=5)
+
+    import asyncio
+    result = asyncio.run(_invoke())
+    assert result["ok"] is False
+    assert "not an executable file" in result["error"]
+    assert str(missing) in result["error"]
 
 
 def test_grok_override_requires_an_sdk_interpreter(monkeypatch, tmp_path):

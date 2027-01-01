@@ -317,27 +317,48 @@ def _configured_grok_model() -> str:
     return os.environ.get("UNITARES_GROK_MODEL", "").strip()
 
 
-_GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
+_GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool, float, bool]] = {}
 _GROK_SDK_PROBE_TTL_S = 300.0
+_GROK_SDK_TIMEOUT_TTL_S = 30.0
 # Discovery tools time out at 5s; keep the SDK import probe inside that budget.
 # The profile generator uses the same limit so a slow import cannot make one
 # side advertise Grok while the other caches it unavailable.
 _GROK_SDK_PROBE_TIMEOUT_S = 4.0
 
 
-def grok_sdk_available(python: Optional[str] = None) -> bool:
+def _grok_probe_interpreter(python: Optional[str] = None) -> str:
+    return os.path.abspath(python or sys.executable)
+
+
+def grok_sdk_probe_timed_out(python: Optional[str] = None) -> bool:
+    """Whether the cached Grok SDK probe for ``python`` ended in a timeout."""
+    cached = _GROK_SDK_PROBE_CACHE.get(_grok_probe_interpreter(python))
+    if cached is None:
+        return False
+    now = time.monotonic()
+    return cached[3] and now - cached[0] < cached[2]
+
+
+def grok_sdk_available(python: Optional[str] = None, *, force: bool = False) -> bool:
     """Whether ``python`` can import the optional Grok Build SDK under ``-I``.
 
     Launch profiles run the Grok client as ``python -I``, so a user-site
     install that ``find_spec`` can see must not count as available. The
     result is cached briefly so registry reads do not fork a Python process
-    on every call.
+    on every call. A call path passes ``force=True`` after a cached timeout
+    so a slow import is retried instead of reported as a missing SDK.
     """
-    interpreter = os.path.abspath(python or sys.executable)
+    interpreter = _grok_probe_interpreter(python)
     now = time.monotonic()
     cached = _GROK_SDK_PROBE_CACHE.get(interpreter)
-    if cached is not None and now - cached[0] < _GROK_SDK_PROBE_TTL_S:
+    if (
+        not force
+        and cached is not None
+        and now - cached[0] < cached[2]
+    ):
         return cached[1]
+    ttl = _GROK_SDK_PROBE_TTL_S
+    timed_out = False
     try:
         import subprocess
         completed = subprocess.run(
@@ -349,16 +370,17 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
         available = completed.returncode == 0
     except Exception as exc:  # noqa: BLE001
         import subprocess
-        if isinstance(exc, subprocess.TimeoutExpired):
-            # A slow import is not a missing SDK. Do not cache the miss for
-            # five minutes; the next call can try again.
-            return False
         available = False
-    _GROK_SDK_PROBE_CACHE[interpreter] = (now, available)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            # A slow import is not a missing SDK. Cache the miss only briefly
+            # so registry reads do not pay the full probe on every call.
+            ttl = _GROK_SDK_TIMEOUT_TTL_S
+            timed_out = True
+    _GROK_SDK_PROBE_CACHE[interpreter] = (now, available, ttl, timed_out)
     return available
 
 
-def _resolve_grok_python() -> Optional[str]:
+def _resolve_grok_python(*, retry_timeout: bool = False) -> Optional[str]:
     """Grok consult runs through cursor_sdk, not a grok CLI binary."""
     override = _configured_cli_override("grok:host-adapter")
     if override:
@@ -366,15 +388,23 @@ def _resolve_grok_python() -> Optional[str]:
         if not os.path.isabs(expanded):
             return None
         expanded = os.path.abspath(expanded)
-        if _is_executable(expanded) and grok_sdk_available(expanded):
+        if _is_executable(expanded) and grok_sdk_available(
+            expanded,
+            force=retry_timeout and grok_sdk_probe_timed_out(expanded),
+        ):
             return expanded
         return None
-    if grok_sdk_available():
+    if orchestrator_profiles_enabled() and not direct_runner.runs_directly():
+        # Profile mode runs the interpreter baked into host.grok. Without an
+        # override the server cannot see that interpreter, so it must be named.
+        # Direct mode never uses host.grok, even if the profiles flag is set.
+        return None
+    if grok_sdk_available(force=retry_timeout and grok_sdk_probe_timed_out()):
         return os.path.abspath(sys.executable)
     return None
 
 
-def resolve_host_cli(host_id: str) -> Optional[str]:
+def resolve_host_cli(host_id: str, *, retry_timeout: bool = False) -> Optional[str]:
     """Resolve a host CLI even when a launchd service has a sparse ``PATH``.
 
     Operator overrides win, then the inherited PATH, then conservative
@@ -405,7 +435,7 @@ def resolve_host_cli(host_id: str) -> Optional[str]:
                 return os.path.abspath(venv_text)
 
     if host_id == "grok:host-adapter":
-        return _resolve_grok_python()
+        return _resolve_grok_python(retry_timeout=retry_timeout)
 
     discovered = shutil.which(cli)
     if discovered:
@@ -1568,22 +1598,52 @@ async def invoke_host_adapter(
 
     cli, shell_cmd, family = spec_def
     if host_id == "grok:host-adapter":
-        cli_path = await asyncio.to_thread(resolve_host_cli, host_id)
+        cli_path = await asyncio.to_thread(
+            resolve_host_cli, host_id, retry_timeout=True
+        )
     else:
         cli_path = resolve_host_cli(host_id)
     if cli_path is None:
         override = _CLI_ENV_OVERRIDES[host_id]
         if host_id == "grok:host-adapter":
             pinned = _configured_cli_override(host_id)
-            error = (
-                f"cursor_sdk is not importable under -I by UNITARES_GROK_CLI ({pinned}); "
-                "point it at an interpreter that can import cursor_sdk"
+            probed = (
+                os.path.abspath(os.path.expanduser(pinned))
                 if pinned
-                else (
+                else None
+            )
+            if pinned and not os.path.isabs(os.path.expanduser(pinned)):
+                error = (
+                    f"UNITARES_GROK_CLI must be an absolute path: {pinned}"
+                )
+            elif pinned and not _is_executable(os.path.abspath(os.path.expanduser(pinned))):
+                error = (
+                    f"UNITARES_GROK_CLI is not an executable file: {pinned}"
+                )
+            elif grok_sdk_probe_timed_out(probed):
+                error = (
+                    "Grok SDK probe timed out; retry the call"
+                    if not pinned
+                    else (
+                        f"Grok SDK probe timed out for UNITARES_GROK_CLI ({pinned}); "
+                        "retry the call"
+                    )
+                )
+            elif pinned:
+                error = (
+                    f"cursor_sdk is not importable under -I by UNITARES_GROK_CLI ({pinned}); "
+                    "point it at an interpreter that can import cursor_sdk"
+                )
+            elif orchestrator_profiles_enabled() and not direct_runner.runs_directly():
+                error = (
+                    "UNITARES_GROK_CLI must name the interpreter that runs host.grok "
+                    "when launch profiles are enabled"
+                )
+            else:
+                error = (
                     "cursor_sdk is not importable under -I by the server Python; "
                     "install cursor-sdk or set UNITARES_GROK_CLI to an interpreter that can"
                 )
-            )
         else:
             error = f"CLI '{cli}' not found or not executable; set {override}"
         return {

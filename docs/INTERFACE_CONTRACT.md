@@ -18,20 +18,16 @@ whenever the ordered capability records change. CI compares that artifact with
 the live catalog. Each `input_schema_sha256` is taken over the catalog schema,
 and that schema is what every transport advertises byte for byte. FastMCP
 derives a schema of its own from each tool's typed wrapper, and that derivation
-drops bounds, concrete defaults and `$defs` (finding F12 of the 2026-09-12
-tool-surface audit: before 2026-09-11 a `/mcp/` client saw 106 defaults as
-`null` and no bound on `delegate_inference.timeout_s`), so the `/mcp/`
-registrar replaces it with the catalog schema after registration
-(`src/tool_registration.py`, `_advertise_catalog_schema`). Dispatch validation
-is unchanged: the wrapper's argument model still decides what the transport
-accepts, and the handler's Pydantic model enforces the advertised bounds.
+drops bounds, concrete defaults and `$defs`, so the `/mcp/` registrar replaces
+it with the catalog schema after registration (`src/tool_registration.py`,
+`_advertise_catalog_schema`). Dispatch validation is unchanged: the wrapper's
+argument model still decides what the transport accepts, and the handler's
+Pydantic model enforces the advertised bounds.
 `tests/test_mcp_schema_parity.py` diffs the mounted listing against the
 catalog per tool and per property. The generated-title policy is the one step
 still applied per listing, so that it stays reversible.
-`scripts/diagnostics/tool_surface_cost.py --surface mcp` measures the final
-local MCP listing and `--surface catalog` the source layer; the two agree, and
-a gap between them is a finding rather than an expected difference. Neither
-command is a probe of a deployed peer.
+`scripts/diagnostics/tool_surface_cost.py` measures the MCP listing and catalog;
+a gap is a finding.
 
 ## What v1 guarantees
 
@@ -1883,11 +1879,4 @@ or reply changes, and 3.x clients need no action.
 
 ## 3.15.0 (2026-12-31)
 
-Minor release adding `muse:host-adapter` (Muse Code, `meta` family) and `grok:host-adapter` (Grok Build, `xai` family) to `consult`, `delegate_inference`, and `list_inference_hosts`.
-
-- **Affected:**
-  - `list_inference_hosts` adds `muse:host-adapter` and `grok:host-adapter`. `provider_kind`'s parameter description lists `muse_host_adapter` and `grok_host_adapter`.
-  - `consult` accepts those host ids (auto-inferring `effort="thorough"`) and includes them in valid `host_ids`. Like Antigravity and Hermes, they answer from the brief and do not read a `project_dir`.
-  - `inference_config` raises `JOB_NAME_HOST_CAP["consult.thorough"]` to 6 so `consult.thorough` can list all six built-in thorough hosts.
-- **Compatibility:** additive for named `host_id` calls. Without a `consult.thorough` job, an installed Muse CLI or importable Grok Build SDK joins the eligible thorough peers when adapters are enabled, so `consult(effort="thorough")` without `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED` when multiple peers are eligible.
-- **Client action:** callers that relied on automatic thorough selection with exactly one peer may now need to pass `host_id` or configure `consult.thorough.prefer`. Callers wishing to consult Muse or Grok can pass the matching `host_id` with `privacy="cloud_allowed"`.
+Adds `muse:host-adapter` and `grok:host-adapter` to `consult`, `delegate_inference`, and `list_inference_hosts`. `consult.thorough` may list six hosts. Named `host_id` calls stay additive. Without `consult.thorough`, extra eligible peers can make unnamed thorough `consult` return `CONSULT_HOST_SELECTION_REQUIRED` and unnamed `delegate_inference` return `INFERENCE_HOST_SELECTION_REQUIRED`. Pass `host_id` or set `consult.thorough.prefer`. `list_inference_hosts` `input_schema_sha256` and `surface_sha256` move.

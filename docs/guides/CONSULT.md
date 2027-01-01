@@ -106,18 +106,12 @@ Other servers, and which addresses count as local, are in
 This uses the command-line tools you are already signed in to, on your existing
 plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
 family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
-Muse Code uses the `muse` CLI (`muse:host-adapter`, default `muse-wonder-1.0`).
-Grok uses the optional Grok Build SDK (`grok:host-adapter`, default `grok-4.7`)
-when `cursor_sdk` is importable under `-I` by the server Python, or by the
-interpreter named in `UNITARES_GROK_CLI` (`pip install cursor-sdk`). A saved
-Grok Build login is enough; the consult lane does not take `CURSOR_API_KEY`.
+Muse uses the `muse` CLI. Grok uses the SDK in the `host.grok` interpreter;
+profile mode requires `UNITARES_GROK_CLI`. See [inference hosts](../operations/inference-hosts-reference.md).
 
 **With the one-command install (`uvx unitares`)**, check `list_inference_hosts`
-and sign in to the corresponding CLI on the server machine. Look for
-`claude:host-adapter`, `codex:host-adapter`, `antigravity:host-adapter`,
-`hermes:host-adapter`, `muse:host-adapter` and `grok:host-adapter`. Hermes,
-Muse and Grok can connect as MCP clients independently of whether the server
-can ask them for advice.
+and sign in to the corresponding CLI. Hermes, Muse and Grok can use MCP
+independently of consult.
 
 Set `other_models = false` in the server's `settings.toml`
 to disable consultations through these CLIs. `uvx unitares status` shows the file path while the server runs.

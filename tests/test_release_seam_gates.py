@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 
 import subprocess
 import sys
@@ -274,6 +275,85 @@ def _release(repo: Repo, cited: str = "- **things:** alpha (#10)") -> None:
     })
 
 
+def test_a_change_to_internal_paths_only_is_excluded_but_counted(repo: Repo):
+    """Tests, CI and design documents move nothing a release user can observe."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("test: cover alpha (#12)", {"tests/test_alpha.py": "def test(): pass\n"})
+    repo.commit("ci: lint (#13)", {".github/workflows/lint.yml": "on: push\n",
+                                    "docs/proposals/active/idea.md": "# idea\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "1 of 1 cited" in result.stdout
+    assert "2 internal-only change(s) excluded" in result.stdout
+
+
+def test_a_release_workflow_is_a_shipped_path(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("ci: publish differently (#12)",
+                {".github/workflows/publish-sdk.yml": "on: push\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 1
+    assert "#12" in result.stdout
+
+
+def test_claims_on_shipped_paths_are_listed_for_the_release_review(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("refactor: beta (#12)", {"src/beta.py": "beta\n"})
+    repo.commit("revert: gamma (#13)", {"src/gamma.py": "gamma\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: beta only renames a private helper inside the module. -->\n"
+                          "<!-- changelog-coverage-exempt: #13 superseded -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "exemptions by reason: no-user-effect 1, superseded 1" in result.stdout
+    assert "2 exemption(s) on shipped paths for the release review" in result.stdout
+    assert ("claimed: #12 no-user-effect  refactor: beta (#12)  "
+            "[1 shipped path(s), first src/beta.py]") in result.stdout
+    assert "why: beta only renames a private helper inside the module." in result.stdout
+    assert "claimed: #13 superseded" in result.stdout
+    # prepare_release.py reads any line starting `#N` as an uncited PR.
+    assert not [line for line in result.stdout.splitlines()
+                if re.match(r"^#\d+\s+", line.strip())]
+
+
+def test_internal_only_changes_are_listed_by_number(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("test: cover alpha (#12)", {"tests/test_alpha.py": "def test(): pass\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "internal: #12  test: cover alpha (#12)" in result.stdout
+    assert not [line for line in result.stdout.splitlines()
+                if re.match(r"^#\d+\s+", line.strip())]
+
+
+def test_a_number_inside_an_html_comment_is_not_a_citation(repo: Repo):
+    """An exemption's sentence may mention another PR without citing it."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("feat: beta (#11)", {"src/beta.py": "beta\n"})
+    repo.commit("refactor: gamma (#12)", {"src/gamma.py": "gamma\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: gamma renames the helper that #11 added. -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 1
+    assert "#11  feat: beta (#11)" in result.stdout
+
+
+def test_a_held_bump_to_internal_paths_only_is_not_also_counted_as_held(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("build(deps): bump pytest from 7.4.0 to 8.0.0 (#15)",
+                {"tests/requirements.txt": "pytest==8.0.0\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "1 internal-only change(s) excluded" in result.stdout
+    assert "0 dependency bump(s) held" in result.stdout
+
+
 def test_an_inert_dependency_bump_is_excluded_but_counted(repo: Repo):
     """An action pin, a digest and a dev-tooling manifest move nothing a reader
     of the entry can observe; the merge proves it and no line is required."""
@@ -429,7 +509,7 @@ FRAGMENT_README = "docs/changelog.d/README.md"
 def test_a_release_tree_still_holding_a_fragment_fails(repo: Repo):
     """Assembly was skipped: the entry cites everything but ships without #11's."""
     repo.commit("feat: alpha (#10)")
-    repo.commit("feat: beta (#11)", {FRAGMENT: "- **beta:** new (#11).\n"})
+    repo.commit("feat: beta (#11)", {FRAGMENT: "- **beta:** new (#11).\n", "src/beta.py": "beta\n"})
     _release(repo, cited="- **things:** alpha and beta (#10, #11)")
     result = _run(repo.path, COVERAGE)
     assert result.returncode == 1
@@ -484,7 +564,7 @@ def test_list_mode_reports_a_leftover_fragment_without_failing(repo: Repo):
 def test_post_release_commits_before_tagging_stay_out_of_coverage_and_fragments(repo: Repo):
     """After the release commit lands on master, an ordinary PR that merges
     before the operator pushes v1.1.0 must not turn coverage or fragment gates red."""
-    repo.commit("feat: alpha (#10)", {FRAGMENT: "- **alpha:** new (#10).\n"})
+    repo.commit("feat: alpha (#10)", {FRAGMENT: "- **alpha:** new (#10).\n", "src/alpha.py": "alpha\n"})
     repo._git("rm", "-q", FRAGMENT)
     _release(repo, cited="- **things:** alpha (#10)")
     # Post-release PR lands on master before v1.1.0 is tagged:
@@ -1111,3 +1191,18 @@ def test_a_plugin_mirroring_a_later_change_does_not_clear_the_release(repo: Repo
     result = _run(repo.path, DRIFT, env=served)
     assert result.returncode == 1
     assert "ships a different skills bundle" in result.stdout
+
+
+def test_a_reason_and_its_sentence_come_from_the_same_declaration(repo: Repo):
+    """Two declarations for one PR: the last reason and the last sentence win together."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("refactor: beta (#12)", {"src/beta.py": "beta\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: beta only renames a private helper inside the module. -->\n"
+                          "<!-- changelog-coverage-exempt: #12 superseded -->\n"
+                          "<!-- #12: beta is reverted before any release shipped it. -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "claimed: #12 superseded" in result.stdout
+    assert "why: beta is reverted before any release shipped it." in result.stdout

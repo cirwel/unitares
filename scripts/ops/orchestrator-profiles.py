@@ -887,6 +887,13 @@ def main(argv: list[str] | None = None) -> int:
     if found["grok"] is None:
         print("orchestrator-profiles: cursor_sdk not importable; host.grok omitted",
               file=sys.stderr)
+    elif not grok_override:
+        print(
+            "orchestrator-profiles: host.grok uses "
+            f"{grok_python}; set UNITARES_GROK_CLI to that interpreter "
+            "before enabling launch profiles",
+            file=sys.stderr,
+        )
 
     roots = council_roots(args.council_root, account.pw_dir)
     if not roots:

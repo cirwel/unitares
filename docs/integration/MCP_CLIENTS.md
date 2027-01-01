@@ -8,6 +8,9 @@ are needed for tool calls. Each fresh, unbound agent calls
 `client_session_id` and passes it on later writes. It calls `sync_state` at a
 meaningful milestone. Tool calls alone don't forward client events.
 
+A plugin can supply skills and a connection. Optional hooks or a host adapter
+can forward events.
+
 ## Routes
 
 Choose one connection per client. For [`consult`](../guides/CONSULT.md),
@@ -22,7 +25,7 @@ choose the route that matches its MCP settings.
 | Route | Examples | How to connect |
 |---|---|---|
 | Setup prompt | Antigravity, Claude Code, Codex, OpenCode | Select your client when [installing](../../README.md#install) or use its manual command. Skip clients already connected through a [plugin](#plugins-and-skills). |
-| Manual stdio | Gemini CLI, Hermes Agent, Muse Code | Enter the command and argument above or, in Muse Code, run `muse mcp add unitares -- uvx unitares`. |
+| Manual stdio | Cursor desktop, Gemini CLI, Hermes Agent, Muse Code | Enter the command and argument above or, in Muse Code, run `muse mcp add unitares -- uvx unitares`. |
 | Shared environment or project | T3 Code, including Grok Build threads | [Check Settings → Tools](T3_CODE.md#connect-once) for existing connections. Configure Muse Code directly. |
 | Streamable HTTP | Cursor desktop or any HTTP MCP client | For a running local server, use [`http://localhost:8767/mcp/`](#direct-mcp-configuration). |
 | Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
@@ -48,13 +51,13 @@ registers the tools without installing the lifecycle adapter.
 Use just one connection per client. If you switch to the bundled local
 connection, remove only the entry created by the setup prompt with
 `claude mcp remove unitares -s user` or `codex mcp remove unitares`.
-Keep your own entry and disable the bundle if you need authentication
+Keep your own entry and disable the bundle for authentication
 or a custom endpoint.
 
 With both in Claude Code, the result depends on where your entry points
 ([Claude Code: scope precedence](https://code.claude.com/docs/en/mcp#scope-hierarchy-and-precedence)).
 An entry with the same URL as the plugin's connection replaces it: Claude Code
-connects once and tools keep your entry's name. An entry spelled differently
+connects once. An entry spelled differently
 (`127.0.0.1` for `localhost`) or the `uvx unitares` command connects alongside
 it, and every tool appears twice.
 
