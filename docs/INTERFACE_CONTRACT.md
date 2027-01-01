@@ -378,7 +378,7 @@ The two identifiers serve different jobs:
   `identity()` returns `client_session_id: null` and no `continuity_token`,
   with `credentials_withheld: {basis, hint}`, when the call was matched to
   the agent only by inference (an onboard pin or transport fingerprint), and
-  `onboard()` refuses such a resume with `status: resume_proof_required`. A
+  the minting tool refuses such a resume with `status: resume_proof_required`. A
   mint, a session the caller sent, a continuity token or UDS attestation for
   the agent, or an operator token still receives them. No input schema
   changes, so no digest moves;
