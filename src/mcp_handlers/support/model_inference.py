@@ -171,8 +171,10 @@ def _is_hf_model_id(model: str) -> bool:
 
 
 # Tools that take a ``host_id``. A tool added here must also be accepted in some host's
-# ``accepts_host_id_from``, or it can never be recommended.
-_HOST_ID_ACCEPTING_TOOLS = ("call_model", "delegate_inference", "consult")
+# ``accepts_host_id_from``, or it can never be recommended. Only registered
+# public tools belong here: the pruned call_model name must never be
+# recommended, because following the recommendation now gets tool-not-found.
+_HOST_ID_ACCEPTING_TOOLS = ("delegate_inference", "consult")
 
 _ROUTING_PRECEDENCE_NOTE = (
     "Per-host reachability is the host's own accepts_host_id_from. "
@@ -229,7 +231,6 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     """
     from ..decorators import get_call_identity_requirement
 
-    call_model_requirement = get_call_identity_requirement("call_model", {})
     delegate_requirement = get_call_identity_requirement("delegate_inference", {})
     consult_requirement = get_call_identity_requirement("consult", {})
     gate: Dict[str, Any] = {
@@ -240,9 +241,8 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
         # routing answer. Without this a caller cannot tell the two apart.
         "tool_authoritative": False,
         "routing_precedence": _ROUTING_PRECEDENCE_NOTE,
-        "requires_identity": call_model_requirement,
+        "requires_identity": consult_requirement,
         "tools": {
-            "call_model": {"requires_identity": call_model_requirement},
             "delegate_inference": {"requires_identity": delegate_requirement},
             "consult": {"requires_identity": consult_requirement},
         },
@@ -251,7 +251,6 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     if recommended:
         gate["recommended_tool"] = recommended
     if "required" in {
-        call_model_requirement,
         delegate_requirement,
         consult_requirement,
     }:
@@ -509,15 +508,15 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # nothing routes to stays unreachable no matter how configured it is, so
         # reporting it as "not available" would send the caller off to enable a
         # flag that cannot help. Say the true thing first.
-        if "call_model" not in (host.get("accepts_host_id_from") or []):
+        if str(host.get("provider_kind") or "").endswith("_host_adapter"):
             return InferenceOutcome.failed(
-                f"Inference host '{host_id}' is registered but not reachable from call_model",
+                f"Inference host '{host_id}' is registered but not reachable from consult",
                 code="INFERENCE_HOST_UNREACHABLE",
                 category="validation_error",
                 details={"host": host, "accepts_host_id_from": host.get("accepts_host_id_from") or []},
                 recovery={
                     "action": (
-                        "Pick a host whose accepts_host_id_from includes call_model. "
+                        "Pick a host whose accepts_host_id_from includes consult. "
                         "The Claude, Codex and Antigravity strong-model hosts run through "
                         "delegate_inference instead."
                     ),
@@ -557,8 +556,8 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                 details={"host": host},
                 recovery={
                     "action": (
-                        "Registry drift: the host claims call_model reachability but "
-                        "call_model has no route for this provider_kind. Use an "
+                        "Registry drift: the host claims consult reachability but "
+                        "consult has no route for this provider_kind. Use an "
                         "ollama or hf host and report the drift."
                     ),
                     "related_tools": ["list_inference_hosts"],

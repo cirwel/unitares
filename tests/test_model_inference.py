@@ -228,7 +228,7 @@ class TestInferenceHostRegistry:
 
         assert described["host"]["configured"] is False
         assert described["host"]["available"] is False
-        assert described["host"]["accepts_host_id_from"] == ["call_model", "consult"]
+        assert described["host"]["accepts_host_id_from"] == ["consult"]
         assert outcome.failure.code == "INFERENCE_HOST_UNAVAILABLE"
         assert outcome.failure.execution_started is False
         client.assert_not_called()
@@ -259,7 +259,7 @@ class TestInferenceHostRegistry:
         assert parsed["host"]["host_id"] == "ollama:local"
         assert parsed["host"]["provider_kind"] == "ollama"
         assert parsed["host"]["available"] is True
-        assert parsed["host"]["accepts_host_id_from"] == ["call_model", "consult"]
+        assert parsed["host"]["accepts_host_id_from"] == ["consult"]
     def test_ollama_available_caches_probe_within_ttl(self):
         """The blocking socket probe runs once within the TTL, not per call —
         the bound on event-loop pressure from repeated host-registry reads."""
@@ -307,13 +307,13 @@ class TestInvocationRoutingDisclosure:
             assert parsed["invocation"]["tool_authoritative"] is False, host_id
 
     @pytest.mark.asyncio
-    async def test_describe_recommends_call_model_for_call_model_hosts(self):
+    async def test_describe_recommends_consult_for_consult_hosts(self):
         from src.mcp_handlers.support.model_inference import handle_describe_inference_host
 
         result = await handle_describe_inference_host({"host_id": "ollama:local"})
         parsed = _parse_text_content(result)
 
-        assert parsed["invocation"]["recommended_tool"] == "call_model"
+        assert parsed["invocation"]["recommended_tool"] == "consult"
 
     @pytest.mark.asyncio
     async def test_recommended_tool_never_contradicts_accepts_host_id_from(self):
@@ -461,7 +461,7 @@ class TestCallModelReachabilityGate:
             "provider_kind": "some_new_kind",
             "configured": True,
             "available": True,
-            "accepts_host_id_from": ["call_model"],  # claims validity...
+            "accepts_host_id_from": ["consult"],  # claims validity...
         }                                            # ...with no route below.
 
         with patch.object(mi, "get_inference_host", return_value=drifted), \
@@ -1454,7 +1454,7 @@ class TestErrorHandling:
         assert hf["available"] is False
         assert hf["cooldown"]["reason"] == reason
         assert "private provider error" not in json.dumps(hf)
-        assert hf["accepts_host_id_from"] == ["call_model", "consult"]
+        assert hf["accepts_host_id_from"] == ["consult"]
 
         for route in (
             {"host_id": "hf:router"},
