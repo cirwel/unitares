@@ -81,6 +81,37 @@ def test_reloaded_agent_requires_a_key(reloaded):
     assert ok is False
     ok, _ = agent_identity_auth.require_agent_auth("owner-test-agent", {})
     assert ok is False
+    ok, _ = agent_identity_auth.require_agent_auth("owner-test-agent", {"api_key": "wrong"})
+    assert ok is False
+    ok, _ = agent_identity_auth.require_agent_auth("owner-test-agent", {"api_key": KEY})
+    assert ok is True
+
+
+def test_keyless_reloaded_agent_needs_no_key_unless_enforced(reloaded):
+    reloaded("")
+    assert agent_identity_auth.require_agent_auth("owner-test-agent", {})[0] is True
+    assert agent_identity_auth.require_agent_auth("owner-test-agent", {}, enforce=True)[0] is False
+
+
+@pytest.mark.parametrize(
+    "encode",
+    [
+        lambda d: d.hex(),
+        lambda d: base64.b64encode(d).decode(),
+    ],
+)
+def test_submitting_the_stored_digest_does_not_authenticate(reloaded, encode):
+    stored = encode(hashlib.sha256(KEY.encode()).digest())
+    reloaded(stored)
+    assert agent_identity_auth.verify_agent_ownership("owner-test-agent", stored)[0] is False
+
+
+def test_redaction_scrubs_a_legacy_key_held_in_the_hash_column(reloaded):
+    from src.agent_metadata_redaction import redacted_metadata
+
+    meta = reloaded(KEY)
+    meta.notes = f"pasted by mistake: {KEY}"
+    assert KEY not in str(redacted_metadata(meta))
 
 
 def test_agent_without_any_credential_keeps_keyless_behaviour(reloaded):
@@ -115,3 +146,40 @@ def test_metadata_responses_never_carry_the_hash(reloaded, operator_caller):
     )
     assert "api_key_hash" not in payload
     assert KEY not in str(payload)
+
+
+def test_reloaded_agent_accepts_a_bcrypt_hash(reloaded):
+    bcrypt = pytest.importorskip("bcrypt")
+    reloaded(bcrypt.hashpw(KEY.encode(), bcrypt.gensalt(rounds=4)).decode())
+    assert agent_identity_auth.verify_agent_ownership("owner-test-agent", KEY)[0] is True
+    assert agent_identity_auth.verify_agent_ownership("owner-test-agent", "wrong")[0] is False
+
+
+def test_bcrypt_hash_is_refused_without_the_library(reloaded, monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_bcrypt(name, *args, **kwargs):
+        if name == "bcrypt":
+            raise ImportError("bcrypt unavailable")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_bcrypt)
+    reloaded("$2b$04$" + "a" * 53)
+    assert agent_identity_auth.verify_agent_ownership("owner-test-agent", KEY)[0] is False
+
+
+@pytest.mark.parametrize("stored_plain", [False, True])
+def test_non_ascii_keys_are_rejected_not_raised(reloaded, stored_plain):
+    meta = reloaded(hashlib.sha256(KEY.encode()).hexdigest())
+    if stored_plain:
+        meta.api_key = KEY
+    ok, _ = agent_identity_auth.verify_agent_ownership("owner-test-agent", "clé-incorrecte")
+    assert ok is False
+
+
+def test_non_ascii_key_matches_its_own_hash(reloaded):
+    key = "clé" + "k" * 40
+    reloaded(hashlib.sha256(key.encode()).hexdigest())
+    assert agent_identity_auth.verify_agent_ownership("owner-test-agent", key)[0] is True

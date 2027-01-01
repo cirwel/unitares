@@ -117,7 +117,7 @@ def redacted_metadata(meta: Any) -> dict:
         return {}
     raw = meta.to_dict() if hasattr(meta, "to_dict") else dict(meta)
     own = tuple(
-        s for s in (raw.get("api_key"), raw.get("active_session_key"))
+        s for s in (raw.get("api_key"), raw.get("api_key_hash"), raw.get("active_session_key"))
         if isinstance(s, str) and len(s) >= _MIN_OWN_SECRET_LEN
     )
     out = {k: _clean(raw[k], own) for k in PLAIN_FIELDS if k in raw}

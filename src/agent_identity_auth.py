@@ -241,7 +241,7 @@ def verify_agent_ownership(agent_id: str, api_key: str, session_bound: bool = Fa
         return False, "API key is required and must be a non-empty string"
 
     if stored_key:
-        matched = secrets.compare_digest(api_key, stored_key)
+        matched = secrets.compare_digest(api_key.encode(), stored_key.encode())
     else:
         matched = _matches_stored_hash(api_key, stored_hash)
     if not matched:
@@ -251,15 +251,56 @@ def verify_agent_ownership(agent_id: str, api_key: str, session_bound: bool = Fa
 
 
 def _matches_stored_hash(api_key: str, stored_hash: str) -> bool:
-    """Match ``core.verify_api_key``: SHA-256 hex, SHA-256 base64, or the
-    legacy rows that store the key itself."""
-    digest = hashlib.sha256(api_key.encode()).digest()
-    candidates = (digest.hex(), base64.b64encode(digest).decode(), api_key)
+    """Match every stored credential format the registry holds.
+
+    ``agent_storage`` writes a SHA-256 hex digest of a system-generated
+    256-bit token (not a human-chosen password). Older rows hold its base64
+    form or the token itself, as the live ``core.verify_api_key`` accepts.
+    ``core.hash_api_key`` (schema.sql) writes bcrypt; that form is checked
+    with the ``bcrypt`` package when it is importable and refused otherwise,
+    so an unverifiable hash never reads as a match.
+    """
+    provided = api_key.encode()
+    stored = stored_hash.encode()
+    if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        try:
+            import bcrypt
+        except ImportError:
+            logger.warning("bcrypt is not installed; refusing a bcrypt-format API key hash")
+            return False
+        try:
+            return bcrypt.checkpw(provided, stored)
+        except ValueError:
+            return False
+    digest = hashlib.sha256(provided).digest()
+    candidates = [digest.hex().encode(), base64.b64encode(digest)]
+    # A row that stores the token itself is matched exactly, but never when
+    # the stored value has a digest's shape: otherwise submitting a stored
+    # digest would authenticate (pass-the-hash). Legacy rows holding a raw
+    # 64-hex token are indistinguishable from digests and so no longer verify
+    # on this path; rotating the key fixes them.
+    if not _looks_like_digest(stored_hash):
+        candidates.append(provided)
     matched = False
     for candidate in candidates:
-        # Compare against every form so timing does not reveal which matched.
-        matched |= secrets.compare_digest(candidate, stored_hash)
+        # Compare every form so timing does not reveal which one matched.
+        matched |= secrets.compare_digest(candidate, stored)
     return matched
+
+
+_HEX = frozenset("0123456789abcdefABCDEF")
+
+
+def _looks_like_digest(value: str) -> bool:
+    """True for a SHA-256 hex (64) or standard base64 (44, padded) digest."""
+    if len(value) == 64 and all(c in _HEX for c in value):
+        return True
+    if len(value) == 44 and value.endswith("="):
+        try:
+            return len(base64.b64decode(value, validate=True)) == 32
+        except ValueError:
+            return False
+    return False
 
 
 def require_agent_auth(agent_id: str, arguments: dict, enforce: bool = False) -> tuple[bool, TextContent | None]:
@@ -281,7 +322,7 @@ def require_agent_auth(agent_id: str, arguments: dict, enforce: bool = False) ->
 
     meta = agent_metadata[agent_id]
 
-    if meta.api_key is None and not getattr(meta, "api_key_hash", None):
+    if not meta.api_key and not getattr(meta, "api_key_hash", None):
         if enforce:
             return False, TextContent(
                 type="text",
