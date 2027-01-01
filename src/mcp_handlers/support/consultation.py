@@ -1053,7 +1053,9 @@ async def _run_thorough_with_failover(
         if reason is None:
             return current, outcome
         remaining_s = (CONSULT_TIMEOUT_S - _CONSULT_CLEANUP_GRACE_S) - elapsed
-        nxt, passed = _find_next_peer(current, tried, remaining_s=remaining_s)
+        nxt, passed = await asyncio.to_thread(
+            _find_next_peer, current, tried, remaining_s=remaining_s
+        )
         if nxt is None:
             return current, outcome
         # Only hosts passed on the way to one that will actually be tried count.
@@ -2360,11 +2362,13 @@ async def handle_consult(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         if loaded.state == "error" or loaded.config is None:
             policy_refusal = _hosts_file_refusal(loaded.error)
         elif selected_host is None:
-            plan = _thorough_plan(
-                _caller_family(), loaded=loaded,
+            plan = await asyncio.to_thread(
+                _thorough_plan,
+                _caller_family(),
+                loaded=loaded,
                 reads_project=arguments.get("project_dir") is not None,
             )
-            chosen, skipped = _thorough_choice(plan)
+            chosen, skipped = await asyncio.to_thread(_thorough_choice, plan)
             thorough_fields.update(
                 thorough_host_id=chosen,
                 thorough_peers=plan.peers,

@@ -164,7 +164,11 @@ def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
             if future is not None and future.done():
                 pool.shutdown(wait=True)
                 sdk_exc = future.exception()
-                msg = str(sdk_exc).strip() if sdk_exc is not None else "TimeoutError"
+                msg = (
+                    (str(sdk_exc).strip() or sdk_exc.__class__.__name__)
+                    if sdk_exc is not None
+                    else "TimeoutError"
+                )
                 _emit(out, {
                     "schema": RESULT_SCHEMA,
                     "status": "ERROR",

@@ -346,8 +346,9 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
     except Exception as exc:  # noqa: BLE001
         import subprocess
         if isinstance(exc, subprocess.TimeoutExpired):
-            return False
-        available = False
+            available = False
+        else:
+            available = False
     _GROK_SDK_PROBE_CACHE[interpreter] = (now, available)
     return available
 
@@ -465,7 +466,8 @@ HOST_ADAPTER_EXTENSION_NOTE = (
     "orchestrator, which the default install does not start. It serves "
     "delegate_inference and consult(effort='thorough'). An operator turns it "
     "on by running the orchestrator, setting UNITARES_HOST_ADAPTER_ENABLED=1 "
-    "and AGENT_ORCHESTRATOR_BEARER_TOKEN, and putting an authenticated CLI on PATH."
+    "and AGENT_ORCHESTRATOR_BEARER_TOKEN, putting an authenticated CLI on PATH, "
+    "and, for Grok, making cursor_sdk importable under -I."
 )
 
 
@@ -1555,7 +1557,10 @@ async def invoke_host_adapter(
         }
 
     cli, shell_cmd, family = spec_def
-    cli_path = resolve_host_cli(host_id)
+    if host_id == "grok:host-adapter":
+        cli_path = await asyncio.to_thread(resolve_host_cli, host_id)
+    else:
+        cli_path = resolve_host_cli(host_id)
     if cli_path is None:
         override = _CLI_ENV_OVERRIDES[host_id]
         return {

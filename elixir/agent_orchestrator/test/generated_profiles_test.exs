@@ -563,6 +563,8 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       environ =
         System.get_env()
         |> Map.put("ANTHROPIC_API_KEY", "metered-key-must-not-pass")
+        |> Map.put("META_API_KEY", "metered-meta-key-must-not-pass")
+        |> Map.put("CURSOR_API_KEY", "metered-cursor-key-must-not-pass")
         |> Map.put("AGENT_ORCHESTRATOR_BEARER_TOKEN", @token)
 
       name = start_profiles(runnable(dir), dir, environ)
@@ -735,6 +737,8 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       assert "--disable-shell" in report["argv"]
       refute "--help inspect" in report["argv"]
       refute "META_API_KEY" in report["env"]
+      refute "ANTHROPIC_API_KEY" in report["env"]
+      refute "AGENT_ORCHESTRATOR_BEARER_TOKEN" in report["env"]
       refute File.exists?(report["cwd"])
     end
   end
