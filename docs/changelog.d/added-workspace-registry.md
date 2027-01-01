@@ -1,0 +1,1 @@
+- **Portable workspace registries.** Associate repositories, briefs, selected reports and run collections with stable study IDs. Search labels with the Python SDK, CLI or optional local MCP `workspace_find` tool. Inspect one study offline with an explicit read grant.
