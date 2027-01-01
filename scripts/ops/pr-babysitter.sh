@@ -2697,11 +2697,13 @@ while read -r labelled_at n head last_act; do
         log "#$n: $RETRIED_LABEL handed back; $BASE fails the same checks"
       else
         forget_base_red_handback "$n" || true
-        kept_retried=0  # tried again next tick, so the hand-back is still coming
+        kept_retried=2  # the label is still on; no notice until a tick settles it
         log "#$n: could not remove $RETRIED_LABEL; retried next tick"
       fi
     fi
-    if [ "$kept_retried" -eq 1 ]; then
+    if [ "$kept_retried" -eq 2 ]; then
+      :  # the next tick removes the label or leaves it, and says which
+    elif [ "$kept_retried" -eq 1 ]; then
       notify "$n" base-red-retried "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. \`$RETRIED_LABEL\` stays on (its one hand-back for this approval is used or could not be recorded), so the queue will not update this PR by itself. Once \`$BASE\` is green, remove \`$RETRIED_LABEL\` to give it a fresh run."
     else
       notify "$n" base-red "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. It spends no retry on them and updates this PR once \`$BASE\` is green, when a failure of its own shows."

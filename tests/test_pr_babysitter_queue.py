@@ -2502,8 +2502,10 @@ def test_a_retry_is_handed_back_once_per_approval(tmp_path: Path) -> None:
 def test_a_failed_hand_back_is_not_counted(tmp_path: Path) -> None:
     timelines = {9: _timeline(12)}
     retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
-    _, out = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE, fail=("--remove-label",))
+    calls, out = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE, fail=("--remove-label",),
+                      PR_QUEUE_NOTIFY="1")
     assert "could not remove merge-retried" in out
+    assert _notices(calls) == []  # neither promise is true yet
     calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
     assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
 
