@@ -63,6 +63,13 @@ jobs:
       - name: Run proposals length ratchet
         run: python3 scripts/dev/check_proposals_length.py --base "${{ steps.base.outputs.ref }}"
 
+      # Entry documents (README, product definition, evidence ledger, manual
+      # front page, bootstraps) only ever grew, one qualification at a time.
+      # Each listed in scripts/dev/doc_word_budget.txt may shrink but not grow;
+      # --base stops a PR from raising its own budget.
+      - name: Run entry-document word budgets
+        run: python3 scripts/dev/check_doc_word_budget.py --base "${{ steps.base.outputs.ref }}"
+
       # The federation boundary (docs/proposals/active/federation-component-
       # boundaries-v0.md, Section 6): members use public surfaces, components own
       # their tables, no private reach across components. Violations that existed
