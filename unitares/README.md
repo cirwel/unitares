@@ -4,7 +4,7 @@ One shared record for the AI coding agents on your machine: what each one found,
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first (macOS, Linux, or Windows inside WSL) — no Python setup needed.
 
-**Connect once per client.** UNITARES works without hooks in every client. For local MCP, use command `uvx` with the single argument `unitares`. The first client starts the server on demand. Later clients share it. For a running local server, you can instead enter `http://localhost:8767/mcp/`.
+**[Find your client](https://github.com/cirwel/unitares/blob/master/docs/integration/MCP_CLIENTS.md#routes)** and connect once, without hooks. For local MCP, use command `uvx` with the single argument `unitares`. The first client starts the server and later clients share it. For a running local server, enter `http://localhost:8767/mcp/`.
 
 Run the command below to start the server and see the dashboard address. If setup lists several clients by number, enter the numbers you want (for example, `1,3`), type `all`, or press Enter to skip. At a yes/no prompt, Enter accepts every client named. Answer `n` to skip. If your version has no prompt, use the manual commands below.
 

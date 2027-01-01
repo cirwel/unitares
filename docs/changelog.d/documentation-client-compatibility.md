@@ -1,0 +1,1 @@
+- The client guide groups setup instructions by connection type, including OpenCode, Muse Code, Grok and T3 Code. The READMEs and public site link to the same guide.
