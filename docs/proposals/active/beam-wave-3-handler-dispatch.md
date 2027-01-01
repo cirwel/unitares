@@ -498,7 +498,7 @@ CREATE TABLE audit.coordination_measurements (
     ts          TIMESTAMPTZ NOT NULL,
     event_id    UUID NOT NULL DEFAULT gen_random_uuid(),
     service     TEXT NOT NULL CHECK (service IN ('sentinel','governance_mcp','lease_plane','vigil','chronicler','watcher')),
-    event_type  TEXT NOT NULL CHECK (event_type ~ '^(measurement|telemetry)(\.[a-z0-9_]+)+$'),  -- as shipped in migration 041; [a-z_]+ rejected 503_emission
+    event_type  TEXT NOT NULL CHECK (event_type ~ '^(measurement|telemetry)(\.[a-z0-9_]+)+$'),  -- proposed; [a-z_]+ rejected 503_emission. Shipped (migration 041): column measurement_type, '^measurement(\.[a-z0-9_]+)+$' only
     agent_id    TEXT,
     payload     JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload) = 'object'),
     context     JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(context) = 'object'),
