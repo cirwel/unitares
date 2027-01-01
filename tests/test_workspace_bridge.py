@@ -157,7 +157,7 @@ async def test_two_connections_do_not_share_local_authority(tmp_path, upstream):
         ]:
             assert (await c1.call_tool(name, args)).model_dump(by_alias=True)["isError"]
         async with stdio_client(second) as other, ClientSession(*other) as c2:
-            assert "No local workspace" in (await c2.initialize()).instructions
+            assert "No workspace markers" in (await c2.initialize()).instructions
             assert {t.name for t in (await c2.list_tools()).tools} == {
                 "list_tools",
                 "workspace_status",
@@ -272,3 +272,22 @@ async def test_matched_responses_only_and_no_duplicate_local_names(tmp_path):
     assert first["nextCursor"] == "page"
     assert [tool["name"] for tool in first["tools"]] == ["other", "workspace_status"]
     assert receive(2, {"tools": names})["tools"] == names
+
+
+@pytest.mark.asyncio
+async def test_legacy_instructions_at_capacity(tmp_path):
+    from src.workspace_bridge import WorkspaceBridge
+    from mcp import types
+    from mcp.shared.message import SessionMessage
+
+    bridge = WorkspaceBridge(tmp_path, inspect=False, record=False)
+    bridge.pending[0] = "initialize"
+    old = "It keeps your memory and credit across sessions."
+    suffix = "x" * (1394 - len(old))
+    response = types.JSONRPCResponse(
+        jsonrpc="2.0", id=0, result={"instructions": old + suffix}
+    )
+    bridge.from_server(SessionMessage(response))
+    text = response.result["instructions"]
+    assert "workspace_status" in text and text.endswith(suffix)
+    assert len(text.encode()) <= 1400

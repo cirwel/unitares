@@ -16,6 +16,9 @@ _LOCAL = frozenset(
 )
 
 
+_OLD_CUE = "It keeps your memory and credit across sessions."
+
+
 def _wrapped_local(args) -> bool:
     """Recognize use_tool targets before sending any nested arguments to HTTP."""
     # Match params_step.unwrapped_views without loading the handler registry.
@@ -122,9 +125,19 @@ class WorkspaceBridge:
         if kind == "initialize":
             self.ready = True
             text = payload.get("instructions") or ""
-            hint = self.app.instructions.partition(".")[0] + ". Call workspace_status."
+            marker = self.app.instructions.partition(".")[0]
+            hint = (
+                marker.replace(
+                    "No local workspace markers found", "No workspace markers"
+                )
+                + ". See workspace_status."
+            )
+            # Older UNITARES instructions already fill the budget. Replace only
+            # the known orientation sentence and preserve every lifecycle cue.
             if WORKSPACE_SETUP in text:
-                text = text.replace(WORKSPACE_SETUP, hint)
+                text = text.replace(WORKSPACE_SETUP, hint, 1)
+            elif _OLD_CUE in text:
+                text = text.replace(_OLD_CUE, hint, 1)
             elif len((text + "\n" + hint).encode()) <= 1400:
                 text = (text + "\n" + hint).strip()
             payload["instructions"] = text

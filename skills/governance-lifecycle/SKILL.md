@@ -40,6 +40,7 @@ source_files:
   - unitares/src/interface_contract.py
   - unitares/src/tool_meta.py
   - unitares/src/tool_modes.py
+  - unitares/src/workspace_bridge.py
   - unitares/src/tool_mode_listing.py
   - unitares/src/mcp_handlers/introspection/tool_introspection.py
   - unitares/src/schema_brief.py
@@ -237,12 +238,13 @@ legacy controller feedback. On a no-assessor server, ownership and status decide
 
 ## MCP Tools Overview
 
-MCP, REST, and stdio start with a **14-tool progressive surface**. Use
-`list_tools(lite=true)` for the contract version and full name index,
-`describe_tool(tool_name=..., action=...)` for full parameter text, and
-`use_tool(tool_name=..., arguments={...})` for omitted tools.
-`UNITARES_TOOL_ADVERTISEMENT=full` advertises all 53 schemas (45 registered + 8
-workflow aliases); legacy `GOVERNANCE_TOOL_MODE` is ignored.
+Server default — **14-tool progressive surface**.
+`list_tools(lite=true)` gives contract version and server index,
+`describe_tool(tool_name=..., action=...)` full parameter text and
+`use_tool(tool_name=..., arguments={...})` omitted tools.
+`UNITARES_TOOL_ADVERTISEMENT=full` lists 53 schemas (45 registered + 8
+aliases). `GOVERNANCE_TOOL_MODE` is ignored.
+Stdio `--workspace` adds local tools. Call `workspace_status` directly.
 
 - **Advertised by default (14 tools — call directly):**
   `start_session`, `identity`, `sync_state`, `check_working_state`,
