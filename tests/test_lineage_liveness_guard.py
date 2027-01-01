@@ -27,6 +27,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+# Import before any test patches src.db.get_db: lineage_lifecycle binds
+# get_db at import, so a first import under the patch would leak the mock
+# into every later test in the same process.
+import src.identity.lineage_lifecycle  # noqa: F401
 from src.mcp_handlers.identity.handlers import _r2_pre_check_and_declare
 from src.identity.lineage_semantics import NON_SUCCESSION_SPAWN_REASONS
 
