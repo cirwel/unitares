@@ -107,7 +107,7 @@ Ask your agent to *"consult another model on this plan"* (or call `consult`), an
 - **Local by default.** Questions go to a local model server you run, such as Ollama (with `uvx unitares`, name the model on the call). Outside models answer only when the call sets `privacy="cloud_allowed"`.
 - **Uses what you already have.** You can run a local model or use a supported subscription. Calls count toward your plan’s limits.
 
-**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can use a local model, signed-in command-line tools or the optional Grok Build SDK. With Docker, it asks a local model you configure.
+**[See a real answer, and how to use it →](docs/guides/CONSULT.md)** With the one-command install, it can ask signed-in command-line tools or a local model. With Docker, it asks a local model you configure.
 
 ## Reports are graded, not trusted
 
