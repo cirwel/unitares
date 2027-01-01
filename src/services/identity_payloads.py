@@ -450,9 +450,10 @@ def build_onboard_response_data(
       `verbose` extras. Use this when the caller just needs "who am I and is
       my binding trustworthy" without the full self-description.
     """
+    auto_resumed = was_archived and not reactivation_superseded and restored_status == "active"
     identity_status = "created" if is_new else "resumed"
     if was_archived:
-        identity_status = "reactivated" if restored_status == "active" else restored_status
+        identity_status = "reactivated" if auto_resumed else restored_status
     identity_context = build_identity_response_context(
         agent_uuid=agent_uuid,
         agent_id=response_agent_id,
@@ -532,7 +533,7 @@ def build_onboard_response_data(
     }
 
     friendly_name = agent_label or response_agent_id
-    if was_archived and (reactivation_superseded or restored_status != "active"):
+    if was_archived and not auto_resumed:
         if reactivation_superseded:
             welcome_message = (
                 f"A later lifecycle change superseded the reactivation of '{friendly_name}'. "
@@ -626,7 +627,7 @@ def build_onboard_response_data(
         if thread_context:
             minimal["thread_context"] = thread_context
         if was_archived:
-            minimal["auto_resumed"] = restored_status == "active"
+            minimal["auto_resumed"] = auto_resumed
             minimal["previous_status"] = "archived"
         trajectory_block = _build_trajectory_block(trajectory_result)
         if trajectory_block is not None:
@@ -686,8 +687,9 @@ def build_onboard_response_data(
             "resolution_source": continuity_source,
             "token_support": continuity_support,
         }
-        result["next_calls_ref"] = "unitares://skill#workflow"
-        result["next_calls"] = next_calls
+        if not was_archived or auto_resumed:
+            result["next_calls_ref"] = "unitares://skill#workflow"
+            result["next_calls"] = next_calls
         if system_activity is not None:
             result["system_activity"] = system_activity
         result["skill_resource"] = {
@@ -723,7 +725,7 @@ def build_onboard_response_data(
         }
 
     if was_archived:
-        result["auto_resumed"] = restored_status == "active"
+        result["auto_resumed"] = auto_resumed
         result["previous_status"] = "archived"
 
     trajectory_block = _build_trajectory_block(trajectory_result)

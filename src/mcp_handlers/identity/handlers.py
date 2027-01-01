@@ -3099,6 +3099,18 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                             if not published:
                                 _reactivation_superseded = True
                                 _restored_status = getattr(_restored_meta, "status", "deleted")
+                                if _restored_status in ("archived", "deleted"):
+                                    return error_response(
+                                        "Reactivation committed and was then overtaken by a later change. "
+                                        f"The identity is now {_restored_status}.",
+                                        details={"status": _restored_status},
+                                        recovery={"reason": "reactivation_superseded"},
+                                        error_code="REACTIVATION_SUPERSEDED",
+                                        error_category="state_error",
+                                    )
+                                # A split active row still carries a pause hold.
+                                if _restored_status == "active" and _restored_meta.paused_at is not None:
+                                    _restored_status = "paused"
                         finally:
                             # The transaction committed even if the follow-up read failed.
                             try:
@@ -3692,8 +3704,6 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         elif _reactivation_superseded:
             gate = describe_write_gate(_restored_meta)
             result["next_step"] = gate.get("held") or gate.get("note") or "Check the current lifecycle status."
-        if _restored_status != "active":
-            result.pop("next_calls", None)
         if _cache_sync_warning:
             result["cache_sync_warning"] = _cache_sync_warning
     await _maybe_write_bootstrap_checkin(arguments, agent_uuid, client_hint, result)

@@ -4034,7 +4034,7 @@ class TestHandleOnboardV2:
     @pytest.mark.parametrize("verbose", [False, True])
     @pytest.mark.parametrize("reactivated", [
         True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived",
-        "cache_failure", "cold_failure", "paused", "later_pause", "deleted",
+        "cache_failure", "cold_failure", "paused", "later_pause", "deleted", "split_hold", "later_active",
     ])
     async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated, verbose):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
@@ -4054,7 +4054,9 @@ class TestHandleOnboardV2:
         if reactivated is True:
             outcome = "active"
         sync_failure = reactivated in ("cache_failure", "cold_failure")
-        raced = sync_failure or reactivated in ("cold", "warm", "rearchived", "paused", "later_pause", "deleted")
+        unavailable = reactivated in ("rearchived", "deleted")
+        held = reactivated in ("paused", "later_pause", "split_hold")
+        raced = sync_failure or unavailable or held or reactivated in ("cold", "warm", "later_active")
         if raced:
             if reactivated in ("cold", "cold_failure"):
                 patch_onboard_deps.agent_metadata.clear()
@@ -4064,7 +4066,7 @@ class TestHandleOnboardV2:
             async def commit(key):
                 if reactivated == "cold_failure":
                     return "active"
-                if reactivated == "paused":
+                if reactivated in ("paused", "later_active"):
                     return "paused"
                 # A refresh read the original archive, then finished before
                 # the reactivation transaction returned to this handler.
@@ -4076,15 +4078,18 @@ class TestHandleOnboardV2:
             row = SimpleNamespace(status="active", archived_at=None, paused_at=None)
             if reactivated == "rearchived":
                 row.status, row.archived_at = "archived", "later"
-            elif reactivated in ("paused", "later_pause"):
-                row.status, row.paused_at = "paused", "2026-12-31T22:00:00Z"
+            elif held:
+                row.status = "active" if reactivated == "split_hold" else "paused"
+                row.paused_at = "2026-12-31T22:00:00Z"
                 row.lifecycle_events = [{"event": "paused", "timestamp": row.paused_at, "reason": "breaker"}]
             elif reactivated == "deleted":
                 row = None
             lookup = AsyncMock(return_value=row)
+            if unavailable or sync_failure:
+                redis_cache = AsyncMock()
+                monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis_cache)
             if sync_failure:
                 lookup.side_effect = RuntimeError("private database failure")
-                redis_cache = AsyncMock()
 
                 async def invalidate(key):
                     # A concurrent metadata query can fill a vacant slot from
@@ -4092,7 +4097,6 @@ class TestHandleOnboardV2:
                     patch_onboard_deps.agent_metadata.setdefault(key, archived)
 
                 redis_cache.invalidate.side_effect = invalidate
-                monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis_cache)
             monkeypatch.setattr(persistence, "_read_agent_metadata", lookup)
             mock_db.reactivate_archived_agent = AsyncMock(side_effect=commit)
         else:
@@ -4128,9 +4132,26 @@ class TestHandleOnboardV2:
                 assert await _hydrate_registered_agent(ctx) is None
                 assert patch_onboard_deps.agent_metadata[test_uuid].status == "active"
                 return
-            if reactivated in ("rearchived", "paused", "later_pause", "deleted"):
+            if unavailable:
+                assert data["success"] is False
+                assert data["recovery"]["reason"] == "reactivation_superseded"
+                assert data["status"] == ("archived" if row else "deleted")
+                assert "committed" in data["error"] and "overtaken" in data["error"]
+                assert "Could not reactivate" not in data["error"]
+                assert not {"client_session_id", "continuity_token", "next_calls", "welcome"} & data.keys()
+                redis_cache.invalidate.assert_awaited_once_with(test_uuid)
+                if row is None:
+                    assert test_uuid not in patch_onboard_deps.agent_metadata
+                else:
+                    assert patch_onboard_deps.agent_metadata[test_uuid] is row
+                return
+            if held or reactivated == "later_active":
                 assert data["success"] and data["auto_resumed"] is False
                 assert data["previous_status"] == "archived"
+                assert data["status"] == ("paused" if held else "active")
+                assert "next_calls" not in data
+                if verbose:
+                    assert data["identity_context"]["identity_status"] == data["status"]
                 for field in (("welcome", "welcome_message") if verbose else ("welcome",)):
                     message = data[field].lower()
                     assert data["status"] in message
@@ -4139,18 +4160,16 @@ class TestHandleOnboardV2:
                         assert "self_recovery" in message
                     if reactivated != "paused":
                         assert "superseded" in message
-                assert data["status"] == (row.status if row else "deleted")
                 assert bool(data.get("reactivation_superseded")) == (reactivated != "paused")
                 if reactivated != "paused":
                     assert "superseded" in data["reactivation_note"]
-                if reactivated == "deleted":
-                    assert test_uuid not in patch_onboard_deps.agent_metadata
+                assert patch_onboard_deps.agent_metadata[test_uuid] is row
+                if held:
+                    assert "self_recovery" in data["next_step"]
+                    assert "self_recovery" in data["recovery"]["action"]
+                    assert data["recovery"]["why"] == "breaker"
                 else:
-                    assert patch_onboard_deps.agent_metadata[test_uuid] is row
-                    if row.status == "paused":
-                        assert "self_recovery" in data["next_step"]
-                        assert "self_recovery" in data["recovery"]["action"]
-                        assert data["recovery"]["why"] == "breaker"
+                    assert "recovery" not in data
                 return
             archived = patch_onboard_deps.agent_metadata[test_uuid]
             assert archived.status == "active"
@@ -4168,6 +4187,9 @@ class TestHandleOnboardV2:
         assert data["success"] is True
         assert data["is_new"] is False
         assert data.get("auto_resumed") is True
+        if verbose:
+            assert data["identity_context"]["identity_status"] == "reactivated"
+            assert any(call["tool"] == "process_agent_update" for call in data["next_calls"])
         assert data.get("previous_status") == "archived"
         assert "reactivated" in data.get("welcome", "").lower()
         assert archived.paused_at is None
