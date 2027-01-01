@@ -103,6 +103,23 @@ def test_no_caller_model_asks_for_the_pinned_default(tmp_path):
     assert client.DEFAULT_MODEL == "gemini-4-neon-high"
 
 
+def test_the_result_names_the_pin_the_final_run_carried(tmp_path):
+    """agy reports no served model, so the pin is the only model a run can be
+    credited to; the caller's own pin is reported as sent."""
+    script, _ = _fake_agy(tmp_path, [ANSWERED])
+    _, default_run = _run(script)
+    (tmp_path / "named").mkdir()
+    script, _ = _fake_agy(tmp_path / "named", [ANSWERED])
+    _, named_run = _run(script, HA_MODEL="gemini-x")
+
+    assert default_run["model_pinned"] == client.DEFAULT_MODEL
+    assert named_run["model_pinned"] == "gemini-x"
+    (tmp_path / "literal").mkdir()
+    script, _ = _fake_agy(tmp_path / "literal", [ANSWERED])
+    _, literal_default = _run(script, HA_MODEL="default")
+    assert literal_default["model_pinned"] is None  # agy's unnamed default
+
+
 def test_a_retired_default_retries_once_on_agys_own_default(tmp_path):
     script, log = _fake_agy(tmp_path, [RETIRED, ANSWERED])
     code, result = _run(script)
@@ -112,6 +129,7 @@ def test_a_retired_default_retries_once_on_agys_own_default(tmp_path):
     assert "--model" in first["argv"] and "--model" not in second["argv"]
     assert second["argv"][1].startswith(client.PROMPT_GUARD)  # the request, not a resume
     assert "--conversation" not in second["argv"]
+    assert result["model_pinned"] is None  # agy's unnamed default ran
 
 
 def test_a_retired_default_falls_back_only_once(tmp_path):
@@ -433,8 +451,17 @@ def test_silent_auth_failed_in_cli_log_kills_agy_under_1s_without_resumes(tmp_pa
     assert host_availability.classify(result["error"])["reason"] == "auth"
     if child_pid_file.exists():
         child_pid = int(child_pid_file.read_text().strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        # On Linux, os.kill(pid, 0) succeeds briefly while init reaps a killed
+        # orphaned grandchild under multi-core load; poll briefly before failing.
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail(f"grandchild pid {child_pid} still alive after silent-auth kill")
+            time.sleep(0.025)
 
 
 @pytest.mark.parametrize("trigger_browser_shim", [False, True])

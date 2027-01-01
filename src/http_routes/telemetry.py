@@ -7,6 +7,7 @@ Split out of src/http_api.py (see that module for route registration).
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import time
@@ -31,6 +32,75 @@ logger = get_logger(__name__)
 _PROVENANCE_UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+_MAX_EVENTS_LIMIT = 1000
+_MAX_LIFECYCLE_LIMIT = 500
+
+
+def _invalid_query_param_response(name: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        {
+            "success": False,
+            "error": message,
+            "parameter": name,
+            "events": [],
+        },
+        status_code=400,
+    )
+
+
+def _parse_int_query_param(
+    request,
+    name: str,
+    *,
+    default: int | None,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> tuple[int | None, JSONResponse | None]:
+    """Parse and range-check an integer query parameter, returning HTTP 400 on failure."""
+    raw = request.query_params.get(name)
+    if raw is None:
+        return default, None
+    text = str(raw).strip()
+    if not _STRICT_INT_RE.fullmatch(text):
+        return None, _invalid_query_param_response(name, f"'{name}' must be an integer")
+    try:
+        value = int(text)
+    except ValueError:
+        return None, _invalid_query_param_response(name, f"'{name}' must be an integer")
+    if min_value is not None and max_value is not None and (value < min_value or value > max_value):
+        return None, _invalid_query_param_response(
+            name, f"'{name}' must be between {min_value} and {max_value}"
+        )
+    if min_value is not None and value < min_value:
+        return None, _invalid_query_param_response(name, f"'{name}' must be >= {min_value}")
+    if max_value is not None and value > max_value:
+        return None, _invalid_query_param_response(name, f"'{name}' must be <= {max_value}")
+    return value, None
+
+
+def _parse_positive_float_query_param(
+    request,
+    name: str,
+    *,
+    default: float,
+) -> tuple[float | None, JSONResponse | None]:
+    """Parse a positive finite float query parameter, returning HTTP 400 on failure."""
+    raw = request.query_params.get(name)
+    if raw is None:
+        return default, None
+    text = str(raw).strip()
+    if not text or "_" in text:
+        return None, _invalid_query_param_response(name, f"'{name}' must be a positive number")
+    try:
+        value = float(text)
+    except ValueError:
+        return None, _invalid_query_param_response(name, f"'{name}' must be a positive number")
+    if not math.isfinite(value) or value <= 0:
+        return None, _invalid_query_param_response(
+            name, f"'{name}' must be a positive finite number"
+        )
+    return value, None
 
 
 # HTTP polling fallback for EISV (when WebSocket is blocked by proxy auth)
@@ -330,12 +400,20 @@ async def http_events(request):
                 "safe_options": sorted(supported),
             }, status_code=400)
 
-        limit = int(request.query_params.get("limit", 50))
+        limit, err = _parse_int_query_param(
+            request, "limit", default=50, min_value=1, max_value=_MAX_EVENTS_LIMIT
+        )
+        if err is not None:
+            return err
+        assert limit is not None
         agent_id = request.query_params.get("agent_id")
         # `type` wins when both are given, so existing callers are unaffected.
         event_type = request.query_params.get("type") or request.query_params.get("event_type")
-        since_raw = request.query_params.get("since")
-        since = int(since_raw) if since_raw is not None else None
+        since, err = _parse_int_query_param(
+            request, "since", default=None, min_value=0
+        )
+        if err is not None:
+            return err
 
         events = event_detector.get_recent_events(
             limit=limit,
@@ -527,7 +605,12 @@ async def http_lifecycle_recent(request):
         from datetime import datetime, timedelta, timezone
 
         agent_id_param = request.query_params.get("agent_id")
-        limit = max(1, min(500, int(request.query_params.get("limit", 100))))
+        limit, err = _parse_int_query_param(
+            request, "limit", default=100, min_value=1, max_value=_MAX_LIFECYCLE_LIMIT
+        )
+        if err is not None:
+            return err
+        assert limit is not None
         raw_since = request.query_params.get("since")
         if raw_since is not None and raw_since.strip():
             try:
@@ -544,7 +627,12 @@ async def http_lifecycle_recent(request):
                 4,
             )
         else:
-            raw_hours = float(request.query_params.get("hours", 24))
+            raw_hours, err = _parse_positive_float_query_param(
+                request, "hours", default=24.0
+            )
+            if err is not None:
+                return err
+            assert raw_hours is not None
             hours_clamped = max(1.0 / 3600.0, min(168.0, raw_hours))
             hours_out = int(hours_clamped) if hours_clamped.is_integer() else hours_clamped
             start_time = (

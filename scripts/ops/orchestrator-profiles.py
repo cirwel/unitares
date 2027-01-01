@@ -33,6 +33,9 @@ standard error when its CLI is not found:
   sandbox-probe checks before either.
 * ``host.antigravity``: ``antigravity_cli_client.py``.
 * ``host.hermes``: ``hermes_cli_client.py``.
+* ``host.muse``: ``muse_cli_client.py``.
+* ``host.grok``: ``grok_cli_client.py``.
+* ``host.opencode``: ``opencode_cli_client.py``.
 * ``dialectic.reviewer``: the orchestrated dialectic reviewer
   (``python -s -m agents.dialectic_reviewer``). It takes only the session id
   and reads its thesis and evidence from the session
@@ -147,12 +150,15 @@ CLAUDE_CLIENT = "src/mcp_handlers/support/claude_cli_client.py"
 CODEX_CLIENT = "src/mcp_handlers/support/codex_app_server_client.py"
 AGY_CLIENT = "src/mcp_handlers/support/antigravity_cli_client.py"
 HERMES_CLIENT = "src/mcp_handlers/support/hermes_cli_client.py"
+MUSE_CLIENT = "src/mcp_handlers/support/muse_cli_client.py"
+GROK_CLIENT = "src/mcp_handlers/support/grok_cli_client.py"
+OPENCODE_CLIENT = "src/mcp_handlers/support/opencode_cli_client.py"
 COUNCIL_CLIENT = "src/mcp_handlers/support/council_lane_client.py"
 BUILD_CLIENT = "src/mcp_handlers/support/build_lane_client.py"
 ADOPT_CLIENT = "src/mcp_handlers/support/adopt_lane_client.py"
 #: The adoption lane's fixed brief, read from the deployment tree.
 ADOPT_BRIEF = "docs/operations/adopt-lane-brief.md"
-CLIENTS = (CLAUDE_CLIENT, CODEX_CLIENT, AGY_CLIENT, HERMES_CLIENT, COUNCIL_CLIENT, BUILD_CLIENT, ADOPT_CLIENT)
+CLIENTS = (CLAUDE_CLIENT, CODEX_CLIENT, AGY_CLIENT, HERMES_CLIENT, MUSE_CLIENT, GROK_CLIENT, OPENCODE_CLIENT, COUNCIL_CLIENT, BUILD_CLIENT, ADOPT_CLIENT)
 
 #: An adoption runs for up to thirty minutes; the client stops the CLI at its
 #: own deadline (adopt_lane_client.DEADLINE_S, 1700 s) so its result file is
@@ -215,6 +221,8 @@ CLIS = {
     "codex": ("codex", "UNITARES_CODEX_CLI"),
     "antigravity": ("agy", "UNITARES_ANTIGRAVITY_CLI"),
     "hermes": ("hermes", "UNITARES_HERMES_CLI"),
+    "muse": ("muse", "UNITARES_MUSE_CLI"),
+    "opencode": ("opencode", "UNITARES_OPENCODE_CLI"),
 }
 #: Hosts the dialectic reviewer understands (its profile carries only these CLIs).
 REVIEWER_CLI_HOSTS = ("claude", "codex", "antigravity")
@@ -275,6 +283,21 @@ def server_settings(sources: list[dict[str, str]], names: tuple[str, ...],
 
 def _executable(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
+
+
+def _python_imports_cursor_sdk(python: str) -> bool:
+    """Whether this interpreter can import the optional Grok Build SDK."""
+    if not _executable(Path(python)):
+        return False
+    try:
+        import subprocess
+        completed = subprocess.run(
+            [python, "-I", "-c", "import cursor_sdk"],
+            check=False, capture_output=True, timeout=4,
+        )
+        return completed.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def find_cli(name: str, override: str, home: str, *, hermes_home: str = "") -> str | None:
@@ -358,6 +381,48 @@ def antigravity_profile(*, repo_root: str, python: str, cli: str, user: str) -> 
         repo_root=repo_root, python=python, client=AGY_CLIENT, cli=cli, user=user,
         inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"], fixed={},
         prompt_max=AGY_PROMPT_MAX_BYTES, timeout_var=True)
+
+
+def muse_profile(*, repo_root: str, python: str, cli: str, user: str,
+                 default_model: str | None = None) -> dict[str, Any]:
+    # Muse reads its Meta login from the macOS keychain / ~/.config/muse.
+    # Optional operator default travels as HA_DEFAULT_MODEL.
+    fixed: dict[str, str] = {}
+    if default_model:
+        fixed["HA_DEFAULT_MODEL"] = default_model
+    return host_profile(
+        repo_root=repo_root, python=python, client=MUSE_CLIENT, cli=cli, user=user,
+        inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"],
+        fixed=fixed, prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
+
+
+def opencode_profile(*, repo_root: str, python: str, cli: str, user: str,
+                     default_model: str | None = None) -> dict[str, Any]:
+    # OpenCode reads its login from HOME / XDG data. The client isolates
+    # XDG_CONFIG_HOME itself. Optional operator default travels as HA_DEFAULT_MODEL.
+    fixed: dict[str, str] = {}
+    if default_model:
+        fixed["HA_DEFAULT_MODEL"] = default_model
+    return host_profile(
+        repo_root=repo_root, python=python, client=OPENCODE_CLIENT, cli=cli, user=user,
+        inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR",
+                 "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"],
+        fixed=fixed, prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
+
+
+def grok_profile(*, repo_root: str, python: str, cli: str, user: str,
+                 default_model: str | None = None) -> dict[str, Any]:
+    # Grok consult uses cursor_sdk in the interpreter named by cli, which may
+    # differ from the shared profile Python. The client is launched with -I,
+    # so discovery must probe that same interpreter with -I. CURSOR_API_KEY is
+    # not inherited; a saved Grok Build login is enough when the SDK can see it.
+    fixed: dict[str, str] = {}
+    if default_model:
+        fixed["HA_DEFAULT_MODEL"] = default_model
+    return host_profile(
+        repo_root=repo_root, python=cli, client=GROK_CLIENT, cli=cli, user=user,
+        inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"],
+        fixed=fixed, prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
 
 
 def hermes_profile(*, repo_root: str, python: str, cli: str, user: str,
@@ -579,6 +644,12 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
                    hermes_provider: str | None = None,
                    hermes_model: str | None = None,
                    hermes_home: str | None = None,
+                   muse_cli: str | None = None,
+                   muse_model: str | None = None,
+                   grok_cli: str | None = None,
+                   grok_model: str | None = None,
+                   opencode_cli: str | None = None,
+                   opencode_model: str | None = None,
                    codex_app_server: bool = True,
                    reviewer: dict[str, Any] | None = None,
                    council_roots: list[str] | None = None,
@@ -619,6 +690,15 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
         profiles["host.hermes"] = hermes_profile(
             cli=hermes_cli, provider=hermes_provider, default_model=hermes_model,
             hermes_home=hermes_home, **common)
+    if muse_cli:
+        profiles["host.muse"] = muse_profile(
+            cli=muse_cli, default_model=muse_model, **common)
+    if grok_cli:
+        profiles["host.grok"] = grok_profile(
+            cli=grok_cli, default_model=grok_model, **common)
+    if opencode_cli:
+        profiles["host.opencode"] = opencode_profile(
+            cli=opencode_cli, default_model=opencode_model, **common)
     return {"schema": SCHEMA, "profiles": profiles}
 
 
@@ -795,6 +875,8 @@ def main(argv: list[str] | None = None) -> int:
     sources += [read_plist_env(path) for path in args.launchd_plist]
     names = (*(override for _, override in CLIS.values()),
              "HERMES_HOME", "UNITARES_HERMES_PROVIDER", "UNITARES_HERMES_MODEL",
+             "UNITARES_MUSE_MODEL", "UNITARES_GROK_MODEL", "UNITARES_GROK_CLI",
+             "UNITARES_OPENCODE_MODEL",
              "UNITARES_CODEX_APP_SERVER_INSTRUMENTATION", "UNITARES_GOVERNANCE_URL",
              "GOVERNANCE_URL", "UNITARES_INFERENCE_HOSTS_FILE",
              *reviewer_config.REVIEWER_PROFILE_SETTINGS)
@@ -816,6 +898,25 @@ def main(argv: list[str] | None = None) -> int:
         if found[host] is None:
             print(f"orchestrator-profiles: no {name} CLI found; host.{host} omitted",
                   file=sys.stderr)
+    grok_override = settings.get("UNITARES_GROK_CLI", "").strip()
+    if grok_override:
+        grok_candidate = Path(os.path.expanduser(grok_override))
+        if not grok_candidate.is_absolute():
+            raise SystemExit(f"the grok CLI override must be an absolute path: {grok_override}")
+        grok_python = os.path.abspath(grok_candidate)
+    else:
+        grok_python = python
+    found["grok"] = grok_python if _python_imports_cursor_sdk(grok_python) else None
+    if found["grok"] is None:
+        print("orchestrator-profiles: cursor_sdk not importable; host.grok omitted",
+              file=sys.stderr)
+    elif not grok_override:
+        print(
+            "orchestrator-profiles: host.grok uses "
+            f"{grok_python}; set UNITARES_GROK_CLI to that interpreter "
+            "before enabling launch profiles",
+            file=sys.stderr,
+        )
 
     roots = council_roots(args.council_root, account.pw_dir)
     if not roots:
@@ -876,6 +977,12 @@ def main(argv: list[str] | None = None) -> int:
         hermes_provider=settings.get("UNITARES_HERMES_PROVIDER", "").strip() or None,
         hermes_model=settings.get("UNITARES_HERMES_MODEL", "").strip() or None,
         hermes_home=hermes_home or None,
+        muse_cli=found.get("muse"),
+        muse_model=settings.get("UNITARES_MUSE_MODEL", "").strip() or None,
+        grok_cli=found.get("grok"),
+        grok_model=settings.get("UNITARES_GROK_MODEL", "").strip() or None,
+        opencode_cli=found.get("opencode"),
+        opencode_model=settings.get("UNITARES_OPENCODE_MODEL", "").strip() or None,
         codex_app_server=flag_on(settings.get("UNITARES_CODEX_APP_SERVER_INSTRUMENTATION")),
         reviewer=reviewer, council_roots=roots, build=build, adopt=adopt,
         projects=projects))

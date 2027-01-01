@@ -183,6 +183,11 @@ def _raw_excerpt_details(adapter_result: Dict[str, Any]) -> Dict[str, Any]:
     return details
 
 
+def _named_model(value: Any) -> str | None:
+    """A model name, or None for a missing or blank one."""
+    return value.strip() or None if isinstance(value, str) else None
+
+
 async def run_delegated_inference(
     request: DelegatedInferenceRequest,
 ) -> InferenceOutcome:
@@ -230,7 +235,7 @@ async def run_delegated_inference(
                 # Use its first supported, enabled entry; availability is
                 # checked below, so a failure never silently changes providers.
                 candidates = [
-                    hid for hid in job.prefer if hid in reachable
+                    hid for hid in job.automatic_order if hid in reachable
                     and config.hosts[hid].enabled
                     and hid not in host_adapter_disabled_hosts()
                 ]
@@ -244,24 +249,22 @@ async def run_delegated_inference(
                 ]
                 host_id = candidates[0] if len(candidates) == 1 else None
             if not candidates:
-                # Nothing to choose between: report the missing host rather
-                # than a selection that passing host_id could not satisfy.
                 needs_extension = not host_adapter_lane_configured() and any(
                     item.get("extension") == HOST_ADAPTER_EXTENSION
                     for item in reachable.values()
                 )
+                hint = "Configure and enable a host listed by list_inference_hosts."
+                if needs_extension:
+                    hint = host_adapter_note()
+                elif job and job.explicit_only:
+                    hint = "Pass host_id for an enabled explicit-only host or configure an automatic host."
                 return InferenceOutcome.failed(
-                    "No enabled, configured and available inference host can "
-                    "serve delegate_inference",
+                    "No inference host is eligible for automatic delegation",
                     code="INFERENCE_HOST_UNAVAILABLE",
                     category="system_error",
                     details={"reason": "no_eligible_host"},
                     recovery={
-                        "action": (
-                            "Use consult(effort='standard') for the local lane. "
-                            + (host_adapter_note() if needs_extension else
-                               "Configure and enable a host listed by list_inference_hosts.")
-                        ),
+                        "action": "Use consult(effort='standard') for the local lane. " + hint,
                         "related_tools": ["consult", "list_inference_hosts"],
                     },
                 )
@@ -593,7 +596,12 @@ async def run_delegated_inference(
         "model_reporting_status": adapter_provenance.get("model_reporting_status"),
         "model_substitution_status": adapter_provenance.get("model_substitution_status"),
         "model_reroutes": adapter_provenance.get("model_reroutes") or [],
-        "model_requested": request.model,
+        # A host client may pin a model when the caller names none (Antigravity
+        # does); report the model actually asked for.
+        "model_requested": (
+            _named_model(request.model)
+            or _named_model(adapter_provenance.get("model_requested"))
+        ),
         "task_type": request.task_type,
         "privacy_class": host.get("privacy_class"),
         "cost_class": host.get("cost_class"),

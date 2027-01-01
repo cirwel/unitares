@@ -180,7 +180,8 @@ def _get_routes_in(mod, source: str) -> list[tuple[str, object]]:
 # 54 -> 55: /v1/audit/volume-summary replaces BEAM Sentinel AuditVolumeWatch
 # direct Postgrex queries with a _check_http_auth-gated read-only route.
 # 55 -> 56: /auth/connectors; operator/session gated, never public.
-EXPECTED_GET_ROUTES = 56
+# 56 -> 57: /v1/file-claims; REST auth for totals, operator access for details.
+EXPECTED_GET_ROUTES = 57
 
 
 def test_route_registry_is_readable():

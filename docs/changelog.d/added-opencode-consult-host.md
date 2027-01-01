@@ -1,0 +1,1 @@
+- **consult:** `opencode:host-adapter` joins the thorough consult lane. OpenCode runs hosted DeepSeek read-only in an empty workspace with tools denied. It answers from the brief and does not read a `project_dir`.

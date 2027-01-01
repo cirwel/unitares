@@ -2401,6 +2401,43 @@ def test_disabled_and_declared_hosts_are_skipped_with_reasons(hosts_file):
 
 
 @pytest.mark.asyncio
+async def test_explicit_only_skips_initial_selection_and_failover(monkeypatch, hosts_file):
+    claude, codex, agy = "claude:host-adapter", "codex:host-adapter", "antigravity:host-adapter"
+    calls = _thorough_as(monkeypatch, caller=SessionSignals(), available=_ALL_HOSTS,
+                         results={codex: _quota_failure(), agy: _served_by(agy)})
+    for order in ([claude, codex, agy], [codex, claude, agy]):
+        hosts_file(json.dumps({"version": 1, "jobs": {"consult.thorough": {
+            "prefer": order, "explicit_only": [claude]}}}))
+        parsed = _payload(await co.handle_consult(
+            {"brief": "q", "effort": "thorough", "privacy": "cloud_allowed"}))
+        assert parsed["success"] is True
+        assert calls == [codex, agy]
+        assert [(s["host_id"], s["reason"]) for s in parsed["skipped"]] == [(claude, "explicit_only")]
+        assert claude not in co._thorough_plan(None).peers
+        assert co._thorough_plan("openai", reads_project=True).peers == ()
+        calls.clear()
+
+
+@pytest.mark.asyncio
+async def test_explicit_only_permits_pins_and_council_but_no_automatic_choice(monkeypatch, hosts_file):
+    hosts = ["claude:host-adapter", "codex:host-adapter"]
+    hosts_file(json.dumps({"version": 1, "jobs": {"consult.thorough": {
+        "prefer": hosts, "explicit_only": hosts}}}))
+    calls = _thorough_as(monkeypatch, caller=SessionSignals(), available=_ALL_HOSTS,
+                         results={h: _served_by(h) for h in hosts})
+    args = {"brief": "q", "effort": "thorough", "privacy": "cloud_allowed"}
+    blocked = _payload(await co.handle_consult(args))
+    assert "CONSULT_NO_ELIGIBLE_HOST" in json.dumps(blocked)
+    assert "explicit_only" in json.dumps(blocked) and "Pass host_id" in json.dumps(blocked)
+    assert calls == []
+    assert _payload(await co.handle_consult(dict(args, host_id=hosts[0])))["success"]
+    assert calls == [hosts[0]]
+    calls.clear()
+    assert _payload(await co.handle_consult(_council_args(host_ids=hosts)))["answered"] == 2
+    assert sorted(calls) == hosts
+
+
+@pytest.mark.asyncio
 async def test_broken_hosts_file_refuses_thorough_but_not_standard(monkeypatch, hosts_file):
     hosts_file("version: 1\njobs:\n  summarize: { prefer: [ollama:local] }\n")
     thorough = AsyncMock(side_effect=AssertionError("must not delegate"))
@@ -2550,6 +2587,24 @@ async def test_family_reaches_the_compact_result(monkeypatch):
     parsed = _payload(await co.handle_consult(
         {"brief": "q", "effort": "thorough", "privacy": "cloud_allowed"}))
     assert parsed["family"] == "anthropic"
+
+
+@pytest.mark.parametrize("pin, family", [
+    ("gemini-4-neon-high", "google"),
+    # agy also serves other labs' models; the host's family is not theirs.
+    ("claude-opus-5-5-high", None),
+])
+@pytest.mark.asyncio
+async def test_an_antigravity_run_takes_google_only_for_a_google_pin(monkeypatch, pin, family):
+    served = _served_by("antigravity:host-adapter")
+    served.inference.update(model_used=None, model_requested=pin,
+                            model_reporting_status="pinned_model_accepted")
+    _thorough_as(monkeypatch, caller=SessionSignals(), available={"antigravity:host-adapter"},
+                 results={"antigravity:host-adapter": served})
+    parsed = _payload(await co.handle_consult(
+        {"brief": "q", "host_id": "antigravity:host-adapter", "privacy": "cloud_allowed"}))
+    assert parsed["success"] is True
+    assert parsed.get("family") == family
 
 
 @pytest.mark.asyncio

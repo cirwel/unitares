@@ -23,12 +23,13 @@ def test_state_file_paths():
     """Test that state files use correct paths"""
     print("Testing state file paths...")
     
+    from src import agent_monitor_state as ams
     from src.agent_state import get_state_file
     
     test_agent_id = "test_org_verification"
     state_file = get_state_file(test_agent_id)
     
-    expected_path = project_root / "data" / "agents" / f"{test_agent_id}_state.json"
+    expected_path = Path(ams.project_root) / "data" / "agents" / f"{test_agent_id}_state.json"
     
     if str(state_file) == str(expected_path):
         print("  ✅ State file path correct")

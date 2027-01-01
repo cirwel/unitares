@@ -282,6 +282,9 @@ TOOL_META: Tuple[ToolMeta, ...] = (
     # Resident progress pulse
     ToolMeta("record_progress_pulse", category="core", tier="common", operation="write", stability=BETA,
              related_to=('process_agent_update', 'sync_state')),
+    # -- Added 2026-12-31: read-only agent mailbox; off until the operator configures it
+    ToolMeta("agent_mail", category="core", tier="common", operation="read", stability=EXPERIMENTAL,
+             related_to=('search_shared_memory', 'store_finding')),
 )
 
 

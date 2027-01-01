@@ -154,6 +154,33 @@ def test_provisional_checkin_leads_with_accepted_receipt():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["receipt", "compact", "full"])
+async def test_key_conflict_has_retry_guidance_instead_of_a_receipt(mode):
+    raw = checkpoint_boundary_response(
+        SimpleNamespace(agent_id=_AGENT), code="CHECKPOINT_KEY_CONFLICT",
+        message="This idempotency key is already bound to different submitted check-in content.",
+    )
+    envelope = await _normalize(raw, mode)
+    assert envelope["success"] is False and "checkpoint" not in envelope
+    assert envelope["error_code"] == "CHECKPOINT_KEY_CONFLICT"
+    assert "original" in envelope["next_action"] and "new key" in envelope["next_action"]
+    assert "acknowledgement" not in json.dumps(envelope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["receipt", "compact", "full"])
+async def test_checkpoint_refusal_never_describes_an_acknowledgement(mode):
+    message = "Agent is waiting_input. Call agent(action='resume') before retrying sync_state."
+    raw = checkpoint_boundary_response(
+        SimpleNamespace(agent_id=_AGENT), code="CHECKPOINT_REFUSED", message=message,
+    )
+    envelope = await _normalize(raw, mode)
+    assert envelope["success"] is False
+    assert envelope["next_action"] == envelope["error"] == message
+    assert "checkpoint" not in envelope
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["auto", "compact", "full", "verbose"])
 @pytest.mark.parametrize("kind", ["replay", "failed", "unconfirmed"])
 async def test_receipt_only_service_responses_never_infer_operational_permission(kind, mode):

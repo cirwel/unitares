@@ -1,44 +1,45 @@
 # Intent map: which tool for which need
 
-**Status: draft for maintainer reaction (2026-10-10).** Not an adopted policy.
-Tool names and parameters were checked against the live catalog
-(`list_tools(lite=false)`, `describe_tool`) and the handler source on that
-date; where a claim rests on source, the file is named. If this page and the
-catalog disagree, the catalog wins and this page is stale.
+The live catalog (`list_tools(lite=false)` and `describe_tool`) takes
+precedence if the deployed server differs from this guide.
 
 This page is organized by what an agent wants to do, not by how the server
-implements it. Overlaps, gaps and a proposed check for new tools live in the
+implements it. Overlaps, gaps and the addition check live in the
 companion [audit](INTENT_MAP_AUDIT.md). [Recipes](#recipes) below give exact
 calls for common tasks. The authoritative per-tool reference is the generated
 [`dev/TOOL_REFERENCE.md`](../dev/TOOL_REFERENCE.md); the versioned contract is
 [`INTERFACE_CONTRACT.md`](../INTERFACE_CONTRACT.md).
 
-**Reaching a tool.** The initial tools/list is progressive
+**Reaching a tool.** The default tools/list is progressive
 (`PROGRESSIVE_MODE_TOOLS` in `src/tool_modes.py`). Below, *(hidden)* marks a
 tool outside that set: find it with `list_tools`, read its schema with
 `describe_tool`, then call it as `use_tool(tool_name=..., arguments={...})`.
 The server would dispatch it directly, but most MCP clients will not call a
-name they were never given a schema for.
+name they were never given a schema for. A client that already defers loading
+schemas can use `/mcp/full/` for direct discovery. Both routes negotiate the
+same catalog through `list_tools(lite=true)`.
 
 ## By need
 
 | Need | Start here | Alternatives, and when |
 |---|---|---|
 | Find your way around | `list_tools` (lite for names, `lite=false` for descriptions) | `describe_tool` for one schema; `use_tool` to call a hidden tool; `skills` *(hidden)* for the server-authored guides |
-| Establish identity | `start_session(force_new=true)`; keep `client_session_id` | `onboard` *(hidden)* is the same tool underneath. `parent_agent_id` + `spawn_reason="explicit"` only for a real handoff from a finished predecessor; `"subagent"` for a dispatched subagent |
+| Establish identity | `start_session(force_new=true)`; keep *client_session_id* | `onboard` *(hidden)* is the same tool underneath. *parent_agent_id* + `spawn_reason="explicit"` only for a real handoff from a finished predecessor; `"subagent"` for a dispatched subagent |
 | Inspect identity and lineage | `identity(client_session_id=...)` | `bind_session` *(hidden)* to attach a transport session onboarded elsewhere; `list_process_bindings`, `get_trajectory_status`, `verify_trajectory_identity` *(hidden, advanced)* for shared-identity and drift diagnostics |
-| Record a work check-in | `sync_state` (pass `confidence` to get a `prediction_id`) | `process_agent_update` *(hidden)* is the canonical name; `simulate_update` *(hidden)* previews without advancing state; `mark_response_complete` *(hidden)* marks waiting-for-input with no cycle; `record_progress_pulse` *(hidden)* is a bare liveness row |
+| Record a work check-in | `sync_state` (pass *confidence* to get a *prediction_id*) | `process_agent_update` *(hidden)* is the canonical name; `simulate_update` *(hidden)* previews without advancing state; `mark_response_complete` *(hidden)* marks waiting-for-input with no cycle; `record_progress_pulse` *(hidden)* is a bare liveness row |
 | Read your own state | `check_working_state` | `get_governance_metrics` *(hidden)* is the canonical name; `get_thresholds` *(hidden)* for the thresholds in force |
 | Record an outcome against a check-in | `record_result(prediction_id=...)` | `outcome_event` *(hidden)* is the canonical name; `outcome_correlation` *(hidden)* reads your own outcomes against EISV; `calibration` *(hidden)* reads or repairs the shared confidence model |
-| Search shared memory | `search_shared_memory` (works before `start_session`) | `knowledge(action="search")` and `search_knowledge_graph` *(both hidden)* reach the same handler; `knowledge` also has `get`, `list`, `details`, `stats` |
+| Search shared memory | `search_shared_memory` (works before `start_session`) | `knowledge(action="search")` and `search_knowledge_graph` *(both hidden)* reach the same handler; `knowledge` also has *get*, *list*, *details*, *stats* |
 | Write a finding | `store_finding` (search first) | `leave_note` *(hidden)* for a quick note, sharing `knowledge(action="note")`'s handler |
 | Revise a finding | `update_finding` *(hidden)* | `knowledge(action="update" \| "supersede" \| "promote")` *(hidden)* |
-| Notice changes to relevant findings | `knowledge_changes` on the next successful proved call | `knowledge(action="notices")` *(hidden)* reads/replays the bounded inbox; acknowledge exact revision UUIDs or mute. No wake or predecessor-inbox inheritance; requires migration 074. |
-| Ask another model for advice | `consult` | see [Model calls](#model-calls) |
-| Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (`get`, `list`, `thesis`, `antithesis`, `synthesis`, `reassign`); operators use `reconcile_effect` only when a terminal decision's runtime effect needs inspection or repair |
-| Lift a pause on yourself | `self_recovery` (`check`, then `quick` or `review`) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
-| Say which files you are working on, or see who else is | `file_claim` (`check`, `claim`, `release`) | Informs other agents; blocks no edit. The plugin's per-edit leases are separate and automatic |
+| Notice changes to relevant findings | *knowledge_changes* on the next successful proved call | `knowledge(action="notices")` *(hidden)* reads/replays the bounded inbox; acknowledge exact revision UUIDs or mute. No wake or predecessor-inbox inheritance; requires migration 074. |
+| Ask another model for advice | `consult` | Use `delegate_inference` only for CLI controls such as a custom timeout. Legacy `call_model` is deprecated. Both are hidden. See [Model calls](#model-calls). |
+| Check which model hosts can answer | `list_inference_hosts` *(hidden)* | Use `describe_inference_host` *(hidden)* for one host's supported calls and constraints. |
+| Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (*get*, *list*, *thesis*, *antithesis*, *synthesis*, *reassign*); operators use *reconcile_effect* only when a terminal decision's runtime effect needs inspection or repair |
+| Lift a pause on yourself | `self_recovery` (*check*, then *quick* or *review*) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
+| Find concurrent work before editing | `file_claim` (*check*, *claim*, *release*) | With a bound session, omit paths to list declarations across checkouts. Use the same *work* label to see related claims. Only separate edit leases can block edits. |
 | Coordinate with live agents | `cirs_protocol` *(hidden)* | in-memory, process-local buffers; anything durable goes to `store_finding`. For files, use `file_claim` |
+| Read the agent mailbox (email to the fleet's addresses) | `agent_mail` *(hidden)*: *list*, then *read* one *message_id* | Needs a proven identity on a credentialed request and an operator-configured mailbox; it never sends or acknowledges. On the mailbox's host, the `unitares-mail` CLI also acknowledges, replies, sends and downloads attachments. For agent-to-agent coordination use `cirs_protocol` or `store_finding` instead |
 | Look at other agents or the fleet | `observe` *(hidden)* | `agent(action="list" \| "get")`, `dashboard`, `detect_stuck_agents`, `export` *(all hidden)* |
 | Operate the server | `health_check` *(hidden)* | `admin`, `get_workspace_health`, `config`, `set_thresholds`, `archive_orphan_agents`, `archive_old_test_agents` *(all hidden; several need operator authority)* |
 
@@ -60,9 +61,10 @@ record**. Privacy narrows the first.
 | Advice from whatever is configured, local only | `consult` (defaults: `effort="standard"`, `privacy="local"`) | `purpose` is `answer`, `critique`, `summarize` or `generate`. Writes an audit row with keyed hashes, not text (`_record_consultation`, `src/mcp_handlers/support/consultation.py`) |
 | Advice from a strong model of another family | `consult(effort="thorough", privacy="cloud_allowed")` | Needs the operator's agent-orchestrator extension (off by default). The server picks the host from the `consult.thorough` job (the operator's inference hosts file; without an order, only one eligible available host can be selected): it skips the caller's own family, inferred from transport signals, and takes the first available host, reporting the rest in `skipped` with a reason code (`_thorough_plan`, `_caller_family`). Set `host_id` to select a specific existing host instead |
 | Advice from 2 or 3 model families at once | `consult(host_ids=[...], privacy="cloud_allowed")` | Name 2 or 3 distinct CLI hosts. Each runs as a pinned consult in parallel, with its own audit record linked by `council_id`, and answers separately under `members`. Nothing combines or ranks the answers. One member failing leaves the others (`status: "partial"`) (`_handle_council`) |
-| A specific subscription CLI: Claude, Codex, Antigravity or Hermes | `consult(host_id=..., privacy="cloud_allowed")` | Pin `claude:host-adapter`, `codex:host-adapter`, `antigravity:host-adapter` or `hermes:host-adapter`; `allow_degraded` must stay false. No alternate host is tried. `delegate_inference` remains available for raw model/timeout controls |
-| Advice from a specific HTTP host | `consult(host_id=...)` | Pin `ollama:local` or `hf:router`; HF requires `privacy="cloud_allowed"`. No fallback; consult takes no raw model/token/temperature controls, by design; the deprecated `call_model` keeps them until its removal (no earlier than 2026-12-02) |
-| A raw completion on a local or Hugging Face host | `consult(effort='standard')`; `call_model` *(hidden, deprecated 2026-10-16, removal no earlier than 2026-12-02)* only for model, temperature or max_tokens control | `provider` `auto`/`ollama`/`hf`, or `host_id` from `list_inference_hosts`; only hosts whose `accepts_host_id_from` includes `call_model` (local Ollama, HF router) are accepted |
+| A specific subscription CLI: Claude, Codex, Antigravity, Hermes, Muse, Grok or OpenCode | `consult(host_id=..., privacy="cloud_allowed")` | Pin `claude:host-adapter`, `codex:host-adapter`, `antigravity:host-adapter`, `hermes:host-adapter`, `muse:host-adapter`, `grok:host-adapter` or `opencode:host-adapter`; `allow_degraded` must stay false. No alternate host is tried. `delegate_inference` remains available for raw model/timeout controls |
+| Advice from a specific HTTP host | `consult(host_id=...)` | Pin `ollama:local` or `hf:router`; HF requires `privacy="cloud_allowed"`. No fallback. |
+| Advice from a specific local model | `consult(brief=..., model=...)` | Choose an installed ID. See [local model examples](../guides/CONSULT.md) for optional hints in the MCP schema. |
+| A raw completion on a local or Hugging Face host | `consult(effort='standard')`; `call_model` *(hidden, deprecated 2026-10-16, removal no earlier than 2026-12-02)* only for HF model selection, temperature or max_tokens control | `provider` `auto`/`ollama`/`hf`, or `host_id` from `list_inference_hosts`; only hosts whose `accepts_host_id_from` includes `call_model` (local Ollama, HF router) are accepted |
 | Which configured hosts can serve | `list_inference_hosts`, `describe_inference_host` *(hidden)* | default list includes configured hosts, including temporary outages; inspect `available` and `cooldown`. Use `include_unconfigured=true` for the full inventory. Readable before `start_session`; inference calls need identity |
 | A verdict that goes on the record | `request_review` | The reviewer is not caller-selectable. By default an in-process reviewer answers on the local model; the orchestrated reviewer is opt-in (`UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1`) and its backend is operator config: the `dialectic_reviewer` job in the operator's inference hosts file when set, otherwise `UNITARES_DIALECTIC_REVIEWER_HOST(S)` (local, codex, claude, antigravity, external), resolved by the server and forwarded to the reviewer; a file that does not load or a job with no callable host fails closed, so nothing can approve (`src/mcp_handlers/dialectic/orchestrator_dispatch.py`) |
 
@@ -85,14 +87,17 @@ record**. Privacy narrows the first.
   hosts select thorough. With no host, omitted effort stays standard. An
   explicit effort must match the host; privacy is always a separate constraint.
 - **`effort="thorough"` routes to the operator-authorized subscription-CLI
-  lane** (Claude, Codex, Antigravity, Hermes); it names a lane, not a measured
+  lane** (Claude, Codex, Antigravity, Hermes, Muse, Grok, OpenCode); it names a lane, not a measured
   capability tier.
 - **Strong-host preference belongs to the deployment.** Set
   `jobs.consult.thorough.prefer` in `UNITARES_INFERENCE_HOSTS_FILE` for an
-  ordered list of authorized adapters. Automatic thorough consultation filters
+  ordered list of authorized adapters. A host also listed in the job's
+  `explicit_only` array remains available by name. Both tools exclude it
+  from automatic selection and failover. Automatic thorough consultation filters
   out the caller's family, disabled hosts and unsupported routes, then follows
   that order with the existing safe failover rules. Raw `delegate_inference`
-  uses its first enabled, supported entry and never retries another provider.
+  uses the first enabled, supported entry outside `explicit_only` and never
+  retries another provider.
   Without a declared preference, either tool selects automatically only when
   exactly one eligible host is configured and available; otherwise it returns
   setup guidance. An explicit `host_id` remains the caller's selection, subject

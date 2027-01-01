@@ -126,6 +126,24 @@ _THOROUGH_HOST_ROUTES = {
         "hermes_host_adapter",
         "operator_authorized_external",
     ),
+    "muse:host-adapter": (
+        "agent_orchestrator",
+        "muse:host-adapter",
+        "muse_host_adapter",
+        "operator_authorized_external",
+    ),
+    "grok:host-adapter": (
+        "agent_orchestrator",
+        "grok:host-adapter",
+        "grok_host_adapter",
+        "operator_authorized_external",
+    ),
+    "opencode:host-adapter": (
+        "agent_orchestrator",
+        "opencode:host-adapter",
+        "opencode_host_adapter",
+        "operator_authorized_external",
+    ),
 }
 
 _STANDARD_HOST_ROUTES = {
@@ -195,6 +213,8 @@ def _thorough_plan(
             static = _skip(host_id, "unconfigured", detail)
         elif entry is not None and not entry.enabled:
             static = _skip(host_id, "disabled", "switched off in the inference hosts file")
+        elif job is not None and host_id in job.explicit_only:
+            static = _skip(host_id, "explicit_only", "Pass host_id to request this host by name")
         elif caller_family is not None and entry is not None and entry.family == caller_family:
             static = _skip(host_id, "excluded_family", f"same family as the caller ({caller_family})")
         elif reads_project and host_id not in PROJECT_READING_HOSTS:
@@ -354,6 +374,14 @@ def _family_of(value: Any) -> str | None:
         return "google"
     if any(m in text for m in ("zhipu", "z-ai", "zai", "chatglm")) or "glm" in tokens:
         return "zhipu"
+    if "grok" in tokens or "xai" in tokens or re.search(
+        r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])", text
+    ):
+        return "xai"
+    if tokens & {"muse", "meta", "llama"}:
+        return "meta"
+    if "deepseek" in tokens:
+        return "deepseek"
     return None
 
 
@@ -528,6 +556,19 @@ def _find_next_peer(
     return None, []
 
 
+#: Antigravity serves models from several labs but reports none; a run is
+#: credited to the pin it accepted, so the host's declared family (google)
+#: holds only for a Google pin. Anything else gets no family here.
+_GOOGLE_MODEL_PREFIXES = ("gemini", "gemma")
+
+
+def _pin_outside_google(safe: Dict[str, Any]) -> bool:
+    if safe.get("model_reporting_status") != "pinned_model_accepted":
+        return False
+    pin = safe.get("model_requested")
+    return not (isinstance(pin, str) and pin.lower().startswith(_GOOGLE_MODEL_PREFIXES))
+
+
 def _safe_provenance(
     outcome: InferenceOutcome,
     *,
@@ -573,7 +614,7 @@ def _safe_provenance(
     # file may set it); declared, not inferred from what the backend says.
     if isinstance(safe.get("host_id"), str):
         family = inference_config.host_family(safe["host_id"])
-        if family is not None:
+        if family is not None and not _pin_outside_google(safe):
             safe["family"] = family
     # Attribution is the dispatch-resolved caller, never a backend assertion.
     safe["requester_uuid"] = requester_uuid
@@ -1022,7 +1063,9 @@ async def _run_thorough_with_failover(
         if reason is None:
             return current, outcome
         remaining_s = (CONSULT_TIMEOUT_S - _CONSULT_CLEANUP_GRACE_S) - elapsed
-        nxt, passed = _find_next_peer(current, tried, remaining_s=remaining_s)
+        nxt, passed = await asyncio.to_thread(
+            _find_next_peer, current, tried, remaining_s=remaining_s
+        )
         if nxt is None:
             return current, outcome
         # Only hosts passed on the way to one that will actually be tried count.
@@ -2329,11 +2372,13 @@ async def handle_consult(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         if loaded.state == "error" or loaded.config is None:
             policy_refusal = _hosts_file_refusal(loaded.error)
         elif selected_host is None:
-            plan = _thorough_plan(
-                _caller_family(), loaded=loaded,
+            plan = await asyncio.to_thread(
+                _thorough_plan,
+                _caller_family(),
+                loaded=loaded,
                 reads_project=arguments.get("project_dir") is not None,
             )
-            chosen, skipped = _thorough_choice(plan)
+            chosen, skipped = await asyncio.to_thread(_thorough_choice, plan)
             thorough_fields.update(
                 thorough_host_id=chosen,
                 thorough_peers=plan.peers,

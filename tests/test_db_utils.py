@@ -374,6 +374,7 @@ TRUNCATE_TABLES = [
     "core.onboard_pins",
     "core.oauth_state",
     "core.provider_cooldowns",
+    "core.registry_versions",
     "core.sessions",
     "core.identities",
     "core.agents",

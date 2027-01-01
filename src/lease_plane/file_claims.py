@@ -276,7 +276,7 @@ def build_app(bearer: str) -> Any:
             except ValueError as exc:  # Also what is not JSON.
                 return reply(422, {"ok": False, "error": "schema_invalid", "detail": str(exc)})
             except Exception:
-                logger.exception("file claims: a request failed")
+                logger.exception("edit leases: a request failed")
                 return reply(503, {"ok": False, "error": "service_unavailable", "reason": "internal error"})
         return answer
 
@@ -336,14 +336,14 @@ async def answering(*, main_port: int | None = None) -> AsyncIterator[None]:
         port = int(raw_port) if raw_port else DEFAULT_PORT
     except ValueError:
         logger.warning(
-            "file claims are off: UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got %r",
+            "edit leases are off: UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got %r",
             raw_port,
         )
         yield
         return
     if not 0 < port < 65536:
         logger.warning(
-            "file claims are off: UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got %r",
+            "edit leases are off: UNITARES_LEASE_PLANE_HTTP_PORT must be a port number (1-65535); got %r",
             raw_port,
         )
         yield
@@ -351,7 +351,7 @@ async def answering(*, main_port: int | None = None) -> AsyncIterator[None]:
     # The main server binds after this; taking its port would stop it starting.
     if port == main_port:
         logger.warning(
-            "file claims are off: port %d is used by the main server; "
+            "edit leases are off: port %d is used by the main server; "
             "set UNITARES_LEASE_PLANE_HTTP_PORT to another port",
             port,
         )
@@ -360,7 +360,7 @@ async def answering(*, main_port: int | None = None) -> AsyncIterator[None]:
     sock, reason = _listening_socket(port)
     if sock is None:
         logger.warning(
-            "file claims are off: %s; set UNITARES_LEASE_PLANE_HTTP_PORT to another port",
+            "edit leases are off: %s; set UNITARES_LEASE_PLANE_HTTP_PORT to another port",
             reason,
         )
         yield
@@ -381,10 +381,10 @@ async def answering(*, main_port: int | None = None) -> AsyncIterator[None]:
         task = asyncio.create_task(server.serve(sockets=[sock]), name="unitares-file-claims")
     except Exception:
         sock.close()
-        logger.exception("file claims are off: the listener could not be set up")
+        logger.exception("edit leases are off: the listener could not be set up")
         yield
         return
-    logger.info("file claims: answering the coding-agent plugin on 127.0.0.1:%d", port)
+    logger.info("edit leases: answering the coding-agent plugin on 127.0.0.1:%d", port)
     try:
         yield
     finally:
@@ -392,6 +392,6 @@ async def answering(*, main_port: int | None = None) -> AsyncIterator[None]:
         try:
             await task
         except (SystemExit, Exception):
-            logger.exception("file claims: the listener failed")
+            logger.exception("edit leases: the listener failed")
         # A server told to stop before it had started leaves its socket open.
         sock.close()

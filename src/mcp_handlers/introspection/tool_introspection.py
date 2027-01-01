@@ -5,7 +5,7 @@ Extracted from admin.py for maintainability.
 """
 
 import json
-from typing import Dict, Any, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 from mcp.types import TextContent
 from src.mcp_compat import get_tool_input_schema
 from ..utils import success_response, error_response
@@ -581,7 +581,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             {"name": t["name"]}
             for t in tools_list
         ]
-        # Sort by workflow order (onboard first) or usage if progressive enabled
+        # Keep explicit usage ranking when available, otherwise lead with workflow names.
         if progressive and usage_data:
             # Re-order lite tools by usage (they're already filtered from tools_list which was ordered)
             lite_tools_dict = {t["name"]: t for t in lite_tools}
@@ -590,8 +590,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         else:
             # Default workflow order
             order = [
-                "start_session", "sync_state", "check_working_state",
-                "search_shared_memory", "record_result", "consult", "request_review",
+                *AGENT_WORKFLOW_ALIASES, "consult",
                 "onboard", "identity", "process_agent_update",
                 "get_governance_metrics", "list_tools", "describe_tool",
                 "agent", "knowledge", "dialectic", "health_check",
@@ -764,12 +763,12 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             "for_new_agents": [
                 {
                     "category": "identity",
-                    "tools": ["onboard", "identity"],
+                    "tools": ["start_session", "identity"],
                     "why": "Create your identity and get started"
                 },
                 {
                     "category": "core",
-                    "tools": ["process_agent_update", "get_governance_metrics"],
+                    "tools": ["sync_state", "check_working_state"],
                     "why": "Share your work and check your state"
                 }
             ],
