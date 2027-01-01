@@ -58,9 +58,9 @@ changes a shipped path without one of these:
   continues;
 - an exemption, below.
 
-The release pull request (its diff changes `VERSION`), a dependabot bump the
-release gate excludes as inert, and a PR opened before the check landed are
-exempt.
+Release bookkeeping (a diff that changes `VERSION` or `PUBLISHED_VERSION`:
+the release PR and the pin PR after promotion), a dependabot bump the release
+gate excludes as inert, and a PR opened before the check landed are exempt.
 
 ## Exemptions
 
@@ -72,7 +72,8 @@ no-user-effect: the new test helper moves no installed file; only the suite impo
 ```
 
 A revert of a change merged since the last release uses
-`superseded #NNNN: <why>` and must delete that change's entry in the same PR. Use a slug that
+`superseded #NNNN: <why>` and must delete every fragment that change added
+(its entry or its exemption) in the same PR. Use a slug that
 names your change, not a generic one, so two open PRs cannot collide. The
 claim is in the diff for the reviewer, the check prints it beside the
 shipped paths it covers, and the release gate lists each claim on a shipped

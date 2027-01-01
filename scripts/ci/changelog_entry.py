@@ -18,11 +18,12 @@ A pull request passes when one of these holds:
   a follow-up joins the entry of the change it continues;
 - it adds an exemption, `docs/changelog.d/exempt-<slug>.md`, whose body is
   `no-user-effect: <why>`, or `superseded #A: <why>` for a revert of #A
-  merged since the base branch last changed VERSION, that deletes #A's
-  entry. The claim sits in the diff, this check prints it beside the shipped
+  merged since the base branch last changed VERSION, that deletes every
+  fragment #A added. The claim sits in the diff, this check prints it beside the shipped
   paths it covers, and the release cut lists each one on a shipped path for
   the release review to rule on;
-- its diff changes VERSION (the release pull request);
+- its diff changes VERSION or PUBLISHED_VERSION (the release pull request,
+  or the pin pull request promotion opens after it);
 - it is a dependabot pull request, titled as one, whose bump the coverage
   gate excludes as inert;
 - it was opened before this check landed on its base branch.
@@ -76,6 +77,25 @@ def changes(base: str) -> list[tuple[str, str]]:
     return rows
 
 
+def fragment_changes(base: str) -> list[tuple[str, str]]:
+    """(status, path) under docs/changelog.d/ with renames detected.
+
+    A renamed fragment is an existing entry, as the assembler reads it (it
+    credits the PR that first added the file), so it reports as `M`, not `A`.
+    """
+    out = _git("diff", "--name-status", "--find-renames", base, "HEAD",
+               "--", FRAGMENT_DIR).stdout
+    rows = []
+    for line in out.splitlines():
+        fields = line.split("\t")
+        status = fields[0][:1]
+        if status == "R" and len(fields) == 3:
+            rows.append(("M", fields[2]))
+        elif len(fields) == 2:
+            rows.append((status, fields[1]))
+    return rows
+
+
 def landed_at(base_ref: str) -> datetime | None:
     """When this check first landed on the base branch, or None if it has not."""
     out = _git("log", "--first-parent", "--reverse", "--diff-filter=A",
@@ -117,13 +137,11 @@ def unreleased_merge(number: int, base_ref: str) -> str | None:
     return None
 
 
-def entries_added_by(sha: str) -> list[str]:
-    """The entry fragments (not exemptions) the merge `sha` added."""
+def fragments_added_by(sha: str) -> list[str]:
+    """The fragments, entries and exemptions alike, the merge `sha` added."""
     out = _git("diff", "--name-only", "--diff-filter=A", "--no-renames", f"{sha}^1", sha,
                "--", FRAGMENT_DIR, check=False).stdout
-    return [path for path in out.splitlines()
-            if not path.endswith("/README.md")
-            and not path[len(FRAGMENT_DIR):].startswith(f"{assemble.EXEMPT_SECTION}-")]
+    return [path for path in out.splitlines() if not path.endswith("/README.md")]
 
 
 def _exists_at_head(path: str) -> bool:
@@ -176,9 +194,9 @@ def main(argv: list[str] | None = None) -> int:
 
     rows = changes(base)
     paths = [path for _status, path in rows]
-    if "VERSION" in paths:
-        return _pass("the diff changes VERSION: the release pull request, which "
-                     "folds the entries — exempt")
+    if "VERSION" in paths or "PUBLISHED_VERSION" in paths:
+        return _pass("the diff changes VERSION or PUBLISHED_VERSION: release "
+                     "bookkeeping, which the release entry describes — exempt")
 
     title = os.environ.get("PR_TITLE", "")
     author = os.environ.get("PR_AUTHOR", "")
@@ -201,8 +219,8 @@ def main(argv: list[str] | None = None) -> int:
     citing: list[str] = []
     claims: list[tuple[str, str]] = []
     problems: list[str] = []
-    for status, path in rows:
-        if not path.startswith(FRAGMENT_DIR) or status not in ("A", "M"):
+    for status, path in fragment_changes(base):
+        if status not in ("A", "M"):
             continue
         name = path[len(FRAGMENT_DIR):]
         match = assemble.FRAGMENT_NAME.match(name)
@@ -226,17 +244,17 @@ def main(argv: list[str] | None = None) -> int:
                         "not merge after the last release: a revert of a released "
                         "change is a change users see, so it needs an entry")
                     continue
-                kept = [entry for entry in entries_added_by(merge) if _exists_at_head(entry)]
+                kept = [frag for frag in fragments_added_by(merge) if _exists_at_head(frag)]
                 if kept:
                     problems.append(
-                        f"{path} declares #{supersedes} superseded, but its entry "
+                        f"{path} declares #{supersedes} superseded, but its fragment "
                         f"{kept[0]} is still here; delete it in this pull request")
                     continue
             claims.append((path, text))
         elif section in assemble.SECTIONS:
             if status == "A":
                 entries.append(path)
-            elif cite and cite.search(_show(path)):
+            elif cite and cite.search(coverage.HTML_COMMENT.sub("", _show(path))):
                 citing.append(path)
 
     no_effect = [c for c in claims if c[1].startswith("no-user-effect")]

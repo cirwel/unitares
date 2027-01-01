@@ -216,7 +216,7 @@ def test_a_revert_must_delete_the_reverted_entry(repo: Repo):
         EXEMPT: "superseded #20: alpha is reverted before any release shipped it.\n"})
     result = run(repo)
     assert result.returncode == 1
-    assert "docs/changelog.d/added-alpha.md is still here" in result.stderr
+    assert "its fragment docs/changelog.d/added-alpha.md is still here" in result.stderr
 
 
 def test_an_exemption_with_a_double_hyphen_does_not_count(repo: Repo):
@@ -254,7 +254,7 @@ def test_the_release_pull_request_is_exempt(repo: Repo):
         "VERSION": "1.1.0\n", "docs/changelog.d/added-alpha.md": None, "src/app.py": "v2\n"})
     result = run(repo)
     assert result.returncode == 0, result.stderr
-    assert "changes VERSION" in result.stdout
+    assert "changes VERSION or PUBLISHED_VERSION" in result.stdout
 
 
 def test_a_release_title_alone_is_not_an_exemption(repo: Repo):
@@ -370,3 +370,54 @@ def test_every_public_site_input_is_shipped():
         matches = [f for f in TRACKED if f == entry or (f.startswith(literal) and "*" in entry)]
         for path in matches:
             assert not changelog_coverage.is_internal(path), (entry, path)
+
+
+def test_renaming_an_existing_entry_is_not_a_new_entry(repo: Repo):
+    """The assembler credits a renamed fragment to the PR that first added it."""
+    repo.commit("fix: alpha edge case", {
+        "src/alpha.py": "alpha2\n",
+        "docs/changelog.d/added-alpha.md": None,
+        "docs/changelog.d/fixed-alpha.md": "- **alpha:** new.\n"})
+    assert run(repo, PR_NUMBER="30").returncode == 1
+
+
+def test_a_renamed_entry_that_cites_this_pr_counts(repo: Repo):
+    repo.commit("fix: alpha edge case", {
+        "src/alpha.py": "alpha2\n",
+        "docs/changelog.d/added-alpha.md": None,
+        "docs/changelog.d/fixed-alpha.md": "- **alpha:** new, and its edge case (#30).\n"})
+    result = run(repo, PR_NUMBER="30")
+    # Git, and the assembler with it, reads a rewritten one-line file as new,
+    # which credits it to this PR; either reading passes.
+    assert result.returncode == 0, result.stderr
+    assert "docs/changelog.d/fixed-alpha.md" in result.stdout
+
+
+def test_a_citation_inside_an_html_comment_does_not_count(repo: Repo):
+    """The release gate reads citations from prose only."""
+    repo.commit("fix: alpha follow-up", {
+        "src/alpha.py": "alpha2\n",
+        "docs/changelog.d/added-alpha.md": "- **alpha:** new.\n<!-- #30 -->\n"})
+    assert run(repo, PR_NUMBER="30").returncode == 1
+
+
+def test_the_pin_pull_request_after_promotion_is_exempt(repo: Repo):
+    repo.commit("chore(release): publish v1.0.0", {
+        "PUBLISHED_VERSION": "1.0.0\n", "docs/COMPATIBILITY.md": "pins\n",
+        "docs/manual/02-install.md": "pip install x==1.0.0\n"})
+    result = run(repo, PR_TITLE="chore(release): publish v1.0.0")
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_revert_must_delete_the_reverted_exemption_too(repo: Repo):
+    repo.git("checkout", "-q", "master")
+    repo.commit("refactor: beta (#22)", {
+        "src/beta.py": "beta\n", "docs/changelog.d/exempt-beta.md": f"no-user-effect: {WHY}\n"})
+    repo.git("checkout", "-q", "pr")
+    repo.git("merge", "-q", "--no-edit", "master")
+    repo.commit("revert: beta", {
+        "src/beta.py": None,
+        "docs/changelog.d/exempt-revert-beta.md": "superseded #22: beta is reverted before any release shipped it.\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "docs/changelog.d/exempt-beta.md is still here" in result.stderr

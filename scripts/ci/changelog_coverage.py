@@ -517,11 +517,15 @@ def cited_prs(section: str) -> set[int]:
 
 
 def exemption_reasons(section: str) -> dict[int, str]:
-    """PR number -> the sentence folded in below its exemption, where there is one."""
+    """PR number -> the sentence folded in below its exemption, where there is one.
+
+    The last sentence for a number wins, as the last declaration does in
+    `exempt_prs`, so a reason and its sentence always come from one file.
+    """
     found: dict[int, str] = {}
     for refs, why in EXEMPT_WHY.findall(section):
         for number in PR_REF.findall(refs):
-            found.setdefault(int(number), " ".join(why.split()))
+            found[int(number)] = " ".join(why.split())
     return found
 
 

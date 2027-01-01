@@ -1191,3 +1191,18 @@ def test_a_plugin_mirroring_a_later_change_does_not_clear_the_release(repo: Repo
     result = _run(repo.path, DRIFT, env=served)
     assert result.returncode == 1
     assert "ships a different skills bundle" in result.stdout
+
+
+def test_a_reason_and_its_sentence_come_from_the_same_declaration(repo: Repo):
+    """Two declarations for one PR: the last reason and the last sentence win together."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("refactor: beta (#12)", {"src/beta.py": "beta\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: beta only renames a private helper inside the module. -->\n"
+                          "<!-- changelog-coverage-exempt: #12 superseded -->\n"
+                          "<!-- #12: beta is reverted before any release shipped it. -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "claimed: #12 superseded" in result.stdout
+    assert "why: beta is reverted before any release shipped it." in result.stdout

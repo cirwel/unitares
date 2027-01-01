@@ -68,7 +68,8 @@ NOT_FRAGMENTS = {"README.md"}
 
 # `exempt-<slug>.md`: a declaration, not an entry. Reasons come from the
 # coverage gate's closed set, less the two a pull request cannot declare for
-# itself: release-chore (the release's own bookkeeping, excluded by title) and
+# itself: release-chore (release bookkeeping, which the cut excludes by title
+# and changelog_entry.py by its VERSION or PUBLISHED_VERSION change) and
 # covered-elsewhere (a follow-up cites its number in the existing entry).
 EXEMPT_SECTION = "exempt"
 EXEMPTION = re.compile(r"^(no-user-effect|superseded #([1-9][0-9]*)):[ \t]+(\S.*)$", re.DOTALL)
