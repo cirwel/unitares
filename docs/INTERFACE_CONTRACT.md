@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.15.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.16.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -166,277 +166,30 @@ The two identifiers serve different jobs:
   for a breaking change to the contract document's shape.
 - `version` (the current value is in the header above) is the negotiated
   interface release. Compatible additions
-  advance it without forcing clients to learn a new schema family (1.2.0,
-  2026-09-07: `observe` and `describe_tool` declare parameters their handlers
-  already read; 1.3.0, 2026-09-08: `describe_tool` takes `action` and answers
-  for one action of a consolidated router, and `dialectic` drops the `vote`
-  parameter, which named an action the router does not route and which no
-  handler read; 1.4.0, 2026-09-08: parameter *descriptions* are advertised
-  abridged to their first sentence, with the full text served by
-  `describe_tool`; 1.5.0: `search_shared_memory` drops 14 unused parameters
-  belonging to other actions, while search's type, severity and provenance
-  options remain and appear in action-specific discovery; 1.6.0: one complete
-  catalog on every transport, as the section above describes; 1.7.0,
-  2026-09-12: `cirs_protocol`'s `action` description names which sub-action
-  each protocol routes, adding the `list` and `status` it had omitted.
-  Description-only: one digest moves and no parameter name, type, default or
-  requiredness changes; 1.8.0, 2026-09-13: `cirs_protocol` declares the 24
-  parameters its selectable protocol handlers read, which the MCP argument
-  model had dropped before dispatch, and `limit` advertises the handlers'
-  default of 50 in place of null, which the middleware had delivered to
-  `int()` and so failed every query action through dispatch. No advertised
-  parameter is removed or renamed; the one retyped, `limit`, stops admitting a
-  null that never worked; and again only that digest moves.
-  REST and in-process callers that sent these previously undeclared keys with
-  the wrong type or an explicit null now get a validation error, and string
-  booleans are parsed rather than read as truthy, as 1.2.0 did for
-  `observe`'s `include_calibration`; 1.9.0, 2026-09-13: `complexity` and
-  `confidence` on `process_agent_update`, `simulate_update` and `sync_state`
-  advertise what the server actually accepts. Their 0-1 bound had been emitted
-  as Pydantic `ge`/`le`, which no client validator reads, so 99 was advertised
-  as legal; it is now `minimum`/`maximum`. Their string branch had allowed any
-  string; it is now a regex of numeric strings in [0, 1]. `sync_state`'s
-  `complexity` also lists the named levels its normalizer accepts. Only the
-  advertised schema changes: acceptance, refusal and every validation error,
-  down to its location, are unchanged on every transport; three digests move;
-  1.11.0, 2026-09-13: `knowledge` and `search_shared_memory` declare
-  `agent_id_filter`, the search handler's preferred author filter. It takes
-  precedence over the retained `agent_id` filter and is disclosed by
-  `describe_tool(tool_name="knowledge", action="search")`.
-  `search_knowledge_graph` also records its clarified filter description, so
-  three input digests and the surface digest move. This release follows 1.10.0's
-  `list_tools` wire correction; 1.12.0, 2026-09-19: `dialectic` declares
-  `judgment_formed` on `antithesis` and `synthesis`. Unlike 1.10.0 and 1.11.0,
-  which advertised parameters the handler already read, this is new behavior: a
-  reviewer that could not form a judgment passes `judgment_formed: false`, and
-  the server records an abstention without claiming or changing reviewer-slot
-  ownership rather than filing a binding rejection with no reasoning behind it.
-  The slot is open only when no reviewer was already assigned. The default is true,
-  so omitting it is the prior behavior exactly and no existing caller changes;
-  nothing is removed or renamed, and one input digest and the surface digest
-  move; 1.13.0, 2026-09-20: `use_tool` is added and capability negotiation is
-  separated from the default progressive transport advertisement. The complete
-  catalog and its hashes remain transport-neutral, while operators can restore
-  the up-front full listing with `UNITARES_TOOL_ADVERTISEMENT=full`; 1.14.0,
-  2026-09-24: `agent` gains `action="release_presence"`, which releases the
-  caller's own presence lease at a clean exit so a successor can declare it as
-  parent right away. Nothing is removed or renamed; `agent`'s input digest and
-  the surface digest move; 1.15.0, 2026-09-24: `get_governance_metrics` and
-  `check_working_state` declare `verbosity`, which the handler already read;
-  undeclared, `/mcp/` dropped it, so the `standard` tier was unreachable there.
-  `verbosity` overrides `lite` when set. Existing inputs that behave
-  differently: validated routes (`/mcp/` and REST `check_working_state`) refuse
-  an off-list `verbosity` such as `"Standard"` that they used to ignore; an
-  explicit `lite: null` gets the default (`minimal`, previously `full`); and on
-  REST `get_governance_metrics`, the one unvalidated route, a string the schema
-  reads as false, such as `"no"` or `"0"`, gets `full` (previously `minimal`),
-  as every validated route already did. Both input digests and the surface
-  digest move; 1.16.0, 2026-09-25: the `skills` `name` description says a bare
-  call returns an index without content, which is what the handler now
-  returns; no parameter changes, and `skills`' input digest and the surface
-  digest move;
-  1.17.0, 2026-09-25, numbered after 1.16.0 (#2435): the
-  progressive `tools/list` shrinks from 44,199 to 40,455 bytes.
-  `search_shared_memory` stops advertising six fields only other `knowledge`
-  actions read (`offset`, `epoch_scope`, `scope`, `evidence_ids`,
-  `verification_basis`, `decision_standard`); search never read them, and
-  `knowledge` keeps all six. The EISV field contract rides once on the
-  advertised surface, on `check_working_state`; `sync_state` and
-  `record_result` point at `describe_tool(tool_name='check_working_state')`,
-  and `describe_tool`'s full view of either still appends the contract.
-  Identity briefs, several alias parameter texts and six leaked model
-  docstrings (`inputSchema.description`) are shortened or corrected. Nothing
-  callable is removed or renamed; many input digests and the surface digest
-  move; 1.18.0, 2026-09-26: `delegate_inference.host_id` accepts a third
-  value, `antigravity:host-adapter`; the default stays `claude:host-adapter`,
-  nothing is removed or renamed, and the input digests of `delegate_inference`
-  and `list_inference_hosts` and the surface digest move;
-  1.19.0, 2026-09-26, numbered after 1.18.0 (#2470): parameter
-  descriptions only. `include_state` on
-  `get_governance_metrics` and `check_working_state` says it is retained for
-  compatibility and has no effect (the handler no longer requests the nested
-  state, which surfaced only when state interpretation failed); `verbosity`
-  says what `standard` holds (bare EISV, coherence and risk; the verdict, basin
-  and mode with their meanings; guidance) instead of EISV meanings it never
-  carried; and the `response_mode` description of `process_agent_update`
-  and `sync_state` names the degraded-identity and warnings triggers that make
-  `auto` resolve to mirror (its advertised brief is unchanged). Nothing is
-  added, removed, retyped or renamed; the two metrics input digests and the
-  surface digest move;
-  1.20.0, 2026-09-26, numbered after 1.19.0 (#2472): `update_finding` declares
-  `closure_class` and `closure_evidence`, with the `knowledge` router's
-  descriptions. The server now stores both, and migration 071 lets a
-  classified finding move to `archived` and `cold`; until now `/mcp/` dropped
-  them from an `update_finding` call, and only `knowledge(action='update')`
-  carried them to the handler. Descriptions that lagged their handlers are
-  corrected: `knowledge`'s `discovery_type` says store defaults it to `note`
-  (it said "Required"), promote to `insight`, update retypes and search
-  filters, and on `update_finding` it says an omitted type keeps the stored
-  one; `closure_class` says a class may also be set alone on a finding that is
-  already closed, and `closure_evidence` states its 8 KiB bound; `observe`'s
-  `target_agent_id` names the `audit_events` and `outcome_evidence` filters
-  and says they match the stored agent_id exactly without resolving labels (a
-  UUID for most agents; some audit writers are stored by name), `until` names
-  `outcome_evidence`, and `agent_ids` names the `anomalies` and `aggregate`
-  scope; `dialectic`'s `issue_description` names `action=quick`. Nothing is
-  removed, retyped or renamed; the input digests of
-  `update_finding`, `knowledge`, `observe`, `dialectic` and
-  `request_review`, and the surface digest, move;
-  1.21.0, 2026-09-26, numbered after 1.20.0
-  (#2489): tool descriptions only. `check_working_state` and
-  `get_governance_metrics` no longer promise that a binding the server merely
-  inferred returns that agent's real state marked
-  `identity_assurance.caller_proven=false`: no pre-onboard self-read binds to
-  one any more (the sticky transport binding is not consulted for a read, and
-  an `agent_uuid` argument or a UUID `X-Agent-Id` header is not read proof),
-  so such a read is unbound, and both texts name the proof that reads your own
-  state (your `client_session_id`, an `X-Session-ID` header, or a verified
-  `continuity_token`). `get_governance_metrics` no longer offers an explicit
-  `agent_id` as a way to be sure the reading is yours: `/mcp/` does not
-  declare `agent_id` and drops it, and it proves nothing about the caller.
-  Both texts say where it names the agent to read: `check_working_state`
-  through `use_tool` or REST, and `get_governance_metrics` through `/mcp/`'s
-  `use_tool`, unless the caller is bound as a different agent, which is
-  refused (`identity_mismatch`); `get_governance_metrics` over REST answers it
-  for any caller. `check_working_state` marks such a reading
-  `caller_proven=false` on an inferred session. `identity`'s description
-  names `client_session_id` in the call that sets a display name. No
-  parameter is added, removed, retyped or renamed, and no input digest or the
-  surface digest moves;
-  1.22.0, 2026-09-27, numbered after 1.21.0 (#2490):
-  `knowledge` and `search_shared_memory` declare `sort_by` (`relevance` or
-  `created_at`), `created_after` and `created_before` for search, which
-  `search_knowledge_graph` declared without any handler reading them; its
-  `sort_by` default moves from `created_at` to unset (read as `relevance`), and its
-  never-implemented `score` and `related_count` values are refused. The
-  default order is unchanged. `search_shared_memory` advertises shorter briefs
-  for nine existing search parameters to stay inside the progressive-surface
-  ratchet; their full descriptions are unchanged. The three input digests and
-  the surface digest move;
-  1.23.0, 2026-09-27, numbered after 1.22.0 (#2517): `agent(action='archive')`
-  and `agent(action='delete')` act only on the agent named in `agent_id`.
-  Behavior that changes for existing inputs: a call with no `agent_id` (or a
-  blank one) is refused with `TARGET_AGENT_REQUIRED` where it used to act on
-  the caller's own agent, because dispatch wrote the session's id in; a UUID
-  no agent holds is refused with `TARGET_AGENT_NOT_FOUND` where it used to
-  fall back to the caller; and an `agent_id` that is not a UUID (a label,
-  public id or legacy non-UUID key) is refused with
-  `TARGET_AGENT_UUID_REQUIRED` where it used to select the first cached holder
-  (public ids are shared by most identities that carry one). The legacy
-  `archive_agent` and `delete_agent` names follow; `get`, `update`, `resume`
-  and `release_presence` are unchanged. `agent`'s `agent_id` description says
-  it is the target's UUID, required for archive and delete, and names who get,
-  resume and update default to, and `describe_tool`'s lite view of archive and
-  delete lists `agent_id` (and delete's `confirm`) as required at call time.
-  No parameter is added, removed, retyped or renamed; `agent`'s input digest
-  and the surface digest move;
-  1.24.0, 2026-09-28, numbered after 1.23.0 (#2532): `dialectic` gains `action="consult"`, which files an outside
-  verdict on any session as a transcript record with no authority. It needs
-  no reviewer slot, never advances a phase, never counts as a verdict, and
-  never refreshes the session's liveness clock. The route documented for an
-  outside consult (an antithesis with `reviewer_kind='external_consult'`)
-  required the reviewer slot, which the orchestrated reviewer takes within
-  about a minute. Nothing is removed, retyped or renamed; the input digests
-  of `dialectic` and `request_review`, and the surface digest, move;
-  1.25.0, 2026-09-28, numbered after 1.24.0 (#2564): `knowledge` and
-  `search_shared_memory` declare `recency_half_life_days` for search, an
-  opt-in recency weight that is off by default; two advertised briefs are
-  shortened to stay inside the progressive-surface ratchet. The `knowledge`
-  and `search_shared_memory` input digests and the surface digest move;
-  1.26.0, 2026-09-28, numbered after 1.25.0 (#2564): parameter descriptions
-  only. `call_model`'s `provider` says `ollama` is the configured local
-  endpoint (an OpenAI-compatible server, Ollama by default) and `hf` the
-  Hugging Face router, and its `model` names `UNITARES_MODEL_ID`, because
-  the local endpoint setting can now name a server other than Ollama. No value is added, removed or renamed, and the
-  default is unchanged; `call_model`'s input digest and the surface digest
-  move;
-  1.27.0, 2026-10-03: parameter descriptions only. `knowledge` says a supplied
-  `details` replaces the stored details; `search_shared_memory`'s `agent_id`,
-  `status` and `query` describe search filters; `sync_state`'s `complexity`
-  no longer advertises a `{value, scale}` object the MCP schema cannot carry;
-  `delegate_inference`'s `timeout_s` notes client timeouts. The input digests
-  of `search_shared_memory` and `delegate_inference` and the surface digest
-  move;
-  1.28.0, 2026-10-05: authorization only. `agent`'s `archive`, `resume` and
-  `delete` act on the caller's own agent, or on any agent when the request
-  carries a valid `X-Unitares-Operator` token (1.49.0 narrows `resume` on a paused agent; see
-  [Rules set by later releases](#rules-set-by-later-releases)); a bound session or bearer API
-  key alone now gets `LIFECYCLE_NOT_OWNER_OR_OPERATOR` where it used to
-  succeed. `operator_resume_agent` keys on the same token; a self-claimed
-  `operator` label or tag no longer counts, and `operator` is a server-granted
-  tag. Nothing is added, removed, retyped or renamed, and no digest moves: the
-  version alone records the behavior change;
-  1.29.0, 2026-10-06: output only. `list_process_bindings` rows carry
-  `client_session_ref`, an opaque reference keyed per server process, in
-  place of the `client_session_id` each process onboarded with, and
-  `admin(action='debug_context')` shows session-cache keys as references
-  and the uuid prefix index only as a count. A `client_session_id` is a bearer
-  credential, and both surfaces could name other agents' sessions. No input
-  schema changes, so no digest moves;
-  1.30.0, 2026-10-06: authorization of outputs. Under strict identity,
-  `identity()` returns `client_session_id: null` and no `continuity_token`,
-  with `credentials_withheld: {basis, hint}`, when the call was matched to
-  the agent only by inference (an onboard pin or transport fingerprint), and
-  `onboard()` refuses such a resume with `status: resume_proof_required`. A
-  mint, a session the caller sent, a continuity token or UDS attestation for
-  the agent, or an operator token still receives them. No input schema
-  changes, so no digest moves;
-  1.31.0, 2026-10-06: the stable `client_session_id` that `onboard` and
-  `identity` return is `agent-{uuid12}-{tag}`, keyed with the server's
-  continuity key, in place of `agent-{uuid12}`. Callers that store and echo
-  it are unaffected. A legacy `agent-{uuid12}` id is refused by default
-  (`UNITARES_LEGACY_SESSION_IDS` = `refuse` | `log` | `accept`) with
-  `stable_session_id_rejected`, and a verified continuity token naming the
-  agent converts to the keyed id. No input schema changes, so no digest
-  moves;
-  1.32.0, 2026-10-11: `observe(action="agent")`, output and target
-  resolution. `target_agent_id` resolves the identifier
-  `agent(action="list")` prints for an agent whose UUID it withholds
-  (`{public_agent_id}_{uuid8}`, or the `agent-redacted` digest); those
-  answered not-found before. A caller that is neither the operator nor the
-  observed agent receives that identifier in `agent_id`, with
-  `uuid_redacted: true`, where it used to receive the UUID. Resolution order
-  is UUID, server-composed listed identifier, then alias; an alias names its
-  one live holder ahead of archived or deleted ones, and a target naming more
-  than one agent is refused with `AMBIGUOUS_TARGET` where the first matching
-  registry row used to be returned. Only the long description of `target_agent_id`
-  changes, which is outside every input digest, so no digest moves;
-  1.33.0, 2026-10-13: `search_shared_memory`, output only. A `lean` or
-  `compact` search called with `limit` above 3 lists the results after the
-  three digests under `more_results`, one row each (`discovery_id`, `type`,
-  `status`, a summary bounded at 100 characters), up to 17 rows inside a
-  2,000-byte budget of their own, and reports their number as
-  `state_summary.more_results_shown`. A search with no `limit`, or a `limit`
-  of 3 or less, returns what it did before, and the `full` tier is
-  unchanged. Only the long description of `limit` changes, which is outside
-  every input digest, so no digest moves).
+  advance it without forcing clients to learn a new schema family. Every release
+  is recorded in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
 
-Every `input_schema_sha256` moved in 1.4.0 without a single parameter name,
-type, default or requiredness changing: descriptions live inside the hashed
-schema. In 1.5.0, clients pinning hashes should re-pin against the current
-catalog. `UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS=full` restores authored
-descriptions; `UNITARES_TOOL_SCHEMA_PROPERTY_TITLES=keep` restores generated
-titles. Neither switch restores parameters removed in later releases or
-guarantees an older digest. The default title policy applies on each MCP
-listing as well as to the catalog. Titles are annotations, so that part
-preserves validation; schema fingerprints still change.
+Parameter descriptions are advertised as a brief: an authored brief if the
+field has one (used as written, whatever its length), otherwise the whole
+description if it fits in 140 characters, or else its first sentence, cut on a
+word boundary with an ellipsis if still longer than 140. `describe_tool` serves the full text. The brief lives inside the hashed
+schema, so changing a brief moves its `input_schema_sha256`; a long description
+served only by `describe_tool`, or a tool's own description, moves no input
+digest. Since 1.5.0, `UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS=full` restores
+authored descriptions and `UNITARES_TOOL_SCHEMA_PROPERTY_TITLES=keep` restores
+generated titles. Neither restores parameters removed since or guarantees an
+older digest. The default title policy applies on each MCP listing as well as
+to the catalog; titles are annotations, so validation is preserved while schema
+fingerprints still change.
 
-The 14 fields removed from `search_shared_memory` are `closure_class`,
-`closure_evidence`, `confidence`, `dry_run`, `include_response_chain`,
-`including_cold`, `length`, `max_chain_depth`, `memory_context`, `min_members`,
-`top_n`, `topic`, `use_llm`, and `use_model`. They belong to other knowledge
-actions and had no effect on search. Calls using those fields should use the
-corresponding action of `knowledge`; clients should stop sending them on the
-search alias. The router retains them. Search's `discovery_type`, `severity`,
-and `include_provenance` are deliberately retained after checking the parser,
-not inferred absent from the older `ACTION_FIELDS` map.
-
-The MCP argument model discards undeclared fields on this alias (since 3.1.0 a
-`/mcp/` response names them in `unknown_parameters`);
-removal does not promise a validation error. Removing a field that search
-actually reads would therefore silently change results. Tests cover both
-retained filters and discarded controls. Clients generating bindings from
-the advertised schema should regenerate them for this release.
+On `/mcp/`, a tool's argument model discards arguments its schema does not
+declare (since 3.1.0 the response names them in `unknown_parameters`), so
+removing a parameter does not promise a validation error, and removing one a
+handler actually reads would silently change results. The exceptions pass
+arguments through: `process_agent_update` and its alias `sync_state` keep every
+extra argument, and `request_review`, `knowledge`, `store_finding` and
+`leave_note` keep named unadvertised keys. Clients generating bindings from the
+advertised schema should regenerate them when a release removes parameters.
 
 A consolidated router advertises the union of every action's parameters,
 because the wire schema must be flat: the MCP wrapper builds a tool's argument
@@ -480,9 +233,40 @@ Then run `tests/test_interface_contract.py` and the normal repository test gate.
 
 ## Rules set by later releases
 
-These release entries set rules that are still in force. Each links its full
-entry in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
+These releases set rules that are still in force. Each links its full entry in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
 
+- **Reading your own state needs proof** ([1.21.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  a pre-onboard self-read never binds from a sticky transport binding, an
+  `agent_uuid` argument or an `X-Agent-Id` header; pass your `client_session_id`,
+  an `X-Session-ID` header or a verified `continuity_token`. Naming another agent
+  through `use_tool` while bound as a different one is refused
+  (`identity_mismatch`).
+- **Archive and delete name their target** ([1.23.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  `agent(action='archive'|'delete')` act only on the UUID in `agent_id`, refusing
+  `TARGET_AGENT_REQUIRED`, `TARGET_AGENT_NOT_FOUND` or `TARGET_AGENT_UUID_REQUIRED`
+  instead of falling back to the caller.
+- **Lifecycle changes need ownership or an operator** ([1.28.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  `agent`'s `archive`, `resume` and `delete` act on the caller's own agent, or on
+  any agent with a valid `X-Unitares-Operator` token; a bound session or bearer
+  key alone gets `LIFECYCLE_NOT_OWNER_OR_OPERATOR`. `operator` is a
+  server-granted tag, not a self-claimed label.
+- **Session ids stay out of diagnostics** ([1.29.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  `list_process_bindings` returns an opaque `client_session_ref`, and
+  `admin(action='debug_context')` shows session-cache keys as references.
+- **Inferred matches get no credentials** ([1.30.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  under strict identity, `identity()` withholds `client_session_id` and
+  `continuity_token` (`credentials_withheld: {basis, hint}`) for a match made
+  only by inference, and `onboard()` refuses such a resume with
+  `status: resume_proof_required`.
+- **Keyed session ids** ([1.31.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)): the
+  stable `client_session_id` is `agent-{uuid12}-{tag}`. A legacy
+  `agent-{uuid12}` id is refused with `stable_session_id_rejected` unless
+  `UNITARES_LEGACY_SESSION_IDS` says otherwise; a verified continuity token
+  converts it.
+- **Observed agents resolve unambiguously** ([1.32.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  `observe(action="agent")` resolves `target_agent_id` as UUID, then listed
+  identifier, then alias, refuses a multi-match with `AMBIGUOUS_TARGET`, and
+  shows other callers a redacted id with `uuid_redacted: true`.
 - **Paused agents cannot resume themselves** ([1.49.0](INTERFACE_CHANGELOG.md#1490-2026-10-17)):
   `agent(action="resume")` on a paused agent needs a valid
   `X-Unitares-Operator` token; the agent itself gets

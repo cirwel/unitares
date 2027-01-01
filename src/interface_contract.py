@@ -359,7 +359,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 3.13.0 (2026-12-29): file_claim reports other agents using the same work label across checkouts. Each agent can still claim its own files.
 # 3.14.0 (2026-12-31): Adds agent_mail, a hidden read-only router (list, read) over the operator's agent mailbox. Both actions need an identity proven on the call and a credentialed request, and answer MAIL_NOT_CONFIGURED until the operator configures the mailbox; no existing tool changes.
 # 3.15.0 (2026-12-31): Add muse:host-adapter (Muse Code, meta family) and grok:host-adapter (Grok Build, xai family) to consult, delegate_inference, and list_inference_hosts.
-INTERFACE_CONTRACT_VERSION = "3.15.0"
+# 3.16.0 (2027-01-01): Add opencode:host-adapter (OpenCode, deepseek family) to consult, delegate_inference, and list_inference_hosts.
+INTERFACE_CONTRACT_VERSION = "3.16.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

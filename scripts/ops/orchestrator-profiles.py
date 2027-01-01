@@ -35,6 +35,7 @@ standard error when its CLI is not found:
 * ``host.hermes``: ``hermes_cli_client.py``.
 * ``host.muse``: ``muse_cli_client.py``.
 * ``host.grok``: ``grok_cli_client.py``.
+* ``host.opencode``: ``opencode_cli_client.py``.
 * ``dialectic.reviewer``: the orchestrated dialectic reviewer
   (``python -s -m agents.dialectic_reviewer``). It takes only the session id
   and reads its thesis and evidence from the session
@@ -151,12 +152,13 @@ AGY_CLIENT = "src/mcp_handlers/support/antigravity_cli_client.py"
 HERMES_CLIENT = "src/mcp_handlers/support/hermes_cli_client.py"
 MUSE_CLIENT = "src/mcp_handlers/support/muse_cli_client.py"
 GROK_CLIENT = "src/mcp_handlers/support/grok_cli_client.py"
+OPENCODE_CLIENT = "src/mcp_handlers/support/opencode_cli_client.py"
 COUNCIL_CLIENT = "src/mcp_handlers/support/council_lane_client.py"
 BUILD_CLIENT = "src/mcp_handlers/support/build_lane_client.py"
 ADOPT_CLIENT = "src/mcp_handlers/support/adopt_lane_client.py"
 #: The adoption lane's fixed brief, read from the deployment tree.
 ADOPT_BRIEF = "docs/operations/adopt-lane-brief.md"
-CLIENTS = (CLAUDE_CLIENT, CODEX_CLIENT, AGY_CLIENT, HERMES_CLIENT, MUSE_CLIENT, GROK_CLIENT, COUNCIL_CLIENT, BUILD_CLIENT, ADOPT_CLIENT)
+CLIENTS = (CLAUDE_CLIENT, CODEX_CLIENT, AGY_CLIENT, HERMES_CLIENT, MUSE_CLIENT, GROK_CLIENT, OPENCODE_CLIENT, COUNCIL_CLIENT, BUILD_CLIENT, ADOPT_CLIENT)
 
 #: An adoption runs for up to thirty minutes; the client stops the CLI at its
 #: own deadline (adopt_lane_client.DEADLINE_S, 1700 s) so its result file is
@@ -220,6 +222,7 @@ CLIS = {
     "antigravity": ("agy", "UNITARES_ANTIGRAVITY_CLI"),
     "hermes": ("hermes", "UNITARES_HERMES_CLI"),
     "muse": ("muse", "UNITARES_MUSE_CLI"),
+    "opencode": ("opencode", "UNITARES_OPENCODE_CLI"),
 }
 #: Hosts the dialectic reviewer understands (its profile carries only these CLIs).
 REVIEWER_CLI_HOSTS = ("claude", "codex", "antigravity")
@@ -390,6 +393,20 @@ def muse_profile(*, repo_root: str, python: str, cli: str, user: str,
     return host_profile(
         repo_root=repo_root, python=python, client=MUSE_CLIENT, cli=cli, user=user,
         inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"],
+        fixed=fixed, prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
+
+
+def opencode_profile(*, repo_root: str, python: str, cli: str, user: str,
+                     default_model: str | None = None) -> dict[str, Any]:
+    # OpenCode reads its login from HOME / XDG data. The client isolates
+    # XDG_CONFIG_HOME itself. Optional operator default travels as HA_DEFAULT_MODEL.
+    fixed: dict[str, str] = {}
+    if default_model:
+        fixed["HA_DEFAULT_MODEL"] = default_model
+    return host_profile(
+        repo_root=repo_root, python=python, client=OPENCODE_CLIENT, cli=cli, user=user,
+        inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR",
+                 "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"],
         fixed=fixed, prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
 
 
@@ -631,6 +648,8 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
                    muse_model: str | None = None,
                    grok_cli: str | None = None,
                    grok_model: str | None = None,
+                   opencode_cli: str | None = None,
+                   opencode_model: str | None = None,
                    codex_app_server: bool = True,
                    reviewer: dict[str, Any] | None = None,
                    council_roots: list[str] | None = None,
@@ -677,6 +696,9 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
     if grok_cli:
         profiles["host.grok"] = grok_profile(
             cli=grok_cli, default_model=grok_model, **common)
+    if opencode_cli:
+        profiles["host.opencode"] = opencode_profile(
+            cli=opencode_cli, default_model=opencode_model, **common)
     return {"schema": SCHEMA, "profiles": profiles}
 
 
@@ -854,6 +876,7 @@ def main(argv: list[str] | None = None) -> int:
     names = (*(override for _, override in CLIS.values()),
              "HERMES_HOME", "UNITARES_HERMES_PROVIDER", "UNITARES_HERMES_MODEL",
              "UNITARES_MUSE_MODEL", "UNITARES_GROK_MODEL", "UNITARES_GROK_CLI",
+             "UNITARES_OPENCODE_MODEL",
              "UNITARES_CODEX_APP_SERVER_INSTRUMENTATION", "UNITARES_GOVERNANCE_URL",
              "GOVERNANCE_URL", "UNITARES_INFERENCE_HOSTS_FILE",
              *reviewer_config.REVIEWER_PROFILE_SETTINGS)
@@ -958,6 +981,8 @@ def main(argv: list[str] | None = None) -> int:
         muse_model=settings.get("UNITARES_MUSE_MODEL", "").strip() or None,
         grok_cli=found.get("grok"),
         grok_model=settings.get("UNITARES_GROK_MODEL", "").strip() or None,
+        opencode_cli=found.get("opencode"),
+        opencode_model=settings.get("UNITARES_OPENCODE_MODEL", "").strip() or None,
         codex_app_server=flag_on(settings.get("UNITARES_CODEX_APP_SERVER_INSTRUMENTATION")),
         reviewer=reviewer, council_roots=roots, build=build, adopt=adopt,
         projects=projects))

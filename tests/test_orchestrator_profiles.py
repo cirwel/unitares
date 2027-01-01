@@ -39,6 +39,7 @@ def placeholder_document():
         repo_root="/srv/unitares", python="/usr/bin/python3", user="operator",
         claude_cli="/usr/local/bin/claude", codex_cli="/usr/local/bin/codex",
         muse_cli="/usr/local/bin/muse", grok_cli="/usr/bin/python3",
+        opencode_cli="/usr/local/bin/opencode",
         antigravity_cli="/usr/local/bin/agy", hermes_cli="/usr/local/bin/hermes",
         council_roots=["/srv/repos"],
         reviewer={"fixed": fixed, "secrets": secrets, "clis": clis,
