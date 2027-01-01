@@ -15,6 +15,13 @@ from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+HISTORY_HEADER = (
+    "# UNITARES interface contract: version history\n\n"
+    "Dated release entries for `unitares.interface-contract.v1`, oldest first. The\n"
+    "[contract](INTERFACE_CONTRACT.md) states what the current version guarantees;\n"
+    "`scripts/dev/prepare_interface_release.py` appends the entry for each bump, and\n"
+    "the last entry must be the current version.\n"
+)
 VERSION = re.compile(r'^INTERFACE_CONTRACT_VERSION = "(\d+\.\d+\.\d+)"$', re.M)
 
 
@@ -62,7 +69,7 @@ def prepare(root: Path, version: str, summary: str, slug: str, day: str,
     artifact = root / "docs/interface-contract.v1.json"
     fragment = root / f"docs/changelog.d/changed-{slug}.md"
     old_source, old_guide = source.read_text(), guide.read_text()
-    old_history = history.read_text() if history.exists() else ""
+    old_history = history.read_text() if history.exists() else HISTORY_HEADER
     matches = list(VERSION.finditer(old_source))
     if len(matches) != 1:
         raise ValueError("expected exactly one interface version declaration")

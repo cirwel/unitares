@@ -84,3 +84,21 @@ def test_real_sidecar_sources_are_discovered():
     assert 'knowledge-graph' in impacted
     assert all(paths == ['unitares/src/mcp_handlers/middleware/envelope_step.py']
                for paths in impacted.values())
+
+
+def test_missing_history_is_created_with_its_header(repo, monkeypatch):
+    (repo / 'docs/INTERFACE_CHANGELOG.md').unlink()
+    monkeypatch.setattr(release.subprocess, 'check_output', lambda *a, **kw: b'{"version":"1.34.0"}\n')
+    run(repo)
+    history = (repo / 'docs/INTERFACE_CHANGELOG.md').read_text()
+    assert history.startswith('# UNITARES interface contract: version history\n')
+    assert history.rstrip().split('\n## ')[-1].startswith('1.34.0 (2026-10-13)')
+
+
+def test_failed_generation_removes_a_history_it_created(repo, monkeypatch):
+    (repo / 'docs/INTERFACE_CHANGELOG.md').unlink()
+    before = snapshot(repo)
+    monkeypatch.setattr(release.subprocess, 'check_output', lambda *a, **kw: b'not json')
+    with pytest.raises(ValueError):
+        run(repo)
+    assert snapshot(repo) == before

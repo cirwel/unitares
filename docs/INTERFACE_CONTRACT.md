@@ -57,9 +57,11 @@ omitted when they have nothing to say. The contract leaves other diagnostic
 fields open to change. A checkpoint-only
 acknowledgement keeps `next_action` as neutral evidence-handling guidance; it
 does not supply a new assessment or operational policy decision. The one
-exception is opt-in and listed under `success_envelope.opt_in_omissions`:
-`sync_state(response_mode='receipt')` omits a routine check-in's cadence
-`next_action`, and its absence means "keep the standard check-in cadence".
+exception is listed under `success_envelope.opt_in_omissions` with
+`applies_when_unset: true`: `sync_state`'s receipt reply, its default since
+3.0.0 when no `response_mode`, agent verbosity preference or server override
+chooses a shape, omits a routine check-in's cadence `next_action`, and its
+absence means "keep the standard check-in cadence".
 
 The contract deliberately does **not** imply that a
 client host installs lifecycle hooks, forwards edit or stop events, schedules
@@ -152,7 +154,7 @@ parameters through `describe_tool(tool_name=..., action=...)`.
 Adding a compatible capability increments the contract version. Renaming,
 removing, or changing the meaning of an existing capability requires a new
 major negotiated interface release or an explicit deprecation window.
-The 3.7.0 entry documents a security exception for diagnostic access.
+The [3.7.0 entry](INTERFACE_CHANGELOG.md#370-2026-12-26) documents a security exception for diagnostic access.
 The document schema family changes only when the contract document’s shape breaks
 compatibility, as distinguished below. Raw implementation
 names may remain callable for compatibility even when the preferred workflow
@@ -357,7 +359,8 @@ The two identifiers serve different jobs:
   move;
   1.28.0, 2026-10-05: authorization only. `agent`'s `archive`, `resume` and
   `delete` act on the caller's own agent, or on any agent when the request
-  carries a valid `X-Unitares-Operator` token; a bound session or bearer API
+  carries a valid `X-Unitares-Operator` token (1.49.0 narrows `resume` on a paused agent; see
+  [Rules set by later releases](#rules-set-by-later-releases)); a bound session or bearer API
   key alone now gets `LIFECYCLE_NOT_OWNER_OR_OPERATOR` where it used to
   succeed. `operator_resume_agent` keys on the same token; a self-claimed
   `operator` label or tag no longer counts, and `operator` is a server-granted
@@ -428,7 +431,8 @@ search alias. The router retains them. Search's `discovery_type`, `severity`,
 and `include_provenance` are deliberately retained after checking the parser,
 not inferred absent from the older `ACTION_FIELDS` map.
 
-The MCP argument model silently discards undeclared fields on this alias;
+The MCP argument model discards undeclared fields on this alias (since 3.1.0 a
+`/mcp/` response names them in `unknown_parameters`);
 removal does not promise a validation error. Removing a field that search
 actually reads would therefore silently change results. Tests cover both
 retained filters and discarded controls. Clients generating bindings from
@@ -473,6 +477,53 @@ python3 -m src.interface_contract > docs/interface-contract.v1.json
 ```
 
 Then run `tests/test_interface_contract.py` and the normal repository test gate.
+
+## Rules set by later releases
+
+These release entries set rules that are still in force. Each links its full
+entry in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
+
+- **Paused agents cannot resume themselves** ([1.49.0](INTERFACE_CHANGELOG.md#1490-2026-10-17)):
+  `agent(action="resume")` on a paused agent needs a valid
+  `X-Unitares-Operator` token; the agent itself gets
+  `PAUSE_SELF_RESUME_REFUSED` with the paused-write `recovery` block.
+- **No default inference vendor** ([2.0.0](INTERFACE_CHANGELOG.md#200-2026-10-23)):
+  `delegate_inference.host_id` defaults to `null`. An omitted host follows the
+  operator's inference-hosts policy or a single unambiguous eligible host, and
+  otherwise refuses with `INFERENCE_HOST_SELECTION_REQUIRED` (or
+  `CONSULT_HOST_SELECTION_REQUIRED` for thorough consultation). Workspace
+  diagnostics report unperformed checks as `null`, not as success.
+- **Durable checkpoints and idempotency** ([2.4.0](INTERFACE_CHANGELOG.md#240-2026-11-02)): an
+  accepted check-in returns a `checkpoint.acceptance.v1` receipt, captured
+  before assessment. An optional `idempotency_key` replays identical content
+  and refuses changed content.
+- **Harness onboarding policy** ([2.5.0](INTERFACE_CHANGELOG.md#250-2026-11-21)):
+  `UNITARES_HARNESS_ONBOARDING` (`welcome` or `agent_only`) decides whether a
+  harness may request an identity; an adapter treats
+  `harness_onboarding_declined` as "leave this session unbound".
+- **`sync_state` defaults to the receipt** ([3.0.0](INTERFACE_CHANGELOG.md#300-2026-12-04)):
+  `response_mode="receipt"` applies when no `response_mode`, agent verbosity
+  preference or `UNITARES_PROCESS_UPDATE_RESPONSE_MODE` chooses a shape;
+  `process_agent_update` keeps `auto`.
+- **Dropped arguments are named** ([3.1.0](INTERFACE_CHANGELOG.md#310-2026-12-06)): on `/mcp/`, a
+  call that sends arguments its tool does not declare gets `unknown_parameters`
+  in the response, refusals included. REST, stdio and `use_tool`'s nested
+  `arguments` are not covered.
+- **Check-ins without an assessor** ([3.3.0](INTERFACE_CHANGELOG.md#330-2026-12-20)): with
+  `UNITARES_CHECKIN_ASSESSOR=none`, check-ins return `assessor: "none"` and the
+  checkpoint receipt with no verdict, risk or action, reads report
+  `last_checkpoint`, and estimator-only tools refuse with `ASSESSOR_DISABLED`.
+  A client branches on `assessor == "none"` rather than reading a missing
+  action as `proceed`.
+- **Short caller-model block on routine replies** ([3.4.0](INTERFACE_CHANGELOG.md#340-2026-12-22)):
+  routine replies trim `caller_model_observation` to six fields; `identity` and
+  `check_working_state` (`get_governance_metrics`) return the whole block.
+- **Diagnostic access needs proof** ([3.7.0](INTERFACE_CHANGELOG.md#370-2026-12-26)): health and
+  process details, fleet scans and connection identity require a proven
+  caller.
+- **Receipt lookup without a new check-in** ([3.8.0](INTERFACE_CHANGELOG.md#380-2026-12-26)):
+  `receipt_only` with the original `idempotency_key` and content reports an
+  existing check-in and accepts nothing.
 
 ## Version history
 
