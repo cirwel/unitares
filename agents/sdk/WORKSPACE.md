@@ -135,7 +135,7 @@ Add flags after `serve` only for trusted clients and approved data.
   review indicators. These fields can reach the client's model provider.
   It counts open attempts without verifying run evidence or outcomes.
   Any attempt directory triggers review. A null count means the scan
-  was incomplete (for example, more than 128 entries). Use `studies show`
+  was incomplete (for example, a malformed record or more than 128 entries). Use `studies show`
   for a full check. Verify saved claims before acting.
 - `--record` enables local writes. Call `study_start` with a study ID,
   run the authorized program separately and write a fresh reduced report

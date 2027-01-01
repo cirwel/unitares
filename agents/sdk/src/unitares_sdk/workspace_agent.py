@@ -44,10 +44,14 @@ def _open_attempts(root: Path) -> int | None:
                     return None
                 if not entry.name.endswith(".json"):
                     continue
-                uid = UUID(entry.name[:-5])
-                if entry.name != f"{uid}.json":
+                try:
+                    uid = UUID(entry.name[:-5])
+                    if entry.name != f"{uid}.json":
+                        return None
+                    attempt = studies._load(folder, uid)
+                except _ERRORS:
                     return None
-                if studies._load(folder, uid).outcome is None:
+                if attempt.outcome is None:
                     count += 1
     finally:
         os.close(fd)
@@ -142,7 +146,11 @@ def server(directory: Path, *, inspect: bool = False, record: bool = False):
                             "next_action": snap.brief.next_action,
                             "saved_at": snap.saved_at.isoformat(),
                         },
-                        changed=sum(s != "unchanged" for s in report.checks.values()),
+                        changed=sum(s == "changed" for s in report.checks.values()),
+                        missing=sum(s == "missing" for s in report.checks.values()),
+                        unavailable=sum(
+                            s == "unavailable" for s in report.checks.values()
+                        ),
                         unchecked_pulls=len(report.pulls),
                         needs_review=result["needs_review"] or report.needs_review,
                     )
@@ -222,7 +230,11 @@ def main() -> int:
         return 0
     if not args.root.is_absolute():
         parser.error("provide an absolute trusted directory")
-    server(args.root, inspect=args.inspect, record=args.record).run(transport="stdio")
+    try:
+        app = server(args.root, inspect=args.inspect, record=args.record)
+    except _ERRORS:
+        parser.error("select an existing, accessible POSIX workspace directory")
+    app.run(transport="stdio")
     return 0
 
 
