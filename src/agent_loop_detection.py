@@ -85,7 +85,7 @@ def policy_actuation_posture() -> str:
 
 
 def _rewrap_behavioral_verdict(
-    result: Dict[str, Any], decision: Dict[str, Any]
+    result: Dict[str, Any], decision: Dict[str, Any], *, next_action: str | None = None,
 ) -> None:
     """Keep the nested behavioral directive aligned with the effective action."""
     try:
@@ -97,6 +97,8 @@ def _rewrap_behavioral_verdict(
             assessment["verdict"] = explain_verdict(
                 verdict["value"], decision_action=decision.get("action")
             )
+            if next_action:
+                assessment["verdict"]["next_action"] = next_action
     except Exception as exc:
         logger.debug("Behavioral verdict re-wrap skipped: %s", exc)
 
@@ -328,10 +330,10 @@ def detect_loop_pattern(agent_id: str) -> tuple[bool, str]:
     """Detect update-loop patterns through the ordered pure rule engine."""
     from src.agent_process_mgmt import SERVER_START_TIME
 
-    if agent_id not in agent_metadata:
+    meta = effective_metadata(agent_id, agent_metadata.get(agent_id))
+    if meta is None:
         return False, ""
 
-    meta = effective_metadata(agent_id, agent_metadata[agent_id])
     if meta.loop_cooldown_until:
         cooldown_until = to_utc(meta.loop_cooldown_until)
         now_utc = datetime.now(timezone.utc)
@@ -516,11 +518,12 @@ async def validate_update_admission_async(
     _t_loop = time.perf_counter()
     is_loop, loop_reason = await loop.run_in_executor(None, detect_loop_pattern, agent_id)
     _perf_record_ms("ode.loop_detect_ms", (time.perf_counter() - _t_loop) * 1000.0)
+    if is_loop and meta is None:
+        raise PermissionError("Agent metadata unavailable during loop detection")
     if is_loop and posture == "observe":
         # Under observe a loop pattern is advice, not a refusal: record the
         # incident (telemetry, and what enrich_warnings returns to the agent)
         # and let the check-in through. No cooldown is set.
-        meta = agent_metadata[agent_id]
         if "Loop cooldown active" in loop_reason:
             # A cooldown left over from enforce has no force under observe;
             # clear it so the response does not tell the agent to wait.
@@ -545,8 +548,6 @@ async def validate_update_admission_async(
         is_loop = False
 
     if is_loop:
-        meta = agent_metadata[agent_id]
-
         if "Loop cooldown active" in loop_reason:
             match = re.search(r'Wait ([\d.]+)s', loop_reason)
             if match:
@@ -620,6 +621,51 @@ async def validate_update_admission_async(
         )
 
     return _UpdateAdmission(agent_id=agent_id, posture=posture)
+
+
+async def _confirm_pause(agent_id: str, token: str) -> str:
+    """Only a matching live token authorizes trip effects and recovery."""
+    try:
+        from src import agent_storage
+        binding = await agent_storage.get_db().read_authoritative_pause_binding(agent_id)
+        status = binding["status"] or "unconfirmed"
+        if status == "paused" and binding["pause_token"] != token:
+            return "replacement"
+        return status
+    except ValueError:
+        return "missing"
+    except Exception as exc:
+        logger.warning("Cannot confirm current pause: %s", type(exc).__name__)
+        return "unconfirmed"
+
+
+def _report_intervening_state(result, state, effect, actuation_id, now):
+    """Preserve the durable receipt while reporting the current write gate."""
+    held = state in ("replacement", "unconfirmed")
+    action = "proceed" if state == "active" else "pause"
+    if state == "active":
+        note = "The circuit breaker pause was applied and then released."
+    elif state == "replacement":
+        note = "A newer durable pause is in effect."
+    elif state == "unconfirmed":
+        note = "Durable pause in force. Current generation unconfirmed."
+        result["enforcement"]["failure"] = "pause_generation_unconfirmed"
+    else:
+        note = f"Agent identity is {state}. Do not continue check-ins."
+    status = "paused" if held else state
+    result.update(paused=held, circuit_breaker_triggered=False, lifecycle_status=status)
+    result["enforcement"].update(
+        applied=True, mode="circuit_breaker", actor="agent_loop_detection",
+        effect=effect, actuation_id=actuation_id, applied_at=now,
+        effective_action=action, lifecycle_status=status, note=note,
+    )
+    result["decision"] = {"action": action, "reason": note}
+    if action == "proceed":
+        result["decision"]["sub_action"] = "guide"
+    # An unavailable identity cannot act on the generic self-recovery hint.
+    _rewrap_behavioral_verdict(
+        result, result["decision"], next_action=note if not held and action == "pause" else None,
+    )
 
 
 async def execute_admitted_update_async(
@@ -718,7 +764,8 @@ async def execute_admitted_update_async(
             }
             # The pause commit evicts the row. Retain only this call's local
             # credential until the durable binding confirms the exact pause.
-            held_key = getattr(agent_metadata.get(agent_id), "api_key", None)
+            held_key = getattr(meta, "api_key", None)
+            pause_label = getattr(meta, "label", None) or ""
             durable_pause_applied = False
             reused_pause_generation = False
             expected_pause_token_for_trip = now
@@ -759,73 +806,38 @@ async def execute_admitted_update_async(
 
             # Only the durable row can establish a live token or a later release.
             # A failed persistence attempt instead leaves a process-local hold.
-            released = superseded = unconfirmed = False
-            unconfirmed_note = "Could not confirm the current pause generation. No pause was applied."
+            intervening = None
             if durable_pause_applied or reused_pause_generation:
                 if reused_pause_generation:
                     evict(agent_id)
-                # Eviction, deletion and a failed read all leave an empty cache.
-                # Only the joined status rows can confirm this exact generation.
-                try:
-                    binding = await agent_storage.get_db().read_authoritative_pause_binding(agent_id)
-                    paused = binding["status"] == "paused"
-                    current = paused and binding["pause_token"] == expected_pause_token_for_trip
-                    superseded = paused and not current
-                except ValueError:
-                    # The joined identity no longer exists.
-                    current = False
-                except Exception as exc:
-                    logger.warning("Cannot confirm current pause: %s", type(exc).__name__)
-                    current = None
+                    # The write observed an existing durable pause even if the
+                    # follow-up read cannot verify its generation.
+                    durable_pause_applied = True
+                state = await _confirm_pause(agent_id, expected_pause_token_for_trip)
+                if state != "paused":
+                    intervening = state
                 meta = agent_metadata.get(agent_id)
-                if reused_pause_generation:
-                    durable_pause_applied = current is True or superseded
-                else:
-                    released = current is False and not superseded
-                    unconfirmed = current is None
             else:
                 hold_pause(agent_id, now)
-            if unconfirmed or superseded:
-                # The receipt survives eviction. Keep the pause directive
-                # without announcing a live trip or binding recovery to it.
-                result["enforcement"].update(
-                    applied=True, mode="circuit_breaker", actor="agent_loop_detection",
-                    effect=(CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT if reused_pause_generation
-                            else CIRCUIT_BREAKER_DURABLE_EFFECT),
-                    actuation_id=actuation_id, applied_at=now, effective_action="pause",
-                    note=("A newer durable pause is in effect." if superseded else
-                          "Durable pause applied. Current pause state unavailable."),
-                )
-                if superseded:
-                    result.update(paused=True, circuit_breaker_triggered=False)
-            elif released:
-                note = "The circuit breaker pause was applied and then released."
-                result.update(paused=False, circuit_breaker_triggered=False)
-                result["enforcement"].update(
-                    applied=True, mode="circuit_breaker", actor="agent_loop_detection",
-                    effect=CIRCUIT_BREAKER_DURABLE_EFFECT, actuation_id=actuation_id,
-                    applied_at=now, effective_action="proceed", note=note,
-                )
-                result["decision"] = {"action": "proceed", "sub_action": "guide", "reason": note}
-                _rewrap_behavioral_verdict(result, result["decision"])
-            elif durable_pause_applied or not reused_pause_generation:
+            effect = (
+                CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT if reused_pause_generation
+                else CIRCUIT_BREAKER_DURABLE_EFFECT if durable_pause_applied
+                else CIRCUIT_BREAKER_IN_MEMORY_EFFECT
+            )
+            if intervening is not None:
+                _report_intervening_state(result, intervening, effect, actuation_id, now)
+            else:
                 actuation_id = mark_circuit_breaker_enforcement_applied(
                     result,
                     actor="agent_loop_detection",
-                    effect=(
-                        CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
-                        if reused_pause_generation
-                        else CIRCUIT_BREAKER_DURABLE_EFFECT
-                        if durable_pause_applied
-                        else CIRCUIT_BREAKER_IN_MEMORY_EFFECT
-                    ),
+                    effect=effect,
                     actuation_id=actuation_id,
                     applied_at=now,
                 )
                 if reused_pause_generation:
                     result["enforcement"]["reused_pause_generation"] = True
                 else:
-                    agent_storage.notify_transition(agent_id, pause_event)
+                    agent_storage.notify_transition(agent_id, pause_event, label=pause_label)
                 logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
 
                 _governance_pause_timestamps.append(datetime.now(timezone.utc))
@@ -845,19 +857,13 @@ async def execute_admitted_update_async(
                     task.add_done_callback(_background_tasks.discard)
                 except Exception as e:
                     logger.debug(f"Could not broadcast circuit_breaker_trip: {e}")
-            else:
-                result["enforcement"].update(
-                    applied=False, effect=None, actor=None, actuation_id=None, applied_at=None,
-                    failure="pause_generation_unconfirmed",
-                    note=unconfirmed_note,
-                )
             result["enforcement"]["durable"] = durable_pause_applied
             if pause_persistence_error:
                 result["enforcement"]["persistence_error"] = pause_persistence_error
 
             try:
                 auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
-                if released or unconfirmed or superseded:
+                if intervening is not None:
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = result["enforcement"]["note"]
                 elif auto_recovery and durable_pause_applied:
@@ -876,19 +882,13 @@ async def execute_admitted_update_async(
                     else:
                         result["auto_recovery_initiated"] = False
                         result["auto_recovery_note"] = _NO_RECOVERY_CREDENTIAL
-                elif auto_recovery and reused_pause_generation:
-                    result["auto_recovery_initiated"] = False
-                    result["auto_recovery_note"] = (
-                        "Could not confirm the current durable pause generation. "
-                        "Run self_recovery(action='check') before requesting recovery."
-                    )
                 elif auto_recovery:
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = (
                         "Dialectic recovery not started because the pause "
                         "generation was not committed durably."
                     )
-                if auto_recovery or released or unconfirmed or superseded:
+                if auto_recovery or intervening is not None:
                     # The compact response carries enforcement, not all result keys.
                     result["enforcement"].update(
                         auto_recovery_initiated=result["auto_recovery_initiated"],

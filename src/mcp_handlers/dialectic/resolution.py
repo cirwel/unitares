@@ -304,6 +304,7 @@ async def execute_resolution(
         status_changed = True
     elif meta.status == "paused":
         observed = local_hold(agent_id)
+        label = getattr(meta, "label", None) or ""
         resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
         lifecycle_event = {
             "event": "resumed",
@@ -337,7 +338,7 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        agent_storage.notify_transition(agent_id, lifecycle_event)
+        agent_storage.notify_transition(agent_id, lifecycle_event, label=label)
         evict(agent_id, release=observed)
         status_changed = True
 

@@ -236,21 +236,17 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
     # Stage edits off the live entry until validation and persistence succeed.
     changes: Dict[str, Any] = {}
 
-    # Update status if provided (reactivation from archived)
+    # Metadata edits must never restore an archived identity or replay a
+    # cached status over a newer lifecycle transition.
     if "status" in arguments:
-        new_status = arguments["status"]
-        if new_status != "active":
-            return [error_response(
-                f"Only status='active' is supported (to reactivate archived agents). Got '{new_status}'.",
-                error_code="INVALID_STATUS_TRANSITION",
-            )]
-        if getattr(meta, "status", None) != "archived":
-            return [error_response(
-                f"Agent is already '{getattr(meta, 'status', 'unknown')}', no status change needed.",
-                error_code="INVALID_STATUS_TRANSITION",
-            )]
-        changes["status"] = "active"
-        changes["archived_at"] = None
+        if arguments["status"] == "active" and meta.status != "archived":
+            message = f"Agent is already '{meta.status}'. Metadata updates cannot change status."
+        else:
+            message = (
+                "This operation updates metadata only. To restore an archived agent, "
+                "use start_session(resume=true) so any outstanding pause is checked."
+            )
+        return [error_response(message, error_code="INVALID_STATUS_TRANSITION")]
 
     # Update tags if provided
     if "tags" in arguments:
@@ -321,7 +317,6 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
         saved = await agent_storage.update_agent(
             agent_id=agent_id,
             **({"preferences": changes["preferences"]} if "preferences" in changes else {}),
-            status=changes.get("status", getattr(meta, "status", None)),
             tags=changes.get("tags", meta.tags),
             notes=changes.get("notes", meta.notes),
             purpose=changes.get("purpose", getattr(meta, "purpose", None)),

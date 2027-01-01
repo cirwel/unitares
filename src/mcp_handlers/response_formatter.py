@@ -308,6 +308,9 @@ def _compact_enforcement(value: Any) -> Optional[dict]:
             "error",
         ),
     )
+    if "lifecycle_status" in value:
+        result["lifecycle_status"] = value["lifecycle_status"]
+        result["effective_action"] = value.get("effective_action")
     if value.get("failure") == "pause_generation_unconfirmed" and value.get("note"):
         result["note"] = value["note"]
     result["_detail_level"] = "summary"

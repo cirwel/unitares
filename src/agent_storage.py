@@ -325,15 +325,16 @@ async def update_agent(
     return True
 
 
-def notify_transition(agent_id: str, event: dict[str, Any]) -> None:
+def notify_transition(agent_id: str, event: dict[str, Any], *, label: str | None = None) -> None:
     """Emit the existing audit/broadcast without mutating a detached registry entry."""
     from src.agent_metadata_model import _emit_lifecycle_event, agent_metadata
 
-    row = agent_metadata.get(agent_id)
+    if label is None:
+        label = getattr(agent_metadata.get(agent_id), "label", None)
     _emit_lifecycle_event(
         agent_id, event.get("event", ""), event.get("reason"),
         event.get("timestamp") or datetime.now(timezone.utc).isoformat(),
-        label=getattr(row, "label", None) or "", actuation_id=event.get("actuation_id"),
+        label=label or "", actuation_id=event.get("actuation_id"),
     )
 
 
@@ -573,7 +574,9 @@ async def delete_agent(agent_id: str) -> bool:
     await _ensure_db_ready()
     db = get_db()
 
+    from src.agent_metadata_model import agent_metadata
     from src.agent_metadata_persistence import evict
+    label = getattr(agent_metadata.get(agent_id), "label", None) or ""
     persisted = await db.update_identity_status(
         agent_id=agent_id,
         status="deleted",
@@ -587,7 +590,7 @@ async def delete_agent(agent_id: str) -> bool:
             return False
         evict(agent_id, deletion=True)
 
-    notify_transition(agent_id, {"event": "deleted", "reason": "Manual deletion"})
+    notify_transition(agent_id, {"event": "deleted", "reason": "Manual deletion"}, label=label)
     logger.info("Deleted agent")
     return True
 

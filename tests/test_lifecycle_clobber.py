@@ -233,6 +233,7 @@ class TestExecuteResolutionPersistsRuntimeState:
         from src import agent_metadata_persistence as persistence
 
         meta = make_agent_meta(status="paused", paused_at="2026-04-16T10:00:00+00:00")
+        meta.label = "cli-pytest-legacy"
         meta.dialectic_conditions = [{"condition": "review correction"}]
 
         session = MagicMock()
@@ -275,6 +276,7 @@ class TestExecuteResolutionPersistsRuntimeState:
 
         assert AGENT_ID not in mock_server.agent_metadata
         assert result["new_status"] == "active"
+        assert mock_storage.notify_transition.call_args.kwargs["label"] == "cli-pytest-legacy"
         mock_storage.persist_runtime_state.assert_awaited_once()
         kwargs = mock_storage.persist_runtime_state.await_args.kwargs
         assert kwargs.get("paused_at") is None, \

@@ -243,7 +243,8 @@ async def test_recovery_requires_local_credential_after_pause_refill(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["active", "waiting_input", "archived", "deleted", "missing"])
-async def test_applied_pause_released_before_reporting(monkeypatch, status):
+@pytest.mark.parametrize("reused", [False, True])
+async def test_pause_overtaken_before_reporting(monkeypatch, status, reused):
     from src.mcp_handlers.response_formatter import _compact_enforcement
 
     trips = []
@@ -252,19 +253,25 @@ async def test_applied_pause_released_before_reporting(monkeypatch, status):
     monkeypatch.setattr(ald, "_auto_initiate_dialectic_recovery", worker)
     run = await _check_in_through_real_estimator(
         monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE,
-        auto_recovery=True, after_pause=status,
+        auto_recovery=True, after_pause=status, reused=reused,
     )
     result = run.result
-    assert result["decision"]["action"] == "proceed"
+    action = "proceed" if status == "active" else "pause"
+    assert result["decision"]["action"] == action
     assert result["policy_evaluation"]["action"] == "pause"
     assert result["paused"] is result["circuit_breaker_triggered"] is False
     receipt = result["enforcement"]
     assert receipt["applied"] is receipt["durable"] is True
-    assert receipt["effective_action"] == "proceed"
+    assert receipt["effective_action"] == action
     assert receipt["actuation_id"] == run.durable_pause.await_args.kwargs["lifecycle_event"]["actuation_id"]
     for response in (result, _compact_enforcement(receipt)):
         assert response["auto_recovery_initiated"] is False
-        assert "released" in response["auto_recovery_note"]
+        if status == "active":
+            assert "released" in response["auto_recovery_note"]
+        else:
+            assert status in response["auto_recovery_note"]
+            assert "released" not in response["auto_recovery_note"]
+            assert receipt["lifecycle_status"] == status
     assert "self_recovery" not in str(result)
     assert not trips
     run.binding.assert_awaited_once_with(AGENT_UUID)
@@ -301,7 +308,11 @@ async def test_unavailable_binding_does_not_announce_a_live_trip(monkeypatch, re
         auto_recovery=True, after_pause="unavailable", reused=reused,
     )
     receipt = run.result["enforcement"]
-    assert receipt["applied"] is receipt["durable"] is (not reused)
+    from src.mcp_handlers.response_formatter import _compact_enforcement
+
+    assert receipt["applied"] is receipt["durable"] is True
+    assert run.result["paused"] is True
+    assert "unconfirmed" in _compact_enforcement(receipt)["note"]
     assert run.result["decision"]["action"] == "pause"
     assert run.result["auto_recovery_initiated"] is False
     if reused:
@@ -394,3 +405,13 @@ async def test_benign_estimator_verdict_never_holds_writes(monkeypatch, posture)
     run.durable_pause.assert_not_awaited()
     assert run.meta.status == "active"
     assert await _gates_refuse(monkeypatch, run.cache) == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_pause_event_keeps_pre_eviction_label(monkeypatch):
+    emit = MagicMock()
+    monkeypatch.setattr("src.agent_metadata_model._emit_lifecycle_event", emit)
+    await _check_in_through_real_estimator(
+        monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE, after_pause="evicted",
+    )
+    assert emit.call_args.kwargs["label"] == "e2e-pause-agent"

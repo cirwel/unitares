@@ -459,3 +459,103 @@ def test_async_lifecycle_reads_go_through_registry():
                 }:
                     violations.append(f"{path.name}:{call.lineno}")
     assert not violations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("posture", ["observe", "enforce"])
+async def test_loop_hit_after_eviction_uses_captured_row(monkeypatch, key, posture):
+    from src import agent_loop_detection as ald
+
+    registry.agent_metadata[key] = row(key)
+    monkeypatch.setattr(ald, "agent_metadata", registry.agent_metadata)
+    monkeypatch.setattr(ald, "verify_agent_ownership", lambda *a: (True, None))
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", posture)
+
+    def detect(agent_id):
+        registry.evict(agent_id)
+        return True, "Rapid-fire updates detected"
+
+    monkeypatch.setattr(ald, "detect_loop_pattern", detect)
+    if posture == "enforce":
+        with pytest.raises(ald.LoopDetectedError):
+            await ald.validate_update_admission_async(key, "key")
+        assert registry.local_hold(key).cooldown
+    else:
+        admission = await ald.validate_update_admission_async(key, "key")
+        assert admission.posture == "observe"
+    assert key not in registry.agent_metadata
+
+
+def test_worker_read_cannot_race_membership_check(monkeypatch, key):
+    from src import agent_loop_detection as ald
+
+    class EvictOnMembership(dict):
+        def __contains__(self, item):
+            return self.pop(item, None) is not None
+
+    monkeypatch.setattr(ald, "agent_metadata", EvictOnMembership({key: row(key)}))
+    assert ald.detect_loop_pattern(key) == (False, "")
+
+
+@pytest.mark.asyncio
+async def test_registry_snapshot_bounds_reads_and_skips_failed_identity(monkeypatch, key):
+    keys = {str(uuid4()) for _ in range(24)}
+    for item in keys | {key}:
+        registry.evict(item)
+    active = peak = 0
+
+    async def read(item):
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        await asyncio.sleep(0)
+        active -= 1
+        if item == key:
+            raise ConnectionError("unavailable")
+        return row(item)
+
+    monkeypatch.setattr(registry, "_read_agent_metadata", read)
+    snapshot = await registry.registry_snapshot(registry.agent_metadata)
+    assert set(snapshot) == keys
+    assert 1 < peak < len(keys)
+    assert not registry.deleted(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["identity", "reload", "missing"])
+async def test_partially_created_identity_returns_handled_error(monkeypatch, key, failure):
+    from src.mcp_handlers.updates.context import UpdateContext
+    from src.mcp_handlers.updates.phases import _ensure_registered_agent
+
+    db = AsyncMock()
+    db.get_identity.return_value = None
+    db.upsert_agent.return_value = True
+    db.upsert_identity.return_value = None if failure == "identity" else 42
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr(registry, "ensure_metadata_loaded", lambda: None)
+    monkeypatch.setattr(registry, "_read_agent_metadata", AsyncMock(
+        return_value=None, side_effect=ConnectionError if failure == "reload" else None,
+    ))
+    monkeypatch.setattr("src.mcp_handlers.identity_bootstrap.is_strict_identity_required", lambda: False)
+    server = make_mock_server(agent_metadata=registry.agent_metadata)
+    server.get_or_create_metadata = registry.get_or_create_metadata
+    ctx = UpdateContext(agent_id=key, is_new_agent=True, mcp_server=server, loop=asyncio.get_running_loop())
+    result = parse_result(await _ensure_registered_agent(ctx))
+    assert result["error_code"] == "REGISTRY_UNAVAILABLE"
+    assert registry.generation(key) and key not in registry.agent_metadata
+
+
+@pytest.mark.asyncio
+async def test_deletion_preserves_test_agent_label(monkeypatch, key):
+    from unittest.mock import MagicMock
+
+    meta = registry.agent_metadata[key] = row(key)
+    meta.label = "test_deleted"
+    emit = MagicMock()
+    monkeypatch.setattr(registry._model, "agent_metadata", registry.agent_metadata)
+    monkeypatch.setattr(registry._model, "_emit_lifecycle_event", emit)
+    db = AsyncMock()
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    assert await agent_storage.delete_agent(key)
+    assert key not in registry.agent_metadata
+    assert emit.call_args.kwargs["label"] == meta.label

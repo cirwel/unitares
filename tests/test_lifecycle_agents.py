@@ -892,6 +892,7 @@ class TestUpdateAgentMetadata:
             assert data["success"] is True
             assert data["tags"] == ["new-tag"]
             assert mock_storage.update_agent.await_args.kwargs["tags"] == ["new-tag"]
+            assert "status" not in mock_storage.update_agent.await_args.kwargs
 
     @pytest.mark.asyncio
     async def test_update_notes(self, server):
@@ -1065,9 +1066,9 @@ class TestUpdateAgentMetadata:
             assert mock_storage.update_agent.await_args.kwargs["notes"] == "from kwargs"
 
     @pytest.mark.asyncio
-    async def test_update_status_reactivate_archived(self, server):
-        """status='active' reactivates an archived agent."""
-        meta = make_agent_meta(status="archived")
+    async def test_update_status_requires_verified_archived_resume(self, server):
+        """A metadata edit cannot bypass an archived pause."""
+        meta = make_agent_meta(status="archived", paused_at="held")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
@@ -1078,11 +1079,12 @@ class TestUpdateAgentMetadata:
             mock_storage.persist_runtime_state = AsyncMock()
             from src.mcp_handlers.lifecycle.handlers import handle_update_agent_metadata
             result = await handle_update_agent_metadata({
-                "agent_id": "agent-1", "status": "active",
+                "agent_id": "agent-1", "status": "active", "notes": "also editing notes",
             })
             data = _parse(result)
-            assert data["success"] is True
-            assert mock_storage.update_agent.await_args.kwargs["status"] == "active"
+            assert "start_session(resume=true)" in data["error"]
+            assert meta.status == "archived" and meta.paused_at == "held"
+            mock_storage.update_agent.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_update_status_invalid_transition(self, server):
@@ -1105,7 +1107,7 @@ class TestUpdateAgentMetadata:
 
     @pytest.mark.asyncio
     async def test_update_status_invalid_value(self, server):
-        """Only status='active' is accepted."""
+        """Lifecycle transitions cannot be requested as metadata edits."""
         meta = make_agent_meta(status="archived")
         server.agent_metadata = {"agent-1": meta}
 
@@ -2482,10 +2484,11 @@ class TestUpdateAgentMetadataEdgeCases:
             from src.mcp_handlers.lifecycle.handlers import handle_update_agent_metadata
             result = await handle_update_agent_metadata({
                 "agent_id": "agent-1", "tags": ["new"], "notes": "new notes",
-                "purpose": "new", "status": "active",
+                "purpose": "new",
             })
             data = _parse(result)
             mock_storage.update_agent.assert_awaited_once()
+            assert "status" not in mock_storage.update_agent.await_args.kwargs
             assert data["success"] is False
             assert "not saved" in data["error"]
             assert (meta.tags, meta.notes, meta.purpose, meta.status) == (["old"], "old", "old", "archived")

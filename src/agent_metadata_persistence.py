@@ -600,9 +600,25 @@ async def read_metadata(key: str, *, cache=None) -> AgentMetadata | None:
 
 async def registry_snapshot(cache: dict) -> dict[str, AgentMetadata]:
     """Refill invalidated identities, then overlay holds in one synchronous pass."""
-    for key in _generations.keys() - cache.keys() - _tombstones.keys():
-        await fill_registry(key, cache=cache)
-    return {key: effective_metadata(key, meta) for key, meta in cache.items() if not deleted(key)}
+    pending = _generations.keys() - cache.keys() - _tombstones.keys()
+    failed = set()
+    if pending:
+        # Leave pool capacity for check-ins during large archive sweeps.
+        slots = asyncio.Semaphore(8)
+
+        async def refill(key):
+            async with slots:
+                try:
+                    await fill_registry(key, cache=cache)
+                except Exception as exc:
+                    failed.add(key)
+                    logger.warning("Skipping unavailable registry row %s: %s", key[:8], type(exc).__name__)
+
+        await asyncio.gather(*(refill(key) for key in pending))
+    return {
+        key: effective_metadata(key, meta) for key, meta in cache.items()
+        if key not in failed and not deleted(key)
+    }
 
 
 async def load_metadata_async(force: bool = False) -> None:
