@@ -85,6 +85,51 @@ def test_parse_opencode_events_reads_text_and_stop():
     assert parsed["session_id"] == "ses_1"
     assert parsed["tools"] == []
     assert parsed["completed"] is True
+    assert parsed["tokens"] == {}
+
+
+def test_parse_opencode_events_keeps_reported_tokens():
+    stdout = "\n".join([
+        json.dumps({"type": "step_start", "sessionID": "ses_1"}),
+        json.dumps({"type": "text", "sessionID": "ses_1", "part": {"text": "hello"}}),
+        json.dumps({"type": "step_finish", "sessionID": "ses_1",
+                    "part": {"reason": "stop", "tokens": {"input": 11, "output": 3, "reasoning": 2}}}),
+    ])
+    parsed = oc.parse_opencode_events(stdout)
+    assert parsed["tokens"]["input"] == 11
+    assert parsed["tokens"]["output"] == 3
+    assert parsed["tokens"]["reasoning"] == 2
+    assert parsed["tokens"]["total"] == 16
+
+
+def test_live_opencode_debug_shapes_are_accepted(monkeypatch):
+    """OpenCode 2.6.7 debug config/agents use plural permissions and agents."""
+    config = [{
+        "type": "document",
+        "info": {
+            "share": "disabled",
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+            "agents": {"consult": {"steps": 1, "permissions": [
+                {"action": "*", "resource": "*", "effect": "deny"},
+            ]}},
+            "instructions": [],
+        },
+    }]
+    agents = [{
+        "id": "consult",
+        "name": "consult",
+        "steps": 1,
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "allow"},
+            {"action": "*", "resource": "*", "effect": "deny"},
+        ],
+    }]
+
+    def fake_debug(cli, subcommand, env, cwd, timeout):
+        return (config if subcommand == "config" else agents), None
+
+    monkeypatch.setattr(oc, "_run_debug_json", fake_debug)
+    assert oc.verify_effective_config("opencode", {}, "/tmp", 10**12) is None
 
 
 def test_later_incomplete_step_is_not_completed():

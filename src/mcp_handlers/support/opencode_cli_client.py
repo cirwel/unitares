@@ -391,6 +391,7 @@ def parse_opencode_events(stdout: str) -> dict[str, Any]:
     step_count = 0
     last_finish_reason = ""
     open_step = False
+    tokens: dict[str, Any] = {}
 
     for line in (stdout or "").splitlines():
         stripped = line.strip()
@@ -423,6 +424,23 @@ def parse_opencode_events(stdout: str) -> dict[str, Any]:
             step_count += 1
             open_step = False
             last_finish_reason = str(part.get("reason") or "").strip().lower()
+            raw_tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else part.get("usage")
+            if isinstance(raw_tokens, dict):
+                parsed_tokens = {
+                    "input": raw_tokens.get("input") or raw_tokens.get("input_tokens") or 0,
+                    "output": raw_tokens.get("output") or raw_tokens.get("output_tokens") or 0,
+                    "cache_read": raw_tokens.get("cache_read") or raw_tokens.get("cached_tokens") or 0,
+                    "reasoning": raw_tokens.get("reasoning") or raw_tokens.get("reasoning_tokens") or 0,
+                }
+                total = 0
+                for key in ("input", "output", "cache_read", "reasoning"):
+                    value = parsed_tokens[key]
+                    if isinstance(value, int):
+                        total += value
+                    else:
+                        parsed_tokens[key] = 0
+                parsed_tokens["total"] = total
+                tokens = parsed_tokens
         elif etype == "error" and error is None:
             raw_error = event.get("error") or event.get("message") or event
             if isinstance(raw_error, dict):
@@ -439,6 +457,7 @@ def parse_opencode_events(stdout: str) -> dict[str, Any]:
         "tools": tools,
         "error": error or stream_error,
         "completed": last_finish_reason == "stop" and not open_step and step_count == 1,
+        "tokens": tokens,
     }
 
 
@@ -557,15 +576,23 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             err.write(f"opencode_cli_client: {msg}\n")
             return 2
 
-        xdg = os.path.join(root, "xdg")
-        workspace = os.path.join(root, "workspace")
-        os.mkdir(xdg, 0o700)
-        os.mkdir(workspace, 0o700)
-        _write_locked_config(Path(xdg))
-        child_env = opencode_env(environ, xdg)
-        deadline = time.monotonic() + budget
-        previous_term = signal.signal(signal.SIGTERM, _on_signal)
-        previous_int = signal.signal(signal.SIGINT, _on_signal)
+        previous_term = None
+        previous_int = None
+        try:
+            xdg = os.path.join(root, "xdg")
+            workspace = os.path.join(root, "workspace")
+            os.mkdir(xdg, 0o700)
+            os.mkdir(workspace, 0o700)
+            _write_locked_config(Path(xdg))
+            child_env = opencode_env(environ, xdg)
+            deadline = time.monotonic() + budget
+            previous_term = signal.signal(signal.SIGTERM, _on_signal)
+            previous_int = signal.signal(signal.SIGINT, _on_signal)
+        except OSError as exc:
+            msg = f"could not prepare the OpenCode workspace: {exc}"
+            _emit(out, _error_envelope(msg, 2))
+            err.write(f"opencode_cli_client: {msg}\n")
+            return 2
         config_err = verify_effective_config(
             cli, child_env, workspace, deadline,
         )
@@ -577,14 +604,24 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             return 2
 
         prompt_file = os.path.join(root, "prompt.txt")
-        fd = os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            fh = os.fdopen(fd, "w", encoding="utf-8")
-        except Exception:
-            os.close(fd)
-            raise
-        with fh:
-            fh.write(prompt + TEXT_ONLY)
+            fd = os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
+            with fh:
+                fh.write(prompt + TEXT_ONLY)
+        except OSError as exc:
+            if previous_term is not None:
+                signal.signal(signal.SIGTERM, previous_term)
+            if previous_int is not None:
+                signal.signal(signal.SIGINT, previous_int)
+            msg = f"could not write the OpenCode prompt file: {exc}"
+            _emit(out, _error_envelope(msg, 2))
+            err.write(f"opencode_cli_client: {msg}\n")
+            return 2
 
         model = resolve_model(environ)
         cmd = [
@@ -699,7 +736,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             "model": served,
             "provider": "opencode",
             "session_id": parsed["session_id"],
-            "tokens": {},
+            "tokens": parsed["tokens"],
             "duration_ms": None,
             "exit_code": exit_code,
             **({"error": error} if error else {}),
