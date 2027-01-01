@@ -318,7 +318,7 @@ def lineage_graph(state: dict) -> dict:
         return {"ok": False, "error": "no identity"}
     r = call("start_session", {"name": "matrix-child", "force_new": True,
                          "parent_agent_id": state["uuid"], "spawn_reason": "subagent"})
-    child_uuid = first(r, "uuid")
+    child_uuid = first(r, "uuid") or first(r, "agent_uuid")
     if failed(r) or not child_uuid:
         return {"ok": False, "error": "child onboard: " + (failed(r) or "no uuid")}
     if not isinstance(child_uuid, str) or "\x00" in child_uuid:
