@@ -370,7 +370,7 @@ def _family_of(value: Any) -> str | None:
         r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])", text
     ):
         return "xai"
-    if tokens & {"muse", "meta"}:
+    if tokens & {"muse", "meta", "llama"}:
         return "meta"
     return None
 

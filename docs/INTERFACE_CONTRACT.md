@@ -18,20 +18,16 @@ whenever the ordered capability records change. CI compares that artifact with
 the live catalog. Each `input_schema_sha256` is taken over the catalog schema,
 and that schema is what every transport advertises byte for byte. FastMCP
 derives a schema of its own from each tool's typed wrapper, and that derivation
-drops bounds, concrete defaults and `$defs` (finding F12 of the 2026-09-12
-tool-surface audit: before 2026-09-11 a `/mcp/` client saw 106 defaults as
-`null` and no bound on `delegate_inference.timeout_s`), so the `/mcp/`
-registrar replaces it with the catalog schema after registration
-(`src/tool_registration.py`, `_advertise_catalog_schema`). Dispatch validation
-is unchanged: the wrapper's argument model still decides what the transport
-accepts, and the handler's Pydantic model enforces the advertised bounds.
+drops bounds, concrete defaults and `$defs`, so the `/mcp/` registrar replaces
+it with the catalog schema after registration (`src/tool_registration.py`,
+`_advertise_catalog_schema`). Dispatch validation is unchanged: the wrapper's
+argument model still decides what the transport accepts, and the handler's
+Pydantic model enforces the advertised bounds.
 `tests/test_mcp_schema_parity.py` diffs the mounted listing against the
 catalog per tool and per property. The generated-title policy is the one step
 still applied per listing, so that it stays reversible.
-`scripts/diagnostics/tool_surface_cost.py --surface mcp` measures the final
-local MCP listing and `--surface catalog` the source layer; the two agree, and
-a gap between them is a finding rather than an expected difference. Neither
-command is a probe of a deployed peer.
+`scripts/diagnostics/tool_surface_cost.py` measures the MCP listing and catalog;
+a gap is a finding.
 
 ## What v1 guarantees
 
@@ -1799,9 +1795,9 @@ Minor release adding `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous 
   - `list_inference_hosts` adds `hermes:host-adapter` (`provider_kind: "hermes_host_adapter"`, `family: "zhipu"` by default or derived from `UNITARES_HERMES_MODEL` unless declared in the hosts file, `extension: "agent_orchestrator"`), and `provider_kind`'s parameter description lists `hermes_host_adapter`.
   - `consult` accepts `host_id="hermes:host-adapter"` (auto-inferring `effort="thorough"`) and includes it in valid `host_ids` alongside `claude:host-adapter`, `codex:host-adapter`, and `antigravity:host-adapter`; `host_ids`'s full description names `hermes:host-adapter`. Like Antigravity, Hermes answers from the brief and does not read a `project_dir`.
   - `inference_config` adds `JOB_NAME_HOST_CAP["consult.thorough"] = 4` so `consult.thorough` can list all four built-in thorough hosts, while `JOB_HOST_CAP["first_answer"]` (and `dialectic_reviewer`) remains `3`.
-- **Compatibility:** additive. Without a `consult.thorough` job, an available Hermes CLI can make unnamed thorough `consult` return `CONSULT_HOST_SELECTION_REQUIRED`.
-- **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and `surface_sha256` move. `consult`'s progressive brief schema is unchanged.
-- **Client action:** pass `host_id="hermes:host-adapter"` with `privacy="cloud_allowed"` to consult Hermes.
+- **Compatibility:** additive. On servers with a `consult.thorough` job in the inference hosts file, existing callers are unchanged unless the operator adds `hermes:host-adapter` to `consult.thorough.prefer`. Without a `consult.thorough` job, an installed and available `hermes` CLI joins the eligible thorough peers (when adapters are enabled via `UNITARES_HOST_ADAPTER_ENABLED=1` or, in direct mode, `other_models` in `settings.toml`), so `consult(effort="thorough")` without an explicit `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED` when multiple peers are eligible.
+- **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and the overall `surface_sha256` move because `provider_kind`'s description changed. `consult`'s progressive brief schema is unchanged (39,168 / 39,200 B).
+- **Client action:** none required. Callers wishing to consult GLM-5.3 via Hermes Agent can pass `host_id="hermes:host-adapter"` (or include it in `host_ids`) with `privacy="cloud_allowed"`.
 
 ## 3.12.0 (2026-12-28)
 
@@ -1883,4 +1879,4 @@ or reply changes, and 3.x clients need no action.
 
 ## 3.15.0 (2026-12-31)
 
-Adds `muse:host-adapter` and `grok:host-adapter` to `consult`, `delegate_inference`, and `list_inference_hosts`. `consult.thorough` may list six hosts. Named `host_id` calls stay additive. Without `consult.thorough`, extra eligible peers can make unnamed thorough `consult` return `CONSULT_HOST_SELECTION_REQUIRED` and unnamed `delegate_inference` return `INFERENCE_HOST_SELECTION_REQUIRED`. Pass `host_id` or set `consult.thorough.prefer`.
+Adds `muse:host-adapter` and `grok:host-adapter` to `consult`, `delegate_inference`, and `list_inference_hosts`. `consult.thorough` may list six hosts. Named `host_id` calls stay additive. Without `consult.thorough`, extra eligible peers can make unnamed thorough `consult` return `CONSULT_HOST_SELECTION_REQUIRED` and unnamed `delegate_inference` return `INFERENCE_HOST_SELECTION_REQUIRED`. Pass `host_id` or set `consult.thorough.prefer`. `list_inference_hosts` `input_schema_sha256` and `surface_sha256` move.

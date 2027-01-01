@@ -220,6 +220,22 @@ def test_grok_override_must_be_absolute(monkeypatch):
     assert "relative/python" in result["error"]
 
 
+def test_grok_missing_override_path_is_named(monkeypatch, tmp_path):
+    missing = tmp_path / "no-such-python"
+    monkeypatch.setenv("UNITARES_GROK_CLI", str(missing))
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
+    ha._GROK_SDK_PROBE_CACHE.clear()
+
+    async def _invoke():
+        return await ha.invoke_host_adapter("grok:host-adapter", "advise", timeout_s=5)
+
+    import asyncio
+    result = asyncio.run(_invoke())
+    assert result["ok"] is False
+    assert "not an executable file" in result["error"]
+    assert str(missing) in result["error"]
+
+
 def test_grok_override_requires_an_sdk_interpreter(monkeypatch, tmp_path):
     fake = tmp_path / "python-no-sdk"
     fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")

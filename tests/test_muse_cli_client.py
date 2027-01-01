@@ -115,6 +115,8 @@ def test_muse_host_family_schema_and_profile():
     assert co._family_of("amuse") is None
     assert co._family_of("museum") is None
     assert co._family_of("amuse-code") is None
+    assert co._family_of("llama-4-maverick") == "meta"
+    assert co._family_of("llama3.3:70b") == "meta"
     params = ConsultParams(brief="Review this", host_id="muse:host-adapter", privacy="cloud_allowed")
     assert params.effort == "thorough"
     hosts = {h["host_id"]: h for h in reg.list_inference_hosts(include_unconfigured=True)}

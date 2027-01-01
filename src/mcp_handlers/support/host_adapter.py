@@ -1611,6 +1611,10 @@ async def invoke_host_adapter(
                 error = (
                     f"UNITARES_GROK_CLI must be an absolute path: {pinned}"
                 )
+            elif pinned and not _is_executable(os.path.abspath(os.path.expanduser(pinned))):
+                error = (
+                    f"UNITARES_GROK_CLI is not an executable file: {pinned}"
+                )
             elif grok_sdk_probe_timed_out(probed):
                 error = (
                     "Grok SDK probe timed out; retry the call"
