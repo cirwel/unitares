@@ -141,3 +141,12 @@ def test_disappearing_brief(tmp_path, monkeypatch):
     monkeypatch.setattr(studies.Workspace, "resume", vanish)
     with pytest.raises(FileNotFoundError):
         studies.overview(tmp_path)
+
+
+def test_runner_returning_without_output_records_failure(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        with studies.track(tmp_path, "sample", "missing"):
+            pass
+    row = studies.overview(tmp_path)
+    assert row["runs"][0]["outcome"] == "failed"
+    assert row["needs_review"]

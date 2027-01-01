@@ -144,6 +144,7 @@ def track(root: str | Path, study: str, *files: str):
     attempt = start(directory, study)
     try:
         yield attempt
+        finish(directory, attempt.id, "completed", *files)
     except BaseException as exc:
         try:
             finish(
@@ -154,8 +155,6 @@ def track(root: str | Path, study: str, *files: str):
         except (OSError, ValueError, RuntimeError):
             exc.add_note(f"Check outcome for attempt {attempt.id}. Recording failed.")
         raise
-    else:
-        finish(directory, attempt.id, "completed", *files)
 
 
 def overview(root: str | Path) -> dict:
