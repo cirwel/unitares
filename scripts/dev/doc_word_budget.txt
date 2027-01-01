@@ -2,28 +2,34 @@
 # A listed file may not grow past its count. Lower an entry when its file shrinks
 # (run the script with --lower); never raise one. To add a file, list it at its
 # current size. Format: <max words> <repo-relative path>
+1106 .github/CONTRIBUTING.md
 1572 AGENTS.md
 1498 CLAUDE.md
-1439 README.md
+1402 README.md
+2315 agents/sdk/README.md
+795 agents/sdk/WORKSPACE_BRIEFS.md
 969 docs/CAPABILITIES_AND_DEPLOYMENT.md
 7526 docs/EISV_COMPUTATION.md
 2385 docs/EVIDENCE_AND_LIMITS.md
-18252 docs/INTERFACE_CONTRACT.md
+18251 docs/INTERFACE_CONTRACT.md
 1294 docs/PRODUCT_DEFINITION.md
 561 docs/README.md
 1754 docs/REVIEWER_GUIDE.md
 1326 docs/SCOPE_AND_THREAT_MODEL.md
 2530 docs/UNIFIED_ARCHITECTURE.md
 1990 docs/guides/AGENT_SESSION_WALKTHROUGH.md
-1333 docs/guides/CONSULT.md
+1329 docs/guides/CONSULT.md
 88 docs/guides/START_HERE.md
-1281 docs/integration/MCP_CLIENTS.md
+1269 docs/integration/MCP_CLIENTS.md
+1943 docs/integration/REMOTE_CONNECTORS.md
+606 docs/integration/T3_CODE.md
 1435 docs/manual/01-overview.md
 1114 docs/manual/02-install.md
 363 docs/manual/README.md
+7594 docs/ontology/eisv-proprioception-contract.md
 9631 docs/ontology/glossary.md
-507 docs/public-site/demo.md
-408 docs/public-site/index.md
+446 docs/public-site/demo.md
+398 docs/public-site/index.md
 1765 skills/governance-lifecycle/SKILL.md
 1236 skills/unitares-governance/SKILL.md
-453 unitares/README.md
+446 unitares/README.md
