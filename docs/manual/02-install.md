@@ -14,15 +14,15 @@ at `http://localhost:8767/mcp/`.
 
 Using the [governance plugin](../integration/MCP_CLIENTS.md#plugins-and-skills)
 for Claude Code or Codex? Start `uvx unitares` in a terminal and skip that
-client in setup. The plugin connects to the running server.
+client in setup.
 
 The first agent starts the server and later ones share it. Agents join any
 UNITARES already on port 8767, except, on Linux, one that another person's
 account runs. If yours is on another port, set `UNITARES_LOCAL_PORT` to it in
 each agent's entry; otherwise they start a second server with its own data.
 
-The first start downloads about 100 MB. An agent may stop waiting (Claude Code
-after 30 seconds), so run `uvx unitares` in a terminal first.
+The first start downloads about 100 MB. Claude Code stops waiting
+after 30 seconds, so run `uvx unitares` in a terminal first.
 
 `uvx unitares status` shows your settings and dashboard while the server runs.
 `uvx unitares stop` stops it and keeps your data.
@@ -49,11 +49,11 @@ check its tools separately. A newer client cannot add a tool to that server.
 If setup lists several clients by number, enter one number, a list such as
 `1,3`, or `all`. Enter skips the list. At a yes/no prompt, Enter accepts
 all named clients and `n` skips. To add a client later, use the **Repeat client setup** row
-above. Without a prompt, use the [manual commands](../../README.md#install).
+above.
 
 Setup leaves existing entries alone, including disabled ones. Check the
 client's MCP settings if setup cannot read them. Local HTTP entries need
-a running server. The standard `uvx unitares` command starts or joins one.
+a running server.
 
 Change only the `settings.toml` keys your build accepts. An unknown key
 prevents startup. Remove it and restart if you see “there is no setting”.
