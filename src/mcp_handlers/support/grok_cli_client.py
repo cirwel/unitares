@@ -37,6 +37,12 @@ TEXT_ONLY = (
 )
 
 PROJECT_MARKERS = (".git", ".agents", "AGENTS.md")
+ENV_ALLOWLIST = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM",
+    "LANG", "LC_ALL", "LC_CTYPE", "XDG_RUNTIME_DIR",
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+})
 
 
 class Refusal(Exception):
@@ -87,8 +93,18 @@ def _load_sdk() -> Any:
 
 
 def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.stderr) -> int:
-    os.environ.pop("CURSOR_API_KEY", None)
-    os.environ.pop("XAI_API_KEY", None)
+    saved_environ = dict(os.environ)
+    try:
+        return _run(environ, out, err)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_environ)
+
+
+def _run(environ: dict[str, str], out: TextIO, err: TextIO) -> int:
+    for key in list(os.environ):
+        if key not in ENV_ALLOWLIST:
+            os.environ.pop(key, None)
     try:
         prompt = environ.get("HA_PROMPT", "")
         if not prompt.strip():
@@ -132,18 +148,37 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
 
         workspace = os.path.join(root, "workspace")
         os.mkdir(workspace, 0o700)
-        options_kwargs: dict[str, Any] = {
-            "model": model,
-            "tools": [],
-            "local": sdk.LocalAgentOptions(cwd=workspace, setting_sources=[]),
-        }
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = None
         try:
+            options_kwargs: dict[str, Any] = {
+                "model": model,
+                "tools": [],
+                "local": sdk.LocalAgentOptions(cwd=workspace, setting_sources=[]),
+            }
             future = pool.submit(
                 sdk.Agent.prompt, prompt + TEXT_ONLY, sdk.AgentOptions(**options_kwargs)
             )
             result = future.result(timeout=budget)
         except concurrent.futures.TimeoutError:
+            if future is not None and future.done():
+                pool.shutdown(wait=True)
+                sdk_exc = future.exception()
+                msg = str(sdk_exc).strip() if sdk_exc is not None else "TimeoutError"
+                _emit(out, {
+                    "schema": RESULT_SCHEMA,
+                    "status": "ERROR",
+                    "response": "",
+                    "model": None,
+                    "provider": "xai",
+                    "session_id": None,
+                    "tokens": {},
+                    "duration_ms": None,
+                    "exit_code": 1,
+                    "error": msg[:300],
+                })
+                err.write(f"grok_cli_client: {msg}\n")
+                return 1
             pool.shutdown(wait=False, cancel_futures=True)
             msg = f"Grok Build timed out after {budget}s"
             _emit(out, {

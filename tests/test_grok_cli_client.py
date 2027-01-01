@@ -89,6 +89,7 @@ def test_grok_client_ignores_cursor_api_key(monkeypatch):
         @staticmethod
         def prompt(prompt, options):
             seen["api_key"] = getattr(options, "api_key", None)
+            seen["environ"] = os.environ.get("CURSOR_API_KEY")
             return _Result()
 
     fake = types.ModuleType("cursor_sdk")
@@ -105,7 +106,8 @@ def test_grok_client_ignores_cursor_api_key(monkeypatch):
     }, out=out, err=err)
     assert rc == 0, err.getvalue()
     assert seen["api_key"] is None
-    assert "CURSOR_API_KEY" not in os.environ
+    assert seen["environ"] is None
+    assert os.environ.get("CURSOR_API_KEY") == "cursor_should_not_be_used"
 
 
 def test_grok_client_times_out(monkeypatch):

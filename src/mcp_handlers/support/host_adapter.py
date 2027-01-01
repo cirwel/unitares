@@ -340,10 +340,13 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
             [interpreter, "-I", "-c", "import cursor_sdk"],
             check=False,
             capture_output=True,
-            timeout=2,
+            timeout=10,
         )
         available = completed.returncode == 0
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        import subprocess
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return False
         available = False
     _GROK_SDK_PROBE_CACHE[interpreter] = (now, available)
     return available
@@ -1559,7 +1562,12 @@ async def invoke_host_adapter(
             "ok": False,
             "host_id": host_id,
             "dispatch_phase": dispatch_phase,
-            "error": f"CLI '{cli}' not found or not executable; set {override}",
+            "error": (
+                "cursor_sdk is not importable under -I by the server Python; "
+                "install cursor-sdk or set UNITARES_GROK_CLI to an interpreter that can"
+                if host_id == "grok:host-adapter"
+                else f"CLI '{cli}' not found or not executable; set {override}"
+            ),
         }
     if host_id == "codex:host-adapter":
         # A cold probe runs codex subprocesses with their own 20s timeouts, so
