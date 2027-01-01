@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.14.0`
+**Current contract:** `unitares.interface-contract.v1`, version `4.0.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1880,3 +1880,10 @@ The tool is hidden: it is not in the default progressive `tools/list`, and
 clients reach it through `list_tools`, `describe_tool` and `use_tool`. The
 surface digest moves because a tool was added. No existing tool's input schema
 or reply changes, and 3.x clients need no action.
+
+## 4.0.0 (2026-12-31)
+
+Prune two duplicate public tool spellings: search_knowledge_graph (use search_shared_memory or knowledge(action='search')) and call_model (use consult). Both names stop dispatching; their handler functions remain internal. No surviving capability changes schema or behavior.
+
+<!-- Complete before readiness: affected outputs/descriptions, compatibility,
+     changed schema digests (or why none move), and client action. -->

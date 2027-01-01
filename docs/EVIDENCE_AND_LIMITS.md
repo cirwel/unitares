@@ -119,7 +119,7 @@ structural snapshots**; current capabilities and setup are described in
 
 | Surface | Recorded size |
 |---|---|
-| Complete tool registry | **45 registered tools**, plus 8 workflow aliases; 10 routers over 62 actions and 1 retained legacy alias (`get_server_info`; 61 legacy aliases retired on 2026-09-28: 24 in `#2576` and 37 pre-consolidation names in follow-up cleanup) |
+| Complete tool registry | **43 registered tools**, plus 8 workflow aliases; 10 routers over 62 actions and 1 retained legacy alias (`get_server_info`; 61 legacy aliases retired on 2026-09-28: 24 in `#2576` and 37 pre-consolidation names in follow-up cleanup). `search_knowledge_graph` and `call_model` were pruned as duplicate public spellings in interface contract 4.0.0; their handlers remain internal |
 | Test suite | **18,193 test functions** across 965 files |
 | Database migrations | **76** |
 | Python modules | **567** across `src/`, `governance_core/`, and reference residents |

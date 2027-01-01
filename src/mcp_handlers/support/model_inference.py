@@ -1040,13 +1040,15 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
 
 # Deprecated 2026-10-16 in favour of consult(effort='standard'), which reaches
 # the same local host through run_model_inference. The internal callers moved in
-# #2849 and #2851; the public name stays callable through the deprecation window
-# (no earlier than 2026-12-02).
+# #2849 and #2851. The public name was pruned after its deprecation window
+# (no earlier than 2026-12-02); the handler stays importable for internal
+# callers that still drive run_model_inference through it.
 @mcp_tool(
     "call_model",
     timeout=_call_model_timeout(),
     deprecated=True,
     superseded_by="consult",
+    register=False,
 )
 async def handle_call_model(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Call a standard advisory model for reasoning, generation, or analysis."""

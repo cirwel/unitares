@@ -1,10 +1,11 @@
-"""call_model is deprecated in favour of consult(effort='standard') (2026-10-16).
+"""call_model was deprecated 2026-10-16 and pruned after its window.
 
-The name stays registered and callable for the deprecation window: the gateway
-intent classifier and the KG stale-entry check still call the handler, and
-consult takes no temperature or max_tokens. These tests pin that the
-deprecation is visible on every surface that reports one, and that nothing
-was removed along with it.
+It was deprecated in favour of consult(effort='standard'): a second public
+name for a lane consult already owns. The gateway intent classifier and the
+KG stale-entry check call the handler function, not the public name, so the
+public registration was removed (register=False, no ToolMeta record, no
+deprecation-registry entry) while the handler stays importable. Its HF model
+selection, temperature and max_tokens controls retired with it.
 """
 
 import sys
@@ -14,46 +15,35 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 import src.mcp_handlers  # noqa: F401  registers every @mcp_tool handler
-from src.mcp_handlers.decorators import (
-    get_tool_metadata,
-    get_tool_registry,
-    is_tool_deprecated,
-)
+from src.mcp_handlers.decorators import get_tool_registry
 from src.mcp_handlers.introspection.tool_catalog import (
+    DEPRECATION_REGISTRY,
     describe_tool_deprecation_block,
 )
 from src.tool_descriptions import TOOL_DESCRIPTIONS, TOOL_SUMMARIES
 
 
-def test_call_model_is_deprecated_but_still_registered():
-    assert "call_model" in get_tool_registry()
-    assert is_tool_deprecated("call_model")
-    assert get_tool_metadata("call_model")["superseded_by"] == "consult"
+def test_call_model_public_name_is_pruned():
+    assert "call_model" not in get_tool_registry()
+    assert "call_model" not in TOOL_DESCRIPTIONS
+    assert "call_model" not in DEPRECATION_REGISTRY
+    assert describe_tool_deprecation_block("call_model") is None
 
 
-def test_describe_tool_carries_the_migration():
-    block = describe_tool_deprecation_block("call_model")
-    assert block is not None
-    assert block["deprecated_since"] == "2026-10-16"
-    assert block["superseded_by"] == "consult"
-    assert "consult(brief=..., effort='standard')" in block["migration"]
-    assert "consult(model=...)" in block["migration"]
-    for knob in ("HF model selection", "temperature", "max_tokens"):
-        assert knob in block["migration"]
-        assert knob in TOOL_DESCRIPTIONS["call_model"]
-    assert "no earlier than 2026-12-02" in block["migration"]
+def test_call_model_handler_stays_importable_for_internal_callers():
+    from src.mcp_handlers.support.model_inference import handle_call_model
+
+    assert callable(handle_call_model)
 
 
 def test_consult_is_not_deprecated():
+    from src.mcp_handlers.decorators import is_tool_deprecated
+
     assert not is_tool_deprecated("consult")
     assert describe_tool_deprecation_block("consult") is None
 
 
-def test_no_description_still_recommends_call_model():
-    """Descriptions may name call_model only as deprecated, never as advice."""
-    assert "deprecated" in TOOL_SUMMARIES["call_model"].lower()
-    assert "consult(effort='standard')" in TOOL_SUMMARIES["call_model"]
-    assert "Deprecated since 2026-10-16" in TOOL_DESCRIPTIONS["call_model"]
+def test_no_description_recommends_call_model():
     assert "for a raw completion use call_model" not in TOOL_DESCRIPTIONS["delegate_inference"]
     assert "Use call_model or delegate_inference" not in TOOL_DESCRIPTIONS["consult"]
     assert "call_model or delegate_inference" not in TOOL_DESCRIPTIONS["describe_inference_host"]
@@ -74,5 +64,4 @@ def test_consult_local_examples_are_opt_in_and_only_documentation(monkeypatch):
     assert model("brief") == {"description": "Short Local examples: a:1, b-2, c.3."}
     assert model("full") == {"description": "Full Local examples: a:1, b-2, c.3."}
     assert model("off") == {}
-    assert advertised_input_schema("call_model", schema)["properties"]["model"] == {"description": "Full"}
     assert "local model" in TOOL_SUMMARIES["consult"]

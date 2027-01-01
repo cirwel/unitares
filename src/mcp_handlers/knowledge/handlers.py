@@ -1184,7 +1184,10 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
     return response
 
 
-@mcp_tool("search_knowledge_graph", timeout=KNOWLEDGE_SEARCH_TIMEOUT_S, requires_identity="pre_onboard")
+# register=False: the public search_knowledge_graph name was pruned as a
+# duplicate spelling (search_shared_memory is the advertised workflow name,
+# and the knowledge router's search action delegates to this handler).
+@mcp_tool("search_knowledge_graph", timeout=KNOWLEDGE_SEARCH_TIMEOUT_S, requires_identity="pre_onboard", register=False)
 @_knowledge_read_response_mode
 async def handle_search_knowledge_graph(
     arguments: Dict[str, Any],

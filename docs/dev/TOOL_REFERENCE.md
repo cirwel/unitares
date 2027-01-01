@@ -8,7 +8,7 @@ registry for timeouts, identity and actions, `src/tool_meta.py` for category,
 tier and operation, the alias table for each tool's other names, and the
 description `describe_tool` serves. Regenerate with `make docs`.
 
-**45 registered tools · 53 advertised tools** in the full catalog: the registered tools plus 8 workflow aliases.
+**43 registered tools · 51 advertised tools** in the full catalog: the registered tools plus 8 workflow aliases.
 The default progressive `tools/list` starts with 14 of them; `list_tools`,
 `describe_tool` and `use_tool` reach the rest.
 
@@ -26,7 +26,7 @@ The default progressive `tools/list` starts with 14 of them; `list_tools`,
   of its own; see [`identity.md`](../ontology/identity.md).
 - **Timeouts** are the limits each tool's `@mcp_tool` wrapper enforces, at the
   shipped defaults. On a running server these variables change some of them:
-  `UNITARES_DIALECTIC_REVIEW_BUDGET`, `UNITARES_CALL_MODEL_TIMEOUT`.
+  `UNITARES_DIALECTIC_REVIEW_BUDGET`.
   The direct REST handler for `get_governance_metrics` always skips the wrapper.
   The direct REST handler for `health_check` skips the wrapper for live checks
   and uses the wrapped cache reader for the public health summary.
@@ -57,9 +57,9 @@ The default progressive `tools/list` starts with 14 of them; `list_tools`,
 | [Identity & Onboarding](#identity--onboarding) | 6 |
 | [Core Governance](#core-governance) | 10 |
 | [Agent Lifecycle](#agent-lifecycle) | 5 |
-| [Knowledge Graph](#knowledge-graph) | 3 |
+| [Knowledge Graph](#knowledge-graph) | 2 |
 | [Observability](#observability) | 4 |
-| [Inference](#inference) | 5 |
+| [Inference](#inference) | 4 |
 | [Export & History](#export--history) | 1 |
 | [Configuration](#configuration) | 3 |
 | [Admin & Diagnostics](#admin--diagnostics) | 6 |
@@ -976,121 +976,6 @@ RETURNS:
 
 Store and search discoveries, insights, and notes
 
-### `search_knowledge_graph`
-
-- **Tier** common · **operation** read · **stability** stable
-- **Identity:** `pre_onboard`
-- **Timeout:** 15s
-- **Related:** `knowledge(action='store')`, `knowledge(action='details')`
-
-Search the shared knowledge graph; prefer search_shared_memory or knowledge(action='search'), which reach this same handler.
-Returns summaries unless include_details=true or <=3 rows match; excludes archived and cold rows unless status is set.
-
-Search the shared cross-agent knowledge graph; prefer knowledge(action='search') or search_shared_memory, which reach this same handler. Full bodies attach only with include_details=true, or automatically when a request that leaves it unset matches three or fewer rows. Archived and cold rows are excluded from the primary pass unless status is set (a second-pass fallback appends lower-ranked archived/cold matches when fewer than 3 primary matches are found). search_mode 'semantic' or 'hybrid' errors on a backend lacking it rather than downgrading.
-
-Search knowledge graph - returns summaries only (use knowledge(action='details') for full content).
-
-USE CASES:
-- Find discoveries by tags
-- Search by agent, type, severity
-- Query system knowledge
-- Learn from past discoveries
-- Full-text search (PostgreSQL FTS)
-- Semantic search (vector embeddings) - find similar meaning, not just keywords
-
-SEE ALSO:
-- knowledge(action='get') - Get ALL knowledge for ONE agent (no search)
-- knowledge(action='details') - Get full content for a specific discovery (after search)
-- knowledge(action='list') - See statistics (not individual discoveries)
-- knowledge(action='store') - Store new discoveries (write, not read)
-
-ALTERNATIVES:
-- Want one agent's knowledge? → Use knowledge(action='get', agent_id="...") (no search needed)
-- Want full content? → Use knowledge(action='details', discovery_id="...") (after finding via search)
-- Want statistics? → Use knowledge(action='list') (counts, not discoveries)
-- Want to store knowledge? → Use knowledge(action='store') (write, not read)
-
-~~~text
-SEARCH BEHAVIOR:
-- Multi-term queries (e.g., "coherence basin") use AND operator by default
-  → Finds discoveries matching ALL terms; pass operator="OR" to match any term
-- If 0 results under AND, automatically retries with OR fallback (reported via fts_fallback_used=true)
-- Single-term queries: exact token/stem match
-- tags is an exact filter in every search mode (a discovery matches when it carries any of the given tags)
-~~~
-
-PERFORMANCE:
-- O(indexes) not O(n) - scales logarithmically
-- ~0.1ms for typical queries
-- Returns summaries only to prevent context overflow
-
-~~~text
-RETURNS:
-{
-  "success": true,
-  "discoveries": [
-    {
-      "id": "...",
-      "summary": "...",
-      "has_details": true,
-      "details_preview": "First 500 chars...",
-      "has_more_details": true,
-      "details_length": 1234
-    }
-  ],
-  "count": int,
-  "message": "Found N discovery(ies) (use knowledge(action='details') for full content)"
-}
-~~~
-
-RELATED TOOLS:
-- knowledge(action='details'): Get full content for a specific discovery
-- knowledge(action='list'): See statistics
-- knowledge(action='get'): Get agent's knowledge
-
-VALID ENUM VALUES:
-- discovery_type: the values listed in the discovery_type parameter description (describe_tool)
-- severity: "low" | "medium" | "high" | "critical"
-- status: "open" | "resolved" | "closed" | "wont_fix" | "superseded" | "disputed" | "archived" | "cold"
-
-~~~text
-EXAMPLE REQUEST:
-{
-  "tags": ["security", "bug"],
-  "discovery_type": "bug_found",  # Valid values: see the discovery_type parameter description
-  "severity": "high",  # Valid: "low" | "medium" | "high" | "critical"
-  "limit": 10
-}
-~~~
-
-~~~text
-FULL-TEXT EXAMPLE:
-{
-  "query": "coherence",
-  "limit": 10
-}
-~~~
-
-~~~text
-SEMANTIC SEARCH EXAMPLE (vector embeddings):
-{
-  "query": "uncertainty in confidence calculations",
-  "semantic": true,
-  "min_similarity": 0.3,
-  "connectivity_weight": 0.3,
-  "exclude_orphans": false,
-  "limit": 10
-}
-Note: Semantic search finds discoveries similar in meaning, not just matching keywords.
-      Example: "uncertainty" will find discoveries about "confidence", "certainty", "risk", etc.
-      Connectivity weight blends similarity with graph connectivity - well-linked discoveries rank higher.
-~~~
-
-DEPENDENCIES:
-- All parameters optional (filters)
-- Returns summaries only by default
-- Use knowledge(action='details') for full content
-
 ### `leave_note`
 
 - **Tier** essential · **operation** write · **stability** beta
@@ -1126,17 +1011,17 @@ RETURNS:
 
 SEE ALSO:
 - knowledge(action='store') - Full-featured discovery storage (more fields, types, severity)
-- search_knowledge_graph() - Find notes and other discoveries (read, not write)
+- search_shared_memory() - Find notes and other discoveries (read, not write)
 - knowledge(action='get') - Get your notes (read, not write)
 
 ALTERNATIVES:
 - Want full control? → Use knowledge(action='store') (more fields, can set type/severity)
-- Want to find notes? → Use search_knowledge_graph() (read, not write)
+- Want to find notes? → Use search_shared_memory() (read, not write)
 - Want your notes? → Use knowledge(action='get') (read, not write)
 
 RELATED TOOLS:
 - knowledge(action='store'): Full-featured discovery storage (more fields)
-- search_knowledge_graph: Find notes and other discoveries
+- search_shared_memory: Find notes and other discoveries
 
 ~~~text
 EXAMPLE REQUEST (simple):
@@ -1186,7 +1071,7 @@ DEPENDENCIES:
 - **Workflow alias:** `search_shared_memory` (action `search`)
 - **Workflow alias:** `store_finding` (action `store`)
 - **Workflow alias:** `update_finding` (action `update`)
-- **Related:** `search_knowledge_graph`, `leave_note`
+- **Related:** `leave_note`
 
 Manage the shared knowledge graph; for one plain call use search_shared_memory, store_finding, or update_finding.
 Actions: search, get, list, details, stats (unbound); store, update, note, cleanup, synthesize, supersede, promote, audit, notices (bound).
@@ -1391,13 +1276,13 @@ Ask an advisory model, and list the hosts that serve one
 - **Tier** common · **operation** read · **stability** beta
 - **Identity:** `pre_onboard`
 - **Timeout:** 5s
-- **Related:** `describe_inference_host`, `consult`, `call_model`, `delegate_inference`
+- **Related:** `describe_inference_host`, `consult`, `delegate_inference`
 
 List configured inference hosts by default; include_unconfigured=true returns the full registered inventory.
 
 Configured hosts remain listed during outages or quota/auth cooldowns; inspect available and cooldown before calling. For any registered id, including an unconfigured host, use describe_inference_host.
 
-Read two fields as different questions: available says the adapter could run (a cached readiness check, not a promise), accepts_host_id_from says which tool will take that host as host_id — Ollama and Hugging Face belong to consult's standard effort (and the deprecated call_model), the Claude, Codex and Antigravity adapters to consult's thorough effort and delegate_inference. Those adapters are an operator extension (the agent orchestrator, a process supervisor that starts and stops the CLIs; it is not a model) that a default install does not run; the extensions field says whether this server has it. Listing works before onboarding; inference calls need a bound identity.
+Read two fields as different questions: available says the adapter could run (a cached readiness check, not a promise), accepts_host_id_from says which tool will take that host as host_id — Ollama and Hugging Face belong to consult's standard effort, the Claude, Codex and Antigravity adapters to consult's thorough effort and delegate_inference. Those adapters are an operator extension (the agent orchestrator, a process supervisor that starts and stops the CLIs; it is not a model) that a default install does not run; the extensions field says whether this server has it. Listing works before onboarding; inference calls need a bound identity.
 
 ### `describe_inference_host`
 
@@ -1405,7 +1290,7 @@ Read two fields as different questions: available says the adapter could run (a 
 - **Identity:** `pre_onboard`
 - **Timeout:** 5s
 - **Depends on:** `list_inference_hosts`
-- **Related:** `consult`, `call_model`, `delegate_inference`
+- **Related:** `consult`, `delegate_inference`
 
 Inspect one inference host by host_id: registry record and readiness; to find ids use list_inference_hosts.
 
@@ -1416,24 +1301,11 @@ Read accepts_host_id_from, not available, to learn which tool will take it. An u
 - **Tier** essential · **operation** read · **stability** beta
 - **Identity:** `required`
 - **Timeout:** 480s
-- **Related:** `call_model`, `delegate_inference`, `request_review`
+- **Related:** `delegate_inference`, `request_review`
 
 Ask a local model (model=...) or peers (host_id/host_ids, privacy='cloud_allowed') for advice. Brief only unless you add project_dir.
 
 Send a brief, get back advisory model evidence, never a governed verdict. Paste the diff, text and any source excerpts into the brief. project_dir also lets Claude or Codex read one project the operator listed, never its git history or your live system. effort='thorough' asks a strong model (Claude, Codex or Antigravity) from a family other than the caller's, when detectable, unless host_id explicitly pins an existing host. Automatic selection follows consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE; without that order it requires exactly one eligible available peer. It needs privacy='cloud_allowed' and an operator extension a default install lacks (see list_inference_hosts); without both it fails unless automatic routing uses allow_degraded=true, which returns a local answer instead. Requires a bound identity. Audited as event_type='consultation', readable by bound agents: route and keyed hashes, never text (key: record.hash_key). Does not update your governance state. host_id pins a host and infers omitted effort (standard for Ollama/HF, thorough for CLI); an explicit effort must match. External hosts require cloud_allowed and pinned calls require allow_degraded=false. No host fallback or same-family exclusion applies to explicit selection. host_ids asks 2 or 3 CLI hosts the same brief in parallel: each answers separately under members, with its own record, and nothing combines the answers. model picks a local model (standard lane). Use delegate_inference for model or timeout control on a CLI host; consult takes no sampling control. Full diagnostics explain tokens_used: backend aggregate usage, not answer length or comparable billed cost.
-
-### `call_model`
-
-- **Tier** common · **operation** read · **stability** beta
-- **Identity:** `required`
-- **Timeout:** 240s
-- **Deprecated**; use `consult`
-- **Related:** `consult`, `list_inference_hosts`, `describe_inference_host`, `knowledge`, `dialectic`
-
-Run a deprecated raw completion on a local or HF HTTP host; use consult(effort='standard') instead.
-Deprecated legacy lane returning advisory tool evidence, never a governed review; provider='hf' requires privacy='cloud' or 'auto'.
-
-Deprecated since 2026-10-16: use consult(effort='standard'), which reaches the same local host. Still callable until its removal, no earlier than 2026-12-02. HF model selection, temperature and max_tokens retire with it. Report dependencies with leave_note. Use consult(model=...) for a local model or delegate_inference for a CLI model. One synchronous advisory completion on the local Ollama lane or the Hugging Face router, returning tool evidence, never a governed review record. provider='hf' also needs privacy='cloud' or 'auto', since the default privacy='local' refuses it — yet that local default does not screen model ids, so a deepseek-ai/, Qwen/, hf: or openai/gpt-oss model still routes off-box. host_id rejects the Claude, Codex and Antigravity adapters; those are delegate_inference's. Requires a bound identity. Audited as event_type='inference_call' (route, privacy class and outcome, never prompt or response text); it does not run a governance update.
 
 ### `delegate_inference`
 
