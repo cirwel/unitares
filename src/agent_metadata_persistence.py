@@ -1040,9 +1040,12 @@ def register_minted_agent_in_dict(
     return True
 
 
-async def publish_reactivation(agent_id: str, observed: tuple) -> bool:
-    """Resolve a competing cache fill without lifting a later archive or hold."""
-    if mirror_status_to_dict(agent_id, "active", reactivated=True, observed=observed):
+async def publish_reactivation(agent_id: str, observed: tuple, *, target: str = "active") -> bool:
+    """Publish the committed status. A differing database row supersedes it."""
+    if target == "paused":
+        # Restore the exact token and recovery evidence, even on a cold cache.
+        mark_registry_change(agent_id)
+    elif mirror_status_to_dict(agent_id, "active", reactivated=True, observed=observed):
         return True
     # The archive time may have appeared during the transaction. It could
     # belong to either the consumed archive or a later one. Ask the registry.
@@ -1054,7 +1057,7 @@ async def publish_reactivation(agent_id: str, observed: tuple) -> bool:
     if live is not None:
         _merge_process_local(fresh, live)
     agent_metadata[agent_id] = fresh
-    return fresh.status == "active" and fresh.paused_at is None
+    return fresh.status == target and (target == "paused" or fresh.paused_at is None)
 
 
 def mirror_status_to_dict(

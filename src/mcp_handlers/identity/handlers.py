@@ -2934,6 +2934,8 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     created_fresh_identity = False  # Track if we got a fresh identity to persist
     _was_archived = False  # Track if agent was auto-unarchived
     _cache_sync_warning = None
+    _reactivation_superseded = False
+    _restored_meta = None
     if not force_new:
         # Token-based resume is the only name-free resume path (PATH 2.8).
         # Name-based reconnection was removed 2026-04-17 — a label alone is
@@ -3073,16 +3075,17 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     label = existing_identity.get("label")
                     logger.info(f"[ONBOARD] Found archived agent {agent_uuid[:8]}... — auto-unarchiving")
                     from src.db.mixins.identity import ArchivedPausePending
-                    from src.agent_metadata_persistence import cached_lifecycle, publish_reactivation
+                    from src.agent_metadata_persistence import cached_lifecycle, mark_registry_change, publish_reactivation
 
                     try:
                         db = get_db()
                         observed = cached_lifecycle(get_mcp_server().agent_metadata.get(agent_uuid))
-                        if not await db.reactivate_archived_agent(agent_uuid):
+                        _restored_status = await db.reactivate_archived_agent(agent_uuid)
+                        if not _restored_status:
                             raise RuntimeError("Could not reactivate the archived agent")
                         failed_entry = None
                         try:
-                            published = await publish_reactivation(agent_uuid, observed)
+                            published = await publish_reactivation(agent_uuid, observed, target=_restored_status)
                         except Exception as exc:
                             logger.warning("[ONBOARD] Reactivation cache sync failed: %s", type(exc).__name__)
                             failed_entry = get_mcp_server().agent_metadata.get(agent_uuid)
@@ -3091,8 +3094,11 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                                 "The next check-in will reload the identity."
                             )
                         else:
+                            # A differing row is the result of the registry reread.
+                            _restored_meta = get_mcp_server().agent_metadata.get(agent_uuid)
                             if not published:
-                                raise RuntimeError("Reactivation superseded by a later registry change")
+                                _reactivation_superseded = True
+                                _restored_status = getattr(_restored_meta, "status", "deleted")
                         finally:
                             # The transaction committed even if the follow-up read failed.
                             try:
@@ -3102,9 +3108,13 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                                 pass
                         # Invalidate Redis first so a concurrent query cannot
                         # refill the vacant slot with the old archive.
-                        if failed_entry is not None:
+                        if _cache_sync_warning:
+                            # Reject outstanding Redis reads and remove an archive
+                            # installed during invalidation, even in a cold slot.
+                            mark_registry_change(agent_uuid)
                             cache = get_mcp_server().agent_metadata
-                            if cache.get(agent_uuid) is failed_entry:
+                            current = cache.get(agent_uuid)
+                            if current is failed_entry or getattr(current, "status", None) == "archived":
                                 cache.pop(agent_uuid, None)
                         # The mirror also reaches in-flight reads. Load only
                         # on cold start instead of forcing a full registry read.
@@ -3116,7 +3126,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                         _was_archived = True
                     except ArchivedPausePending:
                         return error_response(
-                            "Cannot verify that the archived pause ended. Ask the operator to follow "
+                            "Cannot verify the archived pause history. Ask the operator to follow "
                             "docs/operations/archived-pause-recovery.md before retrying.",
                             recovery={"reason": "archived_pause_pending"},
                         )
@@ -3667,8 +3677,23 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         onboard_origin_basis=recorded_onboard_origin_basis,
     )
 
-    if _cache_sync_warning:
-        result["cache_sync_warning"] = _cache_sync_warning
+    if _was_archived:
+        from src.mcp_handlers.support.pause_ttl import describe_write_gate, paused_refusal_recovery
+
+        result["status"] = _restored_status
+        if _reactivation_superseded:
+            result["reactivation_superseded"] = True
+            result["reactivation_note"] = "A later lifecycle change superseded the committed reactivation."
+        if _restored_status == "paused":
+            result["recovery"] = paused_refusal_recovery(_restored_meta, agent_uuid)
+            result["next_step"] = "Call self_recovery(action='check') to check recovery eligibility."
+        elif _reactivation_superseded:
+            gate = describe_write_gate(_restored_meta)
+            result["next_step"] = gate.get("held") or gate.get("note") or "Check the current lifecycle status."
+        if _restored_status != "active":
+            result.pop("next_calls", None)
+        if _cache_sync_warning:
+            result["cache_sync_warning"] = _cache_sync_warning
     await _maybe_write_bootstrap_checkin(arguments, agent_uuid, client_hint, result)
 
     # S1-a (2026-04-24): grace-period deprecation surface. onboard() called

@@ -23,29 +23,40 @@ _REGISTRY_IDENTITY_SQL = """
 
 
 class ArchivedPausePending(RuntimeError):
-    """An archived identity still carries an unresolved durable pause."""
+    """The archived pause cannot be restored or verified as released."""
 
 
-def _archived_pause_resolved(token: str, events: Any) -> bool:
-    """Require the latest recorded pause to match, followed by its release."""
-    if not token.strip():
-        return False
+def _archive_resume_status(agent_id: str, row) -> str:
+    """Classify the latest pause under the same locks as the archive write."""
+    token = row.get("pause_token")
+    if token is None and row["agent_status"] == "paused":
+        raise ArchivedPausePending(agent_id)
+    if token is not None and not token.strip():
+        raise ArchivedPausePending(agent_id)
+    events = row.get("events")
     if isinstance(events, str):
         events = json.loads(events)
-    if not isinstance(events, list):
-        return False
     released = False
-    for event in reversed(events):
+    for event in reversed(events if isinstance(events, list) else []):
         if not isinstance(event, dict):
-            return False
+            if token is not None:
+                raise ArchivedPausePending(agent_id)
+            continue
         kind = event.get("event")
         if kind == "paused":
-            return released and event.get("timestamp") == token
-        if kind in ("resumed", "operator_resumed", "quick_resumed", "safety_net_resumed", "pause_auto_expired"):
+            if not token or event.get("timestamp") != token:
+                raise ArchivedPausePending(agent_id)
+            return "active" if released else "paused"
+        if kind in ("resumed", "operator_resumed", "quick_resumed", "safety_net_resumed",
+                    "pause_auto_expired", "pause_metadata_reconciled"):
+            if token is None:
+                return "active"
             if event.get("pause_token", token) != token:
-                return False
+                raise ArchivedPausePending(agent_id)
             released = True
-    return False
+    if token is not None:
+        raise ArchivedPausePending(agent_id)
+    return "active"
 
 
 class CheckpointIdentityRefused(ValueError):
@@ -280,8 +291,8 @@ class IdentityMixin:
             )
             return [self._row_to_identity(r) for r in rows]
 
-    async def reactivate_archived_agent(self, agent_id: str) -> bool:
-        """Lock the proved identity archive, including a partial agent-row write."""
+    async def reactivate_archived_agent(self, agent_id: str) -> str | None:
+        """Return the restored status, or None if the locked rows refuse reactivation."""
         async with self.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
@@ -300,32 +311,29 @@ class IdentityMixin:
                     agent_id,
                 )
                 if row is None:
-                    return False
-                token = row.get("pause_token")
+                    return None
                 if row["identity_status"] == "active":
                     # Another proved resume won the locks. Never write over it.
-                    return token is None
-                if row["agent_status"] == "paused" and token is None:
-                    raise ArchivedPausePending(agent_id)
-                if token is not None and not _archived_pause_resolved(token, row.get("events")):
-                    raise ArchivedPausePending(agent_id)
+                    return "active" if row.get("pause_token") is None else None
+                target = _archive_resume_status(agent_id, row)
                 agent = await conn.execute(
-                    """UPDATE core.agents SET status = 'active', archived_at = NULL, updated_at = now()
+                    """UPDATE core.agents SET status = $3, archived_at = NULL, updated_at = now()
                        WHERE id = $1 AND status = $2""",
-                    agent_id, row["agent_status"],
+                    agent_id, row["agent_status"], target,
                 )
                 if agent != "UPDATE 1":
                     raise RuntimeError("Archived agent reactivation failed")
                 identity = await conn.execute(
-                    """UPDATE core.identities SET status = 'active', disabled_at = NULL,
-                              metadata = (metadata - 'paused_at') || '{"response_completed":false}'::jsonb,
+                    """UPDATE core.identities SET status = $2, disabled_at = NULL,
+                              metadata = (CASE WHEN $2 = 'paused' THEN metadata ELSE metadata - 'paused_at' END)
+                                         || '{"response_completed":false}'::jsonb,
                               updated_at = now()
                        WHERE agent_id = $1 AND status = 'archived'""",
-                    agent_id,
+                    agent_id, target,
                 )
                 if identity != "UPDATE 1":
                     raise RuntimeError("Archived identity reactivation failed")
-        return True
+        return target
 
     async def update_identity_status(
         self,

@@ -449,7 +449,7 @@ class TestUpdateAgent:
                 await db.reactivate_archived_agent("agent-1")
             assert transaction.exit_exc_type is RuntimeError
         else:
-            assert await db.reactivate_archived_agent("agent-1") is bool(results)
+            assert await db.reactivate_archived_agent("agent-1") == ("active" if results else None)
             assert transaction.exit_exc_type is None
         query = conn.fetchrow.await_args.args[0]
         assert "FOR UPDATE OF a, i" in query
@@ -499,7 +499,9 @@ class TestUpdateAgent:
         assert f"'{status}'" in conn.fetchrow.await_args.args[0]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("release", ["resumed", "pause_auto_expired", "safety_net_resumed"])
+    @pytest.mark.parametrize("release", [
+        "resumed", "pause_auto_expired", "safety_net_resumed", "pause_metadata_reconciled",
+    ])
     async def test_reactivation_repairs_resolved_pause(self, release):
         token = "2026-01-01T00:00:00Z"
         events = [
@@ -508,10 +510,11 @@ class TestUpdateAgent:
         ]
         db, conn, _ = _mock_transactional_db(
             row={"agent_status": "archived", "identity_status": "archived",
-                 "pause_token": token, "events": json.dumps(events)},
+                 "pause_token": None if release == "pause_metadata_reconciled" else token,
+                 "events": json.dumps(events)},
             execute_results=("UPDATE 1", "UPDATE 1"),
         )
-        assert await db.reactivate_archived_agent("agent-1")
+        assert await db.reactivate_archived_agent("agent-1") == "active"
         assert "lifecycle_events" in conn.fetchrow.await_args.args[0]
         assert "metadata - 'paused_at'" in conn.execute.await_args_list[1].args[0]
 
@@ -520,7 +523,7 @@ class TestUpdateAgent:
         [],
         [{"event": "resumed"}],
         [{"event": "paused", "timestamp": "old"}, {"event": "resumed"}],
-        [{"event": "paused", "timestamp": "held"}, {"event": "stuck_detected"}],
+        [{"event": "paused", "timestamp": "held"}, "incomplete"],
         [{"event": "paused", "timestamp": "held"}, {"event": "resumed"},
          {"event": "paused", "timestamp": "newer"}],
         [{"event": "paused", "timestamp": "held"}, {"event": "pause_auto_expired", "pause_token": "old"}],
@@ -530,6 +533,20 @@ class TestUpdateAgent:
 
         db, conn, _ = _mock_transactional_db(
             row={"agent_status": "archived", "identity_status": "archived", "pause_token": "held", "events": events},
+        )
+        with pytest.raises(ArchivedPausePending):
+            await db.reactivate_archived_agent("agent-1")
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("token", [None, "", "different"])
+    async def test_reactivation_refuses_unmatched_pause_history(self, token):
+        from src.db.mixins.identity import ArchivedPausePending
+
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": "archived", "identity_status": "archived", "pause_token": token,
+                 "events": [{"event": "paused", "timestamp": "original"}]},
+            execute_results=("UPDATE 1", "UPDATE 1"),
         )
         with pytest.raises(ArchivedPausePending):
             await db.reactivate_archived_agent("agent-1")
@@ -2311,3 +2328,49 @@ async def test_reactivation_does_not_lift_a_mirrored_rearchive(monkeypatch, meth
     assert not await p.publish_reactivation("agent", observed)
     read.assert_awaited_once_with("agent")
     assert live.status == "archived"
+
+
+@pytest.mark.asyncio
+async def test_sweep_archive_restores_durable_pause_and_allows_recovery(monkeypatch):
+    from contextlib import asynccontextmanager
+    from src import agent_metadata_persistence as p, agent_storage
+    from src.db.mixins.agent import AgentMixin
+    from src.mcp_handlers.lifecycle.helpers import _archive_one_agent
+    from tests.test_migration_093_registry_commit_versions import _cleanup, _live_db, _new_agent
+
+    async with _live_db() as connect:
+        conn = await connect()
+
+        class Registry(IdentityMixin, AgentMixin):
+            @asynccontextmanager
+            async def acquire(self):
+                yield conn
+
+        db = Registry()
+        db.get_latest_agent_state = AsyncMock(return_value=None)
+        monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+        monkeypatch.setattr("src.db.get_db", lambda: db)
+        monkeypatch.setattr(p, "agent_metadata", {})
+        monkeypatch.setattr(p._model, "_emit_lifecycle_event", MagicMock())
+        key = await _new_agent(conn)
+        token = datetime.now(timezone.utc).isoformat()
+        event = {"event": "paused", "timestamp": token, "reason": "circuit breaker"}
+        try:
+            assert (await db.pause_agent_with_token(key, pause_token=token, lifecycle_event=event))["applied"]
+            meta = p.agent_metadata[key] = await p.load_agent_metadata_from_postgres(key)
+            assert await _archive_one_agent(key, meta, "Inactive for 72 hours")
+            assert (await db.get_identity(key)).status == "archived"
+            assert await db.reactivate_archived_agent(key) == "paused"
+            row = await conn.fetchrow(
+                """SELECT a.status, i.status, a.archived_at, i.disabled_at, i.metadata->>'paused_at'
+                     FROM core.agents a JOIN core.identities i ON i.agent_id = a.id WHERE a.id=$1""", key,
+            )
+            assert tuple(row) == ("paused", "paused", None, None, token)
+            assert (await db.get_identity(key)).metadata["lifecycle_events"] == [event]
+            assert await db.transition_response_state(
+                key, transition="resume_paused", expected_pause_token=token,
+                lifecycle_event={"event": "quick_resumed", "timestamp": datetime.now(timezone.utc).isoformat()},
+            ) == "paused"
+            assert (await db.get_identity(key)).status == "active"
+        finally:
+            await _cleanup(conn, key)

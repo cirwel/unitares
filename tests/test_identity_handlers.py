@@ -4031,7 +4031,10 @@ class TestHandleOnboardV2:
         assert data.get("agent_id") is not None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("reactivated", [True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived", "cache_failure"])
+    @pytest.mark.parametrize("reactivated", [
+        True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived",
+        "cache_failure", "cold_failure", "paused", "later_pause", "deleted",
+    ])
     async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
         from src import agent_metadata_persistence as persistence
@@ -4047,26 +4050,38 @@ class TestHandleOnboardV2:
         from src.db.mixins.identity import ArchivedPausePending
 
         outcome = ArchivedPausePending(test_uuid) if reactivated == "held" else reactivated
-        raced = reactivated in ("cold", "warm", "rearchived", "cache_failure")
+        if reactivated is True:
+            outcome = "active"
+        sync_failure = reactivated in ("cache_failure", "cold_failure")
+        raced = sync_failure or reactivated in ("cold", "warm", "rearchived", "paused", "later_pause", "deleted")
         if raced:
-            if reactivated == "cold":
+            if reactivated in ("cold", "cold_failure"):
                 patch_onboard_deps.agent_metadata.clear()
             else:
                 archived.archived_at = None
 
             async def commit(key):
+                if reactivated == "cold_failure":
+                    return "active"
+                if reactivated == "paused":
+                    return "paused"
                 # A refresh read the original archive, then finished before
                 # the reactivation transaction returned to this handler.
                 patch_onboard_deps.agent_metadata[key] = SimpleNamespace(
                     status="archived", archived_at="earlier", paused_at=None,
                 )
-                return True
+                return "active"
 
             row = SimpleNamespace(status="active", archived_at=None, paused_at=None)
             if reactivated == "rearchived":
                 row.status, row.archived_at = "archived", "later"
+            elif reactivated in ("paused", "later_pause"):
+                row.status, row.paused_at = "paused", "2026-12-31T22:00:00Z"
+                row.lifecycle_events = [{"event": "paused", "timestamp": row.paused_at, "reason": "breaker"}]
+            elif reactivated == "deleted":
+                row = None
             lookup = AsyncMock(return_value=row)
-            if reactivated == "cache_failure":
+            if sync_failure:
                 lookup.side_effect = RuntimeError("private database failure")
                 redis_cache = AsyncMock()
 
@@ -4096,7 +4111,7 @@ class TestHandleOnboardV2:
 
         mock_db.reactivate_archived_agent.assert_awaited_once_with(test_uuid)
         if raced:
-            if reactivated == "cache_failure":
+            if sync_failure:
                 assert data["success"] and data["auto_resumed"]
                 assert data["previous_status"] == "archived"
                 assert "cache" in data["cache_sync_warning"].lower()
@@ -4110,11 +4125,23 @@ class TestHandleOnboardV2:
                 assert await _hydrate_registered_agent(ctx) is None
                 assert patch_onboard_deps.agent_metadata[test_uuid].status == "active"
                 return
-            archived = patch_onboard_deps.agent_metadata[test_uuid]
-            if reactivated == "rearchived":
-                assert data["success"] is False
-                assert (archived.status, archived.archived_at) == ("archived", "later")
+            if reactivated in ("rearchived", "paused", "later_pause", "deleted"):
+                assert data["success"] and data["auto_resumed"]
+                assert data["previous_status"] == "archived"
+                assert data["status"] == (row.status if row else "deleted")
+                assert bool(data.get("reactivation_superseded")) == (reactivated != "paused")
+                if reactivated != "paused":
+                    assert "superseded" in data["reactivation_note"]
+                if reactivated == "deleted":
+                    assert test_uuid not in patch_onboard_deps.agent_metadata
+                else:
+                    assert patch_onboard_deps.agent_metadata[test_uuid] is row
+                    if row.status == "paused":
+                        assert "self_recovery" in data["next_step"]
+                        assert "self_recovery" in data["recovery"]["action"]
+                        assert data["recovery"]["why"] == "breaker"
                 return
+            archived = patch_onboard_deps.agent_metadata[test_uuid]
             assert archived.status == "active"
             lookup.assert_awaited_once_with(test_uuid)
         elif reactivated is not True:
