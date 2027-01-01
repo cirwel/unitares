@@ -1607,7 +1607,11 @@ async def invoke_host_adapter(
                 if pinned
                 else None
             )
-            if grok_sdk_probe_timed_out(probed):
+            if pinned and not os.path.isabs(os.path.expanduser(pinned)):
+                error = (
+                    f"UNITARES_GROK_CLI must be an absolute path: {pinned}"
+                )
+            elif grok_sdk_probe_timed_out(probed):
                 error = (
                     "Grok SDK probe timed out; retry the call"
                     if not pinned
