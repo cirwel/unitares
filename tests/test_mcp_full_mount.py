@@ -193,7 +193,7 @@ async def test_mcp_default_mount_serves_progressive_surface_within_budget():
     payload = json.loads(introspection.content[0].text)
     assert payload["advertisement"]["mode"] == "progressive"
     assert payload["advertisement"]["direct_count"] == 14
-    assert payload["total_available"] == 52
+    assert payload["total_available"] == 53
 
 
 @pytest.mark.asyncio
@@ -202,7 +202,7 @@ async def test_mcp_full_routes_serve_complete_catalog_and_full_instructions(path
     expected_full_names = {
         tool.name for tool in get_public_tool_definitions("full")
     }
-    assert len(expected_full_names) == 52
+    assert len(expected_full_names) == 53
 
     async with _mounted_mcp_app() as app:
         async with _open_mcp_session(app, path) as session:
@@ -212,13 +212,13 @@ async def test_mcp_full_routes_serve_complete_catalog_and_full_instructions(path
             rich_res = await session.call_tool("list_tools", {"lite": False})
 
     names = {tool.name for tool in listed.tools}
-    assert len(listed.tools) == 52
+    assert len(listed.tools) == 53
     assert names == expected_full_names
     assert init.instructions == build_server_instructions("full")
 
     lite_payload = json.loads(lite_res.content[0].text)
     assert lite_payload["advertisement"]["mode"] == "full"
-    assert lite_payload["advertisement"]["direct_count"] == 52
+    assert lite_payload["advertisement"]["direct_count"] == 53
 
     rich_payload = json.loads(rich_res.content[0].text)
     assert rich_payload["not_advertised"]["mode"] == "full"
@@ -247,6 +247,37 @@ async def test_mcp_progressive_override_narrows_when_process_default_is_full(
     assert lite_payload["advertisement"]["direct_count"] == 14
 
 
+@pytest.mark.asyncio
+async def test_progressive_client_can_discover_and_call_an_omitted_tool(monkeypatch):
+    # Supply the background probe's snapshot. Exercise both real handlers and
+    # the mounted transport without depending on live infrastructure.
+    monkeypatch.delenv("WAVE_3A_HEALTH_CHECK_ON_BEAM", raising=False)
+    monkeypatch.delenv("WAVE_3A_DESCRIBE_TOOL_ON_BEAM", raising=False)
+    monkeypatch.setattr(
+        "src.services.health_snapshot.get_snapshot",
+        lambda: ({"status": "healthy"}, 1.0, 123.0),
+    )
+    async with _mounted_mcp_app() as app:
+        async with _open_mcp_session(app, "/mcp/") as session:
+            await session.initialize()
+            listing = await session.list_tools()
+            direct = {t.name for t in listing.tools}
+            assert "health_check" not in direct
+            assert {"list_tools", "describe_tool", "use_tool"} <= direct
+            index = await session.call_tool("list_tools", {"lite": True})
+            assert "health_check" in {t["name"] for t in json.loads(index.content[0].text)["tools"]}
+            description = await session.call_tool(
+                "describe_tool", {"tool_name": "health_check", "lite": True}
+            )
+            detail = json.loads(description.content[0].text)
+            assert detail["tool"] == "health_check"
+            assert detail["parameters"]
+            result = await session.call_tool(
+                "use_tool", {"tool_name": "health_check", "arguments": {"lite": True}}
+            )
+            assert json.loads(result.content[0].text)["status"] == "healthy"
+
+
 def test_identity_tool_mode_info_reflects_request_advertisement_mode():
     assert _build_tool_mode_info(verbose=True)["current_mode"] == "progressive"
     assert _build_tool_mode_info(verbose=True)["visible_tools"] == 14
@@ -255,8 +286,8 @@ def test_identity_tool_mode_info_reflects_request_advertisement_mode():
     try:
         info = _build_tool_mode_info(verbose=True)
         assert info["current_mode"] == "full"
-        assert info["visible_tools"] == 52
-        assert info["total_tools"] == 52
+        assert info["visible_tools"] == 53
+        assert info["total_tools"] == 53
     finally:
         reset_request_advertisement_mode(token)
 
@@ -293,6 +324,83 @@ def test_mode_filtered_server_preserves_custom_and_explicit_instructions():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mcp_session_id", [None, "shared-connection"], ids=["shim-only", "both-headers"]
+)
+async def test_mcp_shim_caller_proof_after_onboarding(
+    monkeypatch, _isolate_db_backend, mcp_session_id
+):
+    """Verify record_result attribution with the headers a shim forwards."""
+    from src.mcp_handlers.context import (
+        get_session_resolution_source,
+        get_session_signals,
+    )
+    from src.mcp_handlers.identity import stable_session
+    from src.mcp_handlers.middleware import identity_step
+
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+    monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "t" * 32)
+    monkeypatch.setattr(identity_step, "_transport_identity_cache", {})
+    db = _isolate_db_backend
+    db.is_substrate_earned.return_value = False
+    db.create_or_get_thread.return_value = {"thread_id": "test", "created": True}
+    db.claim_thread_position.return_value = 1
+    headers = {"X-Session-ID": "uhaa-shim:owner"}
+    if mcp_session_id:
+        headers["Mcp-Session-Id"] = mcp_session_id
+    writes = []
+
+    async def record(arguments):
+        signals = get_session_signals()
+        assert signals.x_session_id == headers["X-Session-ID"]
+        assert signals.mcp_session_id == mcp_session_id
+        writes.append((arguments["agent_id"], get_session_resolution_source()))
+        return {"success": True, "outcome_id": "test", "agent_id": arguments["agent_id"]}
+
+    monkeypatch.setattr("src.outcomes.record_outcome", record)
+
+    async def call(client, tool, **arguments):
+        result = await client.call_tool(tool, arguments)
+        assert not result.model_dump(by_alias=True)["isError"]
+        return json.loads(result.content[0].text)
+
+    outcome = {"outcome_type": "task_completed"}
+    async with (
+        _mounted_mcp_app() as app,
+        _open_mcp_session(app, "/mcp/", headers=headers) as owner,
+    ):
+        await owner.initialize()
+        bound = await call(owner, "start_session", force_new=True)
+        assert bound["success"] and bound["is_new"]
+        uid, proof = bound["agent_uuid"], bound["client_session_id"]
+        assert proof and proof not in headers.values()
+        # Supply the single database row. Core verifies the actual onboarding ID.
+        monkeypatch.setattr(
+            stable_session, "_candidates", AsyncMock(return_value=[{"agent_id": uid}])
+        )
+
+        plain = await call(owner, "record_result", **outcome)
+        if not mcp_session_id:
+            assert plain["success"] and plain["agent_uuid"] == uid
+            assert writes == [(uid, "x_session_id")]
+            return
+
+        assert writes == []
+        assert plain["status"] == "identity_required" and plain["refused"] is True
+
+        payload = await call(owner, "record_result", client_session_id=proof, **outcome)
+        assert payload["success"] and payload["agent_uuid"] == uid
+        assert writes == [(uid, "explicit_client_session_id")]
+
+        # A successful write must leave a sibling sharing both headers unproven.
+        async with _open_mcp_session(app, "/mcp/", headers=headers) as sibling:
+            await sibling.initialize()
+            refused = await call(sibling, "record_result", **outcome)
+            assert len(writes) == 1
+            assert refused["status"] == "identity_required" and refused["refused"] is True
+
+
+@pytest.mark.asyncio
 async def test_auth_gate_parity_across_mcp_routes(monkeypatch):
     monkeypatch.setenv("UNITARES_MCP_BEARER_TOKENS", "secret-test-token")
     httpx = mcp_httpx()
@@ -324,7 +432,7 @@ async def test_auth_gate_parity_across_mcp_routes(monkeypatch):
         ) as authed_session:
             await authed_session.initialize()
             listed = await authed_session.list_tools()
-            assert len(listed.tools) == 52
+            assert len(listed.tools) == 53
 
 
 @pytest.mark.asyncio
@@ -393,7 +501,7 @@ async def test_concurrent_requests_isolate_advertisement_mode_contextvar():
             assert instructions == build_server_instructions("progressive")
             assert reported_mode == "progressive"
         else:
-            assert count == 52
+            assert count == 53
             assert instructions == build_server_instructions("full")
             assert reported_mode == "full"
 
@@ -475,7 +583,7 @@ async def test_wave3a_list_tools_on_beam_bypasses_beam_on_request_mode_override(
             assert len(beam_calls) == 1
             assert "served_by" not in full_payload
             assert full_payload["advertisement"]["mode"] == "full"
-            assert full_payload["advertisement"]["direct_count"] == 52
+            assert full_payload["advertisement"]["direct_count"] == 53
     finally:
         wave3a_routing.clear_routes()
         for name, url in prior_routes.items():

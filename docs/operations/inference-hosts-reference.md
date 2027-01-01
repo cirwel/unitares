@@ -56,7 +56,8 @@ jobs:
 ```
 
 **Built-in hosts** are `ollama:local`, `hf:router`, `claude:host-adapter`,
-`codex:host-adapter`, `antigravity:host-adapter` and `hermes:host-adapter`. The file can set a built-in's
+`codex:host-adapter`, `antigravity:host-adapter`, `hermes:host-adapter`,
+`muse:host-adapter`, `grok:host-adapter` and `opencode:host-adapter`. The file can set a built-in's
 `enabled` and `family`, and list it in jobs. It cannot change how one runs.
 
 - `enabled: false` stops `consult`, `delegate_inference`, `call_model` and the
@@ -69,7 +70,7 @@ jobs:
 
 | Job | Read by | Most hosts |
 |---|---|---|
-| `consult.thorough` | Both tools skip `explicit_only` entries for automatic calls. `consult` walks the remaining list. `delegate_inference` takes the first enabled, supported entry regardless of family and never tries another host. | 4 |
+| `consult.thorough` | Both tools skip `explicit_only` entries for automatic calls. `consult` walks the remaining list. `delegate_inference` takes the first enabled, supported entry regardless of family and never tries another host. | 7 |
 | `dialectic_reviewer` | the orchestrated dialectic reviewer | 3 |
 | `pr_review` | nothing yet; the review gate has its own settings | 4 |
 
@@ -112,7 +113,7 @@ absolute path. None is listed by default. The rules are in
 parsed and validated, but nothing can call one yet. A job that lists one skips it.
 Their `egress_class` and `may_approve` fields have no effect until then.
 
-**Families** are `anthropic`, `openai`, `google`, `meta`, `zhipu`, `other:<slug>`
+**Families** are `anthropic`, `openai`, `google`, `meta`, `zhipu`, `xai`, `other:<slug>`
 and `unknown`. A family belongs to the model served, not to the host. When
 `consult` picks the host itself, it skips hosts of the caller's own family; when
 that family is not known, none is skipped. Naming a host (`host_id` or `host_ids`)

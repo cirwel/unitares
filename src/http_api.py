@@ -76,7 +76,7 @@ from src.http_routes.effects import (
     _check_effect_binding,
     http_effect_veto,
 )
-from src.http_routes.file_claims import http_check_file_claims
+from src.http_routes.file_claims import http_active_file_claims, http_check_file_claims
 from src.http_routes.lease_identity import (
     http_attest_lease_holder,
     http_lease_attestation_keys,
@@ -335,6 +335,7 @@ def register_http_routes(
     app.routes.append(Route("/v1/tools/call", http_call_tool, methods=["POST"]))
     app.routes.append(Route("/v1/effect-grant", http_effect_grant, methods=["POST"]))
     app.routes.append(Route("/v1/effect-veto", http_effect_veto, methods=["POST"]))
+    app.routes.append(Route("/v1/file-claims", http_active_file_claims, methods=["GET"]))
     app.routes.append(Route("/v1/file-claims/check", http_check_file_claims, methods=["POST"]))
     app.routes.append(Route("/v1/lease-holder/verify", http_verify_lease_holder, methods=["POST"]))
     app.routes.append(Route("/v1/lease-holder/attest", http_attest_lease_holder, methods=["POST"]))

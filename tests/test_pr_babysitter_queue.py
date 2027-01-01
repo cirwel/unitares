@@ -252,6 +252,8 @@ def _run(
     arms: dict[int, float] | None = None,
     arm_subjects: dict[int, str] | None = None,
     expect_rc: int = 0,
+    base_checks: list[dict] | str | None = None,
+    base_statuses: list[dict] | None = None,
     **env: str,
 ) -> tuple[list[str], str]:
     d = tmp_path / "gh"
@@ -262,7 +264,15 @@ def _run(
     (d / "prs.json").write_text(json.dumps(prs))
     for stale in ("listed_once", "base_read_once"):
         (d / stale).unlink(missing_ok=True)
-    (d / "base_date").write_text(_iso(base_idle_min) + "\n")
+    base_sha = _iso(base_idle_min)
+    (d / "base_date").write_text(base_sha + "\n")
+    # The check runs on that base commit (the fake reads the base as this value).
+    if base_checks == "unreadable":
+        (d / f"checkruns_{base_sha}.fail").write_text("")
+    elif base_checks is not None:
+        (d / f"checkruns_{base_sha}.json").write_text(json.dumps({"check_runs": base_checks}))
+    if base_statuses is not None:
+        (d / f"status_{base_sha}.json").write_text(json.dumps({"state": "failure", "statuses": base_statuses}))
     (d / "calls.log").write_text("")
     (d / "fail").write_text("\n".join(fail) + "\n")
     (d / "refuse").write_text("\n".join(refuse) + "\n")
@@ -351,6 +361,18 @@ def _commit(message: str, name: str = "Kenny Wang", email: str = "k@example.org"
     return {"commit": {"message": message, "author": {"name": name, "email": email}}}
 
 
+def _run_squash_functions(names: tuple[str, ...], command: str, *args: str) -> str:
+    """Run the production formatting functions without starting a queue tick."""
+    script = SCRIPT.read_text()
+    definitions = "\n".join(
+        script[script.index(f"{name}() {{"):].split("\n}\n", 1)[0] + "\n}"
+        for name in names
+    )
+    return subprocess.run(
+        ["bash", "-c", definitions + "\n" + command, "_", *args],
+        text=True, capture_output=True, check=True,
+    ).stdout
+
 
 # --- the queue -----------------------------------------------------------------
 
@@ -369,11 +391,13 @@ UNITARES agent: 11111111-2222-4333-8444-555555555555
     ]
 
 
-def test_the_last_model_signature_controls_the_squash_subject(tmp_path: Path) -> None:
+def test_the_last_model_signature_controls_the_squash_subject() -> None:
     body = "Model: claude-old\nnotes\nModel: claude-opus-5-5\nUNITARES agent: 11111111-2222-4333-8444-555555555555"
-    calls, _ = _run(tmp_path, [_pr(1, body=body)])
-    assert calls == [_arm(1, model="claude-opus-5-5",
-                          body=f"Model: claude-opus-5-5\nUNITARES agent: {AGENT}")]
+    formatted = _run_squash_functions(
+        ("squash_subject", "squash_signature"), 'squash_subject "$1"\nsquash_signature "$1"',
+        json.dumps({"number": 1, "title": "fix: example", "body": body}),
+    )
+    assert formatted == f"fix: example [model:claude-opus-5-5] (#1)\nModel: claude-opus-5-5\nUNITARES agent: {AGENT}\n"
 
 
 @pytest.mark.parametrize("changed", ["title", "model", "agent"])
@@ -419,13 +443,22 @@ def test_a_signed_legacy_arm_refreshes_once_with_an_accurate_reason(tmp_path: Pa
 
 @pytest.mark.parametrize(
     "model",
-    ["unavailable", "Gemini 3.1 Pro", "gpt-5] --admin", "<actual model identifier>"],
+    ["unavailable", "Gemini 3.1 Pro"],
 )
 def test_an_unusable_model_signature_keeps_githubs_default_subject(tmp_path: Path, model: str) -> None:
     body = f"Model: {model}\nUNITARES agent: {AGENT}"
     calls, _ = _run(tmp_path, [_pr(1, body=body)])
     expected = f"Model: unavailable\nUNITARES agent: {AGENT}" if model == "unavailable" else f"UNITARES agent: {AGENT}"
     assert calls == [_arm(1, body=expected)]
+
+
+@pytest.mark.parametrize("model", ["gpt-5] --admin", "<actual model identifier>"])
+def test_model_lines_with_invalid_characters_are_omitted(model: str) -> None:
+    formatted = _run_squash_functions(
+        ("squash_subject", "squash_signature"), 'squash_subject "$1"\nsquash_signature "$1"',
+        json.dumps({"number": 1, "title": "fix: example", "body": f"Model: {model}\nUNITARES agent: {AGENT}"}),
+    )
+    assert formatted == f"\nUNITARES agent: {AGENT}\n"
 
 
 def test_the_squash_body_lists_commits_credits_authors_and_ends_with_the_signature(tmp_path: Path) -> None:
@@ -469,35 +502,26 @@ def test_a_fix_prs_detection_record_lands_above_the_signature(tmp_path: Path) ->
     ))]
 
 
-def test_a_fenced_or_quoted_example_after_the_record_does_not_replace_it(tmp_path: Path) -> None:
-    _commits(tmp_path, 1, [_commit("fix: only")])
+def test_a_fenced_or_quoted_example_after_the_record_does_not_replace_it() -> None:
     body = ("Classification: fix\n\nDefect-in: #2831\nDetected-by: operator\n"
             "Detection-trigger: unprompted\nDetected-at: 2026-11-04\nDetection-record: none\n\n"
             "```text\nDetected-by: check:example\n```\n> Detected-at: 2020-01-01\n"
             "~~~~\nDefect-in: #1\n~~~\n~~~~\n\n"
             f"Model: gpt-5\nUNITARES agent: {AGENT}\n")
-    calls, _ = _run(tmp_path, [_pr(1, body=body)])
-    assert calls == [_arm(1, model="gpt-5", body=(
-        "* fix: only\n\n"
-        "---------\n\n"
+    signature = _run_squash_functions(("squash_signature",), 'squash_signature "$1"', json.dumps({"body": body}))
+    assert signature == (
         "Defect-in: #2831\nDetected-by: operator\nDetection-trigger: unprompted\n"
         "Detected-at: 2026-11-04\nDetection-record: none\n"
-        f"Model: gpt-5\nUNITARES agent: {AGENT}\n\n"
-        "Co-authored-by: Kenny Wang <k@example.org>"
-    ))]
+        f"Model: gpt-5\nUNITARES agent: {AGENT}\n"
+    )
 
 
-def test_the_co_author_credits_stay_a_trailer_block_git_can_parse(tmp_path: Path) -> None:
-    _commits(tmp_path, 1, [_commit("fix: only")])
-    script = SCRIPT.read_text()
-    funcs = "\n".join(script[script.index(f"{name}() {{"):].split("\n}\n", 1)[0] + "\n}"
-                      for name in ("squash_signature", "squash_body"))
-    out = subprocess.run(
-        ["bash", "-c", funcs + '\nsquash_body "$1" "$(squash_signature "$2")"', "_",
-         (tmp_path / "gh" / "commits_1.json").read_text(),
-         json.dumps({"body": f"Model: gpt-5\nUNITARES agent: {AGENT}"})],
-        text=True, capture_output=True, check=True,
-    ).stdout
+def test_the_co_author_credits_stay_a_trailer_block_git_can_parse() -> None:
+    out = _run_squash_functions(
+        ("squash_signature", "squash_body"), 'squash_body "$1" "$(squash_signature "$2")"',
+        json.dumps([_commit("fix: only")]),
+        json.dumps({"body": f"Model: gpt-5\nUNITARES agent: {AGENT}"}),
+    )
     parsed = subprocess.run(["git", "interpret-trailers", "--parse"], input="fix: x\n\n" + out,
                             text=True, capture_output=True, check=True).stdout
     assert parsed == "Co-authored-by: Kenny Wang <k@example.org>\n"
@@ -2380,6 +2404,255 @@ def test_a_later_skipped_run_does_not_mask_an_earlier_result(tmp_path: Path) -> 
     calls, _ = _run(tmp_path, [_pr(1, review=None, checks=checks)])
     assert calls == [f"pr edit 1 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"]
 
+
+
+
+# --- a failing base ---------------------------------------------------------------
+
+
+def _base_run(name: str, conclusion: str | None = "failure", *, status: str = "completed",
+              started: str = "2027-01-01T00:40:00Z") -> dict:
+    return {"name": name, "status": status, "conclusion": conclusion, "started_at": started,
+            "completed_at": started if status == "completed" else None}
+
+
+RED_BASE = [_base_run("test"), _base_run("smoke", "success"), _base_run("review", "success")]
+
+
+def test_failures_the_base_shares_spend_no_retry_and_the_queue_moves_on(tmp_path: Path) -> None:
+    # 2027-01-01: an expired fixture date turned master red; every PR updated
+    # onto it failed the same tests, spent its one re-run and stayed parked.
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=RED_BASE,
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+    )
+    assert calls == [_arm(10)]
+    assert "master at " in out and "is failing test;" in out
+    assert "#9: test also failing on master" in out and "no retry spent" in out
+    _, obs = _read_obs(obs_file)
+    row = next(o for o in obs if o["pr_number"] == 9)
+    assert (row["category"], row["reason_key"]) == ("automation_broken", "base-red")
+    assert row.get("adoptable_candidate") is False
+
+
+def test_a_retry_spent_on_the_bases_failures_is_handed_back(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])],
+        base_checks=RED_BASE,
+    )
+    # No update onto the red base and no re-run; only the marker comes off.
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+    assert "handed back" in out
+
+
+def test_once_the_base_is_green_the_handed_back_pr_is_updated(tmp_path: Path) -> None:
+    calls, _ = _run(
+        tmp_path,
+        [_pr(9, state="BEHIND", checks=[_check("test", "FAILURE", run=77)])],
+        base_checks=[_base_run("test", "success")],
+    )
+    assert calls == ["api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=sha9"]
+
+
+def test_a_failure_the_base_does_not_share_is_retried_as_before(tmp_path: Path) -> None:
+    calls, _ = _run(
+        tmp_path,
+        [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77), _check("smoke", "FAILURE", run=78)])],
+        base_checks=RED_BASE,
+    )
+    assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r", "run rerun 78 --failed -R o/r"]
+
+
+def test_the_pr_that_fixes_the_base_still_arms(tmp_path: Path) -> None:
+    calls, _ = _run(tmp_path, [_pr(9, state="CLEAN")], base_checks=RED_BASE)
+    assert calls == [_arm(9)]
+
+
+def test_only_the_newest_finished_base_run_of_a_name_counts(tmp_path: Path) -> None:
+    # The base read asks for every run (filter=all), so these reach the script
+    # as GitHub sends them and the script itself picks the run that decides.
+    older_failure = _base_run("test", started="2027-01-01T00:10:00Z")
+    later = "2027-01-01T00:20:00Z"
+    cases = [
+        (_base_run("test", "success", started=later), False),
+        # A skipped or still-running later run leaves the finished failure standing.
+        (_base_run("test", "skipped", started=later), True),
+        (_base_run("test", None, status="in_progress", started=later), True),
+    ]
+    for newer, red in cases:
+        (tmp_path / "state").mkdir(exist_ok=True)
+        for stale in (tmp_path / "state").glob("approvals.*"):
+            stale.unlink()
+        calls, out = _run(
+            tmp_path,
+            [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])],
+            base_checks=[newer, older_failure],
+        )
+        if red:
+            assert calls == [], newer
+            assert "#9: test also failing on master" in out, newer
+        else:
+            assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"], newer
+            assert "also failing on master" not in out, newer
+
+
+def test_a_retry_is_handed_back_once_per_approval(tmp_path: Path) -> None:
+    # A base flaking red on a check the PR really fails must not hand the
+    # retry back on every red-green swing (the churn #3468 stopped).
+    timelines = {9: _timeline(12)}
+    retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
+    calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+    calls, out = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
+    assert calls == []
+    assert "already handed back once for this approval" in out
+    # A renewed approval is a new lineage and may be handed back again.
+    calls, _ = _run(tmp_path, [retried], timelines={9: _timeline(3)}, base_checks=RED_BASE)
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+
+
+def test_a_failed_hand_back_is_not_counted(tmp_path: Path) -> None:
+    timelines = {9: _timeline(12)}
+    retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
+    calls, out = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE, fail=("--remove-label",),
+                      PR_QUEUE_NOTIFY="1")
+    assert "could not remove merge-retried" in out
+    assert _notices(calls) == []  # neither promise is true yet
+    calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+
+
+def test_a_dry_run_does_not_spend_the_hand_back(tmp_path: Path) -> None:
+    timelines = {9: _timeline(12)}
+    retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
+    calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE, PR_QUEUE_DRY_RUN="1")
+    assert calls == []
+    calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+
+
+def test_an_armed_pr_behind_with_the_bases_failures_is_disarmed_not_updated(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(3, armed_min_ago=30, state="BEHIND", checks=[_check("test", "FAILURE", run=77)])],
+        base_idle_min=20, arms={3: 30}, base_checks=RED_BASE,
+    )
+    assert calls == ["pr merge 3 -R o/r --disable-auto"]
+    assert "disarming without an update" in out
+
+
+def test_no_verdict_while_the_prs_other_checks_still_run(tmp_path: Path) -> None:
+    # `test` is red on master, but `smoke` may still fail on its own.
+    checks = [_check("test", "FAILURE", run=77), _check("smoke", "", run=78, status="IN_PROGRESS")]
+    for labels in ((LABEL,), (LABEL, RETRIED)):
+        calls, out = _run(tmp_path, [_pr(9, state="BEHIND", labels=labels, checks=checks)],
+                          timelines={9: _timeline(12)}, base_checks=RED_BASE)
+        assert calls == [], labels
+        assert "#9: test also failing" not in out
+    assert not (tmp_path / "state" / "approvals.base-red-handbacks").exists()
+
+
+def test_an_unreadable_hand_back_record_keeps_the_marker(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    record = tmp_path / "state" / "approvals.base-red-handbacks"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("7 2026-12-31T00:00:00Z\n")
+    record.chmod(0)
+    try:
+        calls, _ = _run(
+            tmp_path,
+            [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])],
+            timelines={9: _timeline(12)}, base_checks=RED_BASE,
+        )
+        assert calls == []
+    finally:
+        record.chmod(0o600)
+    assert record.read_text() == "7 2026-12-31T00:00:00Z\n"
+
+
+def test_a_declared_draft_waits_for_the_base_before_the_infra_lane(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_declared(checks=[_check("macos platform tests", "CANCELLED", run=77)])],
+        timelines={1: _declaration()},
+        base_checks=[_base_run("macos platform tests")],
+    )
+    assert calls == []
+    assert "#1 declared ready; macos platform tests also failing on master" in out
+    assert "runner" not in out
+
+
+def test_the_notice_says_whether_the_queue_will_update_the_pr(tmp_path: Path) -> None:
+    timelines = {9: _timeline(12)}
+    plain = _pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir(); second.mkdir()
+    notices = _notices(_run(first, [plain], timelines=timelines, base_checks=RED_BASE, PR_QUEUE_NOTIFY="1")[0])
+    assert len(notices) == 1 and "updates this PR once `master` is green" in notices[0]
+    retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
+    _run(second, [retried], timelines=timelines, base_checks=RED_BASE)  # spends the hand-back
+    calls, _ = _run(second, [retried], timelines=timelines, base_checks=RED_BASE, PR_QUEUE_NOTIFY="1")
+    notices = _notices(calls)
+    assert len(notices) == 1
+    assert "base-red-retried" in notices[0] and "will not update this PR by itself" in notices[0]
+    assert "updates this PR once" not in notices[0]
+
+
+def _status(context: str, state: str = "FAILURE") -> dict:
+    return {"__typename": "StatusContext", "context": context, "state": state,
+            "targetUrl": "https://ci.example/build/1"}
+
+
+def test_a_status_context_the_base_shares_is_the_bases_too(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77), _status("external-ci")]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=RED_BASE,
+        base_statuses=[{"context": "external-ci", "state": "failure"}],
+    )
+    assert calls == [_arm(10)]
+    assert "#9: external-ci, test also failing on master" in out
+
+
+def test_a_status_context_the_base_does_not_share_keeps_the_old_path(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77), _status("external-ci")])],
+        base_checks=RED_BASE,
+        base_statuses=[{"context": "external-ci", "state": "success"}],
+    )
+    assert "also failing on master" not in out
+    assert f"pr edit 9 -R o/r --add-label {RETRIED}" in calls
+
+
+def test_an_unreadable_base_falls_back_to_the_old_rule(tmp_path: Path) -> None:
+    calls, out = _run(tmp_path, [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])],
+                      base_checks="unreadable")
+    assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"]
+    assert "could not be read; failures are not compared with the base" in out
+
+
+def test_a_declared_draft_failing_only_with_the_base_is_not_told_to_fix_it(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _run(
+        tmp_path,
+        [_declared(checks=[_check("test", "FAILURE", run=77)])],
+        timelines={1: _declaration()},
+        base_checks=RED_BASE,
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+    )
+    assert calls == []
+    assert "#1 declared ready; test also failing on master" in out
+    assert "declared ready but checks failed" not in out
+    _, obs = _read_obs(obs_file)
+    assert [(o["category"], o["reason_key"]) for o in obs] == [("automation_broken", "base-red")]
 
 
 # --- declared readiness ----------------------------------------------------------

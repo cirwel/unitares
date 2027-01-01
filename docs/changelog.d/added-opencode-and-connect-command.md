@@ -1,1 +1,0 @@
-- **install:** `uvx unitares` now detects and connects OpenCode alongside Claude Code, Codex and Antigravity, and `uvx unitares connect` lets you re-run agent discovery and setup whenever you install another coding agent later.

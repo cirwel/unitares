@@ -214,6 +214,11 @@
     knowledgeFlow,
     dialectic,
     activity,
+    fileClaims: {
+      claims: [{ path: "/demo/shop/src/cart.py", work: "demo/shop#42", holder: "coding-agent-1",
+        reason: "Fix rounding at checkout", expires_at: at(-900) }],
+      has_more: false,
+    },
     eisv: eisvChart,
     riskTrend,
     timeline,
