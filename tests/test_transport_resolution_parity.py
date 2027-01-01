@@ -191,7 +191,7 @@ class TestRestSurfaceParity:
         )
         signals = FakeSignals(ip_ua_fingerprint="10.0.0.2:uaQ")
 
-        result = await _resolve_http_bound_agent("call_model", {}, signals)
+        result = await _resolve_http_bound_agent("consult", {}, signals)
 
         assert result == "uuid-rest-q"
         assert get_session_resolution_source() == "sticky_cache:x_session_id"
@@ -214,7 +214,7 @@ class TestRestSurfaceParity:
             return_value=mock_identity,
         ):
             result = await _resolve_http_bound_agent(
-                "call_model", {"client_session_id": "csi-x"}, signals
+                "consult", {"client_session_id": "csi-x"}, signals
             )
 
         assert result == "uuid-proof"

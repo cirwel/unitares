@@ -609,16 +609,26 @@ def _skips_http_prebind(tool_name: str) -> bool:
     """Whether a REST call skips prebind, judged on the call it dispatches to.
 
     REST sees the name the caller invoked. An alias of a skipped tool is the
-    same call, so `start_session` skips exactly as `onboard` does. Matching
-    the invoked name alone pre-bound `start_session(force_new=true)` to a
-    sticky-cached agent that `onboard(force_new=true)` never touches.
+    same call, so an alias of `start_session` would skip exactly as it does.
+    Matching the invoked name alone pre-bound `start_session(force_new=true)`
+    to a sticky-cached agent that the canonical call never touches.
+
+    A name that resolves to no registered tool also skips: dispatch will
+    refuse it, and pre-binding could otherwise consult or write sticky
+    session state for a call that can never run (every pruned name lands
+    here, including the retired `onboard` spelling).
     """
     if tool_name in _HTTP_PREBIND_SKIP_TOOLS:
         return True
     from src.mcp_handlers.tool_stability import resolve_tool_alias
 
     canonical, _alias = resolve_tool_alias(tool_name)
-    return canonical in _HTTP_PREBIND_SKIP_TOOLS
+    if canonical in _HTTP_PREBIND_SKIP_TOOLS:
+        return True
+    from src.mcp_handlers.decorators import get_tool_registry
+
+    registry = get_tool_registry()
+    return tool_name not in registry and canonical not in registry
 
 
 async def _explicit_bind_corroboration(arguments: dict) -> str:

@@ -61,6 +61,40 @@ async def test_pruned_names_are_not_describable(name):
     assert parsed["success"] is False
 
 
+def test_start_session_envelope_carries_agent_uuid_without_raw_governance():
+    """The promoted name's envelope lifts agent_uuid on a routine mint.
+
+    SDK callers read agent_uuid (and rebind.continuity_token) from the
+    envelope, so the lift must survive even when raw_governance is omitted.
+    """
+    from src.mcp_handlers.middleware.envelope_step import build_experience_envelope
+
+    payload = {
+        "success": True,
+        "uuid": "660ba42a-baca-501c-ab2a-110f348bab92",
+        "client_session_id": "agent-s-1",
+        "is_new": True,
+    }
+    envelope = build_experience_envelope("start_session", "start_session", payload, {})
+    assert envelope["agent_uuid"] == payload["uuid"]
+    assert envelope["client_session_id"] == "agent-s-1"
+
+
+def test_pruned_names_skip_rest_prebind():
+    """A pruned REST name must not consult or write sticky session state.
+
+    Dispatch refuses these names; pre-binding them anyway could bind the
+    transport to an agent for a call that can never run.
+    """
+    from src.http_routes.access import _skips_http_prebind
+
+    for name in RETIRED:
+        assert _skips_http_prebind(name) is True, name
+    assert _skips_http_prebind("start_session") is True
+    assert _skips_http_prebind("identity") is True
+    assert _skips_http_prebind("process_agent_update") is False
+
+
 def test_tool_annotations_have_no_shadowed_start_session():
     from src.tool_annotations import TOOL_ANNOTATIONS
 
