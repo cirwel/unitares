@@ -2360,7 +2360,17 @@ async def test_sweep_archive_restores_durable_pause_and_allows_recovery(monkeypa
             meta = p.agent_metadata[key] = await p.load_agent_metadata_from_postgres(key)
             assert await _archive_one_agent(key, meta, "Inactive for 72 hours")
             assert (await db.get_identity(key)).status == "archived"
-            assert await db.reactivate_archived_agent(key) == "paused"
+            restored_status = await db.reactivate_archived_agent(key)
+            assert restored_status == "paused"
+            from src.services.identity_payloads import build_onboard_response_data
+            from tests.test_identity_payloads import _onboard_kwargs
+
+            payload = build_onboard_response_data(**_onboard_kwargs(
+                agent_uuid=key, is_new=False, was_archived=True, restored_status=restored_status,
+            ))
+            assert payload["auto_resumed"] is False
+            assert "still paused" in payload["welcome"]
+            assert "self_recovery" in payload["welcome_message"]
             # A second caller observed the same archive before the first
             # committed. Its locked read must succeed without another write.
             version = "SELECT version FROM core.registry_versions WHERE agent_id = $1"

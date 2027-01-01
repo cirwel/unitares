@@ -740,7 +740,8 @@ async def execute_admitted_update_async(
             # A refresh can publish while storage is awaited. Its row may
             # already contain this exact pause, even followed by a resume.
             current = agent_metadata.get(agent_id, meta)
-            publish = pause_event not in (getattr(current, "lifecycle_events", None) or [])
+            pause_seen = pause_event in (getattr(current, "lifecycle_events", None) or [])
+            publish = not pause_seen
             if reused_pause_generation:
                 # The database establishes reuse even if a concurrent refresh
                 # makes it unsafe to publish the token into the current cache.
@@ -771,8 +772,23 @@ async def execute_admitted_update_async(
                     meta_state.pop("_pause_ttl_recovery_refusal", None)
                 meta.status = "paused"
                 meta.paused_at = cache_pause_token
-            # Only an in-memory fallback requires successful publication.
-            if durable_pause_applied or publish:
+            # A refresh that saw this exact commit and an active row also
+            # saw its release. Keep the receipt without announcing a live trip.
+            released = (
+                durable_pause_applied and not reused_pause_generation and pause_seen
+                and meta.status == "active" and meta.paused_at is None
+            )
+            if released:
+                note = "The circuit breaker pause was applied and then released."
+                result.update(paused=False, circuit_breaker_triggered=False)
+                result["enforcement"].update(
+                    applied=True, mode="circuit_breaker", actor="agent_loop_detection",
+                    effect=CIRCUIT_BREAKER_DURABLE_EFFECT, actuation_id=actuation_id,
+                    applied_at=now, effective_action="proceed", note=note,
+                )
+                result["decision"] = {"action": "proceed", "sub_action": "guide", "reason": note}
+                _rewrap_behavioral_verdict(result, result["decision"])
+            elif durable_pause_applied or publish:
                 actuation_id = mark_circuit_breaker_enforcement_applied(
                     result,
                     actor="agent_loop_detection",
@@ -827,8 +843,11 @@ async def execute_admitted_update_async(
 
             try:
                 auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
-                if (auto_recovery and durable_pause_applied
-                        and meta.status == "paused" and meta.paused_at == cache_pause_token):
+                if released:
+                    result["auto_recovery_initiated"] = False
+                    result["auto_recovery_note"] = result["enforcement"]["note"]
+                elif (auto_recovery and durable_pause_applied
+                      and meta.status == "paused" and meta.paused_at == cache_pause_token):
                     task = loop.create_task(_auto_initiate_dialectic_recovery(agent_id, decision_reason))
                     _background_tasks.add(task)
                     task.add_done_callback(_background_tasks.discard)
@@ -846,7 +865,7 @@ async def execute_admitted_update_async(
                         "Dialectic recovery not started because the pause "
                         "generation was not committed durably."
                     )
-                if auto_recovery:
+                if auto_recovery or released:
                     # The compact response carries enforcement, not all result keys.
                     result["enforcement"].update(
                         auto_recovery_initiated=result["auto_recovery_initiated"],

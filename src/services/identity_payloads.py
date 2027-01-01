@@ -415,6 +415,8 @@ def build_onboard_response_data(
     force_new: bool,
     client_hint: str,
     was_archived: bool,
+    restored_status: str = "active",
+    reactivation_superseded: bool = False,
     trajectory_result: Optional[dict],
     parent_agent_id: Optional[str],
     thread_context: Optional[dict],
@@ -448,7 +450,9 @@ def build_onboard_response_data(
       `verbose` extras. Use this when the caller just needs "who am I and is
       my binding trustworthy" without the full self-description.
     """
-    identity_status = "created" if is_new else ("reactivated" if was_archived else "resumed")
+    identity_status = "created" if is_new else "resumed"
+    if was_archived:
+        identity_status = "reactivated" if restored_status == "active" else restored_status
     identity_context = build_identity_response_context(
         agent_uuid=agent_uuid,
         agent_id=response_agent_id,
@@ -528,7 +532,18 @@ def build_onboard_response_data(
     }
 
     friendly_name = agent_label or response_agent_id
-    if thread_context:
+    if was_archived and (reactivation_superseded or restored_status != "active"):
+        if reactivation_superseded:
+            welcome_message = (
+                f"A later lifecycle change superseded the reactivation of '{friendly_name}'. "
+                f"The identity is now {restored_status}."
+            )
+        else:
+            welcome_message = f"Restored '{friendly_name}' from archive. The identity is still {restored_status}."
+        if restored_status == "paused":
+            welcome_message += " Call self_recovery(action='check') to check recovery eligibility."
+        welcome = f"{welcome_message} Session: `{stable_session_id}`."
+    elif thread_context:
         if thread_context["is_root"]:
             welcome = (
                 f"Your session ID is `{stable_session_id}`. "
@@ -611,7 +626,7 @@ def build_onboard_response_data(
         if thread_context:
             minimal["thread_context"] = thread_context
         if was_archived:
-            minimal["auto_resumed"] = True
+            minimal["auto_resumed"] = restored_status == "active"
             minimal["previous_status"] = "archived"
         trajectory_block = _build_trajectory_block(trajectory_result)
         if trajectory_block is not None:
@@ -708,7 +723,7 @@ def build_onboard_response_data(
         }
 
     if was_archived:
-        result["auto_resumed"] = True
+        result["auto_resumed"] = restored_status == "active"
         result["previous_status"] = "archived"
 
     trajectory_block = _build_trajectory_block(trajectory_result)

@@ -663,11 +663,13 @@ def publish_pause_release(
     if current is not meta and (not releasing or current.paused_at != token):
         return current.status == "active" and current.paused_at is None
     if event is None:
-        # TTL reconciliation observed an already-active identity. Drop only
-        # that stale token without inventing a new expiry event or audit.
-        _clear_pause(current)
+        # Only a durable repair wrote a cooldown clear. An already-active
+        # read proves the cached pause is stale but says nothing about loops.
         if clear_id:
+            _clear_pause(current)
             current._loop_clear_id = clear_id
+        else:
+            current.status, current.paused_at = "active", None
         return True
     _clear_pause(current)
     current._loop_clear_id = event["timestamp"]

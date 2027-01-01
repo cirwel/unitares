@@ -3657,6 +3657,8 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         force_new=force_new,
         client_hint=client_hint,
         was_archived=_was_archived,
+        restored_status=_restored_status if _was_archived else "active",
+        reactivation_superseded=_reactivation_superseded,
         trajectory_result=trajectory_result,
         parent_agent_id=_parent_agent_id,
         thread_context=thread_context,

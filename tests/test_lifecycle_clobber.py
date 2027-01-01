@@ -1111,7 +1111,13 @@ class TestCircuitBreakerPersistsRuntimeState:
                 cache[agent_id] = current
             return {"applied": True, "pause_token": pause_token}
 
-        with patch.object(ald, "agent_metadata", cache), \
+        trips = []
+        with patch.object(ald, "_governance_pause_timestamps", trips), \
+             patch("src.broadcaster.broadcaster_instance.broadcast_event", new_callable=AsyncMock) as broadcast, \
+             patch.object(ald, "_auto_initiate_dialectic_recovery", new_callable=AsyncMock) as recovery, \
+             patch.object(ald, "mark_circuit_breaker_enforcement_applied",
+                          wraps=ald.mark_circuit_breaker_enforcement_applied) as mark, \
+             patch.object(ald, "agent_metadata", cache), \
              patch.object(ald, "monitors", {AGENT_ID: monitor}), \
              patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
              patch.object(ald, "detect_loop_pattern", return_value=(False, "")), \
@@ -1120,9 +1126,8 @@ class TestCircuitBreakerPersistsRuntimeState:
              patch.object(agent_storage, "pause_agent_with_token",
                           AsyncMock(side_effect=pause)) as pause_mock, \
              patch.object(ald, "save_monitor_state_async", AsyncMock()):
-            # Disable auto-recovery to avoid touching unrelated code paths
             with patch.dict("os.environ", {
-                "UNITARES_AUTO_DIALECTIC_RECOVERY": "0",
+                "UNITARES_AUTO_DIALECTIC_RECOVERY": "1" if replacement == "later_resume" else "0",
                 "UNITARES_POLICY_ACTUATION": "enforce",
             }):
                 result = await ald.process_update_authenticated_async(
@@ -1146,8 +1151,25 @@ class TestCircuitBreakerPersistsRuntimeState:
             assert meta.response_completed is True
         if replacement == "later_resume":
             assert (meta.status, meta.paused_at) == ("active", None)
+            assert result["enforcement"]["applied"] is True
+            assert result["paused"] is False
+            assert not result.get("circuit_breaker_triggered")
+            assert result["decision"]["action"] == "proceed"
+            assert result["policy_evaluation"]["action"] == "pause"
+            assert "released" in result["enforcement"]["note"]
+            from src.mcp_handlers.response_formatter import _compact_enforcement
+            compact = _compact_enforcement(result["enforcement"])
+            assert compact["applied"] and not compact["auto_recovery_initiated"]
+            assert "released" in compact["auto_recovery_note"]
+            assert "self_recovery" not in str(result)
+            assert not trips
+            mark.assert_not_called()
+            broadcast.assert_not_called()
+            recovery.assert_not_called()
         else:
             assert meta.status == "paused"
+            mark.assert_called_once()
+            broadcast.assert_called_once()
             assert meta.paused_at == ("newer" if replacement == "newer_pause" else kwargs["pause_token"])
         if replacement in ("committed", "later_resume", "newer_pause"):
             meta.add_lifecycle_event.assert_not_called()

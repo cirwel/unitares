@@ -321,7 +321,8 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
         assert loaded.lifecycle_events == [pause]
     else:
         assert (loaded.status, loaded.paused_at) == ("active", None)
-        assert loaded.loop_cooldown_until is None
+        expected_cooldown = token if after_read and outcome == "already_active" else None
+        assert loaded.loop_cooldown_until == expected_cooldown
         expected = [expire.await_args.kwargs["lifecycle_event"]] if outcome == "expired" else []
         assert loaded.lifecycle_events == [pause, *expected]
 

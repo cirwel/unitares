@@ -4031,11 +4031,12 @@ class TestHandleOnboardV2:
         assert data.get("agent_id") is not None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("verbose", [False, True])
     @pytest.mark.parametrize("reactivated", [
         True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived",
         "cache_failure", "cold_failure", "paused", "later_pause", "deleted",
     ])
-    async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated):
+    async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated, verbose):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
         from src import agent_metadata_persistence as persistence
         from src.mcp_handlers.identity.handlers import handle_onboard_v2
@@ -4106,7 +4107,9 @@ class TestHandleOnboardV2:
         )
         mock_db.get_agent_label.return_value = "ArchivedAgent"
 
-        result = await handle_onboard_v2({"client_session_id": "onboard-archived", "resume": True})
+        result = await handle_onboard_v2({
+            "client_session_id": "onboard-archived", "resume": True, "verbose": verbose,
+        })
         data = parse_result(result)
 
         mock_db.reactivate_archived_agent.assert_awaited_once_with(test_uuid)
@@ -4126,8 +4129,16 @@ class TestHandleOnboardV2:
                 assert patch_onboard_deps.agent_metadata[test_uuid].status == "active"
                 return
             if reactivated in ("rearchived", "paused", "later_pause", "deleted"):
-                assert data["success"] and data["auto_resumed"]
+                assert data["success"] and data["auto_resumed"] is False
                 assert data["previous_status"] == "archived"
+                for field in (("welcome", "welcome_message") if verbose else ("welcome",)):
+                    message = data[field].lower()
+                    assert data["status"] in message
+                    assert "reactivated" not in message
+                    if data["status"] == "paused":
+                        assert "self_recovery" in message
+                    if reactivated != "paused":
+                        assert "superseded" in message
                 assert data["status"] == (row.status if row else "deleted")
                 assert bool(data.get("reactivation_superseded")) == (reactivated != "paused")
                 if reactivated != "paused":

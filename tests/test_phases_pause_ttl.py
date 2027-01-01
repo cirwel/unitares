@@ -166,6 +166,8 @@ async def test_async_entry_point_reconciles_already_active_without_expiry_event(
     meta.paused_at = (
         datetime.now(timezone.utc) - timedelta(hours=73)
     ).isoformat()
+    meta.loop_detected_at = detected = datetime.now(timezone.utc).isoformat()
+    meta.loop_cooldown_until = until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
     meta.add_lifecycle_event = MagicMock()
 
     with (
@@ -189,6 +191,7 @@ async def test_async_entry_point_reconciles_already_active_without_expiry_event(
     assert expired is True
     assert meta.status == "active"
     assert meta.paused_at is None
+    assert (meta.loop_detected_at, meta.loop_cooldown_until) == (detected, until)
     meta.add_lifecycle_event.assert_not_called()
     emit_audit.assert_not_called()
 
@@ -222,6 +225,7 @@ async def test_async_entry_point_reconciles_cleaned_stale_durable_token():
     assert expired is True
     assert meta.status == "active"
     assert meta.paused_at is None
+    assert meta.loop_detected_at is meta.loop_cooldown_until is None
     meta.add_lifecycle_event.assert_not_called()
     emit_audit.assert_not_called()
 
