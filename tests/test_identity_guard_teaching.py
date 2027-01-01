@@ -205,19 +205,21 @@ def test_session_injection_membership_is_the_decided_eight():
     from src.tool_registration import TOOLS_NEEDING_SESSION_INJECTION
 
     assert TOOLS_NEEDING_SESSION_INJECTION.tools == frozenset({
-        "onboard", "identity", "process_agent_update", "get_governance_metrics",
-        "search_knowledge_graph", "leave_note", "mark_response_complete", "dialectic",
+        "start_session", "identity", "process_agent_update", "get_governance_metrics",
+        "leave_note", "mark_response_complete", "dialectic",
     })
     assert not TOOLS_NEEDING_SESSION_INJECTION.actions
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["start_session"])
+@pytest.mark.parametrize("alias", ["sync_state"])
 async def test_aliases_of_onboard_and_identity_do_not_take_middleware_path0(alias, monkeypatch):
     """Keyed on the invoked name on purpose (council, 2026-09-13).
 
     Extending middleware PATH 0 to aliases changes identity posture on installs
-    not running strict identity, so it needs its own decision.
+    not running strict identity, so it needs its own decision. (start_session
+    left this set when it was promoted to the canonical registration; it
+    takes the canonical PATH 0 now, like identity.)
     """
     monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
     victim = "99999999-9999-4999-8999-999999999999"

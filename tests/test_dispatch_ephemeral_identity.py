@@ -283,7 +283,7 @@ class TestEphemeralIdentityMarking:
         assert resolve_mock.await_count == 1
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_name", ["onboard", "identity", "bind_session"])
+    @pytest.mark.parametrize("tool_name", ["start_session", "identity", "bind_session"])
     async def test_identity_lifecycle_no_proof_not_short_circuited(self, tool_name, mock_db):
         """Lifecycle tools are pre_onboard but must still resolve so the handler
         receives the dispatch-threaded resolution. They are excluded from the
@@ -312,7 +312,7 @@ class TestEphemeralIdentityMarking:
         assert resolve_mock.await_count == 1
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_name", ["identity", "onboard"])
+    @pytest.mark.parametrize("tool_name", ["identity", "start_session"])
     async def test_identity_lifecycle_session_miss_does_not_auto_mint_in_middleware(
         self, tool_name, mock_db,
     ):

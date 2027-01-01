@@ -64,9 +64,9 @@ def test_core_params_survive(tool_defs):
         assert keep in props, f"process_agent_update lost {keep}"
 
 
-def test_onboard_keeps_identity_params(tool_defs):
+def test_start_session_keeps_identity_params(tool_defs):
     # onboard is a real entry point for identity — it must NOT be stripped.
-    props = get_tool_input_schema(tool_defs["onboard"], {}).get("properties", {})
+    props = get_tool_input_schema(tool_defs["start_session"], {}).get("properties", {})
     assert "agent_id" in props
     assert "continuity_token" in props
 

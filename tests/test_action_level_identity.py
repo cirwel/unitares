@@ -41,7 +41,7 @@ from src.mcp_handlers.decorators import (
 
 def test_tool_level_pre_onboard_wins_outright():
     assert get_call_identity_requirement("get_governance_metrics", {}) == "pre_onboard"
-    assert get_call_identity_requirement("onboard", {"force_new": True}) == "pre_onboard"
+    assert get_call_identity_requirement("start_session", {"force_new": True}) == "pre_onboard"
 
 
 def test_unknown_tool_fails_closed():

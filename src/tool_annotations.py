@@ -365,7 +365,7 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "idempotentHint": False,
         "openWorldHint": True,
     },
-    "onboard": {
+    "start_session": {
         "title": "Mint Agent Identity",
         "readOnlyHint": False,
         "destructiveHint": False,

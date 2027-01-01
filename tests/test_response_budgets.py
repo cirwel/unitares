@@ -201,7 +201,7 @@ def _sync_envelope(source: dict) -> dict:
 
 def test_a_fresh_unproven_mint_says_its_tier_describes_the_minting_call():
     """The routine shape drops baseline_note, so next_action carries it."""
-    env = build_experience_envelope("start_session", "onboard", _onboard_payload(), {})
+    env = build_experience_envelope("start_session", "start_session", _onboard_payload(), {})
 
     assert env["identity_assurance"]["tier"] == "weak"
     assert "baseline_note" not in env["identity_assurance"]
@@ -211,14 +211,14 @@ def test_a_fresh_unproven_mint_says_its_tier_describes_the_minting_call():
 
 def test_a_caller_proven_mint_gets_no_minting_call_note():
     payload = _onboard_payload(tier="strong", caller_proven=True)
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert envelope_step._FRESH_MINT_ASSURANCE_NOTE not in env["next_action"]
 
 
 def test_default_start_session_fits_budget_and_keeps_what_adapters_read():
     payload = _onboard_payload()
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert _wire(env) <= START_SESSION_BUDGET, _wire(env)
     assert env["response_shape"] == "routine"
@@ -253,7 +253,7 @@ def test_default_start_session_fits_budget_and_keeps_what_adapters_read():
 def test_start_session_full_mode_keeps_the_canonical_record():
     payload = _onboard_payload()
     env = build_experience_envelope(
-        "start_session", "onboard", payload, {"response_mode": "full"}
+        "start_session", "start_session", payload, {"response_mode": "full"}
     )
     assert env["raw_governance"] is payload
     assert env["response_shape"] == "full"
@@ -267,14 +267,14 @@ def test_start_session_full_mode_keeps_the_canonical_record():
 def test_start_session_other_expanded_modes_keep_the_canonical_record(mode):
     payload = _onboard_payload()
     env = build_experience_envelope(
-        "start_session", "onboard", payload, {"response_mode": mode}
+        "start_session", "start_session", payload, {"response_mode": mode}
     )
     assert env["raw_governance"] is payload
 
 
 def test_start_session_legacy_verbose_flag_keeps_the_canonical_record():
     payload = _onboard_payload()
-    env = build_experience_envelope("start_session", "onboard", payload, {"verbose": True})
+    env = build_experience_envelope("start_session", "start_session", payload, {"verbose": True})
     assert env["raw_governance"] is payload
 
 
@@ -309,7 +309,7 @@ def test_a_mint_that_did_not_go_as_asked_keeps_the_whole_record(change):
             payload.pop(key, None)
         else:
             payload[key] = value
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["raw_governance"] is payload
     assert env["response_shape"] == "full"
@@ -473,7 +473,7 @@ def _sibling_payload(**thread_overrides) -> dict:
 
 def test_a_sibling_locus_mint_is_routine():
     payload = _sibling_payload()
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["response_shape"] == "routine"
     assert "raw_governance" not in env
@@ -519,7 +519,7 @@ def test_a_sibling_locus_with_any_lineage_signal_keeps_the_whole_record(change):
             payload.pop(key)
         else:
             payload[key] = value
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["raw_governance"] is payload
     assert env["response_shape"] == "full"
@@ -539,7 +539,7 @@ def test_a_root_node_with_a_lineage_spawn_reason_keeps_the_whole_record():
         agent_uuid=payload["uuid"],
         minted_fresh=True,
     )
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["raw_governance"] is payload
     assert env["response_shape_reason"] == (
@@ -564,7 +564,7 @@ def _root_payload(**thread_overrides):
 
 
 def test_a_plain_root_node_mint_is_routine():
-    env = build_experience_envelope("start_session", "onboard", _root_payload(), {})
+    env = build_experience_envelope("start_session", "start_session", _root_payload(), {})
 
     assert env["response_shape"] == "routine"
     assert "raw_governance" not in env
@@ -582,7 +582,7 @@ def test_a_root_node_that_names_a_predecessor_keeps_the_whole_record(overrides, 
     """An inconsistent producer state (a root node pointing at an earlier
     node, or flagged a fork) is shown whole, not trimmed into a root."""
     payload = _root_payload(**overrides)
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["raw_governance"] is payload
     assert env["response_shape"] == "full"
@@ -594,7 +594,7 @@ def test_a_mint_without_thread_context_keeps_the_whole_record():
     lookup raised, or no thread_id). Unknown position is not a root node."""
     payload = _root_payload()
     del payload["thread_context"]
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["raw_governance"] is payload
     assert env["response_shape"] == "full"
@@ -605,7 +605,7 @@ def test_start_session_abnormal_weak_binding_keeps_the_full_explanation():
     # A weak binding that is NOT the fresh-mint baseline (e.g. a resume that
     # fell back to a transport fingerprint) is something the agent must fix.
     payload = _onboard_payload(baseline=None, baseline_note=None)
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["identity_assurance"] is payload["identity_assurance"]
     assert "how_to_strengthen" in env["identity_assurance"]
@@ -619,7 +619,7 @@ def test_start_session_caller_proven_medium_binding_keeps_assurance():
         proof_origin="caller_asserted",
         baseline=None,
     )
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
     assert env["identity_assurance"] is payload["identity_assurance"]
 
 
@@ -628,7 +628,7 @@ def test_start_session_caller_proven_strong_binding_is_compact():
         tier="strong", caller_proven=True, baseline=None, proof_origin="caller_asserted",
         session_source="explicit_client_session_id",
     )
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
     assert env["identity_assurance"] == {
         "tier": "strong",
         "session_source": "explicit_client_session_id",
@@ -637,7 +637,7 @@ def test_start_session_caller_proven_strong_binding_is_compact():
 
 
 def test_routine_start_session_has_no_hint_inviting_a_re_mint():
-    env = build_experience_envelope("start_session", "onboard", _onboard_payload(), {})
+    env = build_experience_envelope("start_session", "start_session", _onboard_payload(), {})
     assert "raw_governance_hint" not in env
 
 
@@ -847,7 +847,7 @@ def test_a_mint_with_anything_extra_to_say_keeps_the_whole_record(extra):
         extra = {"deprecations": [_deprecation_block()]}
     payload = _onboard_payload()
     payload.update(extra)
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["raw_governance"] is payload
     assert env["response_shape"] == "full"
@@ -878,7 +878,7 @@ def test_a_resident_registration_verdict_is_lifted_compact(name, stamped, roster
     payload = _onboard_payload()
     payload["display_name"] = name
     payload["resident_registration"] = registration
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["response_shape"] == "routine"
     assert "raw_governance" not in env
@@ -929,7 +929,7 @@ async def test_a_written_bootstrap_is_lifted_whole():
     )
     payload = _onboard_payload()
     payload["bootstrap"] = bootstrap
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert env["response_shape"] == "routine"
     assert env["bootstrap"] == bootstrap
@@ -983,14 +983,14 @@ async def test_the_full_shape_keys_are_exactly_what_the_full_shape_adds():
 def test_empty_extras_do_not_make_a_mint_unusual():
     payload = _onboard_payload()
     payload.update({"deprecations": [], "label_renamed": None})
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
     assert env["response_shape"] == "routine"
 
 
 def test_a_mint_without_an_assurance_block_keeps_the_whole_record():
     payload = _onboard_payload()
     payload.pop("identity_assurance")
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
     assert env["raw_governance"] is payload
     assert env["response_shape"] == "full"
 

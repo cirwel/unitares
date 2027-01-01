@@ -2789,7 +2789,7 @@ def _onboard_unproven_resume_refusal(agent_uuid: Optional[str]) -> Optional[Sequ
     ))
 
 
-@mcp_tool("onboard", timeout=15.0, requires_identity="pre_onboard")
+@mcp_tool("start_session", timeout=15.0, requires_identity="pre_onboard")
 async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
     ONBOARD - Single entry point for new agents.

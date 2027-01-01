@@ -569,7 +569,7 @@ def _mcp_wire_handlers(get_handler):
 TOOLS_NEEDING_SESSION_INJECTION = call_set(
     "registrar.session_injection",
     tools={
-        "onboard",
+        "start_session",
         "identity",
         "process_agent_update",
         "get_governance_metrics",

@@ -591,7 +591,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             # Default workflow order
             order = [
                 *AGENT_WORKFLOW_ALIASES, "consult",
-                "onboard", "identity", "process_agent_update",
+                "start_session", "identity", "process_agent_update",
                 "get_governance_metrics", "list_tools", "describe_tool",
                 "agent", "knowledge", "dialectic", "health_check",
                 "leave_note",

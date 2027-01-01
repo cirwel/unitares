@@ -178,7 +178,7 @@ def unbound_metrics_payload(
         "verdict": explain_verdict("unbound"),
         "guidance": guidance,
         "next_action": next_action,
-        "related_tools": ["onboard", "process_agent_update", "identity"],
+        "related_tools": ["start_session", "process_agent_update", "identity"],
     }
     if reason:
         payload["unbound_reason"] = reason

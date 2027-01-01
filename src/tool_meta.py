@@ -95,6 +95,9 @@ class ToolMeta:
     operation: str
     stability: Optional[ToolStability] = None
     workflow_alias: bool = False
+    # A promoted workflow name: registered under its own name but still
+    # served the normalized experience envelope its alias used to get.
+    experience: bool = False
     depends_on: Tuple[str, ...] = ()
     related_to: Tuple[str, ...] = ()
     description: Optional[str] = None
@@ -198,18 +201,17 @@ TOOL_META: Tuple[ToolMeta, ...] = (
              depends_on=('list_inference_hosts',),
              related_to=('consult', 'describe_inference_host', 'dialectic')),
     # -- Identity
-    # Mint a process identity; implemented by onboard
-    ToolMeta("start_session", category="identity", tier="essential", operation="write", workflow_alias=True,
-             related_to=('onboard', 'identity')),
-    # Returns identity + templates (creates if new)
-    ToolMeta("onboard", category="identity", tier="common", operation="write", stability=BETA,
-             related_to=('identity', 'process_agent_update')),
+    # Mint a process identity. Promoted from workflow alias to the canonical
+    # registration; the onboard spelling was pruned.
+    ToolMeta("start_session", category="identity", tier="essential", operation="write", stability=BETA,
+             experience=True,
+             related_to=('identity',)),
     # Primary identity tool (auto-creates on first call); renamed from status
     ToolMeta("identity", category="identity", tier="essential", operation="read", stability=STABLE,
-             related_to=('onboard', 'process_agent_update', "agent(action='list')")),
+             related_to=('start_session', 'process_agent_update', "agent(action='list')")),
     # Binds the transport session to an identity (session-start hook)
     ToolMeta("bind_session", category="identity", tier="common", operation="write", stability=BETA,
-             related_to=('onboard', 'identity', 'start_session')),
+             related_to=('identity', 'start_session')),
     # -- Knowledge (router and workflow names)
     # Shared-memory read; implemented by knowledge(action='search')
     ToolMeta("search_shared_memory", category="knowledge", tier="essential", operation="read", workflow_alias=True,
@@ -227,7 +229,7 @@ TOOL_META: Tuple[ToolMeta, ...] = (
     # -- Routers and operator tools
     # Router: list / get read; update / archive / resume / delete write. list_agents was STABLE, archive_agent BETA
     ToolMeta("agent", category="lifecycle", tier="common", operation="write", stability=BETA,
-             related_to=('onboard', 'identity', 'observe')),
+             related_to=('start_session', 'identity', 'observe')),
     # Router: check reads; update / backfill / rebuild write
     ToolMeta("calibration", category="core", tier="common", operation="write", stability=BETA,
              depends_on=('process_agent_update',),

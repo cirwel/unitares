@@ -1,0 +1,1 @@
+- Interface contract 5.0.0: Promote start_session from workflow alias to the canonical registration and prune the onboard spelling. start_session keeps its digest envelope (ToolMeta.experience); no parameter or behavior changes for start_session callers. onboard stops dispatching.

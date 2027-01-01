@@ -666,7 +666,7 @@ class TestPreOnboardToolsClassification:
         "get_governance_metrics",
         "skills",
         "identity",
-        "onboard",
+        "start_session",
         "bind_session",
     }
 

@@ -84,9 +84,9 @@ _EISV_CLIENT_TOOLS = frozenset({
 })
 
 _IDENTITY_DESCRIPTION_OVERRIDES = {
-    "onboard": (
+    "start_session": (
         "Mint a fresh process-instance governance identity and return "
-        "client_session_id; prefer start_session for the digest envelope.\n"
+        "client_session_id.\n"
         "Pass force_new=true for a fresh process; declare parent_agent_id only "
         "for an exited predecessor or dispatched child/compaction. Use "
         "bind_session to attach to an existing identity.\n\n"
@@ -96,10 +96,7 @@ _IDENTITY_DESCRIPTION_OVERRIDES = {
         "real causal event: if the named parent is still live the call "
         "succeeds but the declaration is silently cleared, unless the child "
         "is a dispatched subagent or a compaction continuation. To attach "
-        "this session to an identity minted elsewhere use bind_session. "
-        "start_session reaches this same handler and wraps the result in the "
-        "digest envelope; this canonical name returns the handler's raw "
-        "payload unchanged.\n\nIdentity posture (S1-c, "
+        "this session to an identity minted elsewhere use bind_session.\n\nIdentity posture (S1-c, "
         "2026-05-23): co-location in a workspace is not lineage, so the "
         "default is to onboard fresh. Declare parent_agent_id only for a real "
         "causal event — a dispatched subagent (spawn_reason='subagent') or a "
@@ -133,8 +130,7 @@ _IDENTITY_DESCRIPTION_OVERRIDES = {
         "Resolve which agent this session is bound to or set a cosmetic "
         "display name; pass client_session_id (a bare call mints fresh).\n"
         "Use identity(client_session_id='...') to read or add name='...' to "
-        "label; for a fresh process call onboard(force_new=true) or "
-        "start_session(force_new=true).\n\n"
+        "label; for a fresh process call start_session(force_new=true).\n\n"
         "Not a plain read: a call carrying no proof argument "
         "at all is gated to a fresh mint, so it persists a new agent and "
         "reports on that one, marked caller_proven=false. A call carrying "
@@ -142,7 +138,7 @@ _IDENTITY_DESCRIPTION_OVERRIDES = {
         "explicit session header — is also gated to a fresh mint — pass "
         "client_session_id to read or rename your own session. name= persists a "
         "cosmetic label only and never looks an agent up. For a fresh process "
-        "call onboard(force_new=true). continuity_token is per-process "
+        "call start_session(force_new=true). continuity_token is per-process "
         "ownership proof, not a transport-level claim: carrying it into "
         "another process re-opens silent resurrection.\n\nUse "
         "identity(client_session_id='...') to see the identity currently "
@@ -156,7 +152,7 @@ _IDENTITY_DESCRIPTION_OVERRIDES = {
         "identity(agent_uuid='...', resume=true) is an unsigned claim on a "
         "UUID, so under strict identity mode it reads as hijack-shaped and "
         "won't bind.\n\nFor a fresh process, onboard fresh rather than "
-        "silently resuming: call onboard(force_new=true) — a fresh session "
+        "silently resuming: call start_session(force_new=true) — a fresh session "
         "onboards fresh. Declare parent_agent_id only for a real causal event "
         "— a dispatched subagent (spawn_reason='subagent') or a handoff from "
         "an exited prior session (spawn_reason='explicit'). Succession claims "

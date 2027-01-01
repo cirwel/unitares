@@ -91,7 +91,7 @@ def test_gate_inert_when_flag_off(strict_off, unbound_context):
 def test_gate_exempts_pre_onboard_tools(strict_on, unbound_context):
     # get_governance_metrics serves its own unbound shape (read purity);
     # onboard/identity ARE the identity-establishing tools.
-    for tool in ("get_governance_metrics", "onboard", "identity", "health_check"):
+    for tool in ("get_governance_metrics", "start_session", "identity", "health_check"):
         assert _strict_identity_refusal_or_none(tool, {}) is None
 
 

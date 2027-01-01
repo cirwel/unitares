@@ -25,8 +25,8 @@ from src.interface_contract import build_interface_contract
 from src.mcp_handlers.decorators import get_tool_registry
 from src.tool_meta import TOOL_META_BY_NAME
 
-RETIRED = ("search_knowledge_graph", "call_model")
-SURVIVORS = ("search_shared_memory", "knowledge", "consult")
+RETIRED = ("search_knowledge_graph", "call_model", "onboard")
+SURVIVORS = ("search_shared_memory", "knowledge", "consult", "start_session")
 
 
 def test_retired_names_are_not_registered():
@@ -57,3 +57,18 @@ def test_internal_search_handler_still_importable_for_the_router():
     from src.mcp_handlers.knowledge.handlers import handle_search_knowledge_graph
 
     assert callable(handle_search_knowledge_graph)
+
+
+def test_start_session_is_the_canonical_registration():
+    """start_session was promoted from workflow alias to the registered
+    tool; onboard is gone as a public name."""
+    from src.mcp_handlers.tool_stability import AGENT_WORKFLOW_ALIASES, list_all_aliases
+
+    assert "start_session" in get_tool_registry()
+    assert "start_session" not in list_all_aliases()
+    assert "start_session" not in AGENT_WORKFLOW_ALIASES
+    meta = TOOL_META_BY_NAME["start_session"]
+    assert meta.workflow_alias is False
+    contract = build_interface_contract()
+    cap = {c["name"]: c for c in contract["capabilities"]}["start_session"]
+    assert cap["kind"] == "canonical_tool"

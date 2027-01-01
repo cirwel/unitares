@@ -555,14 +555,14 @@ def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[T
                             "parent_agent_id (a new identity succeeding the "
                             "archived one)."
                         ),
-                        "related_tools": ["onboard", "self_recovery"],
+                        "related_tools": ["start_session", "self_recovery"],
                     }
                 else:
                     _recovery = {
                         "error_type": f"agent_{agent_status}",
                         "agent_status": agent_status,
                         "action": "Onboard a fresh identity with parent_agent_id set to this UUID to declare lineage.",
-                        "related_tools": ["onboard"],
+                        "related_tools": ["start_session"],
                     }
                 return None, error_response(
                     f"Agent '{agent_id}' is {agent_status} and cannot accept calls.",
@@ -594,7 +594,7 @@ def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[T
                 recovery={
                     "error_type": "agent_not_registered",
                     "action": "Call start_session() first to create your identity, or call sync_state() to auto-create",
-                    "related_tools": ["onboard", "process_agent_update", "identity", "list_tools"],
+                    "related_tools": ["start_session", "process_agent_update", "identity", "list_tools"],
                     "workflow": [
                         "1. Call start_session(force_new=true) — a fresh session onboards fresh with no parent",
                         "   — per v2 ontology, fresh process-instances mint fresh identity; declare parent_agent_id only for a real spawn (spawn_reason='subagent' or 'dispatch') or a handoff from an exited session (spawn_reason='explicit'); declaring a live agent as parent is otherwise rejected",
@@ -625,7 +625,7 @@ def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[T
             f"Could not verify agent registration: {str(e)}",
             recovery={
                 "action": "Check server health before retrying registration.",
-                "related_tools": ["onboard", "health_check", "identity"],
+                "related_tools": ["start_session", "health_check", "identity"],
                 "workflow": [
                     "1. If you have a session, call health_check(client_session_id=...)",
                     "2. Only if you need a new identity, call start_session(force_new=true)",

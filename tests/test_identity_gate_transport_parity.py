@@ -147,13 +147,17 @@ def _prebind_skipped_aliases() -> list[str]:
     from src.http_routes.access import _HTTP_PREBIND_SKIP_TOOLS
 
     return sorted(
-        alias for alias, info in _TOOL_ALIASES.items()
-        if info.new_name in _HTTP_PREBIND_SKIP_TOOLS
+        {
+            alias
+            for alias, info in _TOOL_ALIASES.items()
+            if info.new_name in _HTTP_PREBIND_SKIP_TOOLS
+        }
+        | {name for name in _HTTP_PREBIND_SKIP_TOOLS}
     )
 
 
 def test_prebind_skip_roster_is_not_empty():
-    """start_session is the alias whose prebind mattered; keep it in scope."""
+    """start_session is the name whose prebind mattered; keep it in scope."""
     assert "start_session" in _prebind_skipped_aliases()
 
 

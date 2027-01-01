@@ -649,7 +649,7 @@ class TestToolSchemaClientSessionId:
         "leave_note",
         "process_agent_update",
         "get_governance_metrics",
-        "onboard",
+        "start_session",
         "identity",
         # `dialectic` covers the whole dialectic surface. submit_thesis /
         # submit_antithesis / submit_synthesis / request_dialectic_review were

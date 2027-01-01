@@ -61,8 +61,7 @@ def test_lifecycle_skill_maps_each_workflow_to_its_handler():
     expected = []
     for name, target in experience_alias_map().items():
         _, alias = resolve_tool_alias(name)
-        assert alias is not None
-        if alias.inject_action:
+        if alias is not None and alias.inject_action:
             target += f'(action="{alias.inject_action}")'
         expected.append((name, target))
     assert sorted(pairs) == sorted(expected)
@@ -96,6 +95,8 @@ def test_every_advertised_alias_resolves_to_a_registered_tool():
 def test_default_index_prefers_workflow_names_to_their_handlers():
     names = [t["name"] for t in _catalog({})["tools"]]
     for primary, handler in experience_alias_map().items():
+        if primary == handler:
+            continue  # promoted: the workflow name is its own handler
         assert names.index(primary) < names.index(handler), (primary, handler)
 
 
@@ -116,6 +117,8 @@ def test_handler_descriptions_point_to_their_workflow_names():
     descriptions = {t["name"]: t["description"] for t in catalog["tools"]}
     guidance = catalog["getting_started"]["essential_toolkit"]["preferred_consolidated_tools"]
     for primary, handler in experience_alias_map().items():
+        if primary == handler:
+            continue  # promoted: no separate handler description to point back
         assert primary in re.findall(r"\w+", descriptions[handler]), handler
         if handler == "knowledge":
             assert primary in re.findall(r"\w+", guidance[handler]), primary

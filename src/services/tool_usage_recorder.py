@@ -145,7 +145,7 @@ def classify_tool_result(result: Any) -> Tuple[bool, Optional[str]]:
 # Matched on the call, so every alias of onboard (start_session, init, login,
 # register, start) is covered with it; the set once named start_session and
 # missed the other four.
-_IDENTITY_MINTING_TOOLS = call_set("tool_usage.identity_minting", tools={"onboard"})
+_IDENTITY_MINTING_TOOLS = call_set("tool_usage.identity_minting", tools={"start_session"})
 
 
 # Off-path activity that proves process liveness without going through the

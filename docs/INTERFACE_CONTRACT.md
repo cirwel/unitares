@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `4.0.0`
+**Current contract:** `unitares.interface-contract.v1`, version `5.0.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1884,6 +1884,13 @@ or reply changes, and 3.x clients need no action.
 ## 4.0.0 (2026-12-31)
 
 Prune two duplicate public tool spellings: search_knowledge_graph (use search_shared_memory or knowledge(action='search')) and call_model (use consult). Both names stop dispatching; their handler functions remain internal. No surviving capability changes schema or behavior.
+
+<!-- Complete before readiness: affected outputs/descriptions, compatibility,
+     changed schema digests (or why none move), and client action. -->
+
+## 5.0.0 (2026-12-31)
+
+Promote start_session from workflow alias to the canonical registration and prune the onboard spelling. start_session keeps its digest envelope (ToolMeta.experience); no parameter or behavior changes for start_session callers. onboard stops dispatching.
 
 <!-- Complete before readiness: affected outputs/descriptions, compatibility,
      changed schema digests (or why none move), and client action. -->

@@ -20,7 +20,7 @@ wired). See
 [`dormant-capability-registry.md`](../operations/dormant-capability-registry.md)
 for the false-positive history this avoids.
 
-**43 registered tools · 10 consolidated (62 actions) · 9 aliases.**
+**43 registered tools · 10 consolidated (62 actions) · 8 aliases.**
 
 ## Content-addressed snapshots
 
@@ -48,11 +48,11 @@ removal authority.
 | Mode | Declared | Advertised | Declared only | Advertised only |
 |---|---:|---:|---|---|
 | `progressive` | 14 | 14 | — | — |
-| `minimal` | 51 | 51 | — | — |
-| `lite` | 51 | 51 | — | — |
-| `operator_readonly` | 51 | 51 | — | — |
-| `operator_recovery` | 51 | 51 | — | — |
-| `full` | 51 | 51 | — | — |
+| `minimal` | 50 | 50 | — | — |
+| `lite` | 50 | 50 | — | — |
+| `operator_readonly` | 50 | 50 | — | — |
+| `operator_recovery` | 50 | 50 | — | — |
+| `full` | 50 | 50 | — | — |
 
 ### Workflow alias views
 
@@ -69,7 +69,6 @@ note for why the raw rendering is not.
 | `record_result` | `outcome_event` | 14 | — | `sha256:7108ac4595033c02611b3eb1d61f0cec108d7ba58ce99eb681615cd6baadd59d` |
 | `request_review` | `dialectic` | 10 | — | `sha256:2185ccef6571c592baa0b22ed643a6bb43458a22ce5b7562f7ed3c289ce2e6ac` |
 | `search_shared_memory` | `knowledge` | 25 | — | `sha256:dc157ccf4a395b292fe2a22c53edc8b1e13d0aca350023c2b71d1f9309a09e68` |
-| `start_session` | `onboard` | 20 | — | `sha256:55f70a088a2b6f0e6589d0dd8b6a79d953563f1619d82b13037b6f0126603f59` |
 | `store_finding` | `knowledge` | 15 | — | `sha256:2fce6949062ccb4fbe3cfc3cd142aba442f200968957ed930a90d3b13d07b001` |
 | `sync_state` | `process_agent_update` | 25 | — | `sha256:1b391082734114f11215669a886cd9d7a71aa135f32d81940424fe50a44961ae` |
 | `update_finding` | `knowledge` | 15 | — | `sha256:feeda47699c135f79a6a4f2d10ca0f56a2e868224a2bc7518bac94746c1b3d1e` |
@@ -124,7 +123,6 @@ edits that changed no edge.
 | `list_tools` | `src/mcp_handlers/introspection/tool_introspection.py handle_list_tools` | `src/mcp_handlers/schemas/admin.py ListToolsParams` | 10s | identity=pre_onboard |
 | `mark_response_complete` | `src/mcp_handlers/lifecycle/operations.py handle_mark_response_complete` | `src/mcp_handlers/schemas/lifecycle.py MarkResponseCompleteParams` | 5s | — |
 | `observe` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/observability.py ObserveParams` | 15s | — |
-| `onboard` | `src/mcp_handlers/identity/handlers.py handle_onboard_v2` | `src/mcp_handlers/schemas/identity.py OnboardParams` | 15s | identity=pre_onboard |
 | `operator_resume_agent` | `src/mcp_handlers/lifecycle/self_recovery.py handle_operator_resume_agent` | `src/mcp_handlers/schemas/lifecycle.py OperatorResumeAgentParams` | 15s | — |
 | `outcome_correlation` | `src/mcp_handlers/observability/outcome_events.py handle_outcome_correlation` | `src/mcp_handlers/schemas/observability.py OutcomeCorrelationParams` | 30s | — |
 | `outcome_event` | `src/mcp_handlers/observability/outcome_events.py handle_outcome_event` | `src/mcp_handlers/schemas/core.py OutcomeEventParams` | 15s | — |
@@ -134,6 +132,7 @@ edits that changed no edge.
 | `set_thresholds` | `src/mcp_handlers/admin/config.py handle_set_thresholds` | `src/mcp_handlers/schemas/admin.py SetThresholdsParams` | 15s | — |
 | `simulate_update` | `src/mcp_handlers/core.py handle_simulate_update` | `src/mcp_handlers/schemas/core.py SimulateUpdateParams` | 30s | — |
 | `skills` | `src/mcp_handlers/introspection/skills.py handle_skills` | `src/mcp_handlers/schemas/skills.py SkillsParams` | 10s | identity=pre_onboard |
+| `start_session` | `src/mcp_handlers/identity/handlers.py handle_onboard_v2` | `src/mcp_handlers/schemas/identity.py StartSessionParams` | 15s | identity=pre_onboard |
 | `use_tool` | `src/mcp_handlers/introspection/tool_introspection.py handle_use_tool` | `src/mcp_handlers/schemas/admin.py UseToolParams` | target-defined | identity=pre_onboard |
 | `verify_trajectory_identity` | `src/mcp_handlers/identity/handlers.py handle_verify_trajectory_identity` | `src/mcp_handlers/schemas/identity.py VerifyTrajectoryIdentityParams` | 10s | — |
 
@@ -269,7 +268,6 @@ the caller had passed it.
 | `record_result` | `outcome_event` | — | intuitive_alias |
 | `request_review` | `dialectic` | `request` | intuitive_alias |
 | `search_shared_memory` | `knowledge` | `search` | intuitive_alias |
-| `start_session` | `onboard` | — | intuitive_alias |
 | `store_finding` | `knowledge` | `store` | intuitive_alias |
 | `sync_state` | `process_agent_update` | — | intuitive_alias |
 | `update_finding` | `knowledge` | `update` | intuitive_alias |

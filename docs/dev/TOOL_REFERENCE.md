@@ -8,7 +8,7 @@ registry for timeouts, identity and actions, `src/tool_meta.py` for category,
 tier and operation, the alias table for each tool's other names, and the
 description `describe_tool` serves. Regenerate with `make docs`.
 
-**43 registered tools · 51 advertised tools** in the full catalog: the registered tools plus 8 workflow aliases.
+**43 registered tools · 50 advertised tools** in the full catalog: the registered tools plus 7 workflow aliases.
 The default progressive `tools/list` starts with 14 of them; `list_tools`,
 `describe_tool` and `use_tool` reach the rest.
 
@@ -70,18 +70,17 @@ The default progressive `tools/list` starts with 14 of them; `list_tools`,
 
 Get started - create your identity and set up your session
 
-### `onboard`
+### `start_session`
 
-- **Tier** common · **operation** write · **stability** beta
+- **Tier** essential · **operation** write · **stability** beta
 - **Identity:** `pre_onboard`
 - **Timeout:** 15s
-- **Workflow alias:** `start_session`
-- **Related:** `identity`, `process_agent_update`
+- **Related:** `identity`
 
-Mint a fresh process-instance governance identity and return client_session_id; prefer start_session for the digest envelope.
+Mint a fresh process-instance governance identity and return client_session_id.
 Pass force_new=true for a fresh process; declare parent_agent_id only for an exited predecessor or dispatched child/compaction. Use bind_session to attach to an existing identity.
 
-A fresh process is a fresh agent: pass force_new=true; a continuity_token without it is refused, since a token is not a cross-process resume credential. Declare parent_agent_id only for a real causal event: if the named parent is still live the call succeeds but the declaration is silently cleared, unless the child is a dispatched subagent or a compaction continuation. To attach this session to an identity minted elsewhere use bind_session. start_session reaches this same handler and wraps the result in the digest envelope; this canonical name returns the handler's raw payload unchanged.
+A fresh process is a fresh agent: pass force_new=true; a continuity_token without it is refused, since a token is not a cross-process resume credential. Declare parent_agent_id only for a real causal event: if the named parent is still live the call succeeds but the declaration is silently cleared, unless the child is a dispatched subagent or a compaction continuation. To attach this session to an identity minted elsewhere use bind_session.
 
 Identity posture (S1-c, 2026-05-23): co-location in a workspace is not lineage, so the default is to onboard fresh. Declare parent_agent_id only for a real causal event — a dispatched subagent (spawn_reason='subagent') or a handoff from an exited prior session (spawn_reason='explicit'). A succession claim naming a currently-live agent as parent isn't accepted (lineage_coincidental_rejected): the live agent is a concurrent sibling, not a predecessor. Registered dispatched children (subagent, dialectic_reviewer, dispatch) and compaction continuations legitimately permit a live parent; unknown reasons receive no exemption. Prefer force_new=true over a bare onboard() — bare calls can let legacy weak session evidence pin-resume an unrelated UUID, which isn't the identity you meant to claim.
 
@@ -96,18 +95,18 @@ Name/model fields are cosmetic/contextual. The returned uuid is your identity an
 - **Tier** essential · **operation** read · **stability** stable
 - **Identity:** `pre_onboard`
 - **Timeout:** 10s
-- **Related:** `onboard`, `process_agent_update`, `agent(action='list')`
+- **Related:** `start_session`, `process_agent_update`, `agent(action='list')`
 
 Resolve which agent this session is bound to or set a cosmetic display name; pass client_session_id (a bare call mints fresh).
-Use identity(client_session_id='...') to read or add name='...' to label; for a fresh process call onboard(force_new=true) or start_session(force_new=true).
+Use identity(client_session_id='...') to read or add name='...' to label; for a fresh process call start_session(force_new=true).
 
-Not a plain read: a call carrying no proof argument at all is gated to a fresh mint, so it persists a new agent and reports on that one, marked caller_proven=false. A call carrying only a cosmetic name= — with no session or ownership signal and no explicit session header — is also gated to a fresh mint — pass client_session_id to read or rename your own session. name= persists a cosmetic label only and never looks an agent up. For a fresh process call onboard(force_new=true). continuity_token is per-process ownership proof, not a transport-level claim: carrying it into another process re-opens silent resurrection.
+Not a plain read: a call carrying no proof argument at all is gated to a fresh mint, so it persists a new agent and reports on that one, marked caller_proven=false. A call carrying only a cosmetic name= — with no session or ownership signal and no explicit session header — is also gated to a fresh mint — pass client_session_id to read or rename your own session. name= persists a cosmetic label only and never looks an agent up. For a fresh process call start_session(force_new=true). continuity_token is per-process ownership proof, not a transport-level claim: carrying it into another process re-opens silent resurrection.
 
 Use identity(client_session_id='...') to see the identity currently bound to your session; an argument-less call cannot answer that question, because it mints before it reads. identity(client_session_id='...', name='...') sets a cosmetic display label.
 
 To re-bind to a UUID you already own, pass both agent_uuid and a matching continuity_token: identity(agent_uuid='...', continuity_token='...', resume=true) — the token is what proves the UUID is yours. A bare identity(agent_uuid='...', resume=true) is an unsigned claim on a UUID, so under strict identity mode it reads as hijack-shaped and won't bind.
 
-For a fresh process, onboard fresh rather than silently resuming: call onboard(force_new=true) — a fresh session onboards fresh. Declare parent_agent_id only for a real causal event — a dispatched subagent (spawn_reason='subagent') or a handoff from an exited prior session (spawn_reason='explicit'). Succession claims naming a live agent as parent aren't accepted; dispatched children and compaction continuations legitimately permit one.
+For a fresh process, onboard fresh rather than silently resuming: call start_session(force_new=true) — a fresh session onboards fresh. Declare parent_agent_id only for a real causal event — a dispatched subagent (spawn_reason='subagent') or a handoff from an exited prior session (spawn_reason='explicit'). Succession claims naming a live agent as parent aren't accepted; dispatched children and compaction continuations legitimately permit one.
 
 ANTI-PATTERN (for client/harness authors): do not auto-inject continuity_token between calls at the client transport layer. The token is per-process-instance proof for the PATH 0 anti-hijack gate (Identity Honesty Part C, 2026-04-18), not a transport-level identity claim — replaying it or carrying it into another process re-opens the silent-resurrection vector Part C closed (any process holding it could then speak as that agent). For continuity across processes, declare lineage via parent_agent_id instead.
 
@@ -116,7 +115,7 @@ ANTI-PATTERN (for client/harness authors): do not auto-inject continuity_token b
 - **Tier** common · **operation** write · **stability** beta
 - **Identity:** `pre_onboard`
 - **Timeout:** 5s
-- **Related:** `onboard`, `identity`, `start_session`
+- **Related:** `identity`, `start_session`
 
 Bind this MCP transport session to an agent onboarded elsewhere; for a fresh identity use onboard.
 Requires client_session_id and resume=true (or strict=true); re-points the session and never mints on an unknown id.
@@ -919,7 +918,7 @@ EXAMPLE RESPONSE:
 - **Tier** common · **operation** write · **stability** beta
 - **Identity:** `required`; `pre_onboard` for `get`, `list`
 - **Timeout:** 20s for the router; some actions stop sooner (table below)
-- **Related:** `onboard`, `identity`, `observe`
+- **Related:** `start_session`, `identity`, `observe`
 
 Manage registered agents' lifecycle and metadata; for behavioral patterns use observe.
 Actions: list, get (unbound); update, archive, resume, delete, release_presence (bound; any paused resume, and resume/archive/delete on others, require X-Unitares-Operator).

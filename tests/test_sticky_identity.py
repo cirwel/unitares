@@ -732,7 +732,7 @@ class TestStickyRESTPath:
         signals = FakeSignals(ip_ua_fingerprint="9.9.9.9:ua3")
 
         # Skip tools return None immediately, no cache consultation
-        result = await _resolve_http_bound_agent("onboard", {}, signals)
+        result = await _resolve_http_bound_agent("start_session", {}, signals)
         assert result is None
 
         result = await _resolve_http_bound_agent("identity", {}, signals)

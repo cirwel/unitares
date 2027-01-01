@@ -359,7 +359,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 3.13.0 (2026-12-29): file_claim reports other agents using the same work label across checkouts. Each agent can still claim its own files.
 # 3.14.0 (2026-12-31): Adds agent_mail, a hidden read-only router (list, read) over the operator's agent mailbox. Both actions need an identity proven on the call and a credentialed request, and answer MAIL_NOT_CONFIGURED until the operator configures the mailbox; no existing tool changes.
 # 4.0.0 (2026-12-31): Prune two duplicate public tool spellings: search_knowledge_graph (use search_shared_memory or knowledge(action='search')) and call_model (use consult). Both names stop dispatching; their handler functions remain internal. No surviving capability changes schema or behavior.
-INTERFACE_CONTRACT_VERSION = "4.0.0"
+# 5.0.0 (2026-12-31): Promote start_session from workflow alias to the canonical registration and prune the onboard spelling. start_session keeps its digest envelope (ToolMeta.experience); no parameter or behavior changes for start_session callers. onboard stops dispatching.
+INTERFACE_CONTRACT_VERSION = "5.0.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

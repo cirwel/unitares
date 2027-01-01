@@ -577,7 +577,7 @@ _OPERATION_RANK = {"read": 0, "write": 1, "admin": 2}
 # Calls that can create an agent identity. A timeout on one is never answered
 # with plain retry advice: a repeat creates another identity. Matched on the
 # resolved call, so start_session and the other onboard aliases are members.
-_IDENTITY_MINTING_CALLS = call_set("timeout.identity_minting", tools={"onboard", "identity"})
+_IDENTITY_MINTING_CALLS = call_set("timeout.identity_minting", tools={"start_session", "identity"})
 
 
 @dataclass(frozen=True)

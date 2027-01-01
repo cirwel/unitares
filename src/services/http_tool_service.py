@@ -315,7 +315,7 @@ _DIRECT_HTTP_TOOL_HANDLERS: Dict[str, ToolHandler] = {
     "get_governance_metrics": _execute_http_get_governance_metrics,
     "health_check": _execute_http_health_check,
     "identity": handle_identity_adapter,
-    "onboard": handle_onboard_v2,
+    "start_session": handle_onboard_v2,
     "process_agent_update": handle_process_agent_update,
 }
 

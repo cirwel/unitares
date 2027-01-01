@@ -25,7 +25,7 @@ MINTED = "660ba42a-baca-501c-ab2a-110f348bab92"
 
 def test_onboard_null_agent_falls_back_to_top_level_uuid():
     result = [_Text({"success": True, "uuid": MINTED})]
-    assert resolve_minted_agent_id("onboard", None, result) == MINTED
+    assert resolve_minted_agent_id("start_session", None, result) == MINTED
 
 
 def test_alias_envelope_falls_back_to_raw_governance_uuid():
@@ -35,12 +35,12 @@ def test_alias_envelope_falls_back_to_raw_governance_uuid():
 
 def test_agent_signature_uuid_is_last_resort():
     result = [_Text({"success": True, "agent_signature": {"uuid": MINTED}})]
-    assert resolve_minted_agent_id("onboard", None, result) == MINTED
+    assert resolve_minted_agent_id("start_session", None, result) == MINTED
 
 
 def test_request_side_identity_always_wins():
     result = [_Text({"success": True, "uuid": MINTED})]
-    assert resolve_minted_agent_id("onboard", "explicit-caller", result) == "explicit-caller"
+    assert resolve_minted_agent_id("start_session", "explicit-caller", result) == "explicit-caller"
 
 
 def test_non_minting_tool_is_never_back_filled():
@@ -49,17 +49,17 @@ def test_non_minting_tool_is_never_back_filled():
 
 
 def test_unparseable_result_returns_input_unchanged():
-    assert resolve_minted_agent_id("onboard", None, object()) is None
-    assert resolve_minted_agent_id("onboard", None, [MagicMock(text="not json")]) is None
+    assert resolve_minted_agent_id("start_session", None, object()) is None
+    assert resolve_minted_agent_id("start_session", None, [MagicMock(text="not json")]) is None
 
 
 def test_payload_without_uuid_returns_none():
     result = [_Text({"success": True, "agent_id": "Structured_Handle_20260612"})]
-    assert resolve_minted_agent_id("onboard", None, result) is None
+    assert resolve_minted_agent_id("start_session", None, result) is None
 
 
 def test_dict_result_is_supported():
-    assert resolve_minted_agent_id("onboard", None, {"uuid": MINTED}) == MINTED
+    assert resolve_minted_agent_id("start_session", None, {"uuid": MINTED}) == MINTED
 
 
 def _consume_coro(coro, name=None):
@@ -81,7 +81,7 @@ async def test_http_onboard_audit_row_carries_minted_uuid():
                return_value=direct_handler), \
          patch("src.tool_usage_tracker.get_tool_usage_tracker", return_value=mock_tracker), \
          patch("src.background_tasks.create_tracked_task", side_effect=_consume_coro):
-        await execute_http_tool("onboard", {"force_new": True})
+        await execute_http_tool("start_session", {"force_new": True})
 
     assert mock_tracker.log_tool_call.call_args.kwargs["agent_id"] == MINTED
 
@@ -115,7 +115,7 @@ def test_a_real_routine_start_session_envelope_is_attributed():
             minted_fresh=True,
         ),
     }
-    envelope = build_experience_envelope("start_session", "onboard", payload, {})
+    envelope = build_experience_envelope("start_session", "start_session", payload, {})
     assert "raw_governance" not in envelope
     result = [_Text(envelope)]
     assert resolve_minted_agent_id("start_session", None, result) == MINTED

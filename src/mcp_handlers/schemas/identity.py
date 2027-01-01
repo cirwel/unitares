@@ -49,7 +49,7 @@ class IdentityParams(AgentIdentityMixin):
         return self
 
 
-class OnboardParams(AgentIdentityMixin):
+class StartSessionParams(AgentIdentityMixin):
     """Single entry point for new agents.
 
     The schema exposes many fields, but the "Strict Identity, Simple Contract"
@@ -256,6 +256,10 @@ class OnboardParams(AgentIdentityMixin):
         if isinstance(self.orchestrated, str):
             self.orchestrated = self.orchestrated.lower() in ('true', '1', 'yes', 'on')
         return self
+
+# Backwards-compatible import name for the promoted tool's schema.
+OnboardParams = StartSessionParams
+
 
 class LinkIdentityTrajectoryParams(AgentIdentityMixin):
     """

@@ -67,7 +67,6 @@ DEPRECATION_REGISTRY: Dict[str, Dict[str, str]] = {
 
 LITE_PARAMETER_PRIORITIES: Dict[str, List[str]] = {
     "start_session": ["force_new", "parent_agent_id", "spawn_reason"],
-    "onboard": ["force_new", "parent_agent_id", "spawn_reason"],
     "request_review": [
         "issue_description",
         "reasoning",
@@ -370,8 +369,8 @@ def getting_started_path() -> List[Dict[str, Any]]:
             "step": 1,
             "tool": "start_session",
             "call": "start_session(force_new=true)",
-            "canonical_tool": "onboard",
-            "implementation_tool": "onboard",
+            "canonical_tool": "start_session",
+            "implementation_tool": "start_session",
             "why": "Mint a fresh process identity. Only if a finished predecessor handed you its work, include parent_agent_id and spawn_reason='explicit'.",
         },
         {

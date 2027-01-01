@@ -345,7 +345,7 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
                     "client_session_id returned by that start_session() call. "
                     "Otherwise call start_session(force_new=true) first."
                 ),
-                "related_tools": ["onboard", "identity", "process_agent_update"],
+                "related_tools": ["start_session", "identity", "process_agent_update"],
                 "workflow": [
                     "1. Call start_session(force_new=true) to mint this process-instance",
                     "2. Save client_session_id from the start_session() response",
@@ -422,7 +422,7 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
                 },
                 recovery={
                     "action": "Re-bind with strong identity proof, then retry.",
-                    "related_tools": ["bind_session", "identity", "onboard"],
+                    "related_tools": ["bind_session", "identity", "start_session"],
                 }
             )]
 

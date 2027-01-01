@@ -139,7 +139,7 @@ RECOVERY_PATTERNS = {
     },
     "missing_client_session_id": {
         "action": "Provide active session continuity metadata or re-onboard explicitly",
-        "related_tools": ["identity", "onboard"],
+        "related_tools": ["identity", "start_session"],
         "workflow": [
             "1. Call identity(client_session_id='...') to inspect the current binding",
             "2. If this is the same live process, rebind with identity(agent_uuid=..., continuity_token=..., resume=true); a token alone is not accepted",

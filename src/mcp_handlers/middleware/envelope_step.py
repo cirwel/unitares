@@ -1248,7 +1248,7 @@ def build_experience_envelope(
     state_summary: Optional[Dict[str, Any]] = None
     is_knowledge_search = False
 
-    if canonical_name == "onboard":
+    if canonical_name == "start_session":
         next_action = (
             "Save agent_uuid and client_session_id, then check in with "
             "sync_state(response_text='...', complexity=0.5, "
@@ -2207,7 +2207,12 @@ async def _apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, 
         from ..tool_stability import is_experience_alias
 
         invoked = getattr(ctx, "original_name", None)
-        if not invoked or not is_experience_alias(invoked):
+        from src.tool_meta import TOOL_META_BY_NAME
+
+        _meta = TOOL_META_BY_NAME.get(invoked or "")
+        if not invoked or not (
+            is_experience_alias(invoked) or (_meta is not None and _meta.experience)
+        ):
             return result
         # The review alias can carry an explicit router action. A read
         # is a session result, never an acknowledgement of a new review.

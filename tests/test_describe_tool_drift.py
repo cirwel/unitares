@@ -172,7 +172,7 @@ async def test_process_agent_update_describe_mentions_recent_tool_results():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["start_session", "onboard"])
+@pytest.mark.parametrize("tool_name", ["start_session"])
 async def test_identity_minting_describe_labels_write_and_leads_with_force_new(tool_name):
     from src.mcp_handlers.introspection.tool_introspection import handle_describe_tool
 

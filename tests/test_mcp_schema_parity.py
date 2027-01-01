@@ -55,7 +55,7 @@ CONSTRAINT_KEYWORDS = (
 )
 
 # The tools whose catalog schema carries a ``$defs`` block (nested models).
-NESTED_MODEL_TOOLS = ("onboard", "process_agent_update", "start_session", "sync_state")
+NESTED_MODEL_TOOLS = ("process_agent_update", "start_session", "sync_state")
 
 
 def _catalog() -> dict[str, dict[str, Any]]:

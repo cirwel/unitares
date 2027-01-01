@@ -591,7 +591,7 @@ async def _extract_client_session_id(
 
 _HTTP_PREBIND_SKIP_TOOLS = {
     "identity",
-    "onboard",
+    "start_session",
     "bind_session",
     # Diagnostic reads use the standard pre_onboard read path so an
     # explicitly supplied session can resolve on REST as it does on MCP.

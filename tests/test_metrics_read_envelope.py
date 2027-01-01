@@ -403,7 +403,7 @@ def test_start_session_size_receipt_never_suggests_another_mint(arguments):
             "honest_message": "x" * 4_500,
         },
     }
-    env = build_experience_envelope("start_session", "onboard", payload, arguments)
+    env = build_experience_envelope("start_session", "start_session", payload, arguments)
     assert env["response_shape"] == "full"
     assert env["_response_size"]["approx_bytes"] >= 4_000
     assert "reduce_with" not in env["_response_size"]
