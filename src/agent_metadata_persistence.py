@@ -11,7 +11,7 @@ import json
 import time
 import fcntl
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime, timezone
@@ -592,6 +592,7 @@ class _RegistryWrite:
     read: _Refresh
     version: int | None
     reconciled: bool = False
+    partial: bool = False
 
     @property
     def changed(self) -> bool:
@@ -640,6 +641,25 @@ def track_registry_write(agent_id: str):
         live = agent_metadata.get(agent_id)
         read.writing = True
         yield _RegistryWrite(agent_id, read, _registry_version(live))
+
+
+@asynccontextmanager
+async def track_registry_updates(agent_id: str):
+    """Evict both caches if a sequence of separate commits stops partway."""
+    with track_registry_write(agent_id) as write:
+        try:
+            yield write
+        finally:
+            if write.partial:
+                # Block Redis fills until invalidation finishes. A later
+                # lookup must hydrate the row from PostgreSQL.
+                mark_registry_change(agent_id)
+                agent_metadata.pop(agent_id, None)
+                try:
+                    from src.cache import get_metadata_cache
+                    await asyncio.wait_for(get_metadata_cache().invalidate(agent_id), timeout=1.0)
+                except Exception as exc:
+                    logger.warning("Partial write cache invalidation failed: %s", type(exc).__name__)
 
 
 async def _reload_registry_entry(agent_id: str) -> AgentMetadata | None:

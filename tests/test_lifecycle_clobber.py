@@ -555,6 +555,8 @@ class TestExecuteResolutionPersistsRuntimeState:
             return {"status": "applied"}
 
         status = AsyncMock(return_value=failed != "status")
+        redis = AsyncMock()
+        monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis)
         monkeypatch.setattr(handler, "mcp_server", server)
         monkeypatch.setattr("src.agent_metadata_persistence.agent_metadata", server.agent_metadata)
         monkeypatch.setattr(handler, "apply_condition", apply)
@@ -564,6 +566,8 @@ class TestExecuteResolutionPersistsRuntimeState:
         assert result["success"] is result["status_changed"] is False
         assert result["applied_conditions"] == [{"status": "applied"}]
         assert status.await_count == int(failed == "status")
+        assert (AGENT_ID not in server.agent_metadata) == (failed == "status")
+        assert redis.invalidate.await_count == int(failed == "status")
         assert meta.dialectic_conditions == [{"condition": "original"}]
         assert (meta.status, meta.paused_at) == ("paused", "generation")
 
@@ -1565,6 +1569,11 @@ class TestCircuitBreakerPersistsRuntimeState:
             compact = _compact_enforcement(enforcement)
             assert compact["applied"] is False
             assert compact["failure"] == "pause_generation_unconfirmed"
+            if replacement == "failed_read":
+                assert "paused under another generation" in enforcement["note"]
+                assert "confirm" in enforcement["note"]
+                assert "No pause was applied" not in enforcement["note"]
+                assert compact["note"] == enforcement["note"]
             if auto:
                 assert result["auto_recovery_initiated"] is False
                 assert "confirm" in result["auto_recovery_note"].lower()

@@ -1,8 +1,8 @@
 """Follow-up fixes for the 2026-06-14 lineage false-archival incident.
 
 Gap 2: core.agents.archived_at was never written (timestamp lived only in
-core.identities.disabled_at + audit.events). archive_agent now passes
-archived_at to update_agent_fields so core.agents is self-consistent.
+core.identities.disabled_at + audit.events). archive_agent now supplies
+one timestamp for both rows in a single transaction.
 
 Gap 1: an archived agent's gate-refusal recovery hint misrouted to
 forward-lineage (mint a NEW identity), when the same live process can reclaim
@@ -29,8 +29,7 @@ async def test_archive_agent_writes_archived_at_to_core_agents():
     from src import agent_storage
 
     db = MagicMock()
-    db.update_identity_status = AsyncMock()
-    db.update_agent_fields = AsyncMock()
+    db.archive_agent = AsyncMock(return_value=True)
 
     iso = "2026-06-14T20:27:32+00:00"
     with patch.object(agent_storage, "_ensure_db_ready", new=AsyncMock()), \
@@ -38,11 +37,7 @@ async def test_archive_agent_writes_archived_at_to_core_agents():
         ok = await agent_storage.archive_agent("agent-1", archived_at=iso)
 
     assert ok is True
-    # the timestamp must reach core.agents, not just core.identities
-    db.update_agent_fields.assert_awaited_once()
-    kwargs = db.update_agent_fields.await_args.kwargs
-    assert kwargs["status"] == "archived"
-    assert kwargs["archived_at"] == datetime.fromisoformat(iso)
+    db.archive_agent.assert_awaited_once_with("agent-1", datetime.fromisoformat(iso))
 
 
 # ---------------------------------------------------------------------------

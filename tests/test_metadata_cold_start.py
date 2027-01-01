@@ -1610,25 +1610,28 @@ async def test_ttl_refusal_survives_an_unversioned_cache(monkeypatch, reason):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["archive_agent", "delete_agent"])
+@pytest.mark.parametrize("method", ["update_agent", "delete_agent"])
 @pytest.mark.parametrize("raises", [True, False])
 async def test_partial_status_write_invalidates_refresh_and_redis_fill(monkeypatch, method, raises):
     from src import agent_metadata_persistence as p, agent_storage
 
     live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
     cache = {"agent": live}
-    archived = deepcopy(live)
-    archived.status, archived._registry_version = "archived", 2
-    fresh = archived if method == "archive_agent" else None
+    fresh = deepcopy(live) if method == "update_agent" else None
+    if fresh:
+        fresh._registry_version = 2
     read = AsyncMock(return_value=fresh)
     db, redis = AsyncMock(), AsyncMock()
-    db.update_identity_status.return_value = True
-    db.update_agent_fields.return_value = False
+    first, second = ((db.update_agent_fields, db.update_identity_metadata) if method == "update_agent"
+                     else (db.update_identity_status, db.update_agent_fields))
+    first.return_value = True
+    second.return_value = False
     if raises:
-        db.update_agent_fields.side_effect = RuntimeError("second write failed")
+        second.side_effect = RuntimeError("second write failed")
 
     async def delayed_set(key, payload, ttl):
-        operation = getattr(agent_storage, method)(key)
+        operation = (agent_storage.update_agent(key, notes="new") if method == "update_agent"
+                     else agent_storage.delete_agent(key))
         if raises:
             with pytest.raises(RuntimeError, match="second write failed"):
                 await operation
@@ -1643,14 +1646,16 @@ async def test_partial_status_write_invalidates_refresh_and_redis_fill(monkeypat
 
     redis.set.side_effect = delayed_set
     monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis)
     monkeypatch.setattr(p, "agent_metadata", cache)
     monkeypatch.setattr(p, "_load_metadata_from_postgres_async", snapshot)
     monkeypatch.setattr(p, "_read_agent_metadata", read)
     monkeypatch.setattr(p, "_hydrate_metadata_cache_async", AsyncMock())
     await p.load_metadata_async(force=True)
-    db.update_identity_status.assert_awaited_once()
-    db.update_agent_fields.assert_awaited_once()
-    redis.invalidate.assert_awaited_once_with("agent")
+    first.assert_awaited_once()
+    second.assert_awaited_once()
+    # The partial commit evicts Redis, then the delayed SET must evict again.
+    assert redis.invalidate.await_count == 2
     read.assert_awaited_once_with("agent")
     assert cache.get("agent") is fresh
     assert live.status == "active"

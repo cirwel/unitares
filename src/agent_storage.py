@@ -189,32 +189,40 @@ async def create_agent(
 
     created_at = created_at or datetime.now(timezone.utc)
 
-    # Create in core.agents first (FK constraint)
-    if hasattr(db, "upsert_agent"):
-        await db.upsert_agent(
-            agent_id=agent_id,
-            api_key=api_key,
-            status=status,
-            purpose=purpose,
-            notes=notes,
-            tags=tags,
-            created_at=created_at,
-            parent_agent_id=parent_agent_id,
-            spawn_reason=spawn_reason,
-        )
+    from src.agent_metadata_persistence import track_registry_updates
 
-    # Create in core.identities
-    await db.upsert_identity(
-        agent_id=agent_id,
-        api_key_hash=api_key_hash,
-        metadata={
-            "tags": tags or [],
-            "notes": notes,
-            "purpose": purpose,
-            "source": "agent_storage.create_agent",
-            "total_updates": 0,  # Initialize counter for persistence
-        },
-    )
+    async with track_registry_updates(agent_id) as write:
+        # Create in core.agents first (FK constraint)
+        if hasattr(db, "upsert_agent"):
+            if not await db.upsert_agent(
+                agent_id=agent_id,
+                api_key=api_key,
+                status=status,
+                purpose=purpose,
+                notes=notes,
+                tags=tags,
+                created_at=created_at,
+                parent_agent_id=parent_agent_id,
+                spawn_reason=spawn_reason,
+            ):
+                raise RuntimeError("Agent creation failed")
+            write.partial = True
+
+        # Create in core.identities
+        identity_id = await db.upsert_identity(
+            agent_id=agent_id,
+            api_key_hash=api_key_hash,
+            metadata={
+                "tags": tags or [],
+                "notes": notes,
+                "purpose": purpose,
+                "source": "agent_storage.create_agent",
+                "total_updates": 0,  # Initialize counter for persistence
+            },
+        )
+        if not identity_id:
+            raise RuntimeError("Agent identity creation failed")
+        write.partial = False
 
     logger.info(f"Created agent: {agent_id}")
 
@@ -274,9 +282,9 @@ async def update_agent(
     await _ensure_db_ready()
     db = get_db()
 
-    from src.agent_metadata_persistence import mark_registry_change, track_registry_write
+    from src.agent_metadata_persistence import mark_registry_change, track_registry_updates
 
-    with track_registry_write(agent_id) as write:
+    async with track_registry_updates(agent_id) as write:
         # Update core.agents
         if hasattr(db, "update_agent_fields"):
             if not await db.update_agent_fields(
@@ -289,6 +297,7 @@ async def update_agent(
                 spawn_reason=spawn_reason,
             ):
                 return False
+            write.partial = True
             if not defer_publication:
                 mark_registry_change(agent_id, exclude=write.read)
 
@@ -305,6 +314,7 @@ async def update_agent(
         if metadata_updates:
             if not await db.update_identity_metadata(agent_id, metadata_updates, merge=True):
                 return False
+            write.partial = True
             if not defer_publication:
                 mark_registry_change(agent_id, exclude=write.read)
 
@@ -315,6 +325,7 @@ async def update_agent(
                 return False
             if not defer_publication:
                 mark_registry_change(agent_id, exclude=write.read)
+        write.partial = False
     if status is not None and not defer_publication and await write.can_publish():
         # S21-b §3: mirror PG status into the in-memory dict so the auth
         # check doesn't return stale-positive (live verification's 67-row
@@ -516,27 +527,11 @@ async def archive_agent(
         datetime.fromisoformat(archived_at) if archived_at
         else datetime.now(timezone.utc)
     )
-    from src.agent_metadata_persistence import mark_registry_change, track_registry_write
+    from src.agent_metadata_persistence import track_registry_write
 
     with track_registry_write(agent_id) as write:
-        if not await db.update_identity_status(
-            agent_id=agent_id,
-            status="archived",
-            disabled_at=disabled_at,
-        ):
+        if not await db.archive_agent(agent_id, disabled_at):
             return False
-        mark_registry_change(agent_id, exclude=write.read)
-
-        if hasattr(db, "update_agent_fields"):
-            # Write archived_at alongside status so core.agents stays
-            # self-consistent (previously the timestamp landed only in
-            # core.identities.disabled_at + audit.events, leaving
-            # core.agents.archived_at NULL).
-            if not await db.update_agent_fields(
-                agent_id=agent_id, status="archived", archived_at=disabled_at
-            ):
-                return False
-            mark_registry_change(agent_id, exclude=write.read)
 
     if await write.can_publish():
         # S21-b §3
@@ -563,9 +558,9 @@ async def delete_agent(agent_id: str) -> bool:
     await _ensure_db_ready()
     db = get_db()
 
-    from src.agent_metadata_persistence import mark_registry_change, track_registry_write
+    from src.agent_metadata_persistence import mark_registry_change, track_registry_updates
 
-    with track_registry_write(agent_id) as write:
+    async with track_registry_updates(agent_id) as write:
         persisted = await db.update_identity_status(
             agent_id=agent_id,
             status="deleted",
@@ -575,8 +570,10 @@ async def delete_agent(agent_id: str) -> bool:
             return False
         mark_registry_change(agent_id, exclude=write.read)
         if hasattr(db, "update_agent_fields"):
+            write.partial = True
             if not await db.update_agent_fields(agent_id=agent_id, status="deleted"):
                 return False
+            write.partial = False
             mark_registry_change(agent_id, exclude=write.read)
 
     if await write.can_publish():

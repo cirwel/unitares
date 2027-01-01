@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from src.agent_metadata_persistence import (
-    mark_registry_change, publish_dialectic_release, publish_pause_release, track_registry_write,
+    mark_registry_change, publish_dialectic_release, publish_pause_release, track_registry_updates, track_registry_write,
 )
 from src.dialectic_protocol import DialecticSession, Resolution
 from src.dialectic_reviewed_work import read_reviewed_work_authorship
@@ -342,7 +342,7 @@ async def execute_resolution(
         # both lower-level mirrors so they cannot invalidate their own guard.
         runtime_persisted = False
         try:
-            with track_registry_write(agent_id) as write:
+            async with track_registry_updates(agent_id) as write:
                 runtime_persisted = await agent_storage.persist_runtime_state(
                     agent_id,
                     paused_at=None,
@@ -351,16 +351,18 @@ async def execute_resolution(
                     append_lifecycle_event=lifecycle_event,
                     defer_publication=True,
                 )
+                write.partial = runtime_persisted is True
                 status_persisted = runtime_persisted is True and await agent_storage.update_agent(
                     agent_id, status="active", defer_publication=True,
                 )
+                if status_persisted is True:
+                    write.partial = False
         finally:
             if runtime_persisted is True:
                 # Even a partial commit invalidates concurrent readers.
                 mark_registry_change(agent_id)
-        publish = await write.can_publish()
         if runtime_persisted is not True or status_persisted is not True:
-            if publish:
+            if write.partial or not write.changed:
                 meta.dialectic_conditions = original_conditions
             return {
                 "success": False,
@@ -369,7 +371,7 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        if publish and meta.paused_at == original_pause and meta.status in ("active", "paused"):
+        if await write.can_publish() and meta.paused_at == original_pause and meta.status in ("active", "paused"):
             publish_pause_release(
                 agent_id, meta, original_pause, lifecycle_event, status_mirrored=True,
             )

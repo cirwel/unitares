@@ -291,6 +291,27 @@ class IdentityMixin:
             )
             return [self._row_to_identity(r) for r in rows]
 
+    async def archive_agent(self, agent_id: str, archived_at) -> bool:
+        """Archive both registry rows together, retaining any pause evidence."""
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                agent = await conn.execute(
+                    """UPDATE core.agents SET status = 'archived', archived_at = $2, updated_at = now()
+                       WHERE id = $1""",
+                    agent_id, archived_at,
+                )
+                if agent != "UPDATE 1":
+                    return False
+                identity = await conn.execute(
+                    """UPDATE core.identities SET status = 'archived', disabled_at = $2, updated_at = now()
+                       WHERE agent_id = $1""",
+                    agent_id, archived_at,
+                )
+                if identity != "UPDATE 1":
+                    # A normal return here would commit the first update.
+                    raise RuntimeError("Archived identity update failed")
+        return True
+
     async def reactivate_archived_agent(self, agent_id: str) -> str | None:
         """Return the restored status, or None if the locked rows refuse reactivation."""
         async with self.acquire() as conn:

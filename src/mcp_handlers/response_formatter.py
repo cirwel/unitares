@@ -308,6 +308,8 @@ def _compact_enforcement(value: Any) -> Optional[dict]:
             "error",
         ),
     )
+    if value.get("failure") == "pause_generation_unconfirmed" and value.get("note"):
+        result["note"] = value["note"]
     result["_detail_level"] = "summary"
     result["_full_available"] = "Use response_mode='full' for complete enforcement diagnostics."
     return result

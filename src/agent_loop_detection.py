@@ -748,6 +748,7 @@ async def execute_admitted_update_async(
             current = agent_metadata.get(agent_id)
             pause_seen = pause_event in (getattr(current, "lifecycle_events", None) or [])
             publish = unchanged and not pause_seen
+            unconfirmed_note = "Could not confirm the current pause generation. No pause was applied."
             if reused_pause_generation:
                 # The database establishes reuse even if a concurrent refresh
                 # makes it unsafe to publish the token into the current cache.
@@ -757,6 +758,10 @@ async def execute_admitted_update_async(
                     )
                 except Exception as exc:
                     logger.warning("Cannot confirm reused pause: %s", type(exc).__name__)
+                    unconfirmed_note = (
+                        "Storage reported the agent paused under another generation. "
+                        "The current pause generation could not be confirmed."
+                    )
                     publish = False
                 current = agent_metadata.get(agent_id)
             meta = current
@@ -858,7 +863,7 @@ async def execute_admitted_update_async(
                 result["enforcement"].update(
                     applied=False, effect=None, actor=None, actuation_id=None, applied_at=None,
                     failure="pause_generation_unconfirmed",
-                    note="Could not confirm the current pause generation. No pause was applied.",
+                    note=unconfirmed_note,
                 )
             result["enforcement"]["durable"] = durable_pause_applied
             if pause_persistence_error:
