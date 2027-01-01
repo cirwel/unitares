@@ -1475,3 +1475,7 @@ or reply changes, and 3.x clients need no action.
 ## 3.15.0 (2026-12-31)
 
 Adds `muse:host-adapter` and `grok:host-adapter` to `consult`, `delegate_inference`, and `list_inference_hosts`. `consult.thorough` may list six hosts. Named `host_id` calls stay additive. Without `consult.thorough`, extra eligible peers can make unnamed thorough `consult` return `CONSULT_HOST_SELECTION_REQUIRED` and unnamed `delegate_inference` return `INFERENCE_HOST_SELECTION_REQUIRED`. Pass `host_id` or set `consult.thorough.prefer`. `list_inference_hosts` `input_schema_sha256` and `surface_sha256` move.
+
+## 3.16.0 (2027-01-01)
+
+Adds `opencode:host-adapter` (hosted DeepSeek). `consult.thorough` may list seven hosts. An extra eligible peer can make unnamed thorough calls return `CONSULT_HOST_SELECTION_REQUIRED` or `INFERENCE_HOST_SELECTION_REQUIRED`.

@@ -57,7 +57,7 @@ jobs:
 
 **Built-in hosts** are `ollama:local`, `hf:router`, `claude:host-adapter`,
 `codex:host-adapter`, `antigravity:host-adapter`, `hermes:host-adapter`,
-`muse:host-adapter` and `grok:host-adapter`. The file can set a built-in's
+`muse:host-adapter`, `grok:host-adapter` and `opencode:host-adapter`. The file can set a built-in's
 `enabled` and `family`, and list it in jobs. It cannot change how one runs.
 
 - `enabled: false` stops `consult`, `delegate_inference`, `call_model` and the
@@ -70,7 +70,7 @@ jobs:
 
 | Job | Read by | Most hosts |
 |---|---|---|
-| `consult.thorough` | `consult`, which walks the list; `delegate_inference`, which takes the first enabled entry, does not skip the caller's family and never tries another host | 6 |
+| `consult.thorough` | `consult`, which walks the list; `delegate_inference`, which takes the first enabled entry, does not skip the caller's family and never tries another host | 7 |
 | `dialectic_reviewer` | the orchestrated dialectic reviewer | 3 |
 | `pr_review` | nothing yet; the review gate has its own settings | 4 |
 
