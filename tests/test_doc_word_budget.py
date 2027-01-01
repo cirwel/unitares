@@ -104,3 +104,44 @@ def test_dropping_an_entry_for_an_existing_document_fails(tmp_path: Path) -> Non
         f"budget entry for {dropped} removed while the document still exists. "
         "Keep the entry; remove it only when the file is deleted or moved."
     ]
+
+
+def _commit_base(root: Path, entries: dict[str, int]) -> None:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    _budget(root, entries)
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+
+
+def test_new_entry_above_current_size_fails(tmp_path: Path) -> None:
+    rel = _doc(tmp_path, "README.md", 10)
+    _commit_base(tmp_path, {rel: 10})
+    new = _doc(tmp_path, "docs/new.md", 50)
+    _budget(tmp_path, {rel: 10, new: 5000})
+    assert mod.main(["--root", str(tmp_path), "--base", "HEAD"]) == 1
+    problems = mod.raised_entries(tmp_path, {rel: 10}, {rel: 10, new: 5000})
+    assert problems == [
+        f"new budget entry for {new} is 5000 words but the file has 50. List a new file at its current size."
+    ]
+    _budget(tmp_path, {rel: 10, new: 50})
+    assert mod.main(["--root", str(tmp_path), "--base", "HEAD"]) == 0
+
+
+def test_unresolvable_or_empty_base_fails(tmp_path: Path) -> None:
+    rel = _doc(tmp_path, "README.md", 10)
+    _commit_base(tmp_path, {rel: 10})
+    _budget(tmp_path, {rel: 12})
+    for ref in ("origin/does-not-exist", ""):
+        assert mod.main(["--root", str(tmp_path), "--base", ref]) == 1
+
+
+def test_base_without_a_budget_file_skips_the_comparison(tmp_path: Path) -> None:
+    rel = _doc(tmp_path, "README.md", 10)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+    _budget(tmp_path, {rel: 10})
+    assert mod.read_base_budget(tmp_path, "HEAD") is None
+    assert mod.main(["--root", str(tmp_path), "--base", "HEAD"]) == 0

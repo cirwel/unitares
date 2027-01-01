@@ -16,8 +16,8 @@ The rule:
 With ``--base REF`` (CI passes the PR's diff base) the budget file itself is
 checked against its version at REF: an entry may not be raised, or removed
 while its document exists, so a PR cannot absorb its own growth by editing the
-budget in the same change. Adding a file
-is allowed; its budget is its size when it was added.
+budget in the same change. A new entry must equal its file's current size. A
+ref that does not resolve fails rather than skipping the comparison.
 
 ``--lower`` rewrites every entry down to its file's current count. It never
 raises an entry.
@@ -63,20 +63,37 @@ def read_budget(root: Path) -> tuple[list[str], dict[str, int]]:
     return parse_budget(path.read_text(encoding="utf-8"))
 
 
+class BaseRefError(Exception):
+    pass
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+
+
 def read_base_budget(root: Path, ref: str) -> dict[str, int] | None:
-    """The budget as of ``ref``, or None when it did not exist there."""
-    result = subprocess.run(
-        ["git", "-C", str(root), "show", f"{ref}:{BUDGET_REL.as_posix()}"],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
+    """The budget as of ``ref``, or None when the file did not exist there.
+
+    Raises BaseRefError when ``ref`` is empty, does not resolve to a commit, or
+    the file cannot be read, so a bad ref never passes as "nothing to compare".
+    """
+    if not ref.strip():
+        raise BaseRefError("--base was given an empty ref")
+    commit = _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if commit.returncode != 0:
+        raise BaseRefError(f"--base {ref} does not resolve to a commit: {commit.stderr.strip() or 'unknown ref'}")
+    sha = commit.stdout.strip()
+    spec = f"{sha}:{BUDGET_REL.as_posix()}"
+    if _git(root, "cat-file", "-e", spec).returncode != 0:
         return None
-    return parse_budget(result.stdout)[1]
+    shown = _git(root, "show", spec)
+    if shown.returncode != 0:
+        raise BaseRefError(f"could not read {BUDGET_REL.as_posix()} at {ref}: {shown.stderr.strip()}")
+    return parse_budget(shown.stdout)[1]
 
 
 def raised_entries(root: Path, base: dict[str, int], head: dict[str, int]) -> list[str]:
-    """Entries raised, or dropped while their document still exists, relative to base."""
+    """Entries raised, dropped while their document exists, or added above size."""
     problems = [
         f"budget for {rel} raised from {base[rel]} to {n} words. Budgets only go down; "
         "cut the document instead."
@@ -89,6 +106,13 @@ def raised_entries(root: Path, base: dict[str, int], head: dict[str, int]) -> li
         for rel in sorted(set(base) - set(head))
         if (root / rel).is_file()
     ]
+    for rel in sorted(set(head) - set(base)):
+        path = root / rel
+        if path.is_file() and head[rel] > (n := count_words(path)):
+            problems.append(
+                f"new budget entry for {rel} is {head[rel]} words but the file has {n}. "
+                "List a new file at its current size."
+            )
     return problems
 
 
@@ -143,12 +167,16 @@ def main(argv: list[str] | None = None) -> int:
         return lower(args.root)
 
     problems, notes = check(args.root)
-    if args.base:
-        base = read_base_budget(args.root, args.base)
-        if base is None:
-            notes.append(f"no budget file at {args.base}; skipping the raise comparison")
+    if args.base is not None:
+        try:
+            base = read_base_budget(args.root, args.base)
+        except BaseRefError as exc:
+            problems.append(str(exc))
         else:
-            problems.extend(raised_entries(args.root, base, read_budget(args.root)[1]))
+            if base is None:
+                notes.append(f"no budget file at {args.base}; skipping the raise comparison")
+            else:
+                problems.extend(raised_entries(args.root, base, read_budget(args.root)[1]))
     print("🔍 Entry-document word budgets...")
     for note in notes:
         print(f"⚠️  {note}")
