@@ -50,7 +50,6 @@ class TestSchemaDigestStability:
         committed_by_name = {t["name"]: t["input_schema_sha256"] for t in committed["capabilities"]}
         live_by_name = {t["name"]: t["input_schema_sha256"] for t in live["capabilities"]}
         for tool_name in (
-            "onboard",
             "start_session",
             "process_agent_update",
             "sync_state",

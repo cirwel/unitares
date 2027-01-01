@@ -278,7 +278,7 @@ class TestProcessAgentUpdate:
             # has no parenthesis), measured at 68 sites across the tree and
             # left for its own change; this assertion pins today's behaviour so
             # that change is visible when it lands.
-            assert data["recovery"]["related_tools"] == ["onboard", "identity", "process_agent_update"]
+            assert data["recovery"]["related_tools"] == ["start_session", "identity", "process_agent_update"]
 
     @pytest.mark.asyncio
     async def test_require_strong_identity_rejects_weak_resolution(self, mock_server):

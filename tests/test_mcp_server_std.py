@@ -2042,7 +2042,7 @@ class TestToolHandlersRegistry:
             "health_check",
             "process_agent_update",
             "get_governance_metrics",
-            "onboard",
+            "start_session",
             "identity",
             "agent",
             "knowledge",

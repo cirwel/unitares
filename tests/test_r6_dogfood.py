@@ -86,7 +86,7 @@ def test_build_h3_payloads_include_baseline_then_force_new_onboard():
     assert payloads[0]["name"] == "process_agent_update"
     assert payloads[0]["arguments"]["task_outcome"] == "pre-fresh-uuid-entry"
     assert payloads[1] == {
-        "name": "onboard",
+        "name": "start_session",
         "arguments": {
             "force_new": True,
             "resume": False,
