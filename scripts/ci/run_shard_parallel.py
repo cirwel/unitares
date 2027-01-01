@@ -29,12 +29,14 @@ DEFAULT_MAX_WORKERS = 4
 DEFAULT_FILE_WEIGHT = 1.5
 INTERRUPT_GRACE_SECONDS = 5.0
 
-# Advisory per-file seconds from hosted CI Python 3.14 shard-timing artifacts
-# (run 52641973889). Used only to balance worker assignment via LPT packing;
+# Advisory per-file seconds from hosted CI shard-timing artifacts. Most
+# weights are from Python 3.14 in run 52641973889. The first two are medians
+# across both interpreters in runs 53083646259 and 53085335003.
+# Used only to balance worker assignment via LPT packing;
 # every resolved test file runs regardless of whether it appears here.
 DEFAULT_FILE_WEIGHTS: dict[str, float] = {
-    "tests/test_eisv_s_validation_v1.py": 166.5,
-    "tests/test_pr_babysitter_queue.py": 113.7,
+    "tests/test_eisv_s_validation_v1.py": 264.0,
+    "tests/test_pr_babysitter_queue.py": 186.6,
     "tests/test_unitares_cli_script.py": 79.4,
     "tests/test_review_gate.py": 63.5,
     "tests/test_tool_edge_index.py": 40.8,
