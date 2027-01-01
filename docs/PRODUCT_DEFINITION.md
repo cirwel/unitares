@@ -64,7 +64,7 @@ service prerequisites, and retention and authorization boundaries.
 ## Interfaces and integration
 
 MCP is the primary agent interface; REST, the public SDK, host adapters, and
-the dashboard expose the same Core. The [interface contract](INTERFACE_CONTRACT.md)
+the dashboard expose the same Core. The [interface contract](INTERFACE_CONTRACT.md#what-v1-guarantees)
 defines every callable capability across MCP, REST discovery, and local stdio. A
 connected MCP client reaches every capability; a host integration (hooks or an
 adapter) adds automatic onboarding and check-ins. An EISV recommendation carries
