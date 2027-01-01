@@ -10,7 +10,9 @@ new events to ``POST /v1/external/events`` (authenticated with
 ``UNITARES_OPERATOR_TOKEN``) and records persisted fingerprints in the durable
 SQLite store. With ``--record-outcomes`` (off by default) it also posts a
 ``task_completed`` outcome for each merge it stores, to
-``POST /v1/harness/outcome`` (``outcomes.py``).
+``POST /v1/harness/outcome`` (``outcomes.py``). With ``--check-claims`` (also
+off by default) it reads agent check-ins from ``GET /v1/timeline`` and posts
+``github.claim_checked`` events.
 
 GitHub is read with GET requests only, using ``GITHUB_TOKEN`` (or
 ``GH_TOKEN``). The token needs to read the repository and nothing else.
@@ -328,7 +330,13 @@ class MemoryClaimStore:
 
 
 def _timeline_bearer_candidates(base_url: str, explicit_token: str | None = None) -> list[str]:
-    """Ordered bearer candidates for ``GET /v1/timeline`` (read-only key first)."""
+    """Ordered bearer candidates for ``GET /v1/timeline``.
+
+    A configured read-only key is the only candidate: a rejected one is a
+    misconfiguration to report, not a reason to send a write-capable token.
+    Without one, the write-capable tokens are tried, but never over plain HTTP
+    to another host.
+    """
     if explicit_token is not None:
         tok = explicit_token.strip()
         return [tok] if tok else []
@@ -336,15 +344,20 @@ def _timeline_bearer_candidates(base_url: str, explicit_token: str | None = None
         os.environ.get("UNITARES_READ_ONLY_TOKEN", "").strip()
         or os.environ.get("UNITARES_TIMELINE_TOKEN", "").strip()
     )
+    if dedicated:
+        return [dedicated]
     mcp_tok = os.environ.get("UNITARES_MCP_BEARER_TOKEN", "").strip()
     http_tok = os.environ.get("UNITARES_HTTP_API_TOKEN", "").strip()
-    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    parts = urllib.parse.urlsplit(base_url)
+    host = (parts.hostname or "").lower()
     is_loopback = host in {"", "localhost", "127.0.0.1", "::1"}
+    if not is_loopback and parts.scheme != "https":
+        return []
     strict = os.environ.get("UNITARES_REST_STRICT", "").strip().lower() in {"1", "true", "yes", "on"}
     ordered = (
-        [dedicated, mcp_tok, http_tok]
+        [mcp_tok, http_tok]
         if (strict or not is_loopback)
-        else [dedicated, http_tok, mcp_tok]
+        else [http_tok, mcp_tok]
     )
     out: list[str] = []
     for candidate in ordered:
@@ -1341,6 +1354,13 @@ def main(argv: list[str] | None = None) -> int:
         help="check or workflow name to leave out, in addition to the review check; repeatable",
     )
     parser.add_argument(
+        "--check-claims",
+        action="store_true",
+        help="also read agent check-ins from /v1/timeline and post github.claim_checked events "
+        "(stage 2); off by default. Needs a credential that may read /v1/timeline wherever the "
+        "server asks for one (docs/proposals/active/github-outcome-observer-v0.md section 6c)",
+    )
+    parser.add_argument(
         "--claim-window-minutes",
         type=int,
         default=None,
@@ -1461,7 +1481,7 @@ def main(argv: list[str] | None = None) -> int:
         print("github_observer: the fingerprint store could not be read", file=sys.stderr)
         return 2
     timeline_reader: TimelineReader | None = (
-        UnitaresTimelineReader(unitares_url) if timeline_url_valid else None
+        UnitaresTimelineReader(unitares_url) if args.check_claims and timeline_url_valid else None
     )
     timeline_hours = max(1, min(MAX_TIMELINE_HOURS, args.since_days * 24))
     reader = GitHubReader(

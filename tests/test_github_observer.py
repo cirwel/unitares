@@ -2785,6 +2785,7 @@ def test_real_unitares_timeline_reader_http_auth_redirect_refusal_and_cli_flags(
         monkeypatch.setattr(obs, "GitHubReader", lambda client: FakeReader(pulls=[load("pr_open.json")]))
         rc = obs.main(
             [
+                "--check-claims",
                 "--repo",
                 REPO,
                 "--state-path",
@@ -2815,6 +2816,7 @@ def test_real_unitares_timeline_reader_http_auth_redirect_refusal_and_cli_flags(
         TimelineServer.mode = "error"
         rc_err = obs.main(
             [
+                "--check-claims",
                 "--repo",
                 REPO,
                 "--state-path",
@@ -2832,9 +2834,55 @@ def test_real_unitares_timeline_reader_http_auth_redirect_refusal_and_cli_flags(
         assert len(stage1_only) == 10
         summary_err = json.loads(captured_err.err)
         assert summary_err["timelines_failed"] == 1
+
+        # 5. Without --check-claims the same failing server is never asked, so a
+        # Stage 1 deployment with no timeline credential stays clean.
+        seen_requests.clear()
+        rc_off = obs.main(
+            [
+                "--repo",
+                REPO,
+                "--state-path",
+                str(tmp_path / "off.sqlite3"),
+                "--trusted-app",
+                f"{APP_ID}:{APP_ACTOR_ID}",
+                "--unitares-url",
+                base_url,
+                "--dry-run",
+            ]
+        )
+        assert rc_off == 0
+        assert seen_requests == []
+        captured_off = capsys.readouterr()
+        assert len(captured_off.out.splitlines()) == 10
+        assert json.loads(captured_off.err)["timelines_failed"] == 0
+
+        # 6. A rejected read-only key is reported, never replaced by a write-capable token.
+        TimelineServer.mode = "fallback"
+        with pytest.raises(obs.TimelineError, match="HTTP 401"):
+            _REAL_TIMELINE_READER(base_url).checkins(AGENT)
+        assert [auth for _p, auth in seen_requests] == ["Bearer ro-secret"]
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("http://127.0.0.1:8767", ["http-tok", "mcp-tok"]),
+        ("https://gov.example", ["mcp-tok", "http-tok"]),
+        ("http://gov.example", []),
+    ],
+)
+def test_write_capable_timeline_tokens_never_cross_plain_http(monkeypatch, url, expected):
+    for name in ("UNITARES_READ_ONLY_TOKEN", "UNITARES_TIMELINE_TOKEN", "UNITARES_REST_STRICT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("UNITARES_MCP_BEARER_TOKEN", "mcp-tok")
+    monkeypatch.setenv("UNITARES_HTTP_API_TOKEN", "http-tok")
+    assert obs._timeline_bearer_candidates(url) == expected
+    monkeypatch.setenv("UNITARES_TIMELINE_TOKEN", "read-tok")
+    assert obs._timeline_bearer_candidates(url) == ["read-tok"]
 
 
 def test_read_only_open_claims_handles_legacy_and_missing_store(tmp_path):
@@ -4416,6 +4464,7 @@ def test_round5_previously_failing_now_pass_and_settled_agreeing_claims_extra_re
             str(state_fail),
             "--trusted-app",
             f"{APP_ID}:{APP_ACTOR_ID}",
+            "--check-claims",
             "--dry-run",
         ]
     )
