@@ -69,7 +69,7 @@ runs.
 <details>
 <summary>Recorded exercise of the review constraint</summary>
 
-The [historical exercise record](releases/archive/CHANGELOG-pre-3.0.md) reports 33 non-canary sessions
+The [historical exercise record](releases/archive/CHANGELOG-pre-3.0.md#2210---2026-09-04) reports 33 non-canary sessions
 with a submission after a reviewer's rejection. The
 [September 17 review audit](plans/competitive-survival-audit-review-2026-09-17.md)
 reports 81 non-canary verdicts since the 2026-07-02 reviewer-label split,
@@ -192,7 +192,7 @@ standing AUC ceiling.
 After the frozen cutoff, recurring automation exposed live discrimination
 output: the ablation watchdog completed 42 of 51 executions and the dogfood
 guard completed 43 of 52. Those jobs are paused. The
-[registered stop-rule gate](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md)
+[registered stop-rule gate](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#summary)
 (originally scheduled for 2026-12-01) was an operational decision rule, not the
 only post-registration read, and cannot be described as clean single-read
 blinding; its report discloses the interim access and read-specific power.
@@ -260,7 +260,7 @@ accounted for 41% of the events (retention starts 2026-04-01, so earlier
 pauses are not counted). A 2026-08-06 audit found that a cadence window had
 downgraded 195 of 218 recorded pause decisions (89.4%) before delivery; that
 rate was not re-measured before the default changed. See
-[ledger rows 24, 27, and 28](ontology/eisv-proprioception-contract.md).
+[ledger rows 24, 27, and 28](ontology/eisv-tested-claims-ledger.md#bootstrapping--phi-path--2026-08-06-wave-2).
 Whether pausing changes outcomes is an open research question; answering it
 takes a governed-versus-ungoverned comparison.
 
