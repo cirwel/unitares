@@ -348,11 +348,19 @@ async def test_catalog_failure_preserves_governance_and_blocks_local_calls(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("inspect", [False, True])
-async def test_registry_is_per_connection_and_read_only(tmp_path, upstream, inspect):
+@pytest.mark.parametrize("status", ["Markers seen", "No markers", "Marker error"])
+async def test_registry_is_per_connection_and_read_only(
+    tmp_path, upstream, inspect, status
+):
     port, messages = upstream
     root = tmp_path / "lab"
     root.mkdir()
     (root / "project").mkdir()
+    marker = root / ".unitares-brief.json"
+    if status == "Markers seen":
+        marker.write_text("private")
+    elif status == "Marker error":
+        marker.mkdir()
     manifest = tmp_path / "private-map.json"
     manifest.write_text(
         json.dumps(
@@ -379,8 +387,7 @@ async def test_registry_is_per_connection_and_read_only(tmp_path, upstream, insp
     ):
         hello = await client.initialize()
         assert (
-            "No workspace markers" in hello.instructions
-            and "workspace_find" in hello.instructions
+            f"{status}. workspace_status, workspace_find." in hello.instructions
             and len(hello.instructions.encode()) <= 1400
         )
         tools = {t.name for t in (await client.list_tools()).tools}

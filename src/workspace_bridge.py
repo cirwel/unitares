@@ -167,15 +167,18 @@ class WorkspaceBridge:
                 hint = "Local workspace tools unavailable."
             else:
                 marker = self.app.instructions.partition(".")[0]
-                marker = marker.replace(
-                    "No local workspace markers found", "No workspace markers"
-                ).replace("Workspace markers unavailable", "Markers unavailable")
-                tool = (
-                    "workspace_find"
-                    if "workspace_find" in self.tools
-                    else "workspace_status"
-                )
-                hint = f"{marker}. See {tool}."
+                if "workspace_find" in self.tools:
+                    # Fit both tool names in the original 47-byte orientation.
+                    status = {
+                        "Local workspace found": "Markers seen",
+                        "No local workspace markers found": "No markers",
+                    }.get(marker, "Marker error")
+                    hint = f"{status}. workspace_status, workspace_find."
+                else:
+                    marker = marker.replace(
+                        "No local workspace markers found", "No workspace markers"
+                    ).replace("Workspace markers unavailable", "Markers unavailable")
+                    hint = f"{marker}. See workspace_status."
             # Only the launcher can offer this choice. Preserve every lifecycle cue.
             if _ORIENTATION in text:
                 text = text.replace(_ORIENTATION, hint, 1)
