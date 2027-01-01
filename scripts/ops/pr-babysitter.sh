@@ -2687,10 +2687,6 @@ while read -r labelled_at n head last_act; do
   fi
 
   failed=$(q 'failed | length' <<<"$pr")
-  if [ "$failed" -gt 0 ]; then
-    clear_unreadable "$wait_slot"
-    waits=0
-  fi
   has_retried=0
   if jq -e --arg l "$RETRIED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$pr" >/dev/null; then
     has_retried=1
@@ -2857,6 +2853,9 @@ while read -r labelled_at n head last_act; do
       fi
     fi
     if [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; then
+      # Reset only when handling the failure here. An unretried BEHIND
+      # head can still be waiting for a different required check below.
+      clear_unreadable "$wait_slot"
       if [ "$has_retried" -eq 1 ]; then
         failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
         mark_evaluated "$n"

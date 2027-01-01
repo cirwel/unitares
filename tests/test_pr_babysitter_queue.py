@@ -1574,6 +1574,17 @@ def test_required_wait_is_scoped_to_approval_and_head(tmp_path: Path, renew: str
     assert calls == [] and "#1 waiting on review=MISSING" in out
 
 
+def test_behind_failure_does_not_reset_an_unrelated_required_wait(tmp_path: Path) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    journal = tmp_path / "state" / "approvals.unreadable"
+    journal.parent.mkdir()
+    journal.write_text(f"required-wait-1 sha1:{timelines[1][-1]['created_at']}\n" * 5)
+    behind = _pr(1, state="BEHIND", review=None, checks=[_check("test", "FAILURE")])
+    calls, out = _run(tmp_path, [behind, _pr(2)], timelines=timelines)
+    assert "review=MISSING after 6 observations" in out
+    assert calls == [_arm(2)]
+
+
 def test_required_wait_holds_on_journal_error(tmp_path: Path) -> None:
     (tmp_path / "state" / "approvals.unreadable").mkdir(parents=True)
     calls, out = _run(tmp_path, [_pr(1, review=None), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)})
