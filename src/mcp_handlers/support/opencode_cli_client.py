@@ -171,7 +171,9 @@ def _on_signal(signum: int, _frame: object) -> None:
         except Exception:  # noqa: BLE001
             captured = ""
     cleanup = _SIGNAL_CLEANUP
-    session_ids = parse_opencode_events(captured or "").get("session_ids") or []
+    session_ids = list(cleanup.get("session_ids") or [])
+    if not session_ids:
+        session_ids = parse_opencode_events(captured or "").get("session_ids") or []
     if cleanup.get("cli") and session_ids:
         delete_sessions(
             cleanup["cli"], session_ids, cleanup.get("env") or {},
@@ -622,6 +624,10 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             deadline = time.monotonic() + budget
             previous_term = signal.signal(signal.SIGTERM, _on_signal)
             previous_int = signal.signal(signal.SIGINT, _on_signal)
+            _SIGNAL_CLEANUP.clear()
+            _SIGNAL_CLEANUP.update({
+                "cli": cli, "env": child_env, "cwd": workspace, "out": out,
+            })
         except OSError as exc:
             msg = f"could not prepare the OpenCode workspace: {exc}"
             _emit(out, _error_envelope(msg, 2))
@@ -696,10 +702,6 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             err.write(f"opencode_cli_client: {msg}\n")
             return 127
         _ACTIVE_PROC = proc
-        _SIGNAL_CLEANUP.clear()
-        _SIGNAL_CLEANUP.update({
-            "cli": cli, "env": child_env, "cwd": workspace, "out": out,
-        })
 
         try:
             stdout, stderr = proc.communicate(timeout=run_timeout)
@@ -724,6 +726,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             return 124
 
         parsed = parse_opencode_events(stdout or "")
+        _SIGNAL_CLEANUP["session_ids"] = list(parsed["session_ids"])
         served = None
         if parsed["session_id"]:
             served = export_session_model(

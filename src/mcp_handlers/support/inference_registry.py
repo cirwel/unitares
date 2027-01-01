@@ -621,7 +621,8 @@ def _static_hosts(
             notes=(
                 "Agent-callable through consult or delegate_inference. Read-only "
                 "OpenCode (`opencode --standalone run`, default "
-                "`opencode/deepseek-v4.1-flash-free`, deepseek family) runs in "
+                "`opencode/deepseek-v4.1-flash-free`, deepseek family; the "
+                "operator model is fixed and a caller model must match it) runs in "
                 "an empty temporary workspace with deny-all permissions, no MCP "
                 "servers, and no project instructions, via the "
                 "agent-orchestrator (or, under the `unitares` command, by this "
