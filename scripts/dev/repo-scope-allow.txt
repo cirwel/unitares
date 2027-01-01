@@ -50,19 +50,13 @@ docs/proposals/active/agent-orchestrator-beam-v0.md
 docs/proposals/active/beam-footprint-roadmap-v0.md
 docs/proposals/active/governed-effect-plane-v0.md
 docs/proposals/archive/ADR-001-operator-vision-delegation.md
-docs/proposals/archive/beam-governed-effects-dossier-2026-06-18.md
-docs/proposals/archive/beam-proprioception-case-v0.md
 docs/proposals/archive/behavioral-running-hot-detector-v0.md
 docs/proposals/archive/continuous-verdict-blending-v0.md
-docs/proposals/archive/eisv-basin-health-gating-v0.md
 docs/proposals/archive/monitor-delegated-liveness-v0.md
 docs/proposals/archive/onboard-bootstrap-checkin.md
 docs/proposals/archive/orchestrator-vouched-identity-v0.md
 docs/proposals/archive/refined-phase-5-evidence-contract.md
 docs/proposals/archive/s19-attestation-mechanism.md
-docs/proposals/archive/section-129-measurement-fix-2026-06-03.md
-docs/proposals/archive/wave-0-step-2-call-site-scoping.md
-docs/proposals/archive/wave-1-window-evaluation-2026-05-18.md
 
 # Accountability-journey capture records — their rows quote recorded task and
 # PR text verbatim, including harness-memory file names, and several findings
