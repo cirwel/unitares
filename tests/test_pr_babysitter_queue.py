@@ -252,6 +252,7 @@ def _run(
     arms: dict[int, float] | None = None,
     arm_subjects: dict[int, str] | None = None,
     expect_rc: int = 0,
+    base_checks: list[dict] | str | None = None,
     **env: str,
 ) -> tuple[list[str], str]:
     d = tmp_path / "gh"
@@ -262,7 +263,13 @@ def _run(
     (d / "prs.json").write_text(json.dumps(prs))
     for stale in ("listed_once", "base_read_once"):
         (d / stale).unlink(missing_ok=True)
-    (d / "base_date").write_text(_iso(base_idle_min) + "\n")
+    base_sha = _iso(base_idle_min)
+    (d / "base_date").write_text(base_sha + "\n")
+    # The check runs on that base commit (the fake reads the base as this value).
+    if base_checks == "unreadable":
+        (d / f"checkruns_{base_sha}.fail").write_text("")
+    elif base_checks is not None:
+        (d / f"checkruns_{base_sha}.json").write_text(json.dumps({"check_runs": base_checks}))
     (d / "calls.log").write_text("")
     (d / "fail").write_text("\n".join(fail) + "\n")
     (d / "refuse").write_text("\n".join(refuse) + "\n")
@@ -2380,6 +2387,110 @@ def test_a_later_skipped_run_does_not_mask_an_earlier_result(tmp_path: Path) -> 
     calls, _ = _run(tmp_path, [_pr(1, review=None, checks=checks)])
     assert calls == [f"pr edit 1 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"]
 
+
+
+
+# --- a failing base ---------------------------------------------------------------
+
+
+def _base_run(name: str, conclusion: str | None = "failure", *, status: str = "completed",
+              started: str = "2027-01-01T00:40:00Z") -> dict:
+    return {"name": name, "status": status, "conclusion": conclusion, "started_at": started,
+            "completed_at": started if status == "completed" else None}
+
+
+RED_BASE = [_base_run("test"), _base_run("smoke", "success"), _base_run("review", "success")]
+
+
+def test_failures_the_base_shares_spend_no_retry_and_the_queue_moves_on(tmp_path: Path) -> None:
+    # 2027-01-01: an expired fixture date turned master red; every PR updated
+    # onto it failed the same tests, spent its one re-run and stayed parked.
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=RED_BASE,
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+    )
+    assert calls == [_arm(10)]
+    assert "master at " in out and "is failing test;" in out
+    assert "#9: test also failing on master" in out and "no retry spent" in out
+    _, obs = _read_obs(obs_file)
+    row = next(o for o in obs if o["pr_number"] == 9)
+    assert (row["category"], row["reason_key"]) == ("automation_broken", "base-red")
+    assert row.get("adoptable_candidate") is False
+
+
+def test_a_retry_spent_on_the_bases_failures_is_handed_back(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])],
+        base_checks=RED_BASE,
+    )
+    # No update onto the red base and no re-run; only the marker comes off.
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+    assert "handed back" in out
+
+
+def test_once_the_base_is_green_the_handed_back_pr_is_updated(tmp_path: Path) -> None:
+    calls, _ = _run(
+        tmp_path,
+        [_pr(9, state="BEHIND", checks=[_check("test", "FAILURE", run=77)])],
+        base_checks=[_base_run("test", "success")],
+    )
+    assert calls == ["api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=sha9"]
+
+
+def test_a_failure_the_base_does_not_share_is_retried_as_before(tmp_path: Path) -> None:
+    calls, _ = _run(
+        tmp_path,
+        [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77), _check("smoke", "FAILURE", run=78)])],
+        base_checks=RED_BASE,
+    )
+    assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r", "run rerun 78 --failed -R o/r"]
+
+
+def test_the_pr_that_fixes_the_base_still_arms(tmp_path: Path) -> None:
+    calls, _ = _run(tmp_path, [_pr(9, state="CLEAN")], base_checks=RED_BASE)
+    assert calls == [_arm(9)]
+
+
+def test_only_the_newest_finished_base_run_of_a_name_counts(tmp_path: Path) -> None:
+    older_failure = _base_run("test", started="2027-01-01T00:10:00Z")
+    for newer in (_base_run("test", "success", started="2027-01-01T00:20:00Z"),
+                  _base_run("test", None, status="in_progress", started="2027-01-01T00:20:00Z")):
+        calls, out = _run(
+            tmp_path,
+            [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])],
+            base_checks=[older_failure, newer],
+        )
+        assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"], newer
+        assert "also failing on master" not in out
+        (tmp_path / "state" / "approvals.retried").unlink(missing_ok=True)
+
+
+def test_an_unreadable_base_falls_back_to_the_old_rule(tmp_path: Path) -> None:
+    calls, out = _run(tmp_path, [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])],
+                      base_checks="unreadable")
+    assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"]
+    assert "could not be read; failures are not compared with the base" in out
+
+
+def test_a_declared_draft_failing_only_with_the_base_is_not_told_to_fix_it(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _run(
+        tmp_path,
+        [_declared(checks=[_check("test", "FAILURE", run=77)])],
+        timelines={1: _declaration()},
+        base_checks=RED_BASE,
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+    )
+    assert calls == []
+    assert "#1 declared ready; test also failing on master" in out
+    assert "declared ready but checks failed" not in out
+    _, obs = _read_obs(obs_file)
+    assert [(o["category"], o["reason_key"]) for o in obs] == [("automation_broken", "base-red")]
 
 
 # --- declared readiness ----------------------------------------------------------

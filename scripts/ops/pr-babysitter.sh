@@ -659,6 +659,46 @@ def parked_check_names: parked | map(.name // .context // "unnamed check") | uni
 # q [jq options...] EXPR — jq with the vocabulary above; the filter comes last.
 q() { local expr="${!#}"; jq "${@:1:$#-1}" "$JQ_DEFS $expr"; }
 
+# Checks that have finished failing on the base commit itself, one name per
+# line. A PR whose failures all appear here is waiting on the base, not on its
+# owner: it spends no retry and is not reported stuck (a fixture date that
+# expired on 2027-01-01 turned master red and parked every PR the queue
+# updated onto it). The base lists several runs of a name across check
+# suites, so only the newest non-skipped run of each name counts; one still
+# running counts as not failing. Unreadable means empty, the old behaviour.
+base_failed_names=""
+if [ -n "$tick_base_sha" ]; then
+  if base_runs=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/check-runs?per_page=100" 2>/dev/null) \
+     && base_failed_names=$(jq -rs '
+          [.[].check_runs[]?] | map(select((.conclusion // "") != "skipped"))
+          | group_by(.name)[]
+          | max_by([(.started_at // .completed_at // ""), (.completed_at // "")])
+          | select(.status == "completed"
+                   and ((.conclusion // "") | test("^(failure|timed_out|startup_failure)$")))
+          | .name' <<<"$base_runs" | sort -u); then
+    [ -z "$base_failed_names" ] \
+      || log "$BASE at ${tick_base_sha:0:8} is failing $(paste -sd '|' - <<<"$base_failed_names" | sed 's/|/, /g'); PRs failing only those wait for $BASE"
+  else
+    base_failed_names=""
+    log "checks on $BASE at ${tick_base_sha:0:8} could not be read; failures are not compared with the base this tick"
+  fi
+fi
+
+# <pr-json> [jq prefix] -> succeeds when the PR has failing checks and every
+# one of them is also failing on the base.
+base_explains_failures() {
+  [ -n "$base_failed_names" ] || return 1
+  local names name
+  names=$(q -r "${2:-.} | failed | map(.name // .context // \"\") | unique | .[]" <<<"$1") || return 1
+  [ -n "$names" ] || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] && grep -qxF -- "$name" <<<"$base_failed_names" || return 1
+  done <<<"$names"
+}
+base_failure_names() {  # <pr-json> [jq prefix] -> its failing check names, comma-joined
+  q -r "${2:-.} | failed | map(.name // .context) | unique | join(\", \")" <<<"$1"
+}
+
 # <head-sha> -> {"check_runs": [every `review` run on that head]}; fails when
 # they cannot be read. `filter=all`, because GitHub's default returns only the
 # latest run of each name, which on a head shared by two PRs is one PR's.
@@ -1791,6 +1831,13 @@ while read -r pr; do
         clear_unreadable "declared-infra-$n"
       fi
     fi
+    if base_explains_failures "$pr" "$others"; then
+      failed_names=$(base_failure_names "$pr" "$others")
+      log "#$n declared ready; $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE"
+      notify "$n" declared-base-red "$head" "not promoted yet: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so this head cannot be judged until \`$BASE\` is fixed. Nothing to do here unless this PR is that fix; a failure of its own in those checks shows once \`$BASE\` is green."
+      record_observation "$pr" declared automation_broken base-red "waiting: $failed_names also failing on $BASE" "$declared_last_act"
+      continue
+    fi
     failed_names=$(q -r "$others | failed | map(.name // .context) | unique | join(\", \")" <<<"$pr")
     log "#$n declared ready but checks failed on ${head:0:8}; skipped"
     notify "$n" declared-failing "$head" "not promoted: $failed_names failed on this head. Fix it, then renew the declaration (remove the \`$READY_LABEL\` label, then add it)."
@@ -2579,6 +2626,26 @@ while read -r labelled_at n head last_act; do
     elif [ -z "$prev_retried" ] && [ "$failed" -gt 0 ]; then
       record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
     fi
+  fi
+  # Failures the base shares are the base's: no re-run, no update onto it, and
+  # a retry already spent on them is handed back, so the PR gets a fresh run
+  # once the base is green instead of staying parked under the marker (#3468
+  # keeps a retried head off update-branch while the base is green).
+  if [ "$failed" -gt 0 ] && base_explains_failures "$pr"; then
+    failed_names=$(base_failure_names "$pr")
+    mark_evaluated "$n"
+    log "#$n: $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE (no retry spent)"
+    if [ "$has_retried" -eq 1 ]; then
+      if act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+        clear_retried_head "$n" || true
+        log "#$n: $RETRIED_LABEL handed back; its failures are $BASE's"
+      else
+        log "#$n: could not remove $RETRIED_LABEL; retried next tick"
+      fi
+    fi
+    notify "$n" base-red "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`. The queue spends no retry on them and updates this PR once \`$BASE\` is green. Nothing to do here unless this PR is that fix; a failure of its own in those checks shows once \`$BASE\` is green."
+    record_observation "$pr" queued automation_broken base-red "waiting: $failed_names also failing on $BASE" "$last_act"
+    continue
   fi
   infra_state_ok=1
   infra_attempts=0
