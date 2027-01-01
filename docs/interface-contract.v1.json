@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.14.0",
+  "version": "3.15.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "fd1fa8ac78d85a4848d39c7761ccd6b3d12772c0a2e051e2aa592b5cf73f6167",
+  "surface_sha256": "638f5d5a3eee03e9e592c5e75ef587045c20c869095051cd43fdf0d179d6192d",
   "capabilities": [
     {
       "name": "start_session",
@@ -312,7 +312,7 @@
       "name": "list_inference_hosts",
       "implementation": "list_inference_hosts",
       "kind": "canonical_tool",
-      "input_schema_sha256": "0a0a5ddcb63f1d48163e213f0a51a2ff42b02634672ddb5131d87702a974f431",
+      "input_schema_sha256": "f55c80ab2f18a5704d256f751fed819f1934f29f63447d3dbb1169991feb6cc2",
       "transport_names": {
         "mcp_streamable_http": "list_inference_hosts",
         "rest_v1_tools": "list_inference_hosts",
