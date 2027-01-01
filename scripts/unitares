@@ -253,7 +253,7 @@ if data.get("success") is False or not r or r.get("success") is False:
 welcome = (r.get("welcome") or r.get("message") or "onboarded").strip()
 print("Welcome: " + welcome[:200])
 print("Agent:   " + str(r.get("display_name") or r.get("agent_id") or "?"))
-print("UUID:    " + str(r.get("uuid", "?")))
+print("UUID:    " + str(r.get("uuid") or r.get("agent_uuid") or "?"))
 '
 }
 
