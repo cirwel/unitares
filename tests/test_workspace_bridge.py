@@ -199,6 +199,15 @@ async def test_plain_stdio_adds_only_a_setup_hint(tmp_path, upstream):
         assert "--workspace" not in build_server_instructions("full")
         assert "workspace_status" not in hello.instructions
         assert "--workspace" in hello.instructions
+        for name, args in [
+            ("workspace_find", {"query": "sensitive"}),
+            ("use_tool", {"tool_name": "workspace_find"}),
+        ]:
+            rejected = (await client.call_tool(name, args)).model_dump(by_alias=True)
+            assert (
+                rejected["isError"] and "--workspace" in rejected["content"][0]["text"]
+            )
+        assert not any(m["method"] == "tools/call" for m in upstream[1])
         assert [t.name for t in (await client.list_tools()).tools] == ["list_tools"]
 
 
@@ -335,3 +344,78 @@ async def test_catalog_failure_preserves_governance_and_blocks_local_calls(
         is not None
     )
     assert not (tmp_path / ".unitares-runs").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inspect", [False, True])
+@pytest.mark.parametrize("status", ["Markers seen", "No markers", "Marker error"])
+async def test_registry_is_per_connection_and_read_only(
+    tmp_path, upstream, inspect, status
+):
+    port, messages = upstream
+    root = tmp_path / "lab"
+    root.mkdir()
+    (root / "project").mkdir()
+    marker = root / ".unitares-brief.json"
+    if status == "Markers seen":
+        marker.write_text("private")
+    elif status == "Marker error":
+        marker.mkdir()
+    manifest = tmp_path / "private-map.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "workspace": "lab",
+                "studies": [
+                    {
+                        "id": "sample",
+                        "title": "Local observations",
+                        "links": [{"kind": "repo", "path": "project"}],
+                    }
+                ],
+            }
+        )
+    )
+    args = ["--workspace", str(root), "--workspace-registry", str(manifest)]
+    if inspect:
+        args.append("--workspace-inspect")
+    assert local_install._connection(["uvx", "unitares", *args], port)[0]
+    async with (
+        stdio_client(launcher(tmp_path, port, *args)) as streams,
+        ClientSession(*streams) as client,
+    ):
+        hello = await client.initialize()
+        assert (
+            f"{status}. workspace_status, workspace_find." in hello.instructions
+            and len(hello.instructions.encode()) <= 1400
+        )
+        tools = {t.name for t in (await client.list_tools()).tools}
+        assert "workspace_find" in tools and "study_start" not in tools
+        found = await call(client, "workspace_find", query="observations")
+        assert not found["inspected"] and found["matches"][0]["id"] == "sample"
+        assert "project" not in json.dumps(found)
+        manifest.write_text("changed after initialization")
+        result = await call(client, "workspace_find", study="sample")
+        assert result["inspected"] is inspect
+        assert ("links" in result["matches"][0]) is inspect
+        assert str(root) not in json.dumps(result)
+    async with (
+        stdio_client(launcher(tmp_path, port, "--workspace", str(root))) as streams,
+        ClientSession(*streams) as other,
+    ):
+        await other.initialize()
+        assert "workspace_find" not in {
+            t.name for t in (await other.list_tools()).tools
+        }
+        for name, args in [
+            ("workspace_find", {"study": "sample"}),
+            ("use_tool", {"tool_name": "workspace_find"}),
+        ]:
+            rejected = (await other.call_tool(name, args)).model_dump(by_alias=True)
+            assert (
+                rejected["isError"] and "unavailable" in rejected["content"][0]["text"]
+            )
+    assert all(
+        "workspace_find" not in str(m) and "sample" not in str(m) for m in messages
+    )

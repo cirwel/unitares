@@ -198,3 +198,90 @@ attempt metadata to flag unfinished work. Hints use fixed text. Neither
 callback executes a program or records an outcome. A turn can end while
 a study is still running. Hosts without hooks can call `workspace_status`
 directly. Unwrapped commands remain outside automatic tracking.
+
+## One workspace across repositories
+
+Keep a small JSON registry with one stable workspace ID and one entry per
+study. The directory containing the map can be separate from the projects.
+Paths are relative to a single trusted root you choose at launch. For
+example, with two checkouts, a report directory and a shared collection
+under `/work`, save this map outside the checkouts as `/config/lab.json`.
+
+```json
+{
+  "version": 1,
+  "workspace": "lab",
+  "studies": [
+    {
+      "id": "client-reliability",
+      "title": "Which clients recovered after a restart?",
+      "links": [
+        {"kind": "repo", "path": "engine"},
+        {"kind": "repo", "path": "paper"},
+        {"kind": "brief", "path": "paper"},
+        {"kind": "evidence", "path": "reports", "reports": {"summary.md": null}},
+        {"kind": "runs", "path": "results"}
+      ]
+    }
+  ]
+}
+```
+
+Search all words in titles and IDs without opening any member directory.
+Use the exact, case-sensitive ID for inspection.
+
+```sh
+python -I -m unitares_sdk.registry /config/lab.json "clients restart"
+python -I -m unitares_sdk.registry /config/lab.json --study client-reliability --inspect /work --json
+```
+
+In Python, use `Registry.load(Path("/config/lab.json"))` from
+`unitares_sdk.registry`. Call `registry.find("restart")` or
+`registry.find(study="client-reliability", root=Path("/work"))`.
+The CLI also accepts a map on stdin with `-`. Exit 0 means a match or
+checked evidence, 1 means no match or review needed, 2 means an invalid
+request or unreadable map. A miss says nothing about unlisted work.
+
+### Connect the map to an agent
+
+For the combined launcher use `--workspace /work --workspace-registry /config/lab.json`.
+For the standalone SDK use `/work serve --registry /config/lab.json` after
+`python -I -m unitares_sdk.workspace_agent`. The map is loaded once per
+connection. Reconnect to change the selection. Call `workspace_find`
+directly with a query. The default result contains only the workspace ID,
+study IDs, titles and link types.
+
+Add `--workspace-inspect` (standalone `--inspect`) only when the client may
+check **every** study in the map and the primary workspace. With that grant,
+`workspace_find(study="client-reliability")` verifies the selected links
+offline. A text query alone never reads evidence. Share a smaller map when
+access differs. Inspection returns relative paths, saved brief fields,
+attempt IDs, outcomes and file checks. A model provider can see those
+results. Review historical claims at the indicated sources before reuse.
+
+### What each link permits
+
+- `repo` checks directory presence. It never invokes Git or searches files.
+  It may list specific reports using the same format as `evidence`.
+- `evidence` checks only the listed files. Replace each `null` with a
+  reviewed lowercase SHA-256 digest to detect changes. An unpinned file
+  stays unverified. The registry never approves a new baseline.
+- `brief` reads the saved brief and checks its listed sources. It reports
+  historical progress and the next step. Pull requests stay unchecked.
+- `runs` reads the collection's attempt metadata, then checks reports only
+  for that study ID. Duplicate IDs count once and are marked disputed.
+  Failed, open, interrupted, incomplete and missing histories need review.
+  Set `"allow_empty": true` on a shared runs link only when zero matches
+  are expected. The directory and its attempt store must still exist.
+
+Only select stable, trusted directories. Avoid symlinks, absolute member
+paths and parent traversal. Use `.` for the selected root. A registry cannot
+redirect writes. With recording enabled, MCP attempts stay in the primary
+root. Include a `runs` link at `.` to see them. SDK runners can record in
+each approved project using the same ID.
+
+Version 1 accepts up to 128 studies, 32 links per study and 64 files per
+report link. Maps are limited to 512 KiB, results to 128 KiB and scans to
+128 entries per collection and 128 selected attempts. An incomplete scan
+requires review. Keep a separate map for unrelated work. Moving the
+directory tree requires only choosing its new root.

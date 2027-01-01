@@ -213,6 +213,8 @@ def _thorough_plan(
             static = _skip(host_id, "unconfigured", detail)
         elif entry is not None and not entry.enabled:
             static = _skip(host_id, "disabled", "switched off in the inference hosts file")
+        elif job is not None and host_id in job.explicit_only:
+            static = _skip(host_id, "explicit_only", "Pass host_id to request this host by name")
         elif caller_family is not None and entry is not None and entry.family == caller_family:
             static = _skip(host_id, "excluded_family", f"same family as the caller ({caller_family})")
         elif reads_project and host_id not in PROJECT_READING_HOSTS:

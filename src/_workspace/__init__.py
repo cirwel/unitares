@@ -1,4 +1,4 @@
-"""Private SDK subset. Wheels carry the three modules here. Source trees use the originals."""
+"""Private SDK subset. Wheels carry the workspace modules here. Source trees use the originals."""
 
 from pathlib import Path
 
