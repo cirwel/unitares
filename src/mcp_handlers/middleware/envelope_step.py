@@ -1,9 +1,11 @@
 """Post-execution step: normalized agent-experience envelope.
 
-Only calls whose ToolMeta carries experience=True (the promoted workflow
-names: start_session, sync_state, check_working_state, search_shared_memory,
-store_finding, update_finding, record_result, request_review) get their
-response reshaped. Every other tool name stays byte-identical.
+Reshaping applies when the invoked name is experience-flagged in either of
+two places: ToolMeta.experience=True (start_session, promoted from alias to
+canonical registration), or the workflow alias entry's experience flag
+(sync_state, check_working_state, record_result, search_shared_memory,
+store_finding, update_finding, request_review). Every other name stays
+byte-identical.
 
 Envelope shape (friendly fields first, raw payload available on demand):
 

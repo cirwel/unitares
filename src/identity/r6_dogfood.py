@@ -569,7 +569,7 @@ def _recommendations(experiment_id: str, reason: str) -> list[str]:
     if reason == "missing_fresh_identity_pair":
         return ["Record a prior Hermes entry and a force_new Hermes entry on the same key."]
     if reason == "no_fresh_uuid_pair":
-        return ["Run H3 after onboard(force_new=true) so a fresh UNITARES UUID appears."]
+        return ["Run H3 after start_session(force_new=true) so a fresh UNITARES UUID appears."]
     if reason == "memory_context_not_shared":
         return ["Use the same memory_context label for both H3 entries."]
     if reason == "missing_hermes_tool_surface_pair":

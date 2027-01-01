@@ -334,7 +334,7 @@ Examples:
   %(prog)s --describe process_agent_update
   %(prog)s --session my_session start_session force_new=true
   %(prog)s process_agent_update agent_id=test update_type=reflection content="test"
-  %(prog)s search_knowledge_graph query=migration limit=5
+  %(prog)s search_shared_memory query=migration limit=5
   %(prog)s agent action=update agent_id=test tags='["tag1","tag2"]'
         """,
     )
