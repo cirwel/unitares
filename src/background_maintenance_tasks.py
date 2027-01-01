@@ -415,7 +415,8 @@ async def perf_monitor_persist_task(interval_minutes: float = 5.0):
     and snapshots are only visible via the snapshot HTTP endpoint. This task
     samples the snapshot every 5min and writes the catalog-gated subset to
     ``metrics.series`` so the substrate-question measurement gates
-    (``beam-footprint-roadmap-v0.md`` v0.3 RESOLUTION + v0.3.2 amendment) can
+    (``beam-footprint-roadmap-v0.md`` v0.3 RESOLUTION; the v0.3.2 amendment is in
+    that file's linked earlier text) can
     accumulate longitudinal data without each restart resetting the window.
 
     Startup delay 90s to let monitor traffic accumulate at least one sample.
