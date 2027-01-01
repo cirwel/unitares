@@ -260,7 +260,7 @@ def is_successful_onboard(parsed: dict) -> bool:
         return False
     if parsed.get("success") is False:
         return False
-    return bool(parsed.get("uuid"))
+    return bool(parsed.get("uuid") or parsed.get("agent_uuid"))
 
 
 def trajectory_required(parsed: dict) -> bool:

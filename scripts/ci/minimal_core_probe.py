@@ -148,7 +148,7 @@ def database() -> dict:
 
 def onboard(name: str) -> tuple[str | None, str | None, dict]:
     result = call("start_session", {"name": name, "force_new": True})
-    return first(result, "uuid"), first(result, "client_session_id"), result
+    return first(result, "uuid") or first(result, "agent_uuid"), first(result, "client_session_id"), result
 
 
 def resolved_as(metrics: dict, uuid: str, when: str) -> str | None:

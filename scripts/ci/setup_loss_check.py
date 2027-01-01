@@ -108,7 +108,7 @@ def same_agent(s: Server, agent: str) -> None:
 def identity(s: Server) -> None:
     for agent in "ab":
         reply = s.call("start_session", None, name=f"setup-loss-{agent}", force_new=True)
-        s.state[f"uuid_{agent}"] = first(reply, "uuid")
+        s.state[f"uuid_{agent}"] = first(reply, "uuid") or first(reply, "agent_uuid")
         s.state[f"session_{agent}"] = first(reply, "client_session_id")
         need(s.state[f"uuid_{agent}"] and s.state[f"session_{agent}"], f"agent {agent} got no identity or session")
     need(s.state["uuid_a"] != s.state["uuid_b"], "two agents share an identity")

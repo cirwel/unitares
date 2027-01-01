@@ -356,8 +356,8 @@ if purpose:
 print(json.dumps(args))
 ')
     local body
-    body=$(_curl_post_tool "onboard" "$args") || return 1
-    _check_body "$body" "onboard" >/dev/null || return 1
+    body=$(_curl_post_tool "start_session" "$args") || return 1
+    _check_body "$body" "start_session" >/dev/null || return 1
 
     # Check tool-level success BEFORE writing the session file. If the
     # server returned result.success:false (e.g. trajectory_required), we

@@ -239,7 +239,7 @@ def maybe_retry_with_lineage(
     if not isinstance(onboard_payload, dict) or not onboard_payload.get("success"):
         return result
 
-    new_uuid = onboard_payload.get("uuid")
+    new_uuid = onboard_payload.get("uuid") or onboard_payload.get("agent_uuid")
     new_session_id = onboard_payload.get("client_session_id")
     if not isinstance(new_uuid, str) or not isinstance(new_session_id, str):
         return result
