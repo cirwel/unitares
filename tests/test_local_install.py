@@ -769,6 +769,7 @@ def test_stop_ends_what_a_killed_server_left_running(short_home, capsys, linked)
     others = [_leftover_server(short_home / "elsewhere", idle)] + [
         subprocess.Popen([sys.executable, "-c", idle, *arguments]) for arguments in (
             [left.args[1]],  # An editor with the file open.
+            [left.args[1], *local_install._SERVER_OPTIONS],
             ["-D", str(pgdata)],
         )
     ]
@@ -781,7 +782,7 @@ def test_stop_ends_what_a_killed_server_left_running(short_home, capsys, linked)
         assert "Your data is kept" in capsys.readouterr().out
         left.wait(timeout=10)
         assert not (pgdata / "postmaster.pid").exists()
-        assert [other.poll() for other in others] == [None] * 3
+        assert [other.poll() for other in others] == [None] * 4
         assert local_install._stop(short_home) == 1
     finally:
         for process in (left, *others):
@@ -838,10 +839,46 @@ def test_a_second_stop_waits_for_the_first_to_finish_after_a_crash(short_home):
         left.wait()
 
 
-def test_stop_says_so_when_something_survives_it(short_home, monkeypatch):
+def test_stop_also_ends_what_the_last_holder_of_the_lock_did_not(short_home):
+    """A server killed while it stops, or another stop that gave up."""
+    left = _leftover_server(short_home, "import time; time.sleep(600)")
+    hold = (
+        "import pathlib, sys, time; from src import local_install as li\n"
+        "with li._only_server(pathlib.Path(sys.argv[1])): print('held', flush=True); time.sleep(600)\n"
+    )
+    holder = subprocess.Popen([sys.executable, "-c", hold, str(short_home)], cwd=REPO, stdout=subprocess.PIPE)
+    try:
+        assert holder.stdout.readline() == b"held\n"
+        assert local_install._stop(short_home) == 0
+        left.wait(timeout=10)
+    finally:
+        for process in (left, holder):
+            process.kill()
+            process.wait()
+
+
+def test_a_database_pid_that_now_belongs_to_another_program_is_left_alone(short_home):
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        (short_home / "database").mkdir()
+        (short_home / "database" / "postmaster.pid").write_text(f"{other.pid}\n{short_home / 'database'}\n")
+        assert local_install._stop(short_home) == 1
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_stop_says_so_when_something_survives_it(short_home, monkeypatch, readable):
     import psutil
 
+    def denied(self):
+        raise psutil.AccessDenied(self.pid)
+
     left = _leftover_server(short_home, "import time; time.sleep(600)")
+    if not readable:
+        monkeypatch.setattr(psutil.Process, "status", denied)
     monkeypatch.setattr(psutil.Process, "send_signal", lambda self, sig: None)
     monkeypatch.setattr(local_install, "_PATIENCE", (0.1, 0.1))
     try:
