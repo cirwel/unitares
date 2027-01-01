@@ -172,7 +172,7 @@ _CHECKIN_SENTENCE = (
     "check-in, raw recommendation, and effective action, and keeps a "
     "bounded excerpt of its report text."
 )
-# No longer than the default sentence: the default string sits under
+# No longer than the default sentence: the default string sits 6 bytes under
 # the 1,400-byte budget (tests/test_tool_modes.py).
 _CHECKIN_SENTENCE_NO_ASSESSOR = (
     "Call sync_state at milestones (a handoff, a revised belief): it records a "
@@ -192,9 +192,6 @@ def _checkin_sentence() -> str:
         return _CHECKIN_SENTENCE if assessor_enabled() else _CHECKIN_SENTENCE_NO_ASSESSOR
     except CheckinAssessorConfigError:
         return _CHECKIN_SENTENCE
-
-
-WORKSPACE_SETUP = "Local stdio: uvx unitares --workspace /absolute/root."
 
 
 def build_server_instructions(mode: str = None) -> str:
@@ -219,7 +216,7 @@ def build_server_instructions(mode: str = None) -> str:
     requested = str(mode or TOOL_MODE).strip().lower()
     resolved = requested if requested in _VALID_ADVERTISEMENT_MODES else TOOL_MODE
     advertisement_guidance = (
-        "The initial progressive tools/list is small. Otherwise call "
+        "The initial progressive tools/list is small. For anything else call "
         "list_tools(lite=true), then describe_tool(tool_name, action), then "
         "use_tool(tool_name, arguments); authorization still applies."
         if resolved == "progressive"
@@ -228,13 +225,13 @@ def build_server_instructions(mode: str = None) -> str:
         "front. list_tools(lite=true) and describe_tool(tool_name, action) "
         "still work; use_tool remains available but is not needed."
     )
-    return f"""UNITARES: a self-hosted, single-operator federation kernel for agent identity, claims and evidence, review, outcomes, and reconstruction. It is one operator-controlled server and authority domain and does not replicate state across independent servers. {WORKSPACE_SETUP}
+    return f"""UNITARES: a self-hosted, single-operator federation kernel for agent identity, claims and evidence, review, outcomes, and reconstruction. It is one operator-controlled server and authority domain and does not replicate state across independent servers. It keeps your memory and credit across sessions.
 
 search_shared_memory works before start_session.
 
-To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. {_checkin_sentence()} Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one.{_actuation_posture_note()} If paused, self_recovery(action='check') lists your options. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against an outcome. Otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
+To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. {_checkin_sentence()} Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one.{_actuation_posture_note()} If paused, self_recovery(action='check') lists your options. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
 
-{advertisement_guidance} Parameter text is abridged. See describe_tool for details."""
+{advertisement_guidance} Parameter descriptions are abridged; describe_tool has the full text."""
 
 
 def is_claude_desktop_client() -> bool:

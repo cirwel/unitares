@@ -840,6 +840,10 @@ async def _join(port: int, workspace=None) -> None:
     from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
     from mcp.server.stdio import stdio_server
 
+    if workspace is None:
+        from src.workspace_bridge import WorkspaceBridge
+
+        workspace = WorkspaceBridge()
     failure: list[str] = []
 
     async with (
@@ -856,11 +860,10 @@ async def _join(port: int, workspace=None) -> None:
                 if isinstance(message, Exception):
                     continue
                 try:
-                    if workspace is not None:
-                        reply = await workspace.from_client(message)
-                        if reply is not None:
-                            await to_agent.send(reply)
-                            continue
+                    reply = await workspace.from_client(message)
+                    if reply is not None:
+                        await to_agent.send(reply)
+                        continue
                     await to_server.send(message)
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     failure.append("the server closed the connection")
@@ -873,8 +876,7 @@ async def _join(port: int, workspace=None) -> None:
                     failure.append(str(message) or type(message).__name__)
                     break
                 try:
-                    if workspace is not None:
-                        workspace.from_server(message)
+                    workspace.from_server(message)
                     await to_agent.send(message)
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     break  # The agent is gone; nobody is left to tell.

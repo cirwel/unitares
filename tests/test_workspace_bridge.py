@@ -156,6 +156,10 @@ async def test_two_connections_do_not_share_local_authority(tmp_path, upstream):
             ),
         ]:
             assert (await c1.call_tool(name, args)).model_dump(by_alias=True)["isError"]
+        invalid = await c1.call_tool(
+            "use_tool", {"tool_name": "knowledge", "kwargs": "{"}
+        )
+        assert "Invalid use_tool kwargs" in invalid.content[0].text
         async with stdio_client(second) as other, ClientSession(*other) as c2:
             assert "No workspace markers" in (await c2.initialize()).instructions
             assert {t.name for t in (await c2.list_tools()).tools} == {
@@ -184,14 +188,16 @@ async def test_two_connections_do_not_share_local_authority(tmp_path, upstream):
 
 
 @pytest.mark.asyncio
-async def test_plain_stdio_stays_transparent(tmp_path, upstream):
+async def test_plain_stdio_adds_only_a_setup_hint(tmp_path, upstream):
     (tmp_path / ".unitares-brief.json").write_text("unselected")
     async with (
         stdio_client(launcher(tmp_path, upstream[0])) as streams,
         ClientSession(*streams) as client,
     ):
         hello = await client.initialize()
-        assert hello.instructions == build_server_instructions("progressive")
+        assert "--workspace" not in build_server_instructions("progressive")
+        assert "--workspace" not in build_server_instructions("full")
+        assert "workspace_status" not in hello.instructions
         assert "--workspace" in hello.instructions
         assert [t.name for t in (await client.list_tools()).tools] == ["list_tools"]
 
@@ -281,6 +287,7 @@ async def test_legacy_instructions_at_capacity(tmp_path):
     from mcp.shared.message import SessionMessage
 
     bridge = WorkspaceBridge(tmp_path, inspect=False, record=False)
+    bridge.tools["workspace_status"] = {}
     bridge.pending[0] = "initialize"
     old = "It keeps your memory and credit across sessions."
     suffix = "x" * (1394 - len(old))
@@ -291,3 +298,40 @@ async def test_legacy_instructions_at_capacity(tmp_path):
     text = response.result["instructions"]
     assert "workspace_status" in text and text.endswith(suffix)
     assert len(text.encode()) <= 1400
+
+
+@pytest.mark.asyncio
+async def test_catalog_failure_preserves_governance_and_blocks_local_calls(
+    tmp_path, monkeypatch
+):
+    from mcp import types
+    from mcp.shared.message import SessionMessage
+    from src.workspace_bridge import WorkspaceBridge
+
+    async def unavailable():
+        raise RuntimeError("private details")
+
+    bridge = WorkspaceBridge(tmp_path, inspect=True, record=True)
+    monkeypatch.setattr(bridge.app, "list_tools", unavailable)
+
+    async def send(uid, method, **params):
+        return await bridge.from_client(
+            SessionMessage(
+                types.JSONRPCRequest(
+                    jsonrpc="2.0", id=uid, method=method, params=params
+                )
+            )
+        )
+
+    assert await send(0, "initialize") is None
+    result = types.JSONRPCResponse(
+        jsonrpc="2.0", id=0, result={"instructions": "server"}
+    )
+    bridge.from_server(SessionMessage(result))
+    assert "Local workspace tools unavailable" in result.result["instructions"]
+    assert await send(1, "tools/call", name="list_tools") is None
+    assert (
+        await send(2, "tools/call", name="study_start", arguments={"study": "sample"})
+        is not None
+    )
+    assert not (tmp_path / ".unitares-runs").exists()

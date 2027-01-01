@@ -8,15 +8,13 @@ from pathlib import Path
 from mcp import types
 from mcp.shared.message import SessionMessage
 
-from src._workspace.workspace_agent import server
-from src.tool_modes import WORKSPACE_SETUP
 
 _LOCAL = frozenset(
     {"workspace_status", "workspace_resume", "study_start", "study_finish"}
 )
 
 
-_OLD_CUE = "It keeps your memory and credit across sessions."
+_ORIENTATION = "It keeps your memory and credit across sessions."
 
 
 def _wrapped_local(args) -> bool:
@@ -30,11 +28,10 @@ def _wrapped_local(args) -> bool:
             return True
         args = args.get("kwargs")
         if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except (ValueError, RecursionError):
-                return True
-    return args is not None
+            args = json.loads(args)
+    if args is not None:
+        raise ValueError("too many kwargs levels")
+    return False
 
 
 def _reply(request, result: dict) -> SessionMessage:
@@ -51,8 +48,14 @@ def _error(request, text: str) -> SessionMessage:
 
 
 class WorkspaceBridge:
-    def __init__(self, root: Path, *, inspect: bool, record: bool):
-        self.app = server(root, inspect=inspect, record=record)
+    def __init__(
+        self, root: Path | None = None, *, inspect: bool = False, record: bool = False
+    ):
+        self.app = None
+        if root is not None:
+            from src._workspace.workspace_agent import server
+
+            self.app = server(root, inspect=inspect, record=record)
         self.pending: dict[int | str, str] = {}
         self.tools: dict[str, dict] = {}
         self.ready = False
@@ -66,13 +69,20 @@ class WorkspaceBridge:
         if not isinstance(params, dict):
             return None
         if request.method == "initialize":
-            self.tools = {
-                tool.name: tool.model_dump(
-                    mode="json", by_alias=True, exclude_none=True
-                )
-                for tool in await self.app.list_tools()
-            }
             self.pending[request.id] = "initialize"
+            if self.app is not None:
+                try:
+                    self.tools = {
+                        tool.name: tool.model_dump(
+                            mode="json", by_alias=True, exclude_none=True
+                        )
+                        for tool in await self.app.list_tools()
+                    }
+                except Exception:
+                    # Preserve governance while keeping reserved calls local.
+                    self.tools = {}
+            return None
+        if self.app is None:
             return None
         if request.method == "tools/list":
             self.pending[request.id] = "next" if params.get("cursor") else "first"
@@ -83,8 +93,12 @@ class WorkspaceBridge:
         args = params.get("arguments", {})
         if not isinstance(name, str):
             return None
-        if name.strip() == "use_tool" and _wrapped_local(args):
-            return _error(request, "Call local workspace tools directly.")
+        if name.strip() == "use_tool":
+            try:
+                if _wrapped_local(args):
+                    return _error(request, "Call local workspace tools directly.")
+            except (ValueError, RecursionError):
+                return _error(request, "Invalid use_tool kwargs. Pass a JSON object.")
         if name.strip() not in _LOCAL:
             return None
         if not self.ready or name not in self.tools:
@@ -125,26 +139,32 @@ class WorkspaceBridge:
         if kind == "initialize":
             self.ready = True
             text = payload.get("instructions") or ""
-            marker = self.app.instructions.partition(".")[0]
-            hint = (
-                marker.replace(
-                    "No local workspace markers found", "No workspace markers"
+            if not isinstance(text, str):
+                return
+            if self.app is None:
+                hint = "Add --workspace /project for local tools."
+            elif not self.tools:
+                hint = "Local workspace tools unavailable."
+            else:
+                marker = self.app.instructions.partition(".")[0]
+                hint = (
+                    marker.replace(
+                        "No local workspace markers found", "No workspace markers"
+                    )
+                    + ". See workspace_status."
                 )
-                + ". See workspace_status."
-            )
-            # Older UNITARES instructions already fill the budget. Replace only
-            # the known orientation sentence and preserve every lifecycle cue.
-            if WORKSPACE_SETUP in text:
-                text = text.replace(WORKSPACE_SETUP, hint, 1)
-            elif _OLD_CUE in text:
-                text = text.replace(_OLD_CUE, hint, 1)
+            # Only the launcher can offer this choice. Preserve every lifecycle cue.
+            if _ORIENTATION in text:
+                text = text.replace(_ORIENTATION, hint, 1)
             elif len((text + "\n" + hint).encode()) <= 1400:
                 text = (text + "\n" + hint).strip()
             payload["instructions"] = text
         elif self.ready and isinstance(payload.get("tools"), list):
             # This connection reserves even the names with disabled permissions.
             remote = [
-                tool for tool in payload["tools"] if tool.get("name") not in _LOCAL
+                tool
+                for tool in payload["tools"]
+                if isinstance(tool, dict) and tool.get("name") not in _LOCAL
             ]
             payload["tools"] = remote + (
                 list(self.tools.values()) if kind == "first" else []
