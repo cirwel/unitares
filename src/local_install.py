@@ -722,6 +722,10 @@ def _database_package(home: Path) -> Any:
     return pixeltable_pgserver
 
 
+# What serve() starts the HTTP process with, and _end_leftovers() knows it by.
+_SERVER_OPTIONS = ("--host", "127.0.0.1", "--port")
+
+
 def serve() -> int:
     """Run the database and the server until told to stop."""
     _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
@@ -776,7 +780,7 @@ def serve() -> int:
                 return 0
             port = _choose_port()
             child = subprocess.Popen(
-                [sys.executable, str(program / "src" / "mcp_server.py"), "--host", "127.0.0.1", "--port", str(port)],
+                [sys.executable, str(program / "src" / "mcp_server.py"), *_SERVER_OPTIONS, str(port)],
                 cwd=program, env=server_environment(database.get_uri(DATABASE), settings),
             )
             if stopping:  # It arrived before there was a child to pass it to.
@@ -977,20 +981,24 @@ def _show_status(home: Path) -> int:
 def _end_leftovers(home: Path) -> bool:
     """End what this home's killed server left running; whether there was any.
 
-    Its HTTP process and database outlive it. Both are recognized by a path in
-    this home on their command line, never by a recorded pid, which may belong
-    to another program by now. Holding the lock proves they have no server.
+    Its HTTP process and database outlive it. Both are recognized by the command
+    that starts them in this home, never by a recorded pid, which may belong to
+    another program by now. Holding the lock proves they have no server.
     """
     import psutil
 
     def running(belongs: Callable[[list[str]], bool]) -> list[Any]:
         return [process for process in psutil.process_iter(["cmdline"]) if belongs(process.info["cmdline"] or [])]
 
+    # Exactly as serve() and the database package start them: an editor or a
+    # `tail` with the same path open is not one of them.
     def is_server(command: list[str]) -> bool:
-        return any(word.startswith(f"{home}/app/") and word.endswith("/src/mcp_server.py") for word in command)
+        script, options = "".join(command[1:2]), command[2:5]
+        return (script.startswith(f"{home}/app/") and script.endswith("/src/mcp_server.py")
+                and options == [*_SERVER_OPTIONS])
 
     def is_database(command: list[str]) -> bool:
-        return Path(command[0]).name == "postgres" and str(home / "database") in command if command else False
+        return Path("".join(command[:1])).name == "postgres" and command[1:3] == ["-D", str(home / "database")]
 
     if not home.is_dir():
         return False

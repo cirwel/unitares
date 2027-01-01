@@ -765,7 +765,14 @@ def test_stop_ends_what_a_killed_server_left_running(short_home, capsys):
     assert subprocess.run([sys.executable, "-c", start, str(short_home)], cwd=REPO).returncode == -signal.SIGKILL
     database = int((short_home / "database" / "postmaster.pid").read_text().split()[0])
     os.kill(database, 0)
-    left, other = (subprocess.Popen([sys.executable, str(script)]) for script in (program, elsewhere))
+    options = ["--host", "127.0.0.1", "--port", "1"]  # As serve() passes them.
+    idle = [sys.executable, "-c", "import time; time.sleep(600)"]
+    left, *others = (subprocess.Popen(command) for command in (
+        [sys.executable, str(program), *options],
+        [sys.executable, str(elsewhere), *options],
+        [*idle, str(program)],  # An editor with the file open.
+        [*idle, "-D", str(short_home / "database")],
+    ))
     try:
         with local_install._only_server(short_home):
             assert local_install._end_leftovers(short_home) is False  # Not a crash: that server is running.
@@ -775,10 +782,10 @@ def test_stop_ends_what_a_killed_server_left_running(short_home, capsys):
         assert "Your data is kept" in capsys.readouterr().out
         left.wait(timeout=10)
         assert not (short_home / "database" / "postmaster.pid").exists()
-        assert other.poll() is None
+        assert [other.poll() for other in others] == [None] * 3
         assert local_install._stop(short_home) == 1
     finally:
-        for process in (left, other):
+        for process in (left, *others):
             process.kill()
             process.wait()
 
