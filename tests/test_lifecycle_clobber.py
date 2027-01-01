@@ -563,6 +563,50 @@ class TestExecuteResolutionPersistsRuntimeState:
         assert (meta.status, meta.paused_at) == ("paused", "generation")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["pause_generation_superseded", "durable_status_mismatch", "error", "applied"])
+    async def test_cold_token_resume_only_caches_after_commit(self, monkeypatch, outcome):
+        from src import agent_metadata_persistence as persistence
+        from src.mcp_handlers.dialectic import resolution as handler
+
+        session = MagicMock(paused_agent_id=AGENT_ID, reviewer_agent_id="independent",
+                            paused_agent_state={}, discovery_id=None)
+        resolution = MagicMock(action="resume", conditions=[], root_cause="correction")
+        server = make_mock_server()
+        server.agent_metadata = {}
+        server.load_metadata_async = AsyncMock()
+        baseline = make_agent_meta(status="paused", paused_at="T1")
+        lookup = AsyncMock(return_value=baseline)
+        during = []
+
+        async def resume(*args, **kwargs):
+            during.append(server.agent_metadata.get(AGENT_ID))
+            if outcome == "error":
+                raise RuntimeError("write failed")
+            return {"applied": outcome == "applied", "reason": outcome}
+
+        monkeypatch.setattr(handler, "mcp_server", server)
+        monkeypatch.setattr(persistence, "agent_metadata", server.agent_metadata)
+        monkeypatch.setattr(persistence, "load_agent_metadata_from_postgres", lookup)
+        monkeypatch.setattr("src.agent_storage.resume_agent_if_pause_token", resume)
+        call = handler.execute_resolution(
+            session, resolution, record_outcome=False, expected_pause_token="T1", enforce_pause_token=True,
+        )
+        if outcome == "error":
+            with pytest.raises(RuntimeError, match="write failed"):
+                await call
+        else:
+            result = await call
+            assert result["status_changed"] is (outcome == "applied")
+            if outcome == "pause_generation_superseded":
+                assert result["success"] and result["no_op"] and result["superseded"]
+        lookup.assert_awaited_once_with(AGENT_ID)
+        if outcome == "applied":
+            assert server.agent_metadata[AGENT_ID].status == "active"
+        else:
+            assert AGENT_ID not in server.agent_metadata
+        assert during == [None]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("timing", ["before_commit", "after_commit", "newer_pause"])
     @pytest.mark.parametrize("initial", ["cold", "active", "different_token", "lookup_failure"])
     async def test_token_resume_during_registry_read(self, monkeypatch, timing, initial):
@@ -1066,7 +1110,10 @@ class TestCircuitBreakerPersistsRuntimeState:
             assert page.recent_decisions == ["guide", "proceed"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("replacement", [None, "active", "waiting_input", "committed", "later_resume", "newer_pause"])
+    @pytest.mark.parametrize("replacement", [
+        None, "active", "waiting_input", "committed", "newer_pause",
+        "released_active", "released_waiting_input", "released_archived", "released_deleted",
+    ])
     async def test_pause_decision_persists_generation_and_lifecycle_event(self, replacement):
         from src import agent_loop_detection as ald
         from src import agent_storage
@@ -1095,16 +1142,19 @@ class TestCircuitBreakerPersistsRuntimeState:
         mock_db.increment_update_count = AsyncMock(return_value=42)
 
         cache = {AGENT_ID: meta}
+        released_status = (replacement or "").partition("released_")[2]
 
         async def pause(agent_id, *, pause_token, lifecycle_event):
             if replacement:
                 current = make_agent_meta(loop_cooldown_until=None)
                 if replacement == "waiting_input":
                     current.status, current.response_completed = "waiting_input", True
-                if replacement in ("committed", "later_resume"):
+                if replacement == "committed" or released_status:
                     current.lifecycle_events.append(lifecycle_event)
-                if replacement == "later_resume":
+                if released_status:
                     current.lifecycle_events.append({"event": "resumed"})
+                    current.status = released_status
+                    current.response_completed = released_status == "waiting_input"
                 if replacement in ("committed", "newer_pause"):
                     current.status = "paused"
                     current.paused_at = "newer" if replacement == "newer_pause" else pause_token
@@ -1127,7 +1177,7 @@ class TestCircuitBreakerPersistsRuntimeState:
                           AsyncMock(side_effect=pause)) as pause_mock, \
              patch.object(ald, "save_monitor_state_async", AsyncMock()):
             with patch.dict("os.environ", {
-                "UNITARES_AUTO_DIALECTIC_RECOVERY": "1" if replacement == "later_resume" else "0",
+                "UNITARES_AUTO_DIALECTIC_RECOVERY": "1" if released_status else "0",
                 "UNITARES_POLICY_ACTUATION": "enforce",
             }):
                 result = await ald.process_update_authenticated_async(
@@ -1149,8 +1199,8 @@ class TestCircuitBreakerPersistsRuntimeState:
         meta = cache[AGENT_ID]
         if replacement == "waiting_input":
             assert meta.response_completed is True
-        if replacement == "later_resume":
-            assert (meta.status, meta.paused_at) == ("active", None)
+        if released_status:
+            assert (meta.status, meta.paused_at) == (released_status, None)
             assert result["enforcement"]["applied"] is True
             assert result["paused"] is False
             assert not result.get("circuit_breaker_triggered")
@@ -1171,7 +1221,7 @@ class TestCircuitBreakerPersistsRuntimeState:
             mark.assert_called_once()
             broadcast.assert_called_once()
             assert meta.paused_at == ("newer" if replacement == "newer_pause" else kwargs["pause_token"])
-        if replacement in ("committed", "later_resume", "newer_pause"):
+        if released_status or replacement in ("committed", "newer_pause"):
             meta.add_lifecycle_event.assert_not_called()
             return
         assert "_pause_ttl_recovery_refusal" not in meta.__dict__

@@ -772,11 +772,11 @@ async def execute_admitted_update_async(
                     meta_state.pop("_pause_ttl_recovery_refusal", None)
                 meta.status = "paused"
                 meta.paused_at = cache_pause_token
-            # A refresh that saw this exact commit and an active row also
-            # saw its release. Keep the receipt without announcing a live trip.
+            # A refresh can see this commit, its release and a later state.
+            # Keep the receipt without announcing a live trip.
             released = (
                 durable_pause_applied and not reused_pause_generation and pause_seen
-                and meta.status == "active" and meta.paused_at is None
+                and meta.status != "paused" and meta.paused_at is None
             )
             if released:
                 note = "The circuit breaker pause was applied and then released."

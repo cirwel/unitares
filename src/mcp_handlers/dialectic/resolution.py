@@ -266,10 +266,9 @@ async def execute_resolution(
     # Resume the agent (if paused - skip if discovery dispute)
     status_changed = False
     if enforce_pause_token:
+        baseline = None
         if meta is None:
-            # A review can release a pause created on another worker. Seed
-            # the same cache used by check-ins so in-flight reads can observe
-            # the commit even if their page arrives after this call returns.
+            # Keep the cold snapshot private until the exact-token write succeeds.
             from src.agent_metadata_persistence import load_agent_metadata_from_postgres
 
             try:
@@ -277,9 +276,6 @@ async def execute_resolution(
             except Exception as exc:
                 # The exact-token transaction remains authoritative on a miss.
                 logger.warning("Dialectic cache fill unavailable: %s", type(exc).__name__)
-                baseline = None
-            if baseline is not None:
-                meta = mcp_server.agent_metadata.setdefault(agent_id, baseline)
         resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
         lifecycle_event = {
             "event": "resumed",
@@ -321,6 +317,8 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
+        if baseline is not None:
+            meta = mcp_server.agent_metadata.setdefault(agent_id, baseline)
         # The durable writer owns the bounded tail. Never merge it with
         # pre-commit conditions that may have been evicted by the cap.
         publish_dialectic_release(
