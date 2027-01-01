@@ -317,8 +317,9 @@ def _configured_grok_model() -> str:
     return os.environ.get("UNITARES_GROK_MODEL", "").strip()
 
 
-_GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
+_GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool, float]] = {}
 _GROK_SDK_PROBE_TTL_S = 300.0
+_GROK_SDK_TIMEOUT_TTL_S = 30.0
 # Discovery tools time out at 5s; keep the SDK import probe inside that budget.
 # The profile generator uses the same limit so a slow import cannot make one
 # side advertise Grok while the other caches it unavailable.
@@ -336,8 +337,9 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
     interpreter = os.path.abspath(python or sys.executable)
     now = time.monotonic()
     cached = _GROK_SDK_PROBE_CACHE.get(interpreter)
-    if cached is not None and now - cached[0] < _GROK_SDK_PROBE_TTL_S:
+    if cached is not None and now - cached[0] < cached[2]:
         return cached[1]
+    ttl = _GROK_SDK_PROBE_TTL_S
     try:
         import subprocess
         completed = subprocess.run(
@@ -349,12 +351,12 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
         available = completed.returncode == 0
     except Exception as exc:  # noqa: BLE001
         import subprocess
-        if isinstance(exc, subprocess.TimeoutExpired):
-            # A slow import is not a missing SDK. Do not cache the miss for
-            # five minutes; the next call can try again.
-            return False
         available = False
-    _GROK_SDK_PROBE_CACHE[interpreter] = (now, available)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            # A slow import is not a missing SDK. Cache the miss only briefly
+            # so registry reads do not pay the full probe on every call.
+            ttl = _GROK_SDK_TIMEOUT_TTL_S
+    _GROK_SDK_PROBE_CACHE[interpreter] = (now, available, ttl)
     return available
 
 
