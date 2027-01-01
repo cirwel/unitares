@@ -1,0 +1,1 @@
+- **SDK workspace discovery.** A local stdio MCP server announces workspace markers, with separate opt-ins for offline brief review and recording study attempts. Optional start and stop callbacks flag existing work and unfinished attempts.
