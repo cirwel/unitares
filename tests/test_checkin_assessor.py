@@ -883,6 +883,7 @@ def _recovery_patches(module, server, agent_uuid, store):
 
     stack = ExitStack()
     stack.enter_context(patch(f"{module}.mcp_server", server))
+    stack.enter_context(patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata))
     stack.enter_context(patch(f"{module}.require_registered_agent", return_value=(agent_uuid, None)))
     stack.enter_context(patch("src.mcp_handlers.knowledge.handlers.store_discovery_internal", store))
     stack.enter_context(patch("src.agent_storage.transition_response_state", return_value="paused"))

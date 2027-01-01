@@ -46,6 +46,7 @@ class TestSelfRecoveryReview:
         server.get_or_create_monitor.return_value = make_monitor(coherence=0.8, I=0.3, S=0.5)
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
             mock_storage.transition_response_state = AsyncMock(return_value="paused")
@@ -165,6 +166,8 @@ class TestSelfRecoveryReview:
 
         with patch_lifecycle_server(
             server, require_registered=("agent-1", None)
+        ), patch(
+            "src.agent_metadata_persistence.agent_metadata", server.agent_metadata,
         ), patch_agent_storage() as mock_storage, patch(
             "src.mcp_handlers.utils.verify_agent_ownership", return_value=True
         ), patch(

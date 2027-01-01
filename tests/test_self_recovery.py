@@ -717,7 +717,7 @@ class TestQuickResume:
         from src.mcp_handlers.lifecycle.self_recovery import handle_quick_resume
         mock_server = self._make_mock_server(status=status)
 
-        with patch(
+        with patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), patch(
             "src.mcp_handlers.lifecycle.self_recovery.require_registered_agent",
             return_value=("test-agent", None),
         ), patch(

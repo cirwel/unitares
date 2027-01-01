@@ -122,6 +122,7 @@ async def _check_in_through_real_estimator(
     durable_pause = AsyncMock(return_value={"applied": True})
 
     with patch.object(ald, "agent_metadata", cache), \
+         patch("src.agent_metadata_persistence.agent_metadata", cache), \
          patch.object(ald, "monitors", {AGENT_UUID: monitor}), \
          patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
          patch.object(ald, "detect_loop_pattern", return_value=(False, "")), \

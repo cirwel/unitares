@@ -1422,6 +1422,7 @@ class TestExecuteResolution:
     async def test_successful_resolution(self):
         session, resolution, mock_server = self._make_session_and_resolution()
         with patch("src.mcp_handlers.dialectic.resolution.mcp_server", mock_server), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), \
              patch("src.mcp_handlers.dialectic.resolution.parse_condition") as mock_parse, \
              patch("src.mcp_handlers.dialectic.resolution.apply_condition", new_callable=AsyncMock, return_value={"status": "applied"}), \
              patch("src.agent_storage.persist_runtime_state", new_callable=AsyncMock, return_value=True), \

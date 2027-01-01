@@ -212,6 +212,7 @@ async def test_recovery_checks_the_locked_status_and_pause_generation(
     db, agent = Backend(), identities[0][0]
     monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
     meta = make_agent_meta(status=cached, paused_at="original" if cached == "paused" else None)
+    monkeypatch.setattr("src.agent_metadata_persistence.agent_metadata", {agent: meta})
     fields = {"response_completed": durable == "waiting_input", "paused_at": token}
     async with db.acquire() as conn:
         await conn.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent, durable)

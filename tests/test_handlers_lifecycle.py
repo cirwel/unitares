@@ -412,6 +412,7 @@ class TestMarkResponseComplete:
         mock_mcp_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_mcp_server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_mcp_server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
@@ -433,6 +434,7 @@ class TestMarkResponseComplete:
         mock_mcp_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_mcp_server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_mcp_server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):

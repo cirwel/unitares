@@ -379,7 +379,8 @@ class TestSafetyNetResume:
         })
 
         with (
-            patch("src.agent_loop_detection.agent_metadata", {"agent-1": meta}),
+            patch("src.agent_loop_detection.agent_metadata", {"agent-1": meta}) as cache,
+            patch("src.agent_metadata_persistence.agent_metadata", cache),
             patch("src.agent_loop_detection.monitors", {"agent-1": safe_monitor}),
             patch(
                 "src.agent_storage.resume_agent_if_pause_token",

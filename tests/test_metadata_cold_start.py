@@ -1435,3 +1435,17 @@ async def test_ttl_expiry_cannot_clear_a_hold_after_registry_invalidation(monkey
     assert not await _expire_pause_durably("agent", live, "first")
     assert cache["agent"] is fresh
     assert (fresh.status, fresh.paused_at) == ("paused", "second")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [False, True])
+async def test_evicted_or_missing_unversioned_slot_blocks_publication(monkeypatch, cold):
+    from src import agent_metadata_persistence as p
+
+    cache = {} if cold else {"agent": SimpleNamespace(_registry_version=0)}
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
+    with p.track_registry_write("agent") as write:
+        cache.clear()
+    assert not await write.can_publish()
+    assert not cache

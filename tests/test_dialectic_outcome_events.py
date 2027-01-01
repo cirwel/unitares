@@ -146,8 +146,8 @@ class TestExecuteResolutionEmitsOutcomeEvent:
         session = _session()
         resolution = _resolution()
 
-        _, storage, p_module, p_storage = _patch_targets(emit)
-        with p_module, p_storage:
+        server, storage, p_module, p_storage = _patch_targets(emit)
+        with p_module, p_storage, patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata):
             from src.mcp_handlers.dialectic.resolution import execute_resolution
             result = await execute_resolution(session, resolution)
 

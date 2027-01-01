@@ -142,7 +142,7 @@ async def test_async_entry_point_expires_stale_pause():
     }
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-stale-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new_callable=AsyncMock,
         return_value={"applied": True, "pause_token": meta.paused_at},
@@ -171,6 +171,7 @@ async def test_async_entry_point_reconciles_already_active_without_expiry_event(
     meta.add_lifecycle_event = MagicMock()
 
     with (
+        patch("src.agent_metadata_persistence.agent_metadata", {"uuid-active-12": meta}),
         patch(
             "src.agent_storage.expire_pause_if_token",
             new=AsyncMock(return_value={
@@ -206,6 +207,7 @@ async def test_async_entry_point_reconciles_cleaned_stale_durable_token():
     meta.add_lifecycle_event = MagicMock()
 
     with (
+        patch("src.agent_metadata_persistence.agent_metadata", {"uuid-active-12": meta}),
         patch(
             "src.agent_storage.expire_pause_if_token",
             new=AsyncMock(return_value={
@@ -258,7 +260,7 @@ async def test_async_entry_point_preserves_concurrent_newer_pause_generation():
     meta.paused_at = old_token
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-raced-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new=AsyncMock(return_value={
             "applied": False,
@@ -323,7 +325,7 @@ async def test_async_entry_point_names_required_durable_repair(
     meta.paused_at = token
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-repair-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new=AsyncMock(return_value={
             "applied": False,
@@ -459,7 +461,7 @@ async def test_sync_entry_point_expires_stale_pause_under_running_loop():
     meta.paused_at = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-stale-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new_callable=AsyncMock,
         return_value={"applied": True, "pause_token": meta.paused_at},
@@ -486,7 +488,7 @@ async def test_sync_entry_point_records_repair_guidance_after_failed_attempt():
     ).isoformat()
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-repair-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new=AsyncMock(return_value={
             "applied": False,

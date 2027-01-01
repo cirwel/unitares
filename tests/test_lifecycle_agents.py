@@ -1752,6 +1752,7 @@ class TestMarkResponseComplete:
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
@@ -1769,6 +1770,7 @@ class TestMarkResponseComplete:
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
@@ -1850,6 +1852,7 @@ class TestResumeAgent:
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch_agent_storage() as mock_storage:
             mock_storage.transition_response_state = AsyncMock(return_value="paused")
             mock_storage.persist_runtime_state = AsyncMock()

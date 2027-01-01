@@ -3706,6 +3706,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         if _restored_status == "paused":
             result["recovery"] = paused_refusal_recovery(_restored_meta, agent_uuid)
             result["next_step"] = "Call self_recovery(action='check') to check recovery eligibility."
+        elif _restored_status == "waiting_input":
+            from src.mcp_handlers.support.pause_ttl import WAITING_INPUT_GUIDANCE
+            result["next_step"] = WAITING_INPUT_GUIDANCE
         elif _reactivation_superseded:
             gate = describe_write_gate(_restored_meta)
             result["next_step"] = gate.get("held") or gate.get("note") or "Check the current lifecycle status."

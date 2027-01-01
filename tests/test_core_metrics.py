@@ -1236,6 +1236,7 @@ class TestMarkResponseComplete:
         mock_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch_agent_storage() as mock_storage:
             mock_storage.transition_response_state = AsyncMock(return_value="active")
@@ -1254,6 +1255,7 @@ class TestMarkResponseComplete:
         mock_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch_agent_storage() as mock_storage:
             mock_storage.transition_response_state = AsyncMock(return_value="active")

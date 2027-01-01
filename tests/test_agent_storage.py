@@ -472,12 +472,15 @@ class TestUpdateAgent:
         assert conn.execute.await_args_list[0].args[2] == "active"
 
     @pytest.mark.asyncio
-    async def test_racing_reactivation_is_read_only_after_success(self):
+    @pytest.mark.parametrize(("status", "token", "expected"), [
+        ("active", None, "active"), ("active", "hold", "paused"),
+        ("paused", "hold", "paused"), ("waiting_input", None, "waiting_input"),
+    ])
+    async def test_racing_reactivation_is_read_only_after_success(self, status, token, expected):
         db, conn, _ = _mock_transactional_db(
-            row={"agent_status": "active", "identity_status": "active", "pause_token": None},
+            row={"agent_status": status, "identity_status": status, "pause_token": token},
         )
-        assert await db.reactivate_archived_agent("agent-1")
-        assert "i.status = a.status" in conn.fetchrow.await_args.args[0]
+        assert await db.reactivate_archived_agent("agent-1") == expected
         conn.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1484,7 +1487,8 @@ class TestDeleteAgent:
     @pytest.mark.asyncio
     async def test_memory_is_published_after_both_writes(self):
         db = _mock_db()
-        with patch("src.agent_storage.get_db", return_value=db), \
+        with patch("src.agent_metadata_persistence.agent_metadata", {"agent-1": object()}), \
+             patch("src.agent_storage.get_db", return_value=db), \
              patch("src.agent_metadata_persistence.mirror_status_to_dict") as mirror:
             async def write_fields(**kwargs):
                 db.update_identity_status.assert_awaited_once()
@@ -2388,5 +2392,13 @@ async def test_sweep_archive_restores_durable_pause_and_allows_recovery(monkeypa
                 lifecycle_event={"event": "quick_resumed", "timestamp": datetime.now(timezone.utc).isoformat()},
             ) == "paused"
             assert (await db.get_identity(key)).status == "active"
+            # A later racing resume sees the winner's completed response.
+            assert await db.transition_response_state(
+                key, transition="complete",
+                lifecycle_event={"event": "response_completed", "timestamp": datetime.now(timezone.utc).isoformat()},
+            ) == "active"
+            completed = await conn.fetchval(version, key)
+            assert await db.reactivate_archived_agent(key) == "waiting_input"
+            assert await conn.fetchval(version, key) == completed
         finally:
             await _cleanup(conn, key)

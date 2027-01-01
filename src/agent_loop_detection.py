@@ -666,32 +666,30 @@ async def execute_admitted_update_async(
             # fired" in perf_monitor snapshots.
             _perf_record_ms("ode.persist_failed_ms", (time.perf_counter() - _t_persist) * 1000.0)
             logger.warning(f"Failed to increment update count for {agent_id[:8]}...: {e}")
+            meta = agent_metadata.get(agent_id)
             if meta is not None:
-                meta = agent_metadata.get(agent_id, meta)
                 meta.total_updates += 1
         else:
             # Cache publication cannot turn a committed increment into a failed write.
             _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
-            meta = agent_metadata.get(agent_id, meta)
+            meta = agent_metadata.get(agent_id)
             if type(new_count) is int and new_count > 0:
                 if await increment.can_publish():
                     CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, meta)
                 else:
-                    meta = agent_metadata.get(agent_id, meta)
+                    meta = agent_metadata.get(agent_id)
             else:
                 logger.warning("No confirmed update count for %s; skipping cache publication", agent_id[:8])
 
         # Enforce pause decisions (circuit breaker)
-        if (
-            policy_actuation_authorized
-            and decision_action == 'pause'
-            and meta is not None
-        ):
+        # Eviction cannot cancel the durable actuator or authorize local
+        # effects on the now-detached pre-increment object.
+        if policy_actuation_authorized and decision_action == 'pause':
             decision_reason = result.get('decision', {}).get('reason', 'Circuit breaker triggered')
             actuation_id = str(uuid4())
             # Sample the token at actuation, after the count write.
             now = datetime.now(timezone.utc).isoformat()
-            observed_token = meta.paused_at
+            observed_token = meta.paused_at if meta is not None else None
             pause_event = {
                 "event": "paused",
                 "timestamp": now,
@@ -745,7 +743,7 @@ async def execute_admitted_update_async(
             # A refresh can publish while storage is awaited. Its row may
             # already contain this exact pause, even followed by a resume.
             unchanged = reused_pause_generation or await pause_write.can_publish()
-            current = agent_metadata.get(agent_id, meta)
+            current = agent_metadata.get(agent_id)
             pause_seen = pause_event in (getattr(current, "lifecycle_events", None) or [])
             publish = unchanged and not pause_seen
             if reused_pause_generation:
@@ -758,11 +756,11 @@ async def execute_admitted_update_async(
                 except Exception as exc:
                     logger.warning("Cannot confirm reused pause: %s", type(exc).__name__)
                     publish = False
-                current = agent_metadata.get(agent_id, current)
+                current = agent_metadata.get(agent_id)
             meta = current
-            publish = publish and meta.status in ("active", "waiting_input", "paused")
+            publish = publish and meta is not None and meta.status in ("active", "waiting_input", "paused")
             if durable_pause_applied and not reused_pause_generation:
-                if unchanged:
+                if unchanged and meta is not None:
                     accepted = accept_committed_pause(agent_id, meta, pause_event, observed_token=observed_token)
                     publish = publish and accepted
             else:
@@ -783,18 +781,24 @@ async def execute_admitted_update_async(
             # Keep the receipt without announcing a live trip.
             released = (
                 durable_pause_applied and not reused_pause_generation
-                and (pause_seen or pause_write.reconciled)
+                and meta is not None and (pause_seen or pause_write.reconciled)
                 and meta.status != "paused" and meta.paused_at is None
             )
-            unconfirmed = durable_pause_applied and not unchanged and not pause_write.reconciled
+            unconfirmed = durable_pause_applied and (
+                meta is None or (not unchanged and not pause_write.reconciled)
+            )
             if unconfirmed:
                 # The receipt survives eviction. Keep the pause directive
                 # without announcing a live trip or binding recovery to it.
                 result["enforcement"].update(
                     applied=True, mode="circuit_breaker", actor="agent_loop_detection",
-                    effect=CIRCUIT_BREAKER_DURABLE_EFFECT, actuation_id=actuation_id,
-                    applied_at=now, note="Pause committed. Current registry state unavailable.",
+                    effect=(CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT if reused_pause_generation
+                            else CIRCUIT_BREAKER_DURABLE_EFFECT),
+                    actuation_id=actuation_id, applied_at=now,
+                    note="Durable pause confirmed. Current cache state unavailable.",
                 )
+                if reused_pause_generation:
+                    result["enforcement"]["reused_pause_generation"] = True
             elif released:
                 note = "The circuit breaker pause was applied and then released."
                 result.update(paused=False, circuit_breaker_triggered=False)

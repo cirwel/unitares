@@ -142,6 +142,7 @@ async def test_a_paused_agent_cannot_resume_itself(server):
     meta = make_agent_meta(status="paused", tags=[], paused_at="2026-01-01T00:00:00+00:00")
     server.agent_metadata = {TARGET: meta}
     with patch_lifecycle_server(server, require_registered=(TARGET, None)), \
+         patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
          patch_agent_storage() as storage:
         storage.transition_response_state = AsyncMock(return_value="paused")
         storage.persist_runtime_state = AsyncMock(return_value=True)

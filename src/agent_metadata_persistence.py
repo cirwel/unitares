@@ -566,24 +566,32 @@ class _RegistryWrite:
 
     agent_id: str
     read: _Refresh
-    version: int
+    version: int | None
     reconciled: bool = False
 
     @property
     def changed(self) -> bool:
         live = agent_metadata.get(self.agent_id)
-        return bool(self.read.generations) or getattr(live, "_registry_version", 0) != self.version
+        if live is None or self.read.generations:
+            return True
+        return getattr(live, "_registry_version", 0) != (self.version or 0)
 
-    async def can_publish(self) -> bool:
+    async def can_publish(self, *, cold_fill: AgentMetadata | None = None) -> bool:
         """Check immediately after the write, with no await before publication.
 
         A competing commit may have happened on either side of ours. Never
         replay the delta. Invalidate Redis and use a guarded read for warm
         entries. A cold slot (including a deletion) can stay cold.
         """
+        key = self.agent_id
+        # Only a write that started cold and tracked its own lookup may
+        # install a baseline. An evicted unversioned entry is not version 0.
+        if (cold_fill is not None and self.version is None
+                and not self.read.generations and key not in agent_metadata):
+            agent_metadata[key] = cold_fill
+            return True
         if not self.changed:
             return True
-        key = self.agent_id
         with _track_read(key) as read:
             # Also block Redis fills while invalidation is in flight.
             mark_registry_change(key)
@@ -607,7 +615,8 @@ class _RegistryWrite:
 def track_registry_write(agent_id: str):
     """Observe local commits, confirmed deletions and versioned fills across a write."""
     with _track_read(agent_id) as read:
-        yield _RegistryWrite(agent_id, read, getattr(agent_metadata.get(agent_id), "_registry_version", 0))
+        live = agent_metadata.get(agent_id)
+        yield _RegistryWrite(agent_id, read, getattr(live, "_registry_version", 0) if live is not None else None)
 
 
 async def _reload_registry_entry(agent_id: str) -> AgentMetadata | None:
@@ -623,7 +632,7 @@ async def _reload_registry_entry(agent_id: str) -> AgentMetadata | None:
     return fresh
 
 
-async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata) -> tuple[bool, bool]:
+async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata | None) -> tuple[bool, bool]:
     """Return whether the durable pause matches and whether it is safe to mirror."""
     from src import agent_storage
 
@@ -634,7 +643,7 @@ async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata) 
             # Recheck the binding, leaving publication to the concurrent writer.
             binding = await agent_storage.read_authoritative_pause_binding(agent_id)
     confirmed = binding.get("status") == "paused" and binding.get("pause_token") == token
-    if read.generations or agent_metadata.get(agent_id) is not meta:
+    if read.generations or meta is None or agent_metadata.get(agent_id) is not meta:
         return confirmed, False
     if binding.get("status") == "active" and meta.status == "paused" and meta.paused_at == token:
         # A stale copy of this exact generation may already be cached.
@@ -1119,8 +1128,8 @@ async def publish_reactivation(
     agent_id: str, observed: tuple, *, target: str = "active", changed: bool = False,
 ) -> bool:
     """Publish the committed status. A differing database row supersedes it."""
-    if changed or target == "paused":
-        # Restore the exact token and recovery evidence, even on a cold cache.
+    if changed or target != "active":
+        # Reload the winner’s hold or completion evidence, even on a cold cache.
         mark_registry_change(agent_id)
     elif mirror_status_to_dict(agent_id, "active", reactivated=True, observed=observed):
         return True

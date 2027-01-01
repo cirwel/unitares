@@ -4034,7 +4034,8 @@ class TestHandleOnboardV2:
     @pytest.mark.parametrize("verbose", [False, True])
     @pytest.mark.parametrize("reactivated", [
         True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived",
-        "cache_failure", "cold_failure", "paused", "later_pause", "deleted", "split_hold", "later_active", "unchanged_snapshot",
+        "cache_failure", "cold_failure", "paused", "later_pause", "deleted", "split_hold", "later_active",
+        "unchanged_snapshot", "waiting_input",
     ])
     async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated, verbose):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
@@ -4056,7 +4057,7 @@ class TestHandleOnboardV2:
         sync_failure = reactivated in ("cache_failure", "cold_failure")
         unavailable = reactivated in ("rearchived", "deleted", "unchanged_snapshot")
         held = reactivated in ("paused", "later_pause", "split_hold")
-        raced = sync_failure or unavailable or held or reactivated in ("cold", "warm", "later_active")
+        raced = sync_failure or unavailable or held or reactivated in ("cold", "warm", "later_active", "waiting_input")
         if raced:
             if reactivated in ("cold", "cold_failure"):
                 patch_onboard_deps.agent_metadata.clear()
@@ -4064,6 +4065,8 @@ class TestHandleOnboardV2:
                 archived.archived_at = None
 
             async def commit(key):
+                if reactivated == "waiting_input":
+                    return "waiting_input"
                 if reactivated == "unchanged_snapshot":
                     # The local writer never saw the intermediate lifecycle.
                     # The invalidation alone must force a registry reread.
@@ -4081,7 +4084,9 @@ class TestHandleOnboardV2:
                 return "active"
 
             row = SimpleNamespace(status="active", archived_at=None, paused_at=None)
-            if reactivated == "rearchived":
+            if reactivated == "waiting_input":
+                row.status, row.response_completed = "waiting_input", True
+            elif reactivated == "rearchived":
                 row.status, row.archived_at = "archived", "later"
             elif held:
                 row.status = "active" if reactivated == "split_hold" else "paused"
@@ -4149,6 +4154,13 @@ class TestHandleOnboardV2:
                     assert test_uuid not in patch_onboard_deps.agent_metadata
                 else:
                     assert patch_onboard_deps.agent_metadata[test_uuid] is row
+                return
+            if reactivated == "waiting_input":
+                assert data["success"] and data["status"] == "waiting_input"
+                assert not data["auto_resumed"] and "next_calls" not in data
+                assert "resume" in data["next_step"]
+                assert patch_onboard_deps.agent_metadata[test_uuid] is row
+                assert row.response_completed
                 return
             if held or reactivated == "later_active":
                 assert data["success"] and data["auto_resumed"] is False

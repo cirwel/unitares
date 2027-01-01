@@ -314,6 +314,7 @@ class TestMarkResponseCompletePersistsRuntimeState:
 
         with (
             patch_agent_storage() as storage,
+            patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata),
             patch_lifecycle_server(server, require_registered=(AGENT_ID, None)),
             patch("src.mcp_handlers.lifecycle.operations.resolve_agent_uuid", return_value=AGENT_ID),
             patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True),
@@ -342,6 +343,7 @@ class TestMarkResponseCompletePersistsRuntimeState:
         server = _server_with_agent(meta)
 
         with patch_agent_storage() as storage, \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", MagicMock(return_value=True)), \
              patch_lifecycle_server(server,
                                     require_registered=(AGENT_ID, None),
@@ -552,6 +554,7 @@ class TestExecuteResolutionPersistsRuntimeState:
 
         status = AsyncMock(return_value=failed != "status")
         monkeypatch.setattr(handler, "mcp_server", server)
+        monkeypatch.setattr("src.agent_metadata_persistence.agent_metadata", server.agent_metadata)
         monkeypatch.setattr(handler, "apply_condition", apply)
         monkeypatch.setattr("src.agent_storage.persist_runtime_state", AsyncMock(return_value=failed != "runtime"))
         monkeypatch.setattr("src.agent_storage.update_agent", status)
@@ -801,7 +804,7 @@ class TestExecuteResolutionPersistsRuntimeState:
         mock_server.agent_metadata = {AGENT_ID: meta}
         mock_server.load_metadata_async = AsyncMock(return_value=None)
 
-        with patch(
+        with patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), patch(
             "src.mcp_handlers.dialectic.resolution.mcp_server", mock_server
         ), patch(
             "src.agent_storage.resume_agent_if_pause_token",
@@ -1020,6 +1023,66 @@ class TestLoaderHydratesRuntimeFields:
 
 class TestCircuitBreakerPersistsRuntimeState:
     """The pause actuator publishes status, token and event atomically."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("eviction", ["increment", "failed_increment", "pause"])
+    @pytest.mark.parametrize("outcome", ["applied", "reused", "refused", "unavailable"])
+    async def test_evicted_agent_never_receives_a_local_pause(self, monkeypatch, eviction, outcome):
+        from src import agent_loop_detection as ald, agent_metadata_persistence as persistence
+        from src.agent_metadata_model import AgentMetadata
+
+        live = AgentMetadata(AGENT_ID, "active", "created", "updated", total_updates=1)
+        live._registry_version = 1
+        cache = {AGENT_ID: live}
+
+        async def increment(*args, **kwargs):
+            if eviction != "pause":
+                cache.clear()
+            if eviction == "failed_increment":
+                raise ConnectionError("increment failed")
+            return 2
+
+        async def pause(*args, **kwargs):
+            if eviction == "pause":
+                cache.clear()
+            if outcome == "unavailable":
+                raise ConnectionError("pause failed")
+            if outcome == "reused":
+                return {"applied": False, "reason": "already_paused_different_generation", "current_pause_token": "old"}
+            return {"applied": outcome == "applied", "reason": "terminal_agent_status"}
+
+        db = MagicMock(increment_update_count=increment)
+        assessment = MagicMock(result={"decision": {"action": "pause"}}, monitor=make_monitor())
+        monkeypatch.setattr("src.eisv.adapter.assess_eisv", AsyncMock(return_value=assessment))
+        monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
+        writer = AsyncMock(side_effect=pause)
+        monkeypatch.setattr("src.agent_storage.pause_agent_with_token", writer)
+        monkeypatch.setattr("src.agent_storage.read_authoritative_pause_binding",
+                            AsyncMock(return_value={"status": "paused", "pause_token": "old"}))
+        monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
+        monkeypatch.setattr(ald, "agent_metadata", cache)
+        monkeypatch.setattr(persistence, "agent_metadata", cache)
+        monkeypatch.setattr(ald, "save_monitor_state_async", AsyncMock())
+        monkeypatch.setenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1")
+        monkeypatch.setattr(ald, "_governance_pause_timestamps", [])
+        recovery, broadcast = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(ald, "_auto_initiate_dialectic_recovery", recovery)
+        monkeypatch.setattr("src.broadcaster.broadcaster_instance.broadcast_event", broadcast)
+
+        result = await ald.execute_admitted_update_async(ald._UpdateAdmission(AGENT_ID, "enforce"), {})
+        writer.assert_awaited_once()
+        assert not cache and (live.status, live.paused_at) == ("active", None)
+        assert live.total_updates == (2 if eviction == "pause" else 1)
+        assert not live.lifecycle_events
+        expected = {"applied": ald.CIRCUIT_BREAKER_DURABLE_EFFECT, "reused": ald.CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT}
+        assert result["enforcement"]["applied"] is (outcome in expected)
+        assert result["enforcement"]["durable"] is (outcome in expected)
+        assert result["enforcement"]["effect"] == expected.get(outcome)
+        assert bool(result["enforcement"].get("reused_pause_generation")) is (outcome == "reused")
+        assert not result.get("auto_recovery_initiated") and not result.get("circuit_breaker_triggered")
+        assert not ald._governance_pause_timestamps
+        recovery.assert_not_called()
+        broadcast.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("timing", [
@@ -1302,6 +1365,7 @@ class TestCircuitBreakerPersistsRuntimeState:
             raise RuntimeError("database unavailable")
 
         with patch.object(ald, "agent_metadata", cache), \
+             patch("src.agent_metadata_persistence.agent_metadata", cache), \
              patch.object(ald, "monitors", {AGENT_ID: monitor}), \
              patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
              patch.object(ald, "detect_loop_pattern", return_value=(False, "")), \
@@ -1491,6 +1555,7 @@ class TestCircuitBreakerPersistsRuntimeState:
         monitor = make_monitor(coherence=0.55, mean_risk=0.40)
 
         with patch.object(ald, "agent_metadata", {AGENT_ID: meta}), \
+             patch("src.agent_metadata_persistence.agent_metadata", ald.agent_metadata), \
              patch.object(ald, "monitors", {AGENT_ID: monitor}), \
              patch.object(
                  agent_storage,
