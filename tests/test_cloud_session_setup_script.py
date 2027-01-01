@@ -13,6 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "dev" / "cloud-session-setup.sh"
 PLUGIN_ID = "unitares-governance@unitares-governance"
+HOOKS_PLUGIN_ID = "unitares-hooks@unitares-governance"
 
 
 def _write_executable(path: Path, body: str) -> None:
@@ -23,7 +24,8 @@ def _write_executable(path: Path, body: str) -> None:
 def _run_setup(
     tmp_path: Path,
     *,
-    plugin_enabled: bool,
+    plugin_enabled: bool | None,
+    hooks_enabled: bool | None = True,
     health_status: int = 200,
     health_body: str = (
         '{"auth":{"rest_strict":true,"mcp_bearer_required":true}}'
@@ -46,7 +48,11 @@ def _run_setup(
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     command_log = tmp_path / "commands.log"
-    plugin_json = json.dumps([{"id": PLUGIN_ID, "enabled": plugin_enabled}])
+    plugin_json = json.dumps([
+        {"id": plugin_id, "enabled": enabled}
+        for plugin_id, enabled in ((PLUGIN_ID, plugin_enabled), (HOOKS_PLUGIN_ID, hooks_enabled))
+        if enabled is not None
+    ])
 
     _write_executable(
         fake_bin / "claude",
@@ -139,6 +145,56 @@ def test_enabled_plugin_is_left_alone(tmp_path: Path) -> None:
     assert f"plugin install {PLUGIN_ID}" not in commands
 
 
+def test_missing_hooks_plugin_is_installed_beside_an_enabled_main_plugin(
+    tmp_path: Path,
+) -> None:
+    proc, commands = _run_setup(tmp_path, plugin_enabled=True, hooks_enabled=None)
+
+    assert proc.returncode == 0
+    assert f"plugin install {HOOKS_PLUGIN_ID}" in commands
+    assert f"plugin install {PLUGIN_ID}" not in commands
+
+
+def test_one_install_covers_both_plugins_when_both_are_missing(tmp_path: Path) -> None:
+    proc, commands = _run_setup(tmp_path, plugin_enabled=None, hooks_enabled=None)
+
+    assert proc.returncode == 0
+    installs = [line for line in commands.splitlines() if line.startswith("plugin install ")]
+    assert installs == [f"plugin install {HOOKS_PLUGIN_ID}"]
+
+
+def test_main_plugin_alone_is_installed_when_only_it_is_missing(tmp_path: Path) -> None:
+    proc, commands = _run_setup(tmp_path, plugin_enabled=None, hooks_enabled=True)
+
+    assert proc.returncode == 0
+    installs = [line for line in commands.splitlines() if line.startswith("plugin install ")]
+    assert installs == [f"plugin install {PLUGIN_ID}"]
+
+
+def test_disabled_hooks_plugin_is_enabled(tmp_path: Path) -> None:
+    proc, commands = _run_setup(tmp_path, plugin_enabled=True, hooks_enabled=False)
+
+    assert proc.returncode == 0
+    assert f"plugin enable {HOOKS_PLUGIN_ID}" in commands
+    assert f"plugin enable {PLUGIN_ID}" not in commands
+    assert "plugin install " not in commands
+
+
+@pytest.mark.parametrize("hooks_enabled, word", [(None, "missing"), (False, "disabled")])
+def test_runtime_verification_fails_without_an_enabled_hooks_plugin(
+    tmp_path: Path, hooks_enabled: bool | None, word: str,
+) -> None:
+    proc, commands = _run_setup(
+        tmp_path, plugin_enabled=True, hooks_enabled=hooks_enabled,
+        script_args=["--verify-runtime"],
+    )
+
+    assert proc.returncode == 1
+    assert f"plugin {HOOKS_PLUGIN_ID} is {word}" in proc.stdout
+    assert "plugin install " not in commands
+    assert "plugin enable " not in commands
+
+
 def test_marketplace_commands_force_https_for_github_shorthand(tmp_path: Path) -> None:
     proc, commands = _run_setup(
         tmp_path,
@@ -173,6 +229,9 @@ def test_setup_network_steps_fit_inside_cloud_setup_budget() -> None:
     assert "timeout 180" not in script
     assert script.count('timeout "${PLUGIN_COMMAND_TIMEOUT_SECONDS}"') == 3
     assert script.count('timeout "${PLUGIN_INSPECTION_TIMEOUT_SECONDS}"') == 2
+    # At most one install runs (hooks brings the main plugin); enables are local.
+    assert "PLUGIN_ENABLE_TIMEOUT_SECONDS=15" in script
+    assert script.count('timeout "${PLUGIN_ENABLE_TIMEOUT_SECONDS}"') == 1
 
 
 def test_runtime_preflight_does_not_enable_plugin_in_current_session(
