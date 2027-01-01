@@ -149,6 +149,7 @@ def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
         spawn_reason=agent.spawn_reason,
         health_status=agent.health_status or "unknown",
         api_key=agent.metadata.get("api_key", ""),
+        api_key_hash=getattr(agent, "api_key_hash", "") or "",
         agent_uuid=agent.metadata.get("agent_uuid"),
         public_agent_id=agent.metadata.get("public_agent_id"),
         label=agent.metadata.get("label"),

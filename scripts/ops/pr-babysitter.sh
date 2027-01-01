@@ -514,6 +514,7 @@ gh_read_once_retry() {
   [ -z "$out" ] || printf '%s\n' "$out"
 }
 
+REQUIRED_WAIT_TICKS=6
 UNREADABLE_TICKS="${PR_QUEUE_UNREADABLE_TICKS:-3}"
 UNREADABLE_FILE="$STATE_FILE.unreadable"
 record_unreadable() {  # <slot> <head>
@@ -2537,6 +2538,14 @@ while read -r labelled_at n head last_act; do
   [ -n "${n:-}" ] || continue
   pr=$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$prs")
 
+  # Retain only the current approval and head, even on A -> B -> A.
+  wait_slot="required-wait-$n"
+  wait_key="$head:$labelled_at"
+  waits=$(unreadable_ticks "$wait_slot" "$wait_key")
+  if [ "$waits" -eq 0 ]; then
+    clear_unreadable "$wait_slot"
+  fi
+
   if held_by=$(operator_only "$pr"); then
     log "#$n is labelled $held_by; the operator merges it by hand; skipped"
     notify "$n" operator-only "$head" "not armed: this PR is labelled \`$held_by\`, so the operator merges it by hand (docs/SCOPE_AND_THREAT_MODEL.md). The queue has moved on to the next PR."
@@ -2658,6 +2667,7 @@ while read -r labelled_at n head last_act; do
 
 
   if [ "$(q 'parked | length' <<<"$pr")" -gt 0 ]; then
+    clear_unreadable "$wait_slot"
     parked_names=$(q -r parked_check_names <<<"$pr")
     log "#$n requires action on $parked_names (ACTION_REQUIRED); skipped"
     notify "$n" parked "$head" "skipped: $parked_names reported ACTION_REQUIRED. See the check details for the action needed on this head."
@@ -2843,6 +2853,9 @@ while read -r labelled_at n head last_act; do
       fi
     fi
     if [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; then
+      # Reset only when handling the failure here. An unretried BEHIND
+      # head can still be waiting for a different required check below.
+      clear_unreadable "$wait_slot"
       if [ "$has_retried" -eq 1 ]; then
         failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
         mark_evaluated "$n"
@@ -2930,42 +2943,51 @@ while read -r labelled_at n head last_act; do
   # A delegated sensitive PR needs `review` to have passed, stated here and
   # not left to the auth-path rule that normally implies it.
   unmet=$(REQUIRED_CHECKS="$REQUIRED_CHECKS$delegated" unmet_required_checks "$pr")
+  # Give freshly updated heads time to finish CI before another merge
+  # moves the base. A stuck check must not reserve an unarmed slot forever.
+  case "$unmet" in
+    *=MISSING*|*=PENDING*)
+      if [ "$waits" -lt "$REQUIRED_WAIT_TICKS" ]; then
+        if ! record_unreadable "$wait_slot" "$wait_key"; then
+          log "#$n could not record wait for $unmet; holding the queue"
+          exit 0
+        fi
+        waits=$(unreadable_ticks "$wait_slot" "$wait_key")
+      fi
+      if [ "$waits" -lt "$REQUIRED_WAIT_TICKS" ]; then
+        log "#$n waiting on $unmet (must pass before arming)"
+        exit 0
+      fi
+      log "#$n still waiting on $unmet after $waits observations; trying next PR"
+      mark_evaluated "$n"
+      record_observation "$pr" queued automation_broken required-wait "still waiting on $unmet after $waits observations" "$last_act"
+      continue ;;
+    *) if [ "$waits" -gt 0 ]; then clear_unreadable "$wait_slot"; fi ;;
+  esac
   if [ -n "$unmet" ]; then
+    log "#$n: $unmet (must pass before arming); skipped"
+    notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
+    mark_evaluated "$n"
     case " $unmet" in
-      # Still being evaluated (the review gate posts NEUTRAL, not nothing, for
-      # an unreviewed PR): wait rather than let a later PR jump the order.
-      # A delegated sensitive PR waits here like any other. This state is
-      # short: a PR nobody reviewed reads NEUTRAL and is skipped below, so
-      # MISSING or PENDING means the check is being evaluated, usually on the
-      # merge commit this queue just made by updating the branch. Skipping it
-      # then would let the next PR land first, move the base again, and send
-      # this one round the update loop for good.
-      *=MISSING*|*=PENDING*) log "#$n waiting on $unmet (must pass before arming)"; exit 0 ;;
+      *"could not be read"*|*"could not be checked"*)
+        record_observation "$pr" queued automation_broken required-unreadable "skipped: $unmet" "$last_act" ;;
       *)
-        log "#$n: $unmet (must pass before arming); skipped"
-        notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
-        mark_evaluated "$n"
-        case " $unmet" in
-          *"could not be read"*|*"could not be checked"*)
-            record_observation "$pr" queued automation_broken required-unreadable "skipped: $unmet" "$last_act" ;;
-          *)
-            record_observation "$pr" queued needs_owner required "skipped: $unmet (must pass before arming)" "$last_act" ;;
-        esac
-        # Mirror step 0: when a queued PR is held on an unreviewed `review`
-        # check (e.g. a base merge reset an auth-path PR to NEUTRAL), ask the
-        # shared review sweep for it once unless explicitly held. Skip when the
-        # policy or diff itself could not be read (transient API error).
-        case " $unmet" in
-          *"could not be read"*|*"could not be checked"*) ;;
-          *review=NEUTRAL*)
-            if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
-              log "#$n queued and waiting on review; requesting review via $REVIEW_REQUEST_LABEL"
-              act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-                || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
-            fi ;;
-        esac
-        continue ;;
+        record_observation "$pr" queued needs_owner required "skipped: $unmet (must pass before arming)" "$last_act" ;;
     esac
+    # Mirror step 0: when a queued PR is held on an unreviewed `review`
+    # check (e.g. a base merge reset an auth-path PR to NEUTRAL), ask the
+    # shared review sweep for it once unless explicitly held. Skip when the
+    # policy or diff itself could not be read (transient API error).
+    case " $unmet" in
+      *"could not be read"*|*"could not be checked"*) ;;
+      *review=NEUTRAL*)
+        if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
+          log "#$n queued and waiting on review; requesting review via $REVIEW_REQUEST_LABEL"
+          act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+            || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+        fi ;;
+    esac
+    continue
   fi
 
   if [ "$(jq -r .mergeStateStatus <<<"$pr")" = "BEHIND" ]; then

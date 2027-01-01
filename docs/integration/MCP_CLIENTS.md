@@ -1,6 +1,6 @@
 # Connecting a client
 
-MCP clients and HTTP scripts share the same tools and record.
+MCP and HTTP share governance tools and records.
 
 **Start with one direct connection.** No hooks, plugin or polling service
 are needed for tool calls. Each fresh, unbound agent calls
@@ -18,9 +18,9 @@ run `list_inference_hosts` and check each configured provider’s `available` fl
 
 ### Ways to reach the server
 
-For local MCP, set command `uvx` and argument `unitares` (stdio). The first
-client starts the server and later clients share it. If yours isn't listed,
-choose the route that matches its MCP settings.
+For local stdio, use command `uvx` and argument `unitares`. The first client
+starts the shared server. Add [local workspace tools](../../agents/sdk/WORKSPACE.md#one-connection-for-governance-and-a-workspace)
+per project. For unlisted clients, match their MCP settings.
 
 | Route | Examples | How to connect |
 |---|---|---|

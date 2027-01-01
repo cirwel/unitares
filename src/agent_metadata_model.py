@@ -242,6 +242,9 @@ class AgentMetadata:
     parent_agent_id: str = None
     spawn_reason: str = None
     api_key: str = None
+    # core.identities.api_key_hash, loaded so ownership survives a reload:
+    # the registry never returns the plaintext key (agent_storage).
+    api_key_hash: str = None
     recent_update_timestamps: list[str] = None
     recent_decisions: list[str] = None
     loop_detected_at: str = None

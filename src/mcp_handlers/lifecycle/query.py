@@ -234,6 +234,9 @@ def _metadata_dict_for_response(
     operator_caller: bool,
 ) -> dict[str, Any]:
     metadata = dict(meta.to_dict())
+    # Never returned, even to the owner: legacy registry rows hold the key
+    # itself in this column, and no caller needs the digest.
+    metadata.pop("api_key_hash", None)
     sensitive_identity_allowed = operator_caller or agent_id == caller_uuid
 
     visible_agent_id, uuid_redacted = _visible_agent_identifier(
