@@ -38,7 +38,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from typing import Any, Callable, Iterator, NamedTuple
+from typing import Any, Iterator, NamedTuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -978,6 +978,10 @@ def _show_status(home: Path) -> int:
     return 0
 
 
+# Seconds a leftover process gets to end when asked, and after a kill.
+_PATIENCE = (30.0, 5.0)
+
+
 def _end_leftovers(home: Path) -> bool:
     """End what this home's killed server left running; whether there was any.
 
@@ -987,36 +991,51 @@ def _end_leftovers(home: Path) -> bool:
     """
     import psutil
 
-    def running(belongs: Callable[[list[str]], bool]) -> list[Any]:
-        return [process for process in psutil.process_iter(["cmdline"]) if belongs(process.info["cmdline"] or [])]
+    def still_there(process: Any) -> bool:
+        # In a container nobody may collect an ended orphan: a zombie is gone.
+        with contextlib.suppress(psutil.Error):
+            return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+        return False
 
     # Exactly as serve() and the database package start them: an editor or a
     # `tail` with the same path open is not one of them.
     def is_server(command: list[str]) -> bool:
-        script, options = "".join(command[1:2]), command[2:5]
-        return (script.startswith(f"{home}/app/") and script.endswith("/src/mcp_server.py")
-                and options == [*_SERVER_OPTIONS])
+        script = Path("".join(command[1:2])).parts
+        return (script[:-3] == (home / "app").parts and script[-3:-2] != ("..",)
+                and script[-2:] == ("src", "mcp_server.py") and command[2:5] == [*_SERVER_OPTIONS])
 
     def is_database(command: list[str]) -> bool:
-        return Path("".join(command[:1])).name == "postgres" and command[1:3] == ["-D", str(home / "database")]
+        # The package resolves links in the path it passes.
+        return (len(command) > 2 and Path(command[0]).name == "postgres" and command[1] == "-D"
+                and Path(command[2]).resolve() == (home / "database").resolve())
 
     if not home.is_dir():
         return False
-    with _only_server(home) as mine:
-        if not mine:
-            return False
-        # The database goes last, and SIGINT is its orderly stop that does not wait for clients.
-        found = False
-        for belongs, polite in ((is_server, signal.SIGTERM), (is_database, signal.SIGINT)):
-            processes = running(belongs)
-            for process in processes:
-                with contextlib.suppress(psutil.Error):
-                    process.send_signal(polite)
-                    found = True
-            for process in psutil.wait_procs(processes, timeout=30)[1]:
-                with contextlib.suppress(psutil.Error):
-                    process.kill()
-        return found
+    # Another stop takes the lock's holder for a server and sends it SIGTERM.
+    before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with _only_server(home) as mine:
+            found, left = False, []
+            # The database goes last, and SIGINT is its orderly stop that does not wait for clients.
+            for belongs, polite in ((is_server, signal.SIGTERM), (is_database, signal.SIGINT)) if mine else ():
+                alive = [each for each in psutil.process_iter(["cmdline"]) if belongs(each.info["cmdline"] or [])]
+                found = found or bool(alive)
+                for ask, patience in zip((polite, signal.SIGKILL), _PATIENCE):
+                    for process in alive:
+                        with contextlib.suppress(psutil.Error):
+                            process.send_signal(ask)
+                    deadline = time.monotonic() + patience
+                    while (alive := [each for each in alive if still_there(each)]) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                left += alive
+            if left:
+                raise LocalInstallError(
+                    "UNITARES had crashed, and this is still running: process "
+                    + ", ".join(str(process.pid) for process in left)
+                )
+            return found
+    finally:
+        signal.signal(signal.SIGTERM, before)
 
 
 def _stop(home: Path) -> int:

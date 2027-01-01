@@ -226,8 +226,8 @@ def test_the_owner_is_read_from_the_listener_that_answers(monkeypatch, listeners
 ])
 def test_the_kernel_writes_addresses_the_way_they_are_compared(monkeypatch, family, address):
     try:
-        listener = socket.create_server((address, 0), family=family)
-    except OSError:
+        listener = socket.create_server((address, 0), family=family, dualstack_ipv6=family == socket.AF_INET6)
+    except (OSError, ValueError):
         pytest.skip("no IPv6 here")
     with listener:
         port = listener.getsockname()[1]
@@ -748,14 +748,14 @@ def test_stop_ends_the_database_even_after_an_earlier_crash(short_home):
     assert not (pgdata / "postmaster.pid").exists()
 
 
-def test_stop_ends_what_a_killed_server_left_running(short_home, capsys):
+@pytest.mark.parametrize("linked", [False, True])
+def test_stop_ends_what_a_killed_server_left_running(short_home, capsys, linked):
     """`kill -9` on the process that holds the lock leaves the other two."""
     pytest.importorskip("pixeltable_pgserver")
-    program = short_home / "app" / "version" / "src" / "mcp_server.py"
-    elsewhere = short_home / "elsewhere" / "src" / "mcp_server.py"
-    for script in (program, elsewhere):
-        script.parent.mkdir(parents=True)
-        script.write_text("import time; time.sleep(600)")
+    pgdata = short_home / "database"
+    if linked:  # Someone moved it to another disk.
+        (short_home / "disk").mkdir()
+        pgdata.symlink_to(short_home / "disk")
     start = (
         "import os, signal, sys, pathlib; from src import local_install as li\n"
         "home = pathlib.Path(sys.argv[1])\n"
@@ -763,16 +763,15 @@ def test_stop_ends_what_a_killed_server_left_running(short_home, capsys):
         "os.kill(os.getpid(), signal.SIGKILL)\n"
     )
     assert subprocess.run([sys.executable, "-c", start, str(short_home)], cwd=REPO).returncode == -signal.SIGKILL
-    database = int((short_home / "database" / "postmaster.pid").read_text().split()[0])
-    os.kill(database, 0)
-    options = ["--host", "127.0.0.1", "--port", "1"]  # As serve() passes them.
-    idle = [sys.executable, "-c", "import time; time.sleep(600)"]
-    left, *others = (subprocess.Popen(command) for command in (
-        [sys.executable, str(program), *options],
-        [sys.executable, str(elsewhere), *options],
-        [*idle, str(program)],  # An editor with the file open.
-        [*idle, "-D", str(short_home / "database")],
-    ))
+    os.kill(int((pgdata / "postmaster.pid").read_text().split()[0]), 0)
+    idle = "import time; time.sleep(600)"
+    left = _leftover_server(short_home, idle)
+    others = [_leftover_server(short_home / "elsewhere", idle)] + [
+        subprocess.Popen([sys.executable, "-c", idle, *arguments]) for arguments in (
+            [left.args[1]],  # An editor with the file open.
+            ["-D", str(pgdata)],
+        )
+    ]
     try:
         with local_install._only_server(short_home):
             assert local_install._end_leftovers(short_home) is False  # Not a crash: that server is running.
@@ -781,13 +780,54 @@ def test_stop_ends_what_a_killed_server_left_running(short_home, capsys):
         assert local_install._stop(short_home) == 0
         assert "Your data is kept" in capsys.readouterr().out
         left.wait(timeout=10)
-        assert not (short_home / "database" / "postmaster.pid").exists()
+        assert not (pgdata / "postmaster.pid").exists()
         assert [other.poll() for other in others] == [None] * 3
         assert local_install._stop(short_home) == 1
     finally:
         for process in (left, *others):
             process.kill()
             process.wait()
+
+
+def _leftover_server(home, code):
+    """A process that looks like the one serve() starts in this home."""
+    script = home / "app" / "version" / "src" / "mcp_server.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(code)
+    return subprocess.Popen([sys.executable, str(script), *local_install._SERVER_OPTIONS, "1"], stdout=subprocess.PIPE)
+
+
+def test_a_second_stop_waits_for_the_first_to_finish_after_a_crash(short_home):
+    left = _leftover_server(short_home, (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: (print('asked', flush=True), time.sleep(2), sys.exit()))\n"
+        "print('ready', flush=True); time.sleep(600)\n"
+    ))
+    code = "import sys, pathlib; from src import local_install as li; sys.exit(li._stop(pathlib.Path(sys.argv[1])))"
+    stop = [sys.executable, "-c", code, str(short_home)]
+    try:
+        assert left.stdout.readline() == b"ready\n"
+        first = subprocess.Popen(stop, cwd=REPO)
+        assert left.stdout.readline() == b"asked\n"
+        second = subprocess.run(stop, cwd=REPO, timeout=60)
+        assert (first.wait(timeout=60), second.returncode) == (0, 0)
+    finally:
+        left.kill()
+        left.wait()
+
+
+def test_stop_says_so_when_something_survives_it(short_home, monkeypatch):
+    import psutil
+
+    left = _leftover_server(short_home, "import time; time.sleep(600)")
+    monkeypatch.setattr(psutil.Process, "send_signal", lambda self, sig: None)
+    monkeypatch.setattr(local_install, "_PATIENCE", (0.1, 0.1))
+    try:
+        with pytest.raises(local_install.LocalInstallError, match=f"still running: process {left.pid}"):
+            local_install._stop(short_home)
+    finally:
+        left.kill()
+        left.wait()
 
 
 def test_database_is_created_once_updated_with_a_backup_and_never_replaced(private_database, short_home):
