@@ -538,11 +538,13 @@ class TestExecuteResolutionPersistsRuntimeState:
         assert "agreed root cause" in event.get("reason", "")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("failed", ["runtime", "status"])
+    @pytest.mark.parametrize("failed", ["runtime", "unversioned", "exception", "status"])
     async def test_legacy_resolution_stops_on_refused_write(self, monkeypatch, failed):
         from src.mcp_handlers.dialectic import resolution as handler
 
         meta = make_agent_meta(status="paused", paused_at="generation")
+        if failed == "unversioned":
+            meta._registry_version = 0
         meta.dialectic_conditions = [{"condition": "original"}]
         server = _server_with_agent(meta)
         server.load_metadata_async = AsyncMock()
@@ -560,8 +562,16 @@ class TestExecuteResolutionPersistsRuntimeState:
         monkeypatch.setattr(handler, "mcp_server", server)
         monkeypatch.setattr("src.agent_metadata_persistence.agent_metadata", server.agent_metadata)
         monkeypatch.setattr(handler, "apply_condition", apply)
-        monkeypatch.setattr("src.agent_storage.persist_runtime_state", AsyncMock(return_value=failed != "runtime"))
+        persist = AsyncMock(return_value=failed == "status")
+        if failed == "exception":
+            persist.side_effect = RuntimeError("storage unavailable")
+        monkeypatch.setattr("src.agent_storage.persist_runtime_state", persist)
         monkeypatch.setattr("src.agent_storage.update_agent", status)
+        if failed == "exception":
+            with pytest.raises(RuntimeError, match="storage unavailable"):
+                await handler.execute_resolution(session, resolution, record_outcome=False)
+            assert meta.dialectic_conditions == [{"condition": "original"}]
+            return
         result = await handler.execute_resolution(session, resolution, record_outcome=False)
         assert result["success"] is result["status_changed"] is False
         assert result["applied_conditions"] == [{"status": "applied"}]

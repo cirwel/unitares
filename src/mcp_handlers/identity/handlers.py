@@ -3086,14 +3086,14 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                             _restored_status = await db.reactivate_archived_agent(agent_uuid)
                         if not _restored_status:
                             raise RuntimeError("Could not reactivate the archived agent")
-                        failed_entry = None
+                        stale_entry = None
                         try:
                             published = await publish_reactivation(
                                 agent_uuid, observed, target=_restored_status, changed=write.changed,
                             )
                         except Exception as exc:
                             logger.warning("[ONBOARD] Reactivation cache sync failed: %s", type(exc).__name__)
-                            failed_entry = get_mcp_server().agent_metadata.get(agent_uuid)
+                            stale_entry = get_mcp_server().agent_metadata.get(agent_uuid)
                             _cache_sync_warning = (
                                 "Reactivation committed. Local cache sync failed. "
                                 "The next check-in will reload the identity."
@@ -3104,6 +3104,24 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                             if not published:
                                 locked_status = _restored_status
                                 _restored_status = getattr(_restored_meta, "status", "deleted")
+                                # A registry reload reads only the identity. Confirm a
+                                # release against both rows before binding the session.
+                                if _restored_status in ("active", "waiting_input"):
+                                    if _restored_meta.paused_at is not None:
+                                        _restored_status = "paused"
+                                    elif locked_status == "paused":
+                                        try:
+                                            binding = await db.read_authoritative_pause_binding(agent_uuid)
+                                        except ValueError:
+                                            # The joined registry row no longer exists.
+                                            _restored_status = "deleted"
+                                        except Exception as exc:
+                                            logger.warning("[ONBOARD] Cannot confirm release: %s", type(exc).__name__)
+                                            _restored_status = "paused"
+                                        else:
+                                            _restored_status = binding.get("status") or "paused"
+                                        if _restored_status != _restored_meta.status:
+                                            stale_entry, _restored_meta = _restored_meta, None
                                 if _restored_status in ("archived", "deleted"):
                                     return error_response(
                                         "Reactivation committed and was then overtaken by a later change. "
@@ -3113,18 +3131,6 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                                         error_code="REACTIVATION_SUPERSEDED",
                                         error_category="state_error",
                                     )
-                                # The registry reads only the identity. It cannot
-                                # prove a hold on core.agents has been released.
-                                if _restored_meta.paused_at is not None:
-                                    _restored_status = "paused"
-                                elif locked_status == "paused" and _restored_status in ("active", "waiting_input"):
-                                    try:
-                                        binding = await db.read_authoritative_pause_binding(agent_uuid)
-                                    except Exception as exc:
-                                        logger.warning("[ONBOARD] Cannot confirm release: %s", type(exc).__name__)
-                                        binding = {}
-                                    if binding.get("status") != _restored_status:
-                                        _restored_status = "paused"
                                 _reactivation_superseded = _restored_status != locked_status
                         finally:
                             # The transaction committed even if the follow-up read failed.
@@ -3133,16 +3139,16 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                                 await asyncio.wait_for(get_metadata_cache().invalidate(agent_uuid), timeout=1.0)
                             except Exception:
                                 pass
-                        # Invalidate Redis first so a concurrent query cannot
-                        # refill the vacant slot with the old archive.
-                        if _cache_sync_warning:
-                            # Reject outstanding Redis reads and remove an archive
-                            # installed during invalidation, even in a cold slot.
-                            mark_registry_change(agent_uuid)
-                            cache = get_mcp_server().agent_metadata
-                            current = cache.get(agent_uuid)
-                            if current is failed_entry or getattr(current, "status", None) == "archived":
-                                cache.pop(agent_uuid, None)
+                            # Drop a contradicted snapshot after Redis invalidation,
+                            # even on a terminal return. Keep any replacement row.
+                            if stale_entry is not None or _cache_sync_warning:
+                                mark_registry_change(agent_uuid)
+                                cache = get_mcp_server().agent_metadata
+                                current = cache.get(agent_uuid)
+                                if current is stale_entry or (
+                                    _cache_sync_warning and getattr(current, "status", None) == "archived"
+                                ):
+                                    cache.pop(agent_uuid, None)
                         # The mirror also reaches in-flight reads. Load only
                         # on cold start instead of forcing a full registry read.
                         try:

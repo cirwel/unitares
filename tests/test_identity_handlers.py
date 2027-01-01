@@ -4231,6 +4231,54 @@ class TestHandleOnboardV2:
         assert (archived.status, archived.archived_at) == ("active", None)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["active", "waiting_input", "paused", "archived", "deleted", "missing"])
+    async def test_post_release_binding_decides_onboard_status(
+        self, patch_onboard_deps, mock_db, mock_redis, monkeypatch, status,
+    ):
+        from src import agent_metadata_persistence as persistence
+        from src.mcp_handlers.identity import handlers
+        from src.mcp_handlers.support.pause_ttl import WAITING_INPUT_GUIDANCE
+
+        key = str(uuid.uuid4())
+        mock_redis.get.return_value = {"agent_id": key, "display_agent_id": "ArchivedAgent"}
+        mock_db.get_identity.return_value = SimpleNamespace(identity_id="i1", metadata={}, status="archived")
+        mock_db.get_agent_label.return_value = "ArchivedAgent"
+        mock_db.reactivate_archived_agent = AsyncMock(return_value="paused")
+        # A release wins the registry reread, then the durable state changes again.
+        row = SimpleNamespace(_registry_version=2, status="waiting_input" if status == "active" else "active",
+                              archived_at=None, paused_at=None)
+        monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
+        monkeypatch.setattr(persistence, "_read_agent_metadata", AsyncMock(return_value=row))
+        patch_onboard_deps.load_metadata_async = AsyncMock()
+        if status == "missing":
+            mock_db.read_authoritative_pause_binding.side_effect = ValueError("no durable identity")
+        else:
+            mock_db.read_authoritative_pause_binding.return_value = {
+                "status": status, "pause_token": "new" if status == "paused" else None,
+            }
+        monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
+        bind = AsyncMock()
+        monkeypatch.setattr(handlers, "_perform_session_bind", bind)
+        data = parse_result(await handlers.handle_onboard_v2({
+            "client_session_id": "onboard-archived", "resume": True,
+        }))
+        mock_db.read_authoritative_pause_binding.assert_awaited_once_with(key)
+        assert data["status"] == ("deleted" if status == "missing" else status)
+        assert patch_onboard_deps.agent_metadata.get(key) is not row
+        if status in ("archived", "deleted", "missing"):
+            assert not data["success"] and data["recovery"]["reason"] == "reactivation_superseded"
+            assert "client_session_id" not in data
+            bind.assert_not_awaited()
+            return
+        assert data["success"] and data["client_session_id"]
+        if status == "paused":
+            assert "self_recovery" in data["recovery"]["action"]
+        elif status == "waiting_input":
+            assert data["next_step"] == WAITING_INPUT_GUIDANCE
+        else:
+            assert "recovery" not in data and data["next_step"] != WAITING_INPUT_GUIDANCE
+
+    @pytest.mark.asyncio
     async def test_archived_token_without_explicit_resume_returns_s1c_reject(
         self, patch_onboard_deps, mock_db, mock_redis
     ):

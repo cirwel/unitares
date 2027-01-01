@@ -200,23 +200,31 @@ async def _expire_pause_durably(
             "[pause-ttl] durable pause expiry refused (%s); keeping cache paused",
             resume.get("reason") or "unknown",
         )
+        from src.agent_metadata_persistence import agent_metadata, mark_registry_change
+
+        # A refresh can replace the object without changing its version.
+        current = agent_metadata.get(agent_uuid)
+        if current is None:
+            return False
         if resume.get("reason") == "pause_generation_superseded":
             # A newer generation supersedes the old refusal. Only adopt its
             # token if both durable copies agree and our observation still holds.
-            _clear_ttl_recovery_refusal(meta, original_paused_at)
+            _clear_ttl_recovery_refusal(current, original_paused_at)
             current_token = resume.get("current_pause_token")
             if (
                 resume.get("agent_status") == "paused"
                 and resume.get("identity_status") == "paused"
                 and isinstance(current_token, str)
                 and current_token.strip()
-                and getattr(meta, "paused_at", None) == original_paused_at
+                and current.status == "paused"
+                and current.paused_at == original_paused_at
                 and await write.can_publish()
             ):
-                meta.paused_at = current_token
+                current.paused_at = current_token
+                mark_registry_change(agent_uuid)
         else:
             _record_ttl_recovery_refusal(
-                meta,
+                current,
                 pause_token=original_paused_at,
                 resume=resume,
             )

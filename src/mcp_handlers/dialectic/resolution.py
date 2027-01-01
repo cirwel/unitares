@@ -340,7 +340,7 @@ async def execute_resolution(
 
         # The legacy two-write path owns a single cache publication. Defer
         # both lower-level mirrors so they cannot invalidate their own guard.
-        runtime_persisted = False
+        runtime_persisted = status_persisted = False
         try:
             async with track_registry_updates(agent_id) as write:
                 runtime_persisted = await agent_storage.persist_runtime_state(
@@ -361,9 +361,10 @@ async def execute_resolution(
             if runtime_persisted is True:
                 # Even a partial commit invalidates concurrent readers.
                 mark_registry_change(agent_id)
-        if runtime_persisted is not True or status_persisted is not True:
-            if write.partial or not write.changed:
+            if status_persisted is not True:
+                # Legacy conditions were applied directly to this object.
                 meta.dialectic_conditions = original_conditions
+        if status_persisted is not True:
             return {
                 "success": False,
                 "warning": "The resume could not be persisted authoritatively.",

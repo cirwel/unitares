@@ -504,3 +504,41 @@ async def test_sync_entry_point_records_repair_guidance_after_failed_attempt():
 
     recovery = paused_refusal_recovery(meta, "uuid-repair-12")
     assert recovery["durable_reconciliation"]["required"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("superseded", [True, False])
+@pytest.mark.parametrize("replacement", ["same_version", "removed", "unchanged"])
+async def test_ttl_refusal_targets_current_entry(monkeypatch, superseded, replacement):
+    from src import agent_metadata_persistence as persistence
+    from src.mcp_handlers.support.pause_ttl import _expire_pause_durably
+
+    old = MagicMock(_registry_version=1, status="paused", paused_at="first")
+    current = MagicMock(_registry_version=1, status="paused", paused_at="first")
+    cache = {"agent": old}
+    monkeypatch.setattr(persistence, "agent_metadata", cache)
+    reason = "pause_generation_superseded" if superseded else "operator_reconciliation_required"
+
+    async def expire(key, **kwargs):
+        if replacement == "removed":
+            cache.pop(key)
+        elif replacement == "same_version":
+            cache[key] = current
+        return {"applied": False, "reason": reason, "current_pause_token": "second",
+                "agent_status": "paused", "identity_status": "paused"}
+
+    monkeypatch.setattr("src.agent_storage.expire_pause_if_token", expire)
+    with persistence._track_read("agent") as refresh:
+        assert not await _expire_pause_durably("agent", old, "first")
+    if replacement == "unchanged":
+        current = old
+    else:
+        assert old.paused_at == "first"
+        assert "_pause_ttl_recovery_refusal" not in vars(old)
+    if replacement == "removed":
+        assert not cache
+    elif superseded:
+        assert current.paused_at == "second"
+        assert "agent" in refresh.generations
+    else:
+        assert vars(current)["_pause_ttl_recovery_refusal"]["reason"] == reason
