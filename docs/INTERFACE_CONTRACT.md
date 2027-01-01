@@ -169,10 +169,10 @@ The two identifiers serve different jobs:
   advance it without forcing clients to learn a new schema family. Every release
   is recorded in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
 
-Parameter descriptions are advertised as a brief of at most 140 characters:
-an authored brief if the field has one, the whole description if it fits, or
-else its first sentence, cut on a word boundary with an ellipsis if still too
-long. `describe_tool` serves the full text. The brief lives inside the hashed
+Parameter descriptions are advertised as a brief: an authored brief if the
+field has one (used as written, whatever its length), otherwise the whole
+description if it fits in 140 characters, or else its first sentence, cut on a
+word boundary with an ellipsis if still longer than 140. `describe_tool` serves the full text. The brief lives inside the hashed
 schema, so changing a brief moves its `input_schema_sha256`; a long description
 served only by `describe_tool`, or a tool's own description, moves no input
 digest. Since 1.5.0, `UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS=full` restores
