@@ -6,10 +6,14 @@ someone recorded outside the thread.
 
 ## Connect once
 
-In [T3 Code’s **Settings → Tools**](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md),
-choose the environment where the agents run, or select a single project.
-Check **Found in your agents** and any [plugin connections](MCP_CLIENTS.md#layers-that-add-the-lifecycle)
-first. If an agent already has UNITARES, a second connection can duplicate its tools.
+[T3 Code shares MCP servers with supported agents](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md#mcp-servers),
+including Grok Build. OpenCode 1.x receives them only when T3 starts the
+OpenCode server. For Muse Code, [connect directly](MCP_CLIENTS.md#routes).
+
+In **Settings → Tools**, choose the environment where the agents run and
+**All projects**. For a [single project](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md#per-project),
+ask the agent to add the server there. Check **Found in your agents** and
+[plugin connections](MCP_CLIENTS.md#plugins-and-skills) first to avoid duplicate tools.
 
 If you need a connection, add an MCP server named `unitares` using one option below.
 

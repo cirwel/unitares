@@ -371,3 +371,207 @@ def test_git_history_attaches_uncited_pr_numbers_on_fold(tmp_path: Path):
     assert "- **renamed:** moved section prefix (#49).\n" in section
     assert "#50" not in section
 
+
+
+# --- exemption fragments ---------------------------------------------------
+
+WHY = "the helper is imported only by the test suite and ships in no package."
+
+
+def test_check_accepts_an_exemption_and_counts_it(tmp_path: Path):
+    root = _checkout(tmp_path, {
+        "added-new-thing.md": "- **new:** a thing (#10).\n",
+        "exempt-test-helper.md": f"no-user-effect: {WHY}\n",
+        "exempt-revert-alpha.md": "superseded #9: alpha is reverted before\nany release shipped it.\n",
+    })
+    result = _run(root, "--check")
+    assert result.returncode == 0, result.stderr
+    assert "1 fragment(s) and 2 exemption(s), all valid" in result.stdout
+
+
+@pytest.mark.parametrize("body, complaint", [
+    ("no-user-effect\n", "one reason and one sentence"),
+    ("- **x:** a bullet is not a claim (#1).\n", "one reason and one sentence"),
+    ("covered-elsewhere: described under the alpha entry already.\n", "one reason and one sentence"),
+    ("release-chore: this is the release bookkeeping for one point oh.\n", "one reason and one sentence"),
+    ("superseded: alpha is reverted before any release shipped it.\n", "one reason and one sentence"),
+    ("no-user-effect: tidy\n", "say in a sentence"),
+    ("no-user-effect: renames a helper -- nothing else changes at all.\n", "may not contain `--`"),
+])
+def test_check_rejects_a_malformed_exemption(tmp_path: Path, body: str, complaint: str):
+    root = _checkout(tmp_path, {"exempt-thing.md": body})
+    result = _run(root, "--check")
+    assert result.returncode == 1
+    assert complaint in result.stderr
+
+
+def test_an_exemption_is_not_folded_without_its_pull_request(tmp_path: Path):
+    """Outside git, or before it merges, the number the gate needs is unknown."""
+    root = _checkout(tmp_path, {"exempt-thing.md": f"no-user-effect: {WHY}\n"})
+    preview = _run(root, "--preview")
+    assert preview.returncode == 0, preview.stderr
+    assert "pull request unknown until merged" in preview.stdout
+    before = _changelog(root)
+    result = _run(root)
+    assert result.returncode == 1
+    assert "cannot be written" in result.stderr
+    assert _changelog(root) == before
+    assert "exempt-thing.md" in _remaining(root)
+
+
+def test_exemptions_fold_into_lines_the_coverage_gate_reads(tmp_path: Path):
+    """Identical claims from three PRs keep their own numbers (git --follow would
+    credit all three to the first), and a revert exempts both changes."""
+    root = _checkout(tmp_path, {})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("add", "-A")
+    git("commit", "-q", "-m", "chore: seed")
+    for number, slug in ((61, "one"), (62, "two"), (63, "three")):
+        (root / "docs" / "changelog.d" / f"exempt-{slug}.md").write_text(
+            f"no-user-effect: {WHY}\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-q", "-m", f"refactor: {slug} (#{number})")
+    (root / "docs" / "changelog.d" / "exempt-revert.md").write_text(
+        "superseded #61: one is reverted before any release shipped it.\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "revert: one (#64)")
+
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    assert "4 exemption(s)" in result.stdout
+    section = _unreleased(_changelog(root))
+    for number in (61, 62, 63):
+        assert f"<!-- changelog-coverage-exempt: #{number} no-user-effect -->\n<!-- #{number}: {WHY} -->" in section
+    assert ("<!-- changelog-coverage-exempt: #61 superseded -->\n"
+            "<!-- changelog-coverage-exempt: #64 superseded -->\n"
+            "<!-- #61, #64: one is reverted before any release shipped it. -->") in section
+    assert _remaining(root) == ["README.md"]
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+    import changelog_coverage
+
+    exempt, complaints = changelog_coverage.exempt_prs(section)
+    assert complaints == []
+    assert exempt == {61: "superseded", 62: "no-user-effect", 63: "no-user-effect",
+                      64: "superseded"}
+    # The lines close the section in file-name order (exempt-two is last),
+    # after its last entry and before the separator.
+    assert section.rstrip().endswith(f"<!-- #62: {WHY} -->")
+    assert section.index("old-docs") < section.index("changelog-coverage-exempt")
+
+
+def test_a_renamed_exemption_keeps_the_pr_that_wrote_it(tmp_path: Path):
+    root = _checkout(tmp_path, {})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("add", "docs")
+    git("commit", "-q", "-m", "chore: seed")
+    (root / "docs" / "changelog.d" / "exempt-old-name.md").write_text(
+        f"no-user-effect: {WHY}\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: helper (#70)")
+    git("mv", "docs/changelog.d/exempt-old-name.md", "docs/changelog.d/exempt-new-name.md")
+    git("commit", "-q", "-m", "chore: rename the claim (#71)")
+
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    section = _unreleased(_changelog(root))
+    assert "<!-- changelog-coverage-exempt: #70 no-user-effect -->" in section
+    assert "#71" not in section
+
+
+def test_a_number_in_a_comment_does_not_stop_the_pr_number_being_attached(tmp_path: Path):
+    root = _checkout(tmp_path, {})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("add", "docs")
+    git("commit", "-q", "-m", "chore: seed")
+    (root / "docs" / "changelog.d" / "added-feature.md").write_text(
+        "- **feature:** adds the feature.\n<!-- tracking #30 -->\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "feat: the feature (#30)")
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    assert "- **feature:** adds the feature (#30).\n" in _unreleased(_changelog(root))
+
+
+def _git_checkout(tmp_path: Path):
+    root = _checkout(tmp_path, {})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("add", "docs")
+    git("commit", "-q", "-m", "chore: seed")
+    return root, git
+
+
+def test_an_exemption_merged_by_a_merge_commit_names_its_pr(tmp_path: Path):
+    root, git = _git_checkout(tmp_path)
+    git("checkout", "-q", "-b", "pr-80")
+    (root / "docs" / "changelog.d" / "exempt-merged.md").write_text(
+        f"no-user-effect: {WHY}\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: inner commit without a reference")
+    git("checkout", "-q", "master")
+    git("merge", "--no-ff", "-q", "pr-80", "-m", "Merge pull request #80 from cirwel/pr-80")
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    assert "<!-- changelog-coverage-exempt: #80 no-user-effect -->" in _unreleased(_changelog(root))
+
+
+def test_a_move_plus_a_new_file_at_the_old_name_is_read_by_path(tmp_path: Path):
+    """Git reports this commit as the old name modified and the new name added
+    (no rename: nothing was deleted), so each path keeps its own history: the
+    old name stays #70's and the new name is #71's. Both stay exempt."""
+    root, git = _git_checkout(tmp_path)
+    (root / "docs" / "changelog.d" / "exempt-zeta.md").write_text(
+        f"no-user-effect: {WHY}\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: zeta (#70)")
+    git("mv", "docs/changelog.d/exempt-zeta.md", "docs/changelog.d/exempt-alpha.md")
+    (root / "docs" / "changelog.d" / "exempt-zeta.md").write_text(
+        "no-user-effect: a different helper moves and nothing ships to users.\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: alpha (#71)")
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    section = _unreleased(_changelog(root))
+    assert "<!-- changelog-coverage-exempt: #70 no-user-effect -->" in section
+    assert "<!-- changelog-coverage-exempt: #71 no-user-effect -->" in section
+    assert "<!-- #70: a different helper moves and nothing ships to users. -->" in section
+    assert f"<!-- #71: {WHY} -->" in section
+
+
+def test_an_uncommitted_fragment_reusing_a_released_name_names_no_pr(tmp_path: Path):
+    root, git = _git_checkout(tmp_path)
+    (root / "docs" / "changelog.d" / "exempt-helper.md").write_text(
+        f"no-user-effect: {WHY}\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: helper (#9)")
+    git("rm", "-q", "docs/changelog.d/exempt-helper.md")
+    git("commit", "-q", "-m", "chore(release): fold 1.1.0 (#10)")
+    (root / "docs" / "changelog.d" / "exempt-helper.md").write_text(
+        "no-user-effect: a new helper nobody has committed yet moves nothing.\n", encoding="utf-8")
+    result = _run(root)
+    assert result.returncode == 1
+    assert "cannot be written" in result.stderr

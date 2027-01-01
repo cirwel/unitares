@@ -165,6 +165,9 @@ ordinary install does not need them.
 | `GOVERNANCE_WARMUP_STRUCTURAL_GRACE` | `'true'` | — | config/governance_config.py |
 | `UNITARES_ACTOR_WORK_TOOL_STATS` | `'1'` | Return True when behavioral tool stats read clean actor DB work tools | src/behavioral_sensor.py |
 | `UNITARES_AGENT_LOCK_BACKEND` | `'advisory'` | Select the agent-lock backend: Postgres advisory locks or fcntl file locks | src/state_locking.py |
+| `UNITARES_AGENT_MAIL_CONFIG` | `''` | Path of a unitares-mail config.json (url, token) for agent_mail, used instead of the URL and token variables; owned by the server's user, mode 0600, not a symlink | src/agent_mail.py |
+| `UNITARES_AGENT_MAIL_TOKEN` | `''` | Bearer token agent_mail sends to UNITARES_AGENT_MAIL_URL; set both or neither, and not with UNITARES_AGENT_MAIL_CONFIG | src/agent_mail.py |
+| `UNITARES_AGENT_MAIL_URL` | `''` | Agent mailbox (email-ingress Worker) base URL for agent_mail; https, or http on loopback. Unset, with no UNITARES_AGENT_MAIL_CONFIG, agent_mail is off | src/agent_mail.py |
 | `UNITARES_AIC_SIGNING_KEY` | `None (no reader fallback)` | Load the server signing key (identity attestations and dialectic resolution receipts) from a seed, or from the env var | src/identity/agent_identity_credential.py |
 | `UNITARES_ANCHORS_DIR` | `None (no reader fallback)` | Return the anchors directory path | src/identity/substrate.py, src/resident_progress/registry.py |
 | `UNITARES_AUDIT_LOG` | `None (no reader fallback)` | — | src/audit_log.py |
@@ -237,6 +240,8 @@ ordinary install does not need them.
 | `UNITARES_GOVERNED_EFFECT_BINDING` | `None (no reader fallback)` | Return whether effect binding is enabled for this type; unset is off | src/http_routes/effects.py |
 | `UNITARES_GOVERNED_EFFECT_BINDING_AGENT_SPAWN` | `None (no reader fallback)` | Default-off per-effect binding gate for agent_spawn | src/http_routes/effects.py |
 | `UNITARES_GOVERNED_EFFECT_BINDING_FILE_WRITE` | `None (no reader fallback)` | Default-off per-effect binding gate for file_write | src/http_routes/effects.py |
+| `UNITARES_GROK_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_GROK_MODEL` | `''` | Default model for grok:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_HARNESS_ONBOARDING` | `''` | Whether a harness may ask this server for an identity: ``welcome`` or ``agent_only``; unset, ``welcome`` on loopback and ``agent_only`` beyo | src/identity/harness_onboarding.py |
 | `UNITARES_HEALTH_PROBE_INTERVAL_SECONDS` | `None (no reader fallback)` | Periodically run the deep health check and cache the result | src/background_tasks.py |
 | `UNITARES_HERMES_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
@@ -264,6 +269,8 @@ ordinary install does not need them.
 | `UNITARES_METADATA_BACKEND` | `'postgres'` | — | src/agent_metadata_persistence.py |
 | `UNITARES_METADATA_WRITE_JSON_SNAPSHOT` | `'0'` | — | src/agent_metadata_persistence.py |
 | `UNITARES_MIRROR_SIGNAL_EMIT` | `'1'` | Phase 0 mirror-effectiveness instrumentation (mirror-effectiveness-measurement-v0) | src/mcp_handlers/response_formatter.py |
+| `UNITARES_MUSE_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_MUSE_MODEL` | `''` | Default model for muse:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_NX_FAIL_CLOSED` | `''` | read by _nx_fail_closed_enabled() | src/mcp_handlers/identity/persistence.py |
 | `UNITARES_OPERATOR_TOKEN` | `None (no reader fallback)` | read by main() | agents/github_observer/observer.py |
 | `UNITARES_ORCHESTRATOR_PROFILES` | `''` | Whether spawns go out as the orchestrator's launch profiles | src/mcp_handlers/support/host_adapter.py |

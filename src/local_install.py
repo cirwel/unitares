@@ -452,7 +452,7 @@ _SWITCHES = {
         "UNITARES_FILE_LEASES_ENABLED", "1", "0",
     ),
     "other_models": _Switch(
-        True, "Let `consult` ask Claude, Codex or Antigravity through the apps signed in here.\n"
+        True, "Let `consult` ask Claude, Codex, Antigravity, Hermes, Muse or Grok through the apps signed in here.\n"
         "# A question goes to one only when the agent asking allows an outside model.",
         "UNITARES_HOST_ADAPTER_ENABLED", "1", "0",
     ),

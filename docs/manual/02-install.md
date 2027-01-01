@@ -16,18 +16,16 @@ Using the [governance plugin](../integration/MCP_CLIENTS.md#plugins-and-skills)
 for Claude Code or Codex? Start `uvx unitares` in a terminal and skip that
 client in setup. The plugin connects to the running server.
 
-The first agent starts the server and later ones share it. If UNITARES already runs on
-this machine on port 8767, however it was installed, agents join that one. On
-Linux, one that another person runs under their own account is left alone and
-you get your own. If it runs on another port, set `UNITARES_LOCAL_PORT` to that
-port in each agent's entry; otherwise they start a second server with its own data.
+The first agent starts the server and later ones share it. Agents join any
+UNITARES already on port 8767, except, on Linux, one that another person's
+account runs. If yours is on another port, set `UNITARES_LOCAL_PORT` to it in
+each agent's entry; otherwise they start a second server with its own data.
 
-The first start downloads about 100 MB and creates the database. An agent may
-stop waiting for it (Claude Code does after 30 seconds), so on a slow connection
-type `uvx unitares` in a terminal once first.
+The first start downloads about 100 MB. An agent may stop waiting (Claude Code
+after 30 seconds), so run `uvx unitares` in a terminal first.
 
-Use `uvx unitares status` to find your settings and dashboard while the server
-is running. `uvx unitares stop` stops the local server and keeps your data.
+`uvx unitares status` shows your settings and dashboard while the server runs.
+`uvx unitares stop` stops it and keeps your data.
 
 ### What your version supports
 
@@ -98,16 +96,7 @@ Use the setting in the table for later starts. Changes take effect on restart.
 In Compose, an unset runtime means the stack does not select MiniLM by default.
 
 To update, run `uvx unitares stop`, then `uvx --refresh unitares`.
-
-To remove it, note the folder that `uvx unitares status` calls "Your data", then:
-
-```bash
-claude mcp remove unitares   # and codex mcp remove unitares; otherwise the next agent starts it again
-uvx unitares stop
-uv cache clean unitares
-```
-
-Your findings are still in that folder. Delete it too if you do not want them.
+To remove it, see [Operating](06-operating.md#remove-a-one-command-install).
 
 ## On a server
 

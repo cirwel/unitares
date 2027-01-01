@@ -14,6 +14,15 @@ stable. The release cut folds them in with this script, as its first step and
 before the version header is written, so `scripts/ci/changelog_coverage.py`
 keeps checking the assembled entry unchanged.
 
+An exemption fragment, `docs/changelog.d/exempt-<slug>.md`, is a pull request's
+claim that it changed nothing a release user can observe although it touched a
+shipped path (`scripts/ci/changelog_entry.py`). Its body is one reason and one
+sentence, `no-user-effect: <why>` or `superseded #N: <why>` for a revert of an
+unreleased change. The fold writes it into the release entry as the
+`<!-- changelog-coverage-exempt: #N reason -->` line the coverage gate reads,
+with the sentence on a comment line below it, taking N from the commit that
+added the file. It refuses to fold one whose pull request it cannot name.
+
 Usage:
     python3 scripts/dev/changelog_assemble.py --check     # validate, exit 1 on a bad fragment
     python3 scripts/dev/changelog_assemble.py --preview   # print what would be folded in
@@ -57,6 +66,15 @@ SECTION_RANK = {heading: rank for rank, heading in enumerate(SECTIONS.values())}
 # Files in the fragment directory that are not fragments.
 NOT_FRAGMENTS = {"README.md"}
 
+# `exempt-<slug>.md`: a declaration, not an entry. Reasons come from the
+# coverage gate's closed set, less the two a pull request cannot declare for
+# itself: release-chore (release bookkeeping, which the cut excludes by title
+# and changelog_entry.py by its VERSION or PUBLISHED_VERSION change) and
+# covered-elsewhere (a follow-up cites its number in the existing entry).
+EXEMPT_SECTION = "exempt"
+EXEMPTION = re.compile(r"^(no-user-effect|superseded #([1-9][0-9]*)):[ \t]+(\S.*)$", re.DOTALL)
+MIN_REASON_CHARS = 20
+
 FRAGMENT_NAME = re.compile(
     r"^(?P<section>[a-z]+)-(?P<slug>[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)\.md$"
 )
@@ -67,7 +85,10 @@ SUBSECTION = re.compile(r"^### (.+?)[ \t]*$")
 TRAILING_PR = re.compile(r"\(#(\d+)\)$")
 MERGE_PR = re.compile(r"^Merge pull request #(\d+)\b")
 PR_REF = re.compile(r"#(\d+)")
-NON_PROSE_CONTINUATION = re.compile(r"^\s*(?:```|~~~|[-*+]\s|\d+\.\s)")
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+# Only an exact rename (`git mv`) carries a fragment's PR to its new name.
+RENAME_SIMILARITY = "100%"
+NON_PROSE_CONTINUATION = re.compile(r"^\s*(?:```|~~~|[-*+]\s|\d+\.\s|<!--)")
 
 
 @dataclass(frozen=True)
@@ -77,40 +98,88 @@ class Fragment:
     body: str     # stripped of surrounding blank lines
 
 
-def _fragment_pr(root: Path, rel: str) -> int | None:
-    """PR number from the most recent first-parent commit that added `rel`."""
-    if not (root / ".git").exists():
-        return None
+@dataclass(frozen=True)
+class Exemption:
+    path: Path
+    pr: int | None      # the pull request that added the file
+    reason: str         # no-user-effect or superseded
+    supersedes: int | None
+    why: str            # one paragraph
+
+    def lines(self) -> list[str]:
+        """The release-entry lines; call only with `pr` known."""
+        numbers = [self.supersedes, self.pr] if self.supersedes else [self.pr]
+        refs = ", ".join(f"#{n}" for n in numbers)
+        return [*(f"<!-- changelog-coverage-exempt: #{n} {self.reason} -->" for n in numbers),
+                f"<!-- {refs}: {self.why} -->"]
+
+
+def fragment_origins(root: Path, paths: list[str], ref: str = "HEAD") -> dict[str, int | None]:
+    """For each fragment path, the PR that first added it (None when no commit
+    that added it names a PR).
+
+    Walks the first-parent history of the fragment directory newest first,
+    with each merge shown against its first parent, and follows a file back
+    only through an exact rename (`git mv`): 100% similarity, a delete and an
+    add in one commit. A new file, even with text like an existing or deleted
+    one, stays its own, and so does an entry rewritten under a new name.
+    (`git log --follow` pairs a new file with an older one of similar text
+    and names the older file's PR.) `changelog_entry.py` reads renames the
+    same way. A file deleted before any add is found was written after the
+    history walked (an uncommitted file reusing an old name), so it has none.
+    """
+    origins: dict[str, int | None] = {path: None for path in paths}
+    if not paths or not (root / ".git").exists():
+        return origins
     proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "log",
-            "--first-parent",
-            "--follow",
-            "-n",
-            "1",
-            "--diff-filter=A",
-            "--format=%s",
-            "--",
-            rel,
-        ],
-        capture_output=True,
-        text=True,
+        ["git", "-C", str(root), "log", "--first-parent", "--diff-merges=first-parent",
+         f"--find-renames={RENAME_SIMILARITY}", "--name-status", "--format=%x00%s",
+         ref, "--", FRAGMENT_DIR.as_posix()],
+        capture_output=True, text=True,
     )
     if proc.returncode != 0:
-        return None
-    subject = proc.stdout.strip()
-    match = MERGE_PR.match(subject) or TRAILING_PR.search(subject)
-    return int(match.group(1)) if match else None
+        return origins
+    tracked = {path: path for path in paths}  # current path -> name in older history
+    for block in proc.stdout.split("\0")[1:]:
+        if not tracked:
+            break
+        subject, _, changes = block.partition("\n")
+        added: set[str] = set()
+        deleted: set[str] = set()
+        renamed: dict[str, str] = {}  # new name -> old name, within this commit
+        for line in changes.splitlines():
+            fields = line.split("\t")
+            if fields[0].startswith("A") and len(fields) == 2:
+                added.add(fields[1])
+            elif fields[0].startswith("D") and len(fields) == 2:
+                deleted.add(fields[1])
+            elif fields[0].startswith("R") and len(fields) == 3:
+                renamed[fields[2]] = fields[1]
+                deleted.add(fields[1])
+        # Decide each file from the commit's state as a whole: a rename into a
+        # name wins over an add of the name it left.
+        for current, name in list(tracked.items()):
+            if name in renamed:
+                tracked[current] = renamed[name]
+            elif name in added:
+                match = MERGE_PR.match(subject) or TRAILING_PR.search(subject)
+                origins[current] = int(match.group(1)) if match else None
+                del tracked[current]
+            elif name in deleted:
+                del tracked[current]
+    return origins
+
+
+def _origin_pr(root: Path, rel: str) -> int | None:
+    return fragment_origins(root, [rel])[rel]
 
 
 def _attach_pr(body: str, pr: int | None) -> str:
     """Append the introducing PR number to the first bullet's prose paragraph."""
     if pr is None:
         return body
-    cited = {int(n) for n in PR_REF.findall(body)}
+    # Only prose cites: the coverage gate ignores numbers inside comments.
+    cited = {int(n) for n in PR_REF.findall(HTML_COMMENT.sub("", body))}
     if pr in cited:
         return body
     lines = body.splitlines()
@@ -143,9 +212,36 @@ def fragment_paths(root: Path) -> list[Path]:
                   if p.is_file() and p.relative_to(directory).as_posix() not in NOT_FRAGMENTS)
 
 
-def load(root: Path) -> tuple[list[Fragment], list[str]]:
-    """(valid fragments, problems). Any problem means nothing may be folded in."""
+def parse_exemption(text: str) -> tuple[str, int | None, str] | str:
+    """(reason, superseded PR or None, sentence) from an exemption body, or
+    the complaint. `changelog_entry.py` applies the same rules on the PR."""
+    text = " ".join(text.split())
+    match = EXEMPTION.match(text)
+    if not match:
+        return ("an exemption's body is `no-user-effect: <why>` or "
+                "`superseded #N: <why>`, one reason and one sentence")
+    reason, supersedes, why = match.group(1), match.group(2), match.group(3)
+    if len(why) < MIN_REASON_CHARS:
+        return "say in a sentence what changed and why no release user can observe it"
+    if "--" in why:
+        return ("the sentence may not contain `--`, which would end the HTML "
+                "comment it is folded into")
+    return reason.split(" ")[0], int(supersedes) if supersedes else None, why
+
+
+def _exemption(root: Path, path: Path, rel: str, problems: list[str]) -> Exemption | None:
+    parsed = parse_exemption(path.read_text(encoding="utf-8"))
+    if isinstance(parsed, str):
+        problems.append(f"{rel}: {parsed}")
+        return None
+    reason, supersedes, why = parsed
+    return Exemption(path, _origin_pr(root, rel), reason, supersedes, why)
+
+
+def load_all(root: Path) -> tuple[list[Fragment], list[Exemption], list[str]]:
+    """(entries, exemptions, problems). Any problem means nothing may be folded in."""
     fragments: list[Fragment] = []
+    exemptions: list[Exemption] = []
     problems: list[str] = []
     for path in fragment_paths(root):
         rel = path.relative_to(root).as_posix()
@@ -161,10 +257,15 @@ def load(root: Path) -> tuple[list[Fragment], list[str]]:
                 "digits and hyphens")
             continue
         section = match.group("section")
+        if section == EXEMPT_SECTION:
+            exemption = _exemption(root, path, rel, problems)
+            if exemption:
+                exemptions.append(exemption)
+            continue
         if section not in SECTIONS:
             problems.append(
                 f"{rel}: unknown section {section!r}; use one of: "
-                + ", ".join(SECTIONS))
+                + ", ".join([*SECTIONS, EXEMPT_SECTION]))
             continue
         body = path.read_text(encoding="utf-8").strip("\n").rstrip()
         if not body.strip():
@@ -181,8 +282,14 @@ def load(root: Path) -> tuple[list[Fragment], list[str]]:
                 f"{rel}: a fragment may not contain a heading ({headings[0]!r}); "
                 "the file name chooses the section")
             continue
-        body = _attach_pr(body, _fragment_pr(root, rel))
+        body = _attach_pr(body, _origin_pr(root, rel))
         fragments.append(Fragment(path, SECTIONS[section], body))
+    return fragments, exemptions, problems
+
+
+def load(root: Path) -> tuple[list[Fragment], list[str]]:
+    """(valid entry fragments, problems); exemptions are validated, not returned."""
+    fragments, _exemptions, problems = load_all(root)
     return fragments, problems
 
 
@@ -214,7 +321,8 @@ def _unreleased_bounds(lines: list[str]) -> tuple[int, int]:
     return start, end
 
 
-def assemble_text(text: str, fragments: list[Fragment]) -> str:
+def assemble_text(text: str, fragments: list[Fragment],
+                  exemptions: list[Exemption] | None = None) -> str:
     """The changelog with every fragment folded into `## [Unreleased]`.
 
     A fragment joins the top of its existing subsection, matching the newest-
@@ -260,6 +368,15 @@ def assemble_text(text: str, fragments: list[Fragment]) -> str:
             new = [f"### {heading}\n", *block, "\n"]
         lines[insert_at:insert_at] = new
 
+    if exemptions:
+        start, end = _unreleased_bounds(lines)
+        block = [line + "\n"
+                 for exemption in sorted(exemptions, key=lambda e: e.path.name)
+                 for line in exemption.lines()]
+        if lines[end - 1].strip():
+            block.insert(0, "\n")
+        lines[end:end] = block
+
     return "".join(lines)
 
 
@@ -282,16 +399,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
-    fragments, problems = load(root)
+    fragments, exemptions, problems = load_all(root)
     if problems:
         _print_problems(problems)
         return 1
 
     if args.check:
-        print(f"[changelog-assemble] {len(fragments)} fragment(s), all valid")
+        also = f" and {len(exemptions)} exemption(s)" if exemptions else ""
+        print(f"[changelog-assemble] {len(fragments)} fragment(s){also}, all valid")
         return 0
 
-    if not fragments:
+    if not fragments and not exemptions:
         print("[changelog-assemble] no fragments to fold in")
         return 0
 
@@ -302,20 +420,34 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"<!-- {member.path.relative_to(root).as_posix()} -->")
                 print(member.body)
             print()
+        for exemption in sorted(exemptions, key=lambda e: e.path.name):
+            print(f"<!-- {exemption.path.relative_to(root).as_posix()} -->")
+            if exemption.pr is None:
+                print(f"(pull request unknown until merged) {exemption.reason}: {exemption.why}")
+            else:
+                print("\n".join(exemption.lines()))
         return 0
+
+    unnamed = [e for e in exemptions if e.pr is None]
+    if unnamed:
+        _print_problems([
+            f"{e.path.relative_to(root).as_posix()}: no first-parent commit that "
+            "added it names a pull request, so its exemption line cannot be "
+            "written; fold in a checkout where it is merged" for e in unnamed])
+        return 1
 
     changelog = root / CHANGELOG
     try:
-        updated = assemble_text(changelog.read_text(encoding="utf-8"), fragments)
+        updated = assemble_text(changelog.read_text(encoding="utf-8"), fragments, exemptions)
     except ValueError as error:
         print(f"[changelog-assemble] {error}", file=sys.stderr)
         return 1
     changelog.write_text(updated, encoding="utf-8")
-    for member in fragments:
+    for member in [*fragments, *exemptions]:
         member.path.unlink()
-    print(f"[changelog-assemble] folded {len(fragments)} fragment(s) into "
-          f"`## [Unreleased]` and deleted them; stage the changelog and the "
-          f"deletions together")
+    print(f"[changelog-assemble] folded {len(fragments)} fragment(s) and "
+          f"{len(exemptions)} exemption(s) into `## [Unreleased]` and deleted "
+          f"them; stage the changelog and the deletions together")
     return 0
 
 

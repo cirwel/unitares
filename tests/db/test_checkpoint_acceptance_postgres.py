@@ -357,6 +357,10 @@ async def test_migration_repairs_only_completed_waits(identities, exclude):
         tx = conn.transaction()
         await tx.start()
         try:
+            # Running the body twice puts an ALTER after an UPDATE in one
+            # transaction; fire 093's deferred version triggers immediately so
+            # no trigger events are pending when the ALTER runs.
+            await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
             # Recreate the pre-092 constraint without validating unrelated
             # fixtures on the shared database. The transaction rolls back.
             await conn.execute("""

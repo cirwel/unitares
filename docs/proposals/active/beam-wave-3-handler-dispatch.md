@@ -1,10 +1,16 @@
 # Wave 3 RFC: handler dispatch + identity middleware + dialectic resolution → BEAM
 
-**Status:** **COMMITTED AND OPEN — no active implementation; V0.6 scope RATIFIED** (re-read 2026-09-23, proposals audit). The commitment to proceed (V0.4, operator, 2026-06-25) stands; the (γ) narrow cut at `process_agent_update` was set aside 2026-06-28 (read the **V0.5 STATUS CORRECTION**). The operator signed GO-WITH-REDUCED-SCOPE on 2026-08-22 ([`wave-3-go-decision-2026-08-16.md`](../archive/wave-3-go-decision-2026-08-16.md) §4), which ratifies the **V0.6 SCOPE REDUCTION** below and **does not authorise an implementation start**; the smaller gate it owed ([`wave-3-reduced-scope-gate-v0.md`](wave-3-reduced-scope-gate-v0.md)) was unratified at the re-read and has since been ratified by operator signature on 2026-09-27 (that document's §9). The V0.6 heading and the ⛔ lines inside it are the text as proposed on 2026-08-17 and are kept unchanged. **Successor cut (2026-12-24):** the operator approved a different cut at check-ins, intake only, in [`checkin-intake-on-beam-v0.md`](checkin-intake-on-beam-v0.md); it leaves identity and assessment in Python and does not reopen the (γ) cut.
+**Status:** committed and open. No implementation is authorised.
 
-Earlier status (2026-08-17): ⛔V0.6 an **unratified proposal**, the title's three-leg scope unchanged until the operator signs; superseded by the 2026-09-23 re-read.
+- **Commitment.** The operator committed Wave 3 to proceed on 2026-06-25 (parent roadmap V0.4 RESOLUTION), on the coordination and ownership argument, with latency retired as a decision gate. Only the operator retracts it.
+- **Scope.** The operator signed GO-WITH-REDUCED-SCOPE on 2026-08-22 ([`wave-3-go-decision-2026-08-16.md`](../archive/wave-3-go-decision-2026-08-16.md) §4). That ratifies the V0.6 scope below and does not authorise an implementation start.
+- **Gate.** The smaller gate V0.6 owed is [`wave-3-reduced-scope-gate-v0.md`](wave-3-reduced-scope-gate-v0.md), ratified by operator signature on 2026-09-27. It carries the reduced disconfirmer set, the rederived exit criteria, the operator rulings of 2026-08-29 and the window records for this scope.
+- **Successor cut (2026-12-24).** The operator approved a different cut at check-ins, intake only, in [`checkin-intake-on-beam-v0.md`](checkin-intake-on-beam-v0.md). It leaves identity and assessment in Python and does not reopen the (γ) cut.
+- **Earlier text.** The full RFC before this condensation, with the v0.3 to v0.3.5 change notes, the 2026-05-20 and 2026-06-12 status folds and the V0.5 correction in full, is at [commit `20cf4efe9`](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-wave-3-handler-dispatch.md). Disconfirmer letters changed once, at v0.3: v0.2 (A/B/D/E/F/G) are v0.3 (A/B/C/D/E/F).
 
 ## V0.6 SCOPE REDUCTION (2026-08-17) — PROPOSED, UNRATIFIED
+
+**Ratified 2026-08-22.** The heading and the ⛔ lines in this section are the text as proposed on 2026-08-17, kept unchanged. Later findings are marked with their dates.
 
 ⛔**Nothing here is a decision.** This section proposes the scope reduction that §11 criterion 8
 requires, so the operator has something concrete to accept or reject. Until it is signed in
@@ -20,26 +26,18 @@ nothing for that path). That is sufficient for the halt and requires no argument
 ⚠️**Unresolved contradiction, flagged not settled.** `beam-wave-3-gamma-hybrid-v0.md:5-8,225,298`
 cites `docs/handoffs/wave-3-state-ownership-redteam-2026-06-28.md` as an existing artifact from a
 three-lane red-team that enumerated ~11 surfaces and disposed of surface I as "STAY Python;
-socket-coupled". This RFC's v0.3.5 fold instead calls the 2026-06-28 pass **prep**, with "the
+socket-coupled". This RFC's v0.3.5 change note ([earlier text](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-wave-3-handler-dispatch.md)) instead calls the 2026-06-28 pass **prep**, with "the
 reducibility verdicts and the halt/reopen decision remain the operator-led red-team's". The repo
 asserts both that the red-team ran and that it has not. ⛔Adjudicate this before reading criterion 8
 either way — the cited artifact is in neither `master` nor any branch.
-⛔**Corrected 2026-08-22.** The worksheet is named at `:305`, not `:210` (`:210` is the V0.4
+⛔**Corrected 2026-08-22** (line numbers in the [earlier text](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-wave-3-handler-dispatch.md)). The worksheet is named at `:305`, not `:210` (`:210` is the V0.4
 historical status line and names no worksheet), and it is
 `docs/handoffs/wave-3-state-ownership-redteam-**prep**-2026-06-28.md` — which v0.3.5 explicitly
 calls *prep*, not the red-team. (D)'s named artifact is `wave-3-state-ownership-redteam-<date>.md`.
 **Committing the prep worksheet therefore removes NO halt clause**; it supplies evidence toward the
 adjudication only.
 
-⚠️**A previous draft of this section claimed that commissioning the artifact "would CONFIRM the
-halt, not clear it." That is withdrawn.** It predicted what an independent lane would conclude by
-reading the very §3.1 the lane exists to check independently — the self-referentiality defect
-§0(D) was rewritten in v0.3.2 specifically to close. Note also that §11 criterion 8's own text is a
-*reducibility* test ("no irreducible per-request semantics beyond the eight"), not a count test;
-§3.1 row I is labelled **"CANDIDATE 9th — pending (D) red-team confirmation"** with a hedged
-"**Likely** IRREDUCIBLE", and its Write column is `n/a (read-gate)`. A red-team could defensibly
-return "eight state surfaces, exhaustive; I is an authz predicate, out of inventory scope." **That
-verdict is the red-team's to reach, not this section's to assume.**
+§11 criterion 8 is a *reducibility* test ("no irreducible per-request semantics beyond the eight"), not a count test. §3.1 row I is labelled a candidate, and its Write column is `n/a (read-gate)`. A red-team could return "eight state surfaces, exhaustive; I is an authz predicate, out of inventory scope". That verdict is the red-team's to reach, not this section's.
 
 The exit this RFC already names is scope reduction: **remove identity middleware from Wave 3**, at
 which point (D) — a gate about the identity-middleware port — has no subject.
@@ -60,10 +58,7 @@ coordination functions and does not fit the criterion-9 cap.
 
 ### The proposed slice: stuck-session detection and reassignment decisions
 
-⚠️**Corrected after council review 2026-08-17.** A previous draft justified this slice as *"BEAM
-already owns the writes, only the decision logic is still Python."* **That is false for the very
-function the slice centres on**, and it sized the work as mechanical when it is not. The corrected
-justification is the opposite one, and it is stronger.
+The reason to take this slice is a hazard, not cheapness. (Council review on 2026-08-17 refuted an earlier claim that BEAM already owns these writes.)
 
 **`auto_resolve_stuck_sessions` is a second, unguarded writer.** It does not touch BEAM at all —
 the only `BEAM` tokens in `auto_resolve.py` are three comments. Its writes go straight to
@@ -81,9 +76,7 @@ derived for, Invariant 5's `SYNTHESIS→RESOLVED` transition, and is not stretch
 different write sequences and a different critical section. Recorded in
 `wave-3-reduced-scope-gate-v0.md` §6.1, which the go-decision handed this question to.
 
-⚠️**The strikethrough above is the point.** This table *asserted* (B) as the fix for these rows,
-and that assertion was never derived — it was inherited. A reader reaching for reserve-first here is
-reaching for a mechanism the operator declined to extend. ⛔The serialization design those writes
+The table once asserted (B) as the fix for these rows without deriving it. ⛔The serialization design those writes
 need is **not authorised by that ruling and is not owed yet**: the gate's §6.6 ruling is
 instrument-first, so the design question reopens only if the window reports collisions (gate §6.5,
 reopen condition named there).
@@ -151,13 +144,9 @@ Standing properties of the slice:
 no exit criteria, no re-derived (B) boundary budget for the new topology, no stop-sign revision.
 ⛔Signing V0.6 authorises the *scope*, not an implementation start; the smaller gate is owed first.
 
-⚠️**Update 2026-08-29 — the owed gate now has a draft, still unratified:**
-`docs/proposals/active/wave-3-reduced-scope-gate-v0.md` supplies a reduced disconfirmer set, rederived
-exit criteria and a re-derived boundary budget, and records why the original (B) multipliers do not
-transfer to a 10-minute periodic sweeper. ⛔It is a proposal, and it does not authorise building.
+**2026-09-27:** the owed gate is [`wave-3-reduced-scope-gate-v0.md`](wave-3-reduced-scope-gate-v0.md), now ratified. It records why the original (B) multipliers do not transfer to a 10-minute periodic sweeper. It does not authorise building.
 
-⚠️**§14's prereq lint does not bind this slice.** ⛔**Corrected 2026-08-22 — the engagement
-condition was previously stated backwards here.** `scripts/dev/check-wave3-ode-prereq.sh:24-27`
+⚠️**§14's prereq lint does not bind this slice.** ⛔**Corrected 2026-08-22.** `scripts/dev/check-wave3-ode-prereq.sh:24-27`
 exits 0 with "gate not engaged (pass)" when `elixir/handler_dispatch` is **absent**, so the lint
 engages only when that tree **exists**. The slice lands in the **existing**
 `elixir/lease_plane/` tree, so the ten-prereq CI guard never fires for it. Decide deliberately
@@ -195,56 +184,32 @@ v0.3 reclassification, a §5.2 boundary audit and a council pass without ever ex
 `auto_resolve_stuck_sessions` at `auto_resolve.py:102`, not 54-220; `check_timeout` at
 `dialectic_protocol.py:1216` on `master`, not 995-1031).
 
-⚠️**Two corrections to a previous draft of this paragraph.** It inferred that stale §5 rows make
-(D)'s re-derivability clause unsupportable — **a category error**: (D)'s eight surfaces are §3.1
-rows A–H (identity middleware), while the stale rows are §5 (dialectic). Different inventories,
-different gates; §5's sign-off is owed under "owed council passes", not under (D). And it stamped
-its line numbers "verified against `origin/master`" when they were read from a branch HEAD three
-commits behind — `check_timeout` is `:1216` on `master`, `:1215` on this branch. In a paragraph
-whose thesis is that stale references invalidate gate readings, that is the same defect it reports.
+These are §5 (dialectic) rows. (D)'s eight surfaces are §3.1 rows A–H, a different inventory and a different gate; §5's sign-off is owed under "owed council passes". `check_timeout` is at `dialectic_protocol.py:1216` on `master`.
 
-⛔The live worry survives both corrections, and is larger: **if §5 rotted this badly, §3.1's cites
+⛔The live worry is larger: **if §5 rotted this badly, §3.1's cites
 deserve the same audit before any (D) reading** — and that audit has not been run.
 
-## V0.5 STATUS CORRECTION (2026-08-16) — one design retired; the wave stays open
+## V0.5 STATUS CORRECTION (2026-08-16) — why the (γ) cut was shelved
 
-⚠️ **Read this scope limit first.** What follows retires **a cut, not the wave.** Wave 3's goal —
-BEAM owning coordination and state ownership — is committed and unretracted; only the operator
-retracts it. ⛔This section is not licence to file Wave 3 as settled, to read "not built" as "not
-wanted", or to demand a fresh justification before anyone resumes. Demand-gating a standing
-commitment is circular: it measures the absence of the unbuilt thing.
+⚠️ This retires **a cut, not the wave.** ⛔It is not licence to file Wave 3 as settled, to read "not built" as "not wanted", or to demand a fresh justification before anyone resumes. Demand-gating a standing commitment measures the absence of the unbuilt thing.
 
-⛔ **Weigh the (γ) evidence for what it is.** The retirement below rests substantially on a
-latency/cost comparison (~78ms of movable locked compute against a ~1031ms enrichment tail). Latency
-was explicitly **struck as a Wave-3 decision axis** by the operator on 2026-06-24 and again in the
-V0.4 resolution; the live axis is *stop accumulating workarounds*, plus coordination and aliveness.
-So the cost argument is a sound reason this **particular** cut was a poor target, and an unsound
-reason to conclude anything about the wave. The structural findings (in-process singletons, the
-inverted atomic seam, the identity FK) are the durable part and constrain *where* a future cut goes.
+The (γ) narrow cut at `process_agent_update` was the only shape carried to implementation. It was shelved on 2026-06-28 on live telemetry ([`beam-wave-3-gamma-hybrid-v0.md`](../archive/beam-wave-3-gamma-hybrid-v0.md) §0c). In the slowest 1% of n=2169 check-ins, the locked compute the cut would move is ~78ms, while the ~1031ms tail is the enrichment pipeline. ⛔Latency was struck as a Wave 3 decision axis (2026-06-24, and again in V0.4), so that cost argument says this cut was a poor target and says nothing about the wave.
 
-Two things had drifted apart in this file, and a reader arriving at the old header got the wrong posture:
+The durable part is structural, and it constrains *where* a future cut goes:
 
-- **The decision** — parent-roadmap **V0.4 RESOLUTION** (operator, 2026-06-25) — committed Wave 3 to proceed on the coordination/ownership argument and retired latency as a decision gate. That stands; only the operator retracts it.
-- **The design** — the (γ) narrow cut, the only shape carried to implementation — was **shelved three days later** on live telemetry, not on preference. Full record: [`beam-wave-3-gamma-hybrid-v0.md`](../archive/beam-wave-3-gamma-hybrid-v0.md) §0c.
+- `run_enrichment_pipeline` reads six or more in-process singletons, so it cannot be a stateless RPC.
+- The atomic seam is inverted: the durable persist runs outside the lock and the status transition does not, which opens an unsafe-direction crash window with no reconciler.
+- The `core.agent_states.identity_id` FK forbids cross-runtime atomic identity plus state.
 
-**Why it was shelved** (`[checkin_phases]`, n=2169 live check-ins). In the slowest 1% of `process_agent_update`, the locked compute the cut would move to BEAM is **~78ms**, while the **~1031ms tail is the enrichment pipeline** — the cut did not target the cost. Three structural blockers stand independently of that number: `run_enrichment_pipeline` reads six-plus in-process singletons and so cannot be a stateless RPC; the atomic seam is inverted (the durable persist already runs outside the lock, the status transition does not), which opens an unsafe-direction crash window with no reconciler; and the `core.agent_states.identity_id` FK forbids cross-runtime atomic identity+state.
+Both Python wins the shelve named are closed. #1225 bounded the KG search in `enrich_mirror_signals` (`UNITARES_KG_SEARCH_TIMEOUT_S`, default 0.25s); the remaining enrichments measure under 16ms mean. The 404ms-versus-2751ms event-loop gap was a stale-window artefact.
 
-**Both Python wins the shelve named are now closed** — neither is outstanding work:
-
-1. *Enrichment tail* — closed by **#1225**, and not by the parallelization §0c suggested. Per-enrichment telemetry isolated `enrich_mirror_signals` as the sole slow stage; the bounded KG-search guard is live (`UNITARES_KG_SEARCH_TIMEOUT_S`, default 0.25s, `src/mcp_handlers/updates/enrichments.py`). The remaining enrichments measure under 16ms mean, so parallelizing them was deliberately not done.
-2. *The 404ms-vs-2751ms event-loop-queue gap* — investigated, **no gap**. It was a stale-window artifact; on matched recent windows `audit.tool_usage` and `[checkin_phases]` p99 agree.
-
-**What this does not cover.** Wave 3a (read-only handlers) is a separate and completed wave — see [`resolved/beam-wave-3a-read-only-handlers.md`](../archive/beam-wave-3a-read-only-handlers.md); its handlers serve only argless/`tool_name`-only calls, arg-bearing calls delegate back to Python by design. Dialectic-on-BEAM shipped as a pure-compute/coordination port and is unaffected. Neither is evidence that this RFC's write-path port advanced.
-
-**On resuming.** No new premise is owed — the commitment already is the premise. The useful history is that this RFC went through four redrafts against an *unchanged* substrate argument, which is a reason to bring a **different cut** rather than a fifth redraft of the same one. The §0c structural findings are the map of where not to cut; they do not close the territory.
-
-**Historical status line, preserved verbatim (V0.4, 2026-06-25):** ACTIVE — COMMITTED TO IMPLEMENTATION per parent-roadmap **V0.4 RESOLUTION (operator decision, 2026-06-25)**. The v0.3.4 (α) defer is superseded: latency was retired as a Wave 3 *decision* gate (every measured floor resolved Python-side; the gate was structurally undecidable), and Wave 3 is committed to proceed on the coordination/ownership argument. The §14 measurement window (PR #599) it had deferred behind also closed on schedule (~2026-06-24); its data may inform design but no longer gates the decision. The **technical correctness gates remain owed before any cutover merges** — see "Implementation entry + owed council passes" below. Body preserved at v0.3.4 (§11 criterion-10 pin + reassignment event stream, 2026-06-11; v0.3.3 §5.2-audit fold 2026-06-10). Full redraft superseding v0.2 (which superseded v0.1.x). Each prior version is preserved on its branch as a historical record. v0.3 closes the architectural irony the v0.2 council surfaced: cache coherence and feature-flag state move off PostgreSQL into BEAM-native ETS, so the RFC stops piling new PG-coordination load onto the substrate it exists to relieve.
+Wave 3a (read-only handlers, [`beam-wave-3a-read-only-handlers.md`](../archive/beam-wave-3a-read-only-handlers.md)) is a separate, completed wave, and dialectic-on-BEAM shipped as a compute and coordination port. Neither is evidence that this RFC's write-path port advanced. No new premise is owed to resume: bring a **different cut** rather than a fifth redraft of this one.
 
 ## Implementation entry + owed council passes (v0.4, 2026-06-26)
 
-> **Partly executed; see V0.5 above — the sequencing is paused, not cancelled.** Step 1's additive infra landed (`audit.coordination_measurements`, the `core.identities_shadow` / `core.agents_shadow` comparator tables, the saga DDL). **Step 2 never ran** — both shadow tables hold zero rows, so no divergence window was ever opened and Python remains sole writer. Step 3 was never reached. Kept as the design record; a resumption may reuse or replace it.
+> **Partly executed; the sequencing is paused, not cancelled.** Step 1's additive infra landed (`audit.coordination_measurements`, the `core.identities_shadow` / `core.agents_shadow` comparator tables, the saga DDL). **Step 2 never ran** — both shadow tables hold zero rows, so no divergence window was ever opened and Python remains sole writer. Step 3 was never reached. Kept as the design record; a resumption may reuse or replace it.
 
-The decision is closed; the design is wide open and adversarially reviewable (parent v0.4 §"honesty guardrail"). Sequencing, safest-first — each runs **alongside** Python and changes nothing user-facing until proven:
+Sequencing, safest-first — each runs **alongside** Python and changes nothing user-facing until proven:
 
 1. **Additive infra, zero cutover risk (start here).** §6 `audit.coordination_measurements` table, §8 shadow-divergence DDL + comparator, §9 saga-state DDL. New tables + BEAM modules in shadow mode; Python remains the sole writer. No handler is cut over.
 2. **Shadow soak.** Run the BEAM identity/dialectic ports in shadow, compare against Python per §8.2 (three divergence kinds) until byte-identical per §7.2 over the §8.3 window.
@@ -262,168 +227,13 @@ The decision is closed; the design is wide open and adversarially reviewable (pa
 **Wave 0 channel:** `audit.coordination_events` exists with `event_type ~ '^(coordination_failure)(\.[a-z_]+)+$'` CHECK constraint; zero rows as of 2026-05-09. The constraint scopes the table to failure events only — informational latency lives in the parallel channel introduced in §6.
 **Single-writer surface:** Identity / onboarding (per `CLAUDE.md` "Before Starting Work on a Single-Writer Surface") spans this entire RFC plus its prereq PRs. Branch from this RFC's head before any parallel work.
 
-## Post-v0.3.2 status fold (2026-05-20)
-
-Two non-Wave-3-specific prerequisites moved after this RFC was drafted:
-
-- **Resident Phase B is already open.** PR #476 merged 2026-05-20 UTC after the
-  lease-plane evaluator returned PROMOTABLE with controlled drill evidence.
-  §4 option (α) is revised from "open resident Phase B" to "reuse existing
-  resident enforcement where it actually applies"; it is not evidence for
-  unrelated agent-state surfaces.
-- **Lease RPC instrumentation uses the existing client module.** PR #480 added
-  per-call recorder hooks in `src/lease_plane/client.py`; PR #481 persists
-  acquire p50/p99 snapshots to `metrics.series`. §6/§14 PR #6 should build on
-  that recorder if it still needs the `audit.coordination_measurements`
-  channel.
-
-## §14 prereq execution status fold (2026-06-12)
-
-Bookkeeping only — no spec change, no redraft; the (α) deferral binds until
-the PR #599 window closes (~2026-06-24). Rows executed so far, in landing
-order:
-
-- **Row 1** — shadow DDL (migrations 043/044), comparator/replay tooling,
-  event-type constants, ODE profile, and the §5.2 boundary-cost audit
-  (v0.3.3 fold above).
-- **Row 3** — `governance_core/coordination_events_helpers.py` +
-  `scripts/dev/check-boundary-event-helpers.sh`.
-- **Row 6** — `audit.coordination_measurements` bridge + retention; PR #599
-  opened the 14-day window 2026-06-10.
-- **Row 9** — dialectic baseline pin + reassignment event stream, PR #626
-  (v0.3.4 fold above).
-- **Row 10** — transport 503 emission + sliding-window breach aggregator
-  (inert behind `WAVE3_CUTOVER_503_AGGREGATOR`) + consumer retry-on-503
-  (SDK async/sync clients, `post_finding`), PR #628. `src/mcp_transport.py`
-  is the §3.2 single source; cross-repo consumers (dispatch worker, plugin)
-  remain follow-ups in their own repos.
-- **Row 4** — `tests/integration/test_identity_path2_ipua_pin_pipeline.py`
-  per §7.3: end-to-end `handle_onboard_v2` through the real PATH 7 pin
-  lookup and resolution-source contextvar, pinning the strict-mode
-  passthrough invariant (`agent_id`/`agent_uuid` are proof), the no-proof
-  strict fresh-mint + alert, pin-left-intact on strict refusal, and the
-  log-mode resume. `drive_onboard` is the §7.3 swap point for the BEAM-side
-  parity run.
-
-Remaining: **row 5** (golden captures — parked while PR #619's response
-envelope is in flight), **rows 2 / 7 / 8a / 8b** (Wave-3-specific
-implementation — paused under (α); 8b additionally gated on the row-6
-14-day window by `check-wave3-prereq-data-window.sh`).
-
-## What changed in v0.3.5 (vs v0.3.4) — §3.1 surface-inventory factual corrections (2026-06-28)
-
-Factual corrections only (no architecture redraft; the (α) deferral still binds). A runtime
-re-derivation pass against the *live* code/DB — prep for the (D) state-ownership red-team —
-found two §3.1 errors and surfaced a candidate ninth surface. Recorded here so the canonical
-inventory is not wrong while the gate is pending; the **reducibility verdicts and the
-halt/reopen decision remain the operator-led red-team's**, per (D).
-
-1. **§3.1-H source-of-truth was wrong.** H listed `core.feature_flags` (PG) + §10 FeatureFlagWriter
-   as the current SoT. That table **does not exist in the live DB**; the honesty gates are read from
-   `config.governance_config.identity_strict_mode()` / `ipua_pin_check_mode()` (env/config
-   functions). `core.feature_flags` + FeatureFlagWriter are *unbuilt §10 target* state. Consequence:
-   porting H is **net-new durable coordination**, not a reduction — it must be counted on the
-   introduces-coordination side of disconfirmer (B), not the removes-tax side.
-
-2. **§3.1 was not exhaustive — candidate 9th surface (I) added.** `resolution.py`'s PATH 2.8 holds
-   the **substrate-anchored-UUID / UDS-peer-attestation gate** (SoT `core.substrate_claims`, exists
-   live; mechanism `verify_substrate_claim(peer_pid)` → `read_service_label(peer_pid)` = OS-kernel
-   peer-credential attestation). The RFC body mentions `substrate_claims` / `peer_pid` / UDS **zero
-   times**. It is identity-middleware-scoped (lives in the onboard resolution path) and **likely
-   irreducible**: kernel UDS attestation is bound to the OS process/socket boundary and cannot move
-   to GenServer state without replicating the peer-cred check at the BEAM boundary — verbatim the
-   (D) "irreducible per-request semantics" thesis. **Under (D)'s rules, a confirmed 9th surface
-   halts the gate and reopens the RFC.** PATH-enumeration also confirmed the other unmapped paths
-   fold (PATH 0 → H; PATH 2 PG-lookup → C/D read-tier with S21-a fail-closed → H; PATH 2.8's
-   token-rebind proper → E). Full worktree worksheet: `docs/handoffs/wave-3-state-ownership-redteam-prep-2026-06-28.md`.
-
-3. **(C) SDK candidates are stale — re-pin `hermes_mcp` → `anubis-mcp`.** The (C) desk-spike
-   (`docs/handoffs/wave-3-mcp-sdk-spike-2026-06-28.md`) found both RFC-named candidates outdated:
-   `mcp_elixir_sdk` and `hermes_mcp 0.14.1` (last release 2025-08-14, spec 2025-03-26). `hermes_mcp`
-   was forked/rebranded to **`anubis-mcp`**, which is the live path — v1.6.2 (2026-06-09), spec
-   **2025-06-18 + 2025-11-25 (Tasks)**, StreamableHTTP + OAuth 2.1. **(C) does not fire** (a current,
-   spec-fresh, streaming-capable SDK exists), but §6's SDK assumptions and the (C) clause's named
-   versions should re-pin to `anubis-mcp` (~~≥v1.6.2~~ **≥v2.0.0** — see below) at the
-   implementation gate. Optional hands-on Anthropic-streaming code spike remains to close that
-   clause beyond desk evidence.
-
-   ⚠️**Desk evidence refreshed 2026-08-30.** ⛔Recorded inline here rather than as a handoff
-   file, because `docs/handoffs/` is gitignored (`.gitignore:186`) and a document nobody can read
-   from the repository is not a record — see the gate's §6.4, where that same fact turns out to
-   undercut the (D) halt's first clause. The version above is stale by a major release: `anubis-mcp` is **v2.0.0 (2026-08-07)**, carrying two breaking changes —
-   deprecated **HTTP+SSE transports removed**, and **2024-11-05 dropped** with the floor moved to
-   **2025-03-26**. ⛔**(C) still does not fire, and is now better evidenced**: five releases in
-   late July 2026 plus a major in August is decisive against "no maintainer responsiveness", and a
-   floor moving forward is the opposite of spec drift. ⛔**The streaming clause remains
-   untested** — that is exactly what the hands-on spike this paragraph calls optional would
-   close, and no desk pass can reach it. ⚠️Unrecorded elsewhere: `anubis-mcp` is
-   **LGPL-3.0** against this repo's Apache-2.0; LGPL permits linking, so this is an open question
-   rather than a finding, but (C)'s criteria never mention licensing at all.
-
-   ⚠️**Why the hands-on spike still has not run (2026-08-30).** Not for want of a toolchain —
-   Elixir 1.18.4 / OTP 25 was built and executed in-session. `repo.hex.pm` and `builds.hex.pm` are
-   absent from the agent proxy's allow list (CONNECT answered 403), so `mix deps.get` cannot fetch
-   `anubis_mcp`; and `cloudwalk/anubis-mcp` cannot be attached as a session source to vendor it
-   from git instead. ⛔Both are environment policy, not properties of the SDK, and both are
-   operator-liftable — see the gate's §6.4 second correction for the exact asks.
-
-   ⛔**Superseded the same day:** that ask was wrong. `.github/workflows/elixir-tests.yml` already
-   runs `mix deps.get` + `mix test` on GitHub runners for five apps under `elixir/`, pulling from
-   hex and green on `master` — **hex is reachable from CI; only the agent session's proxy blocks
-   it.** The spike is a CI job on an existing lane, not a policy grant. Gate §6.4 third correction
-   carries the detail, including the execution-cost constraint on (C)'s *Anthropic*-streaming
-   clause.
-
-## What changed in v0.3.4 (vs v0.3.3)
-
-19. **§11 criterion 10 pinned (prereq PR #9 executed, 2026-06-11).** The (F) baseline is formally unpinnable — trailing 30-day window held 1 session vs the ≥30 the haltspec requires — so the pin records the halt condition plus 90d/all-time context rates. The deeper finding: (F)'s reassignment-rate metric had no measurement source (reassignments were transcript-only; zero matching `audit.events` rows all-time). `_apply_reviewer_reassignment` now emits `dialectic_reviewer_reassigned`, making the threshold settable from the emission's deploy forward. Volume recovery (dialectic-rework arc) is upstream of any future re-pin.
-
-## What changed in v0.3.3 (vs v0.3.2)
-
-§5.2 boundary-cost audit executed (§14 row-1 deliverable, 2026-06-10; committed summary at `docs/proposals/active/wave-3-section-5-2-boundary-audit-summary.md`, full analysis in the operator-local dated handoff). Measured: helper compute 0.04–23 µs/call vs crossing floor 3.2–3.5 ms (PR #599 baseline) — every helper is crossing-dominated by raw ratio, so call placement is the operative rule: bundled-in-§5.6 stays Python; standalone-from-§5.1 ports.
-
-16. **§5.2 → §5.3 reclassifications** (the `_compare_against_timeout` pattern, caught before any BEAM code lands): `_read_proposed_conditions`, `check_hard_limits` (regex-dialect golden gate; caller is the synthesis finalize path, handlers:1434 inside `handle_submit_synthesis`), `compute_signature`/`canonical_payload` (golden-vector **byte-parity** gate — the one load-bearing risk; documented fallback = a single bundled `sign_resolution` compute mode at 1 crossing/session; the golden corpus must include the three False-returning verification cases: `signature_version==1` rows, empty signature, empty api_key), `Resolution.hash`. `verify_signatures` goes **dual** (BEAM verifies at runtime; Python retains archival verification of stored v1/v2 resolutions). §5.3's `_parse_timestamp` row flips to PORTS — its caller is `auto_resolve` (§5.1); the literal twin of the v0.3 `_compare_against_timeout` correction. `DialecticMessage.sign` is NOT in the parity cluster: legacy per-message path with zero live call sites (uncapped sweep) — removal candidate at the gate, not a port.
-17. **§5.2 `condition_parser` row split**: `parse_condition` (pure) ports-or-bundles; `apply_condition` is async state-mutation taking `mcp_server` (resolution.py:59) — coordination, not computation; it moves under §5.1's `execute_resolution` port.
-18. **§5.2 calibration row corrected (council BLOCK fold)**: `backfill_calibration_from_dialectic` is its own MCP tool (top-level entry, not a helper-crossing question); `update_calibration_from_dialectic`(+`_disagreement`) are **live-wired** at handlers 1479/1481 (synthesis convergence branch) + calibration.py:243 — firing ≤1× per resolved session (~1/month at live volume): production-rare, not dead. Their crossing rides the synthesis-finalize surface (§5.1) at the implementation PR; no pre-gate action. An earlier draft called them imported-never-called — a head-capped-sweep artifact, council-refuted. Related flag: §5.1's line ranges have drifted (e.g. `handle_reassign_reviewer` starts at 1508, not 1389); refresh the line map at the implementation gate.
-
-## What changed in v0.3.2 (vs v0.3.1)
-
-v0.3 council (architect + code-reviewer + live-verifier) returned three CONCERNs, zero BLOCKs. Per §15 contract — no BLOCK + no new bias signature in §10 — this is not v0.4 substrate re-litigation territory. Mechanical findings landed as v0.3.1; design-decision findings are folded here as v0.3.2 against operator selection (2026-05-13).
-
-10. **§10.2 cold-ETS startup race closed both ways** (code-reviewer BUG 2). New `Unitares.HandlerDispatch.Readiness` GenServer gates handler dispatch on both writers signalling `:writer_warm`; cold reads can't happen mid-init through the dispatch path. Belt-and-suspenders: surfaces that bypass dispatch (observers, dashboards) get a documented `:cold` return contract — never `nil`, always `{:ok, value}` or `:cold`. ExUnit test `cold_ets_contract_test.exs` lands in new PR #8a alongside the contract.
-11. **§3.2 503-rate denominator named** (code-reviewer BUG 4). Transport emits `measurement.governance_mcp.request` to `audit.coordination_measurements` on every request accepted for proxying. Numerator + denominator share one source; rate is restart-recoverable from PG history. No process-memory counter; no cross-table join.
-12. **§9.3 recovery SELECT made explicit** (code-reviewer BUG 3). Exact query in §9.3; explicit filter discipline (`state NOT IN ('reverted')`); `pg_committed` included for crash-between-commit-and-ACK recovery.
-13. **§14 PR #8 split + PR #6 14-day mechanical gate** (code-reviewer BUG 5). PR #8 splits into 8a (BaselineWriter stub + Readiness + cold-ETS contract test, lands with #2) and 8b (wiring + reconciliation, gated on PR #6 14-day data window via `check-wave3-prereq-data-window.sh` CI lint). §11.5 is now mechanically enforced, not policy-enforced.
-14. **§0(D) operator-led red-team forcing function** (architect CONCERN on self-referentiality). (D)'s measurement source is no longer "§3 surface-by-surface analysis at gate" reading the same §3 the RFC wrote. Operator-led red-team session before gate, with live-verifier lane, written to dated artifact, MUST enumerate non-surfaces as well as surfaces. Gate halts on artifact missing, 9th surface found, or any of the eight not re-derivable from live code by the verifier.
-15. **§5.2 boundary-cost audit bundled into PR #1** (architect latent-v0.4 bias-trap flag). Same workstream as ODE profile; output `docs/handoffs/wave-3-section-5-2-boundary-audit-<date>.md`; reclassifications fold into §5.3 in a v0.3.x patch. Catches the under-counting habit before any BEAM code lands.
-
-## What changed in v0.3.1 (vs v0.3)
-
-v0.3 council mechanical findings (file:line drifts, missing §8 columns, present-tense framing for not-yet-existing files). See [PR #457 comment](https://github.com/cirwel/unitares/pull/457) for the full council synthesis.
-
-## What changed in v0.3 (vs v0.2)
-
-The v0.2 three-lane council returned: architect BLOCK on three structural items, code-reviewer CONCERN on four surgical items, live-verifier APPROVE with three minor line-drift items. The architect's load-bearing finding was that v0.2's §10 (versioned baselines + reconciliation) and §4 (advisory lock) added sustained PG-coordination load to the very substrate Wave 3 exists to relieve — the fifth bias signature across four iterations. v0.3 corrects all three architect items, all four code-reviewer items, and the three drifts.
-
-1. **§10 redesigned around BEAM-native ETS** (architect BLOCK item 3, the bias signature). The canonical live cache for baselines and feature flags is an ETS table inside the BEAM application; PostgreSQL is the durable backing store, not the hot read path. Reads from any BEAM handler are `:ets.lookup` (lock-free, microseconds, no PG round-trip). Writes go through a single GenServer that commits to PG transactionally and then updates ETS. Python doesn't have its own cache for these surfaces post-Wave-3 — Python compute paths receive whatever they need as request payload from BEAM. The PG-on-observe pattern v0.2 introduced is gone.
-2. **Disconfirmer (F) escape hatch removed** (architect BLOCK item 1). The "OR operator's written go-decision document explicitly accepts the slip" clause is dropped. >25% slip on any of {paper, fellowship, HLH, R2 Phase 2} halts Wave 3 unconditionally; re-opening requires re-scoping, not an acceptance memo.
-3. **Three new stop signs for v0.3-introduced failure modes** (architect BLOCK item 2). §12 #10 (saga GenServer.call deadlock if two sessions ever share an agent during the saga window), #11 (ETS-vs-PG divergence detected on slow reconciliation), #12 (`audit.coordination_measurements` partition pressure exceeding a stated rate without retention policy applied). v0.2's stop sign #9 (pub-sub lag) is retired because pub-sub is no longer load-bearing.
-4. **§8 comparator covers all live drift-candidate columns** (code-reviewer item 1, expanded in v0.3.1 from v0.3 council pass). `core.agents` adds `purpose / notes / tags / archived_at`, plus v0.3.1 adds `allow_rebind_after_exit / allow_concurrent_contexts`; `core.identities` adds `provisional_recorded_at`, plus v0.3.1 adds `disabled_at / last_activity_at / provisional_score_id / lineage_declared_at / lineage_demoted_at / lineage_last_eval_at / chain_obs_count` (the migration 036 lineage-lifecycle cluster + operational state). Verified against `\d core.agents` (16 cols) and `\d core.identities` (21 cols) 2026-05-13. Intentionally omitted: PK/identity columns, `created_at` / `updated_at` (would always drift on shadow-write lag), generated columns (`metadata_tsv`).
-5. **§9 saga adds `UNIQUE (session_id) WHERE state NOT IN ('reverted')`** (code-reviewer item 2). Prevents two pending sagas per session even when payload hashes differ.
-6. **§3.2 503 halt mechanism specified** (code-reviewer item 4). Counter is the `measurement.governance_mcp.503_emission` event in `audit.coordination_measurements`; halt direction is "complete step 3 (restore Python writers) before stopping"; SDK consumers (Watcher / Sentinel / dispatch) must honor `Retry-After` or use the response-body `retry_after_seconds` field, named in the prereq PR.
-7. **Disconfirmers re-lettered cleanly to A/B/C/D/E/F** (architect cleanliness CONCERN). v0.1.x's (C) was retired in v0.2 but the alphabet kept the gap; v0.3 closes it. Mapping for backward citations: v0.2 (A/B/D/E/F/G) → v0.3 (A/B/C/D/E/F).
-8. **Line cite drifts fixed** (verifier). `agent_auth.py:309-515` → `309-549`; `identity_step.py:365-474` honesty-gate range corrected to `384-474`. v0.3.1 corrects: `handlers.py:1185` → `1184-1185` (call site at 1184, critical-section block at 1185); `schema.sql:157` → `253` (the `core.dialectic_sessions` `updated_at` trigger relevant to §2(ii) `SELECT … FOR UPDATE` safety; 157 was an EISV column DDL).
-9. **`_compare_against_timeout` re-classified to PORTS-to-BEAM** (architect §5.3 CONCERN). Pure timestamp comparison is trivially native to Elixir's `DateTime`; calling Python for it would add a boundary crossing for arithmetic.
-
-The rest of the document — §2 lock-invariant inventory, §3 state-ownership matrix (modulo line-cite fixes), §5 dialectic split (modulo `_compare_against_timeout`), §7 test strategy, §6 boundary instrumentation namespaces — survives from v0.2.
-
 ---
 
 ## §0 Falsifying-evidence question
 
 > **What evidence would update us away from porting handler dispatch + identity middleware + dialectic resolution to BEAM?**
 
-Per `feedback_substrate-migration-status-quo-bias.md` and the symmetric warning in `beam-footprint-roadmap-v0.md` §"Why Read A, not Read B", both substrate enthusiasm and substrate resistance are biases. The disconfirmers below name what would actually halt Wave 3, with each threshold anchored to a measurement source.
+Per `feedback_substrate-migration-status-quo-bias.md` and the symmetric warning in `beam-footprint-roadmap-v0.md` §"Why Read A, not Read B" ([earlier text](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-footprint-roadmap-v0.md)), both substrate enthusiasm and substrate resistance are biases. The disconfirmers below name what would actually halt Wave 3, with each threshold anchored to a measurement source.
 
 The bias discipline lives in two places: (i) every threshold names its measurement source, and the gate halts if the source is missing; (ii) every new substrate cost the RFC introduces (PG queries, advisory locks, GenServer calls) is counted against disconfirmer (B)'s boundary-cost budget rather than treated as free. Item (ii) is what v0.3 corrects relative to v0.2.
 
@@ -438,6 +248,8 @@ Note on threshold derivations: the numerical anchors below ((A.1)'s 60%, (A.2)'s
 **(B) Boundary cost ≥ substrate tax removed.** `audit.coordination_measurements` channel (§6, prereq PR #6) shows sustained per-call boundary cost p50 ≥ lease-plane Phase A measured p50 × 2 OR p99 ≥ lease-plane Phase A measured p99 × 3 over a 14-day window. Anchor: ×2/×3 multipliers reflect Wave 3's heavier per-call payload (full request marshalling vs lease ack). The (B) budget MUST include all PG-touching coordination v0.3's design adds — specifically §4(β) advisory locks (per-write, bounded) and §9 saga PG transactions (per-resolution, bounded). v0.2's per-observe PG version-checks are gone. **Measurement source:** prereq PR #6 must produce ≥14 days of `audit.coordination_measurements` rows before disconfirmer (B) thresholds can be set. If <14 days at Wave 3 implementation gate, **gate halts on missing measurement** — no fallback default. **Baseline-locus caveat (council fold, PR #599):** Phase A baseline rows originate from drain-equipped long-lived processes (MCP server, residents); short-lived/hook callers sample-but-drop (bounded, counted in each row's `meta.samples_dropped_total`). Long-lived processes carry the documented anyio↔asyncio contention, so the baseline may skew toward the event-loop-contended locus — i.e. *upward*, raising the ×2/×3 thresholds and tilting (B) toward proceeding. Whoever sets thresholds at the gate must cross-check `samples_dropped_total` magnitude (and the all-process `metrics.series` p50/p99 channel) before fixing values.
 
 **(C) MCP SDK gate reverses.** Hands-on spike on `mcp_elixir_sdk` 1.0.1 or `hermes_mcp` 0.14.1 shows production-disqualifying failure (broken-on-Anthropic-streaming, MCP-spec drift, no maintainer responsiveness). Doubles disconfirmer (B)'s budget per §6.6's 4-crossing topology. **Measurement source:** spike result, recorded in `docs/handoffs/wave-3-mcp-sdk-spike-<date>.md` artifact before implementation gate. (Was (D) in v0.2.)
+
+    **Re-pin at the implementation gate (desk evidence 2026-08-30).** Both named SDKs are stale. `hermes_mcp` was forked and renamed `anubis-mcp`; pin **≥ v2.0.0** (2026-08-07), which removed the deprecated HTTP+SSE transports and moved the spec floor to 2025-03-26. ⛔(C) does not fire on desk evidence: the July releases and the August major are decisive against "no maintainer responsiveness". ⛔The Anthropic-streaming clause is untested; only a hands-on spike closes it, and it can run as a CI job on the existing `elixir-tests.yml` lane, which reaches hex (gate §6.4). ⚠️Open question, not a finding: `anubis-mcp` is LGPL-3.0 against this repo's Apache-2.0, and (C) never names licensing.
 
 **(D) State-ownership cutover structurally unsafe.** Identity middleware port (§3) surfaces irreducible per-request semantics that can't be moved to GenServer state without replicating coordination at the boundary. **Measurement source:** operator-led red-team session before the implementation gate, with the live-verifier lane participating, written up in `docs/handoffs/wave-3-state-ownership-redteam-<date>.md`. The artifact MUST enumerate both surfaces and non-surfaces — i.e., name every identity-middleware coordination shape considered, including the eight in §3.1, and state for each whether it is reducible to GenServer state. The forcing function is "find a 9th surface OR explicitly mark the eight as exhaustive after independent re-derivation." Gate halts if the artifact is missing, if any 9th surface surfaces, or if any of the eight cannot be re-derived from the live code by the verifier lane. (Was (E) in v0.2. Architect CONCERN on self-referentiality closed in v0.3.2 by the operator-led red-team forcing function — the gate now reads independent re-derivation, not the same §3 the RFC already wrote.)
 
@@ -527,7 +339,7 @@ Three-lane pass (dialectic-knowledge-architect / feature-dev:code-reviewer / liv
 
 Identity middleware decomposes into eight documented state surfaces (A–H). **A runtime
 re-derivation pass (2026-06-28, recorded below) surfaced a candidate ninth (I) that this
-inventory had omitted, plus a source-of-truth error in H — see the v0.3.5 fold.** The (D)
+inventory had omitted, plus a source-of-truth error in H — both now in rows H and I below.** The (D)
 gate's exhaustiveness criterion ("find a 9th surface OR mark the eight exhaustive after
 independent re-derivation") is therefore NOT yet satisfiable as "eight": surface I must be
 confirmed-or-folded by the operator-led red-team before the gate can read this section as
@@ -542,7 +354,7 @@ complete.
 | E | Continuity token (HMAC over agent_uuid + chh + exp + iat + sid + opv); actual fields: `v`, `opv`, `sid`, `aid`, `mf`, `ch`, `iat`, `exp` | `session.py:176-220` | `session.py` (`create_continuity_token` at onboard) | Cryptographic — token string IS source | Stays Python OR moves to BEAM — orthogonal | No rollback contract |
 | F | Onboard PIN (Redis-keyed `onboard_pin:{ip_ua_fingerprint}` with model scoping; a pin-matched onboard resume needs ownership proof: a public `agent_id` or bare `agent_uuid` beside the pin is refused with `resume_proof_required` (`identity/credential_issuance.py`, #2681; superseded the earlier agent_id-as-proof invariant)) | `session.py:769-797` (`lookup_onboard_pin` with `_PIN_REDIS_TIMEOUT = 0.5s` at line 28) | `session.py` (`set_onboard_pin` SETEX, 30m TTL) | Redis (TTL 30m); pin-resume refusal locked by contract test (`TestStrictModePinResumeNeedsProof`) | Shadow ≥1 cycle then flip; the port must keep the pin-resume refusal | Shadow then flip |
 | G | Agent metadata cache (`mcp_server.agent_metadata[uuid]`) | `agent_auth.py:59-134, :151, :309-549` (`require_registered_agent` body) | `background_tasks.py:343` (`background_metadata_load`) | PostgreSQL `core.agents` canonical; in-memory dict is read-side cache | BEAM-native ETS cache via single-writer GenServer (§10). Reads from any BEAM handler are `:ets.lookup`. Python compute paths receive metadata as request payload from BEAM, never read directly | No rollback contract — read-mostly |
-| H | Identity honesty gates (`identity_strict_mode`, `ipua_pin_check_mode`) | `identity_step.py:384-474` (reads via `config.governance_config.identity_strict_mode()` at `:628`), `agent_auth.py:271-293, 312-315` | **CURRENT: `config.governance_config.identity_strict_mode()` / `ipua_pin_check_mode()` (env/config functions).** ⚠ The previously-listed `core.feature_flags` PG row + §10 FeatureFlagWriter is the *target* (post-§10) state — `core.feature_flags` does **not exist** in the live DB (verified 2026-06-28); the FeatureFlagWriter + table are **unbuilt Wave-3 §10 work** | CURRENT: config/env function. TARGET: PG durable + ETS canonical-live | BEAM target mirrors flag check from ETS — but note this surface is **net-new durable state introduced by the port**, not a reduction of existing coordination (today it is a config-function read) | Direct flip via flag write (target); converge within reconciliation interval (slow cadence: 5min) |
+| H | Identity honesty gates (`identity_strict_mode`, `ipua_pin_check_mode`) | `identity_step.py:384-474` (reads via `config.governance_config.identity_strict_mode()` at `:628`), `agent_auth.py:271-293, 312-315` | **CURRENT: `config.governance_config.identity_strict_mode()` / `ipua_pin_check_mode()` (env/config functions).** ⚠ The previously-listed `core.feature_flags` PG row + §10 FeatureFlagWriter is the *target* (post-§10) state — `core.feature_flags` does **not exist** in the live DB (verified 2026-06-28); the FeatureFlagWriter + table are **unbuilt Wave-3 §10 work** | CURRENT: config/env function. TARGET: PG durable + ETS canonical-live | BEAM target mirrors flag check from ETS — but note this surface is **net-new durable state introduced by the port**, not a reduction of existing coordination (today it is a config-function read); ⛔count it on the introduces-coordination side of disconfirmer (B), not the removes-tax side | Direct flip via flag write (target); converge within reconciliation interval (slow cadence: 5min) |
 | I | **(CANDIDATE 9th — pending (D) red-team confirmation)** Substrate-anchored-UUID / UDS-peer-attestation gate | `resolution.py` PATH 2.8 (`grep -n "PATH 2.8"`); per-request `peer_pid` via `context.get_session_signals()` | n/a (read-gate; refuses HTTP token-resume for substrate-anchored UUIDs) | `core.substrate_claims` (exists live, 2026-06-28) + **OS-kernel peer-credential attestation** via `src/substrate/verification.py::verify_substrate_claim(peer_pid)` → `read_service_label(peer_pid)` | **Likely IRREDUCIBLE** — kernel UDS peer-cred attestation is intrinsically bound to the OS process/socket boundary; moving the gate to a BEAM GenServer would require replicating the UDS peer-cred check at the BEAM boundary (verbatim disconfirmer (D) thesis). Closes the Hermes-incident HTTP-token leak | No clean cutover if irreducible — the attestation cannot be a copyable token/payload by design |
 
 ### 3.2 Rollback procedure
@@ -598,7 +410,7 @@ a binding implementation spec. Council confirms before implementation gate.
 *(Audited v0.3.3 — compute micro-benchmarked against the PR #599 crossing
 baseline; every row below is invoked INSIDE a §5.6 compute bundle, so its
 crossing cost is amortized. Rows whose callers are §5.1 coordination moved to
-§5.3; see the v0.3.3 changelog and the committed audit summary.)*
+§5.3; see the v0.3.3 change note ([earlier text](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-wave-3-handler-dispatch.md)) and the committed audit summary.)*
 
 | File:line | Function | Why computation (measured compute) |
 |-----------|----------|------------------|
@@ -608,10 +420,9 @@ crossing cost is amortized. Rows whose callers are §5.1 coordination moved to
 | `dialectic_protocol.py:746-779` | `_conditions_conflict` | Regex + term-overlap heuristics; pure; synthesize bundle (1.5 µs) |
 | `mcp_handlers/support/condition_parser.py` | `parse_condition` ONLY | Pure text → ParsedCondition; ports-or-bundles. (`apply_condition` is async state-mutation taking `mcp_server` — moved under §5.1's `execute_resolution` port, v0.3.3.) |
 
-*Calibration row removed (v0.3.3): `backfill_calibration_from_dialectic` is
-its own MCP tool, not a helper-crossing question;
-`update_calibration_from_dialectic`(+`_disagreement`) are imported-never-called
-— dead wiring to resolve before the implementation gate.*
+*Calibration row removed (v0.3.3): `backfill_calibration_from_dialectic` is its own MCP tool, not a helper-crossing question.
+`update_calibration_from_dialectic`(+`_disagreement`) are **live-wired** in `resolution_helpers.py::_finalize_converged_synthesis` (verified 2026-12-31), firing at most once per resolved session: rare, not dead (a council refuted the earlier "imported-never-called" reading).
+Their crossing rides the synthesis-finalize surface (§5.1) at the implementation PR; no pre-gate action.*
 
 ### 5.3 Boundary cases
 
@@ -624,7 +435,7 @@ its own MCP tool, not a helper-crossing question;
 | `dialectic_protocol.py:899-986` | `check_hard_limits` | **PORTS to BEAM** (v0.3.3; was §5.2), gated on regex-dialect golden tests (Python `re` vs Erlang `re`/PCRE) over the safety corpus | Production caller is the synthesis finalize path — handlers:1434 inside `handle_submit_synthesis` (§5.1); 2.5 µs compute. This IS the docstring's resolution-accept gate. (§5.1's stale line map previously mis-attributed it to reassign — refresh ranges at the gate) |
 | `dialectic_protocol.py:350-376` | `Resolution.compute_signature` | **PORTS to BEAM** (v0.3.3; was §5.2), gated on golden-vector **byte-parity** (see canonical_payload row) | Callers are finalize coordination (§5.1; protocol 893-894); HMAC is `:crypto.mac(:hmac, :sha256, …)` native (0.9 µs compute). Fallback if parity proves brittle: one bundled `sign_resolution` compute mode (1 crossing/session) |
 | `dialectic_protocol.py:250-265` | `DialecticMessage.sign` | **Legacy — removal candidate at the gate** (v0.3.3; was §5.2). NOT in the canonical_payload parity cluster: it signs a different object via its own JSON serialization | Zero live call sites (uncapped sweep 2026-06-10; sole reference is the protocol:791 docstring describing the replaced pre-v2 pattern) |
-| `dialectic_protocol.py:331-347` | `Resolution.canonical_payload` | **PORTS to BEAM** (v0.3.3; was "stays Python utility") — THE load-bearing parity risk: signatures are HMACs over `json.dumps`-canonicalized bytes; the Elixir port must be byte-identical (key order, escaping, separators) or stored v2 signatures break. Gate: golden-vector parity tests (§8 golden discipline extended to signature vectors) | Pure (1.7 µs) but byte-contract-bearing |
+| `dialectic_protocol.py:331-347` | `Resolution.canonical_payload` | **PORTS to BEAM** (v0.3.3; was "stays Python utility") — THE load-bearing parity risk: signatures are HMACs over `json.dumps`-canonicalized bytes; the Elixir port must be byte-identical (key order, escaping, separators) or stored v2 signatures break. Gate: golden-vector parity tests (§8 golden discipline extended to signature vectors) | Pure (1.7 µs) but byte-contract-bearing ⛔The golden corpus must include the three False-returning verification cases: `signature_version==1` rows, empty signature, empty api_key. |
 | `dialectic_protocol.py:318-329` | `Resolution.hash` | **PORTS to BEAM** (v0.3.3; was "stays Python utility") | Callers are `execute_resolution` (§5.1; resolution.py 153/195); `:crypto.hash` native; same parity-gate family (3.3 µs) |
 | `dialectic_protocol.py:378-410` | `Resolution.verify_signatures` | **DUAL** (v0.3.3): BEAM verifies at runtime; Python RETAINS verification for archival/audit reads of stored v1/v2 resolutions | Verification must outlive the port for the stored-resolution history |
 | `mcp_handlers/support/condition_parser.py` | `apply_condition` | **Moves under §5.1** (v0.3.3; was §5.2 "stateless") | `async`, takes `mcp_server`, mutates agent state (resolution.py:59) — coordination glue, not computation |
@@ -666,7 +477,7 @@ POST /v1/dialectic/compute
 }
 ```
 
-(Note: v0.2 listed `compare_timeout` as a third mode; v0.3 drops it because the timestamp comparison ports to BEAM per §5.3. A third `sign_resolution` mode is added ONLY if the §5.3 signing-parity fallback is taken — see the v0.3.3 changelog item 16.)
+(Note: v0.2 listed `compare_timeout` as a third mode; v0.3 drops it because the timestamp comparison ports to BEAM per §5.3. A third `sign_resolution` mode is added ONLY if the §5.3 signing-parity fallback is taken — see the §5.3 `compute_signature` row.)
 
 Response: `{"result": {...}, "elapsed_ms": <int>, "cache_hit": <bool>}`.
 
@@ -687,7 +498,7 @@ CREATE TABLE audit.coordination_measurements (
     ts          TIMESTAMPTZ NOT NULL,
     event_id    UUID NOT NULL DEFAULT gen_random_uuid(),
     service     TEXT NOT NULL CHECK (service IN ('sentinel','governance_mcp','lease_plane','vigil','chronicler','watcher')),
-    event_type  TEXT NOT NULL CHECK (event_type ~ '^(measurement|telemetry)(\.[a-z_]+)+$'),
+    event_type  TEXT NOT NULL CHECK (event_type ~ '^(measurement|telemetry)(\.[a-z0-9_]+)+$'),  -- proposed; [a-z_]+ rejected 503_emission. Shipped (migration 041): column measurement_type, '^measurement(\.[a-z0-9_]+)+$' only
     agent_id    TEXT,
     payload     JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload) = 'object'),
     context     JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(context) = 'object'),
@@ -1017,8 +828,8 @@ Two named ETS tables, each owned by a single GenServer that is the only writer:
 **Read path (any BEAM handler):**
 ```elixir
 case :ets.lookup(:agent_baselines, agent_id) do
-  [{^agent_id, baseline}] -> baseline
-  [] -> nil  # cold; trigger BaselineWriter.warm/1 for this agent
+  [{^agent_id, baseline}] -> {:ok, baseline}
+  [] -> :cold  # never nil (§10.2 contract); trigger BaselineWriter.warm/1 for this agent
 end
 ```
 O(1), lock-free, no PG round-trip. Microsecond latency.
@@ -1095,8 +906,8 @@ CREATE TABLE core.feature_flags (
 );
 
 INSERT INTO core.feature_flags (key, value) VALUES
-    ('identity_strict_mode', 'false'),
-    ('ipua_pin_check_mode',  'enforced');
+    ('identity_strict_mode', 'strict'),  -- seed from the effective config (off|log|strict); never weaken it
+    ('ipua_pin_check_mode',  'strict');
 ```
 
 **No version column needed** — ETS holds the live value; PG is the durable canonical written on every flag mutation. Concurrent-safe write via `UPDATE core.feature_flags SET value = $1, updated_at = now(), updated_by = $2 WHERE key = $3`. The single-writer GenServer (FeatureFlagWriter) serializes flag mutations in BEAM; the UPDATE is atomic at PG layer for the single-row case.
@@ -1143,85 +954,30 @@ Each criterion names its measurement source. If any source is missing at gate, g
     - **NEW RULE — missing or inapplicable windows.** An item in the named set with no recorded original deadline window does **not** silently pass, and must **not** be recorded as "not computable" inside a decision artifact. It must be either (a) removed from the set by amendment to this criterion, with the reason stated as above, or (b) given a written original window before the gate is read. ⛔An undefined cell may never be treated as a non-halting pass.
     ✅**RECONCILED 2026-08-29 (operator): the standalone slip halt governs.** A projected slip >25% of either named item's original deadline window halts Wave 3 regardless of projected Wave 3 duration. The v0.3 fold stated that rule explicitly in response to an architect BLOCK; the stale conjunction in the former §0(E) wording cannot let a shorter implementation excuse a sacrificed item. The decision artifact must still state projected elapsed and compare it with the `Wave 1 elapsed × 3` cap as required reporting and a rescoping signal. ⛔This ruling does not make an over-cap projection an independent halt; that would require a separate amendment. Neither the cap nor an acceptance memorandum can waive the named-item halt. Reduced-scope gate §6.3 records the same ruling.
 10. **(F / dialectic-quality gate)** session-resolution rate regression ≤5% AND reviewer-reassignment rate increase ≤20% vs baseline. Baseline (mean + σ) computed from trailing 30 days of `core.dialectic_sessions`; pinned in this §11 prior to implementation start (prereq PR #9). Gate halts if baseline volume insufficient (<30 sessions in window).
-    **Pin (prereq PR #9, 2026-06-11 — `docs/handoffs/wave-3-dialectic-baseline-2026-06-11.md`):** trailing 30-day window held **1 session** → **(F) halts on its own volume haltspec; no 30-day mean/σ pinnable.** Context: 90-day n=9 → resolution 0.556 (binomial σ≈0.166); all-time n=48 → 0.646; monthly volume collapsed ~20/mo (2025-12) → ~1/mo (2026-05), coupled to the dialectic-rework arc — volume recovery is upstream of this gate. **Second-metric source created:** reviewer-reassignment rate previously had NO event stream (zero `%reassign%` rows in `audit.events` all-time; transcript-only — a violation of §0's source-naming discipline). `_apply_reviewer_reassignment` now emits `dialectic_reviewer_reassigned`; the reassignment baseline accrues from that deploy forward. ⛔**CORRECTED 2026-08-22 — it is NOT the single chokepoint, and the reassignment baseline is therefore incomplete.** `_apply_reviewer_reassignment` (`src/mcp_handlers/dialectic/handlers.py:933`) emits the event at `:1021`, but the periodic sweeper `auto_resolve_stuck_sessions` (`src/mcp_handlers/dialectic/auto_resolve.py:102`) writes reviewer changes directly through `update_session_reviewer_async` (`:197`) and calls **neither `_apply_reviewer_reassignment` nor `check_reviewer_stuck` nor `check_timeout`** — it emits nothing. Every auto-path reassignment is absent from the stream this baseline is computed on. ⛔Route the sweeper through the chokepoint, or emit the same event from it, and restart the reassignment window before pinning; the window accrued to date cannot support the ≤20%-increase test. ⛔**MEASURED 2026-08-22 — THE REASSIGNMENT METRIC HAS NO DATA AND NO PROSPECT OF DATA AT CURRENT RATES.** `audit.events` holds **zero** `dialectic_reviewer_reassigned` rows all-time, against 4,738,908 events since 2026-03-15. The entire dialectic history contains **two** reviewer reassignments — 2026-04-19 and 2026-04-30 — both predating the emitter's own 2026-06-11 deploy, across 153 sessions (141 with a reviewer). The sweeper has performed none. ⛔**A "≤20% increase vs baseline" test cannot be computed against a baseline of zero events**, so this half of criterion 10 is not merely under-volume like the resolution-rate half — it is unpinnable in principle until reassignments actually occur. ⛔Do not treat waiting for n=30 sessions as sufficient for this metric; the smaller gate must either supply a different reassignment measure or state that (F) rests on the resolution-rate half alone. **EMISSION GAP CLOSED IN CODE 2026-08-22 — ⛔NOT YET IN THE STREAM:** both producers now emit through `src/mcp_handlers/dialectic/events.py::emit_reviewer_reassigned`, tagged `source="request"` / `source="sweeper"`. ⛔The two paths were NOT merged — their write sequences differ and routing one through the other would be a behavioural change wearing an observability change's clothes; only the event *shape* is shared. ⛔**The clean reassignment window starts at the DEPLOY of that change — not at its merge, and not at the 2026-06-11 emission.** ⛔**No deploy timestamp is recorded here because none exists yet, and none is captured automatically:** verified 2026-08-22 that the `governance` database has no deploy table and no deploy-completion event type, `deploy-apply.sh` is human-triggered with no cron or launchd automation, and process-start time is not a proxy (the service is `KeepAlive`-restarted independently of deploys). ⛔**Whoever deploys this must record the wall-clock timestamp and the deployed commit HERE, and state the denominator-filter predicate, before criterion 10's reassignment half is pinned.** Until that line exists, no reassignment window has started and none may be cited. Every `dialectic_reviewer_reassigned` row predating it — there are currently zero — would be missing all auto-path reassignments. Re-pin when any trailing-30d window holds ≥30 sessions.
-    **Re-pin trigger fired, and the gate still halts (2026-08-19, issue #1689).** The trailing-30d window now holds **47** sessions, so the volume condition as originally written is met. It must not be pinned on that number. `status` conflates three endings, and the two it wrongly counts as failures dominate this window: canary probes, which end `failed` by design, and sessions holding a standing reviewer objection that nobody facilitated, which is the dialectic working as intended. `awaiting_facilitation` already discriminates the third case exactly, so this is a reader fix, not a write-path change — `src/dialectic_outcomes.py` is now the single classifier and `DialecticDB.get_outcome_breakdown()` the reader.
-    Measured 2026-08-19, trailing 30d, n=47: **canary 22** (excluded via `core.agents.label LIKE 'canary_dialectic%'`; `trigger_source` is the literal `'manual'` on every row and partitions nothing), **unresolved-awaiting-facilitation 14**, **resolved 11**, **failed 0**. Raw `status` rate would be 38.3%; the honest rate is 11/11 over a denominator of **11**. That denominator is **below the ≥30 floor**, so (F) continues to halt on its own volume haltspec — the same verdict as the 2026-06-11 pin, now for the correct reason. A 38.3% pin would have measured canary volume, not dialectic quality, and would have penalised the channel for producing real disagreement. **Do not re-pin until the resolved+failed denominator alone reaches 30.**
+    - **2026-06-11 pin (prereq PR #9):** the trailing 30-day window held 1 session, so (F) halted on its own volume haltspec. The reassignment rate had no event stream, so `_apply_reviewer_reassignment` began emitting `dialectic_reviewer_reassigned`.
+    - ⛔**The reassignment half is unpinnable until reassignments occur.** Measured 2026-08-22: zero `dialectic_reviewer_reassigned` rows all-time, and two reassignments in the whole dialectic history (2026-04-19, 2026-04-30). A "≤20% increase" test cannot run against a zero baseline, so the smaller gate must supply a different reassignment measure or rest (F) on the resolution-rate half alone. Waiting for n=30 sessions does not fix this metric.
+    - **Emission gap closed in code 2026-08-22.** The sweeper `auto_resolve_stuck_sessions` wrote reviewer changes directly and emitted nothing. Both producers now emit through `src/mcp_handlers/dialectic/events.py::emit_reviewer_reassigned`, tagged `source="request"` and `source="sweeper"`. ⛔The two paths were not merged: their write sequences differ, and routing one through the other would be a behavioural change. ⛔A clean reassignment window starts at a recorded deploy of that change, never at a merge, and process-start time is not a proxy (the service restarts independently of deploys). ⛔Whoever deploys it records the wall-clock time, the deployed commit and the denominator-filter predicate before the reassignment half is pinned; until then no reassignment window has started and no row may be counted. As of the gate's §4 R3, none has been recorded; the gate's §7 step 2 record starts W_pre, which covers reaps only.
+    - **Resolution-rate half (2026-08-19, #1689).** `status` conflates three endings. Trailing 30 days, n=47: canary 22 (exclude via `core.agents.label LIKE 'canary_dialectic%'` joined on `a.id = d.paused_agent_id`; `trigger_source` is `'manual'` on every row and partitions nothing), awaiting facilitation 14, resolved 11, failed 0. `src/dialectic_outcomes.py` is the single classifier and `DialecticDB.get_outcome_breakdown()` the reader. The honest rate is 11/11 on a denominator of 11, below the floor. ⛔**Do not re-pin until the resolved+failed denominator alone reaches 30.**
 11. **Operator-led behavioral parity.** Existing Watcher / Sentinel / SDK clients hit governance MCP with no behavioral diff; REST contract preserved per §7.2 byte-equivalence definition.
 12. **Test-class green.** ExUnit + Python + integration + golden-response-parity classes all green at gate.
 
 ---
 
-## §11.1 Gate audit (2026-08-16) — two entry criteria were never closed out
+## §11.1 Gate audit (2026-08-16)
 
-Every criterion above was re-read against live data. **A first version of this
-audit claimed the gate was "circular" and proposed replacing criteria 2/3/5.
-Adversarial review refuted it and that claim is withdrawn** — the refutation is
-recorded below because it is the more useful finding.
+Criteria 2, 3 and 5 are **exit** criteria, evaluated after build, shadow soak and cutover. They are unmet, not unreachable, and they are not what kept Wave 3 from starting. (An audit draft called the gate circular and proposed restating them against the §8 shadow window; review refuted it, because the restatement was weaker.) ⛔The `0 rows` in criteria 3 and 5 mean *unmeasured*, not *clean*.
 
-**Withdrawn: the circularity claim.** §11 is *Go/No-Go for Wave 3 **close***.
-Criteria 2 (21 days of production BEAM traffic), 3 (zero boundary incidents) and
-5 (boundary cost) are **exit** criteria, evaluated after build, shadow soak and
-cutover. Requiring evidence that only a built artifact can produce is what an
-exit criterion is *for*. They are **unmet, not unreachable**, and they are not
-what has kept Wave 3 from starting. A proposal to restate them against the §8
-shadow window was also withdrawn: it would have narrowed 2 to PATH 3 mints
-only, and dropped 5's advisory-lock and saga costs and its sustained-window
-requirement — weaker, not equivalent.
+The start was blocked by two entry criteria, both answered by operator action:
 
-⛔The `0 rows` in criteria 3 and 5 today still means *unmeasured*, not *clean* —
-do not later read those zeros as passes.
+- **8, (D) state ownership.** It fired: a genuine 9th surface, UDS `peer_pid` kernel attestation behind `core.substrate_claims`. The V0.6 ratification (2026-08-22) removed identity middleware from Wave 3, so (D) is ⛔**dissolved for this scope, not cleared**: the halt on the original scope stands, and the red-team artifact contradiction is still owed (gate §6.4).
+- **9, (E) opportunity cost.** The artifact it required is [`wave-3-go-decision-2026-08-16.md`](../archive/wave-3-go-decision-2026-08-16.md) and its §1 Calendar reasoning.
 
-### What actually blocks the start: criteria 8 and 9
-
-Both are entry-shaped, both are answerable **without building anything**, and
-neither has been closed.
-
-- **8 — (D) state ownership. FIRED, and still open.** A genuine 9th surface was
-  found: UDS `peer_pid` kernel attestation behind `core.substrate_claims`,
-  absent from §3.1's eight. Per the criterion the gate halts and the RFC
-  re-opens. The answer that exists — the HYBRID split, Python permanently owning
-  the identity boundary — lives in `beam-wave-3-gamma-hybrid-v0.md` as a
-  **recommendation** (§0a REJECTED / §0c *recommend* SHELVE), and that doc says
-  a rescope needs its own gate. ⛔It is **not** a ratified amendment, and §1 of
-  this RFC still scopes identity middleware to BEAM. So the halt stands until an
-  operator either ratifies the scope reduction or rejects it. Ratifying would
-  *shrink* Wave 3, not block it.
-- **9 — (E) opportunity cost. Artifact never written.** The criterion requires
-  `docs/proposals/wave-3-go-decision-<date>.md` with a §"Calendar reasoning"
-  section. **No such file exists in the repo** (checked 2026-08-16). No
-  acceptance-memo escape is permitted by the criterion's own text, so this is an
-  unsatisfied entry gate with no measurement pending — only a document.
-
-That is the honest answer to "why has Wave 3 not started": not circularity, and
-not a decision to postpone. Two entry criteria fired or came due and were never
-closed out, and both close with operator judgement rather than engineering.
-
-### Already satisfied
-
-| # | Evidence |
+| # | Already satisfied |
 |---|---|
 | 1 | Wave 2 closed per its 2026-05-08 handoff (cited, not re-verified here) |
-| 4 | (A.1) ODE math measured at 0.8% of `process_agent_update` p99 (artifact 2026-06-03) — does not fire |
-| 7 | (C) SDK spike run; `hermes_mcp 0.14.1` stalled, dependency swapped to `anubis-mcp` v1.6.2 — not production-disqualifying |
+| 4 | (A.1) ODE math measured at 0.8% of `process_agent_update` p99 (artifact 2026-06-03): does not fire |
 
-### Two criteria worth re-reading before the next gate
-
-- **6 — (A.2) in-place-fix gate.** Trailing 7 days: `process_agent_update`
-  **p99 = 795ms** (n=6,704, p50 183ms), well under the 2.0s threshold. But the
-  criterion is conditioned on a Python fix shipped *during the implementation
-  window*, and no implementation window ever opened — so it is arguably not yet
-  evaluable rather than firing. Worth an operator ruling either way, because as
-  written it halts *because the Python path improved*, and latency was struck as
-  a Wave-3 decision axis on 2026-06-24 and again in V0.4.
-- **10 — (F) dialectic quality.** The 2026-06-11 pin halted on its own volume
-  haltspec (trailing 30d held 1 session, needs ≥30). Trailing 30d now holds
-  **36**, so a baseline is pinnable for the first time. ⛔Exclude canary traffic
-  when pinning: partition on `core.agents.label LIKE 'canary_dialectic%'` joined
-  `a.id = d.paused_agent_id`. `trigger_source` is the literal `'manual'` for
-  every row and partitions nothing, so a raw rate over the unfiltered 36 is wrong.
-
-⛔This section reports and proposes nothing. The exit criteria are the
-operator's gate; closing 8 and 9 is an operator action.
+⛔Criterion 7 still halts: the desk spike found nothing production-disqualifying (`hermes_mcp 0.14.1` stalled, replaced by `anubis-mcp`, §0 (C)), but only a hands-on streaming spike discharges it (gate §4). Criterion 6 halts *because the Python path improved* (trailing-7-day p99 was 795ms on 2026-08-16); the gate's §6.2 ruling (2026-08-29) retains it as telemetry. Criterion 10 is read in its own entry above.
 
 ---
 
@@ -1274,19 +1030,15 @@ All ten prereq PRs land BEFORE any commit in `elixir/handler_dispatch/` or any n
 
 PR #1 lands first (it's the disconfirmer A.1 anchor AND the §5.2 boundary-cost audit anchor). PRs 2–7, 8a, 9–10 land in dependency order shown. PR #8b is gated on PR #6 producing ≥14 days of `measurement.lease_plane.request` rows; CI lint `check-wave3-prereq-data-window.sh` enforces this mechanically rather than relying on Go-decision documentation. If the Wave 3 implementation gate is reached before PR #6 has 14 days of data, both criterion §11.5 AND the CI lint halt the impl branch.
 
+**Execution status.** Rows 1, 3, 4, 6, 9 and 10 landed by 2026-06-12 (row 6 is PR #599; row 9 is PR #626; row 10 is PR #628, where `src/mcp_transport.py` is the §3.2 single source and the dispatch-worker and plugin consumers remain follow-ups in their own repos). Row 7's DDL landed as migration 049. Row 5 is parked. Rows 2, 8a and 8b are Wave-3-specific implementation and have not started; 8b is also gated by `check-wave3-prereq-data-window.sh`. The shadow tables from row 1 hold zero rows: no divergence window has opened, and Python remains sole writer.
+
 Per disconfirmer (E): if these ten + their council passes consume more than (Wave 1 elapsed × 3) calendar-weeks, halt and re-evaluate. Wave 1 elapsed time is concretely named in PR #9's gate document.
 
 ---
 
-## §15 Council pass — pending v0.3
+## §15 Council pass on v0.3
 
-Three lanes scheduled in parallel per `feedback_design-doc-council-review.md` and `feedback_council-adversarial-prompt.md`:
-
-- **dialectic-knowledge-architect** — adversarial on §0's disconfirmer set (does each threshold actually anchor to a measurement source?), the §10 ETS-pivot rigor (is it actually free of substrate-tax pile-on, or did v0.3 introduce a new bias signature?), the §5.3 boundary-cases reclassification.
-- **feature-dev:code-reviewer** — adversarial on §8 comparator (every column accounted for?), §9 saga state machine + new partial unique index (every crash point recoverable + no concurrent-INSERT footgun introduced?), §10 ETS pattern (BEAM startup race? PG-write-then-ETS-update vs ETS-write-then-PG-write trade-off?), §3.2 503 halt mechanism (counter durable, halt direction unambiguous, retry policy implementable?).
-- **live-verifier** — adversarial on every named file:line, endpoint, schema column, table, plist, and runtime claim. Cross-checks against running governance-mcp + lease-plane + audit.events schemas. Specifically: confirm every column referenced in §8 matches live schema; confirm `core.agent_behavioral_baselines` shape is `(agent_id, stats, updated_at)` per §10's read query; confirm no `version` column is referenced anywhere in v0.3 (vs v0.2's surfaces).
-
-If the v0.3 council pass returns BLOCK on any item, the discipline is not another amendment fold — v0.4 is the next step. Each redraft cycle must produce a structurally cleaner doc; if v0.3 also surfaces a new bias signature, that's evidence the substrate question itself needs re-litigation rather than redraft mechanics.
+The three-lane v0.3 council (architect, code reviewer, live verifier) returned three CONCERNs and no BLOCK ([PR #457](https://github.com/cirwel/unitares/pull/457)); its findings landed as v0.3.1 and v0.3.2. Parent V0.4 retired the escalation rule ("a new bias signature → relitigate the substrate question") for the substrate decision; bias signatures remain design-review signal on this RFC, and a BLOCK calls for a new version, not another amendment fold.
 
 ---
 
