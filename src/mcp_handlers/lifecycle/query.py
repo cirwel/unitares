@@ -810,7 +810,7 @@ async def _list_agents_lite(
     metadata: dict,
     caller_uuid: Optional[str],
     operator_caller: bool,
-) -> Sequence[TextContent]:
+) -> dict:
     # Ultra-compact response - only real agents
     limit = arguments.get("limit")
     limit = _LITE_DEFAULT_LIMIT if limit is None else min(int(limit), _LIST_PAGE_CAP)
@@ -980,7 +980,7 @@ async def _list_agents_lite(
     if recent_days:
         result["filter"] = f"Active in last {recent_days} days. Use recent_days=0 for all."
 
-    return success_response(result)
+    return result
 
 
 async def _list_agents_full(
@@ -989,7 +989,7 @@ async def _list_agents_full(
     metadata: dict,
     caller_uuid: Optional[str],
     operator_caller: bool,
-) -> Sequence[TextContent]:
+) -> dict:
     grouped = arguments.get("grouped", True)
     include_metrics = arguments.get("include_metrics", True)
     status_filter = arguments.get("status_filter", "active")  # Changed: default to active only
@@ -1348,35 +1348,31 @@ async def _list_agents_full(
             response_data["summary"]["by_health"] = dict(health_counts)
 
     if summary_only:
-        return success_response(response_data["summary"])
+        return response_data["summary"]
 
     # Add EISV labels for API documentation (only if metrics are included)
     if include_metrics:
         response_data["eisv_labels"] = __import__('src.governance_monitor', fromlist=['UNITARESMonitor']).UNITARESMonitor.get_eisv_labels()
 
-    return success_response(response_data)
+    return response_data
 
 
 @mcp_tool("list_agents", timeout=15.0, register=False)
 async def handle_list_agents(arguments: ToolArgumentsDict) -> Sequence[TextContent]:
     """List monitored agents through the compact or detailed projection."""
     try:
-        metadata = await registry_snapshot(mcp_server.agent_metadata)
-        caller_uuid = _context_agent_id()
-        operator_caller = _is_operator_request()
-        if _should_use_lite_mode(arguments):
-            return await _list_agents_lite(
-                arguments,
-                metadata=metadata,
-                caller_uuid=caller_uuid,
-                operator_caller=operator_caller,
-            )
-        return await _list_agents_full(
+        omitted = set()
+        metadata = await registry_snapshot(mcp_server.agent_metadata, omitted=omitted)
+        project = _list_agents_lite if _should_use_lite_mode(arguments) else _list_agents_full
+        result = await project(
             arguments,
             metadata=metadata,
-            caller_uuid=caller_uuid,
-            operator_caller=operator_caller,
+            caller_uuid=_context_agent_id(),
+            operator_caller=_is_operator_request(),
         )
+        if omitted:
+            result.update(partial=True, omitted_count=len(omitted))
+        return success_response(result)
     except Exception as exc:
         return system_error_helper("list_agents", exc)
 

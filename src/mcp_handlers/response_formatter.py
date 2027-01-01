@@ -614,6 +614,7 @@ def format_response(
             response_data["held_axes"] = held
         return response_data
 
+    enforcement = response_data.get("enforcement")
     # MIRROR MODE: Actionable self-awareness signals
     if response_mode == "mirror":
         response_data = _format_mirror(response_data, saved_trust_tier, meta=meta)
@@ -636,6 +637,16 @@ def format_response(
     elif response_mode == "receipt":
         response_data = _format_compact(response_data, False, saved_trust_tier)
         response_data["_mode"] = "receipt"
+
+    if isinstance(enforcement, dict) and enforcement.get("lifecycle_status"):
+        # Minimal normally omits enforcement. Preserve an intervening state
+        # so even that mode can distinguish a terminal stop from a live pause.
+        if response_mode == "minimal":
+            response_data["enforcement"] = _compact_enforcement(enforcement)
+        if enforcement["lifecycle_status"] != "paused" and enforcement.get("note"):
+            for container in (response_data, response_data.get("metrics")):
+                if isinstance(container, dict) and isinstance(container.get("verdict"), dict):
+                    container["verdict"]["next_action"] = enforcement["note"]
 
     # Filtered check-in responses still expose bare E/I/S/V values. Keep one
     # compact in-band contract so schema-only clients can interpret every

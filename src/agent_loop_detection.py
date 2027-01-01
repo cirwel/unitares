@@ -24,7 +24,7 @@ from src import eisv_instrument
 from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_state_async
 from src.agent_identity_auth import verify_agent_ownership
 from src.agent_metadata_persistence import (
-    CommittedUpdate, effective_metadata, evict, generation, hold_cooldown,
+    CommittedUpdate, effective_metadata, evict, fill_registry, generation, hold_cooldown,
     hold_pause, load_metadata_async, local_hold, read_metadata,
 )
 from src.perf_monitor import record_ms as _perf_record_ms
@@ -326,22 +326,21 @@ def _skip_rapid_rules(meta, server_start_time: datetime) -> bool:
         return False
 
 
-def detect_loop_pattern(agent_id: str) -> tuple[bool, str]:
+def detect_loop_pattern(agent_id: str, admission_row=None) -> tuple[bool, str]:
     """Detect update-loop patterns through the ordered pure rule engine."""
     from src.agent_process_mgmt import SERVER_START_TIME
 
-    meta = effective_metadata(agent_id, agent_metadata.get(agent_id))
-    if meta is None:
-        return False, ""
-
-    if meta.loop_cooldown_until:
-        cooldown_until = to_utc(meta.loop_cooldown_until)
-        now_utc = datetime.now(timezone.utc)
-        if now_utc < cooldown_until:
-            remaining = (cooldown_until - now_utc).total_seconds()
+    # An executor may start after the registry slot was evicted. Keep the
+    # admitted window, but read process-local holds at detection time.
+    row = admission_row if admission_row is not None else agent_metadata.get(agent_id)
+    meta = effective_metadata(agent_id, row)
+    cooldown = meta.loop_cooldown_until if meta is not None else local_hold(agent_id).cooldown
+    if cooldown:
+        remaining = (to_utc(cooldown) - datetime.now(timezone.utc)).total_seconds()
+        if remaining > 0:
             return True, f"Loop cooldown active. Wait {remaining:.1f}s before retrying."
 
-    if len(meta.recent_update_timestamps) < 3:
+    if meta is None or len(meta.recent_update_timestamps) < 3:
         return False, ""
 
     now = datetime.now(timezone.utc)
@@ -500,14 +499,17 @@ async def validate_update_admission_async(
     # silently resurrect archived identities. Refuse here so the gate is
     # uniform across all paths.
     # Ownership verification yields. A transition may have evicted the row.
+    # The effective view can be a copy. Keep the actual row for incident
+    # bookkeeping and pass its detector window across the executor boundary.
     meta = None
     if agent_id in agent_metadata or generation(agent_id):
-        meta = await read_metadata(agent_id, cache=agent_metadata)
+        meta = await fill_registry(agent_id, cache=agent_metadata)
         if meta is None:
             raise PermissionError("Agent is not registered")
-    if meta is not None and getattr(meta, "status", None) in ("paused", "deleted"):
-        raise PermissionError(f"Agent is {meta.status} and cannot be updated.")
-    if meta is not None and getattr(meta, "status", None) == "archived":
+    status = getattr(effective_metadata(agent_id, meta), "status", None)
+    if status in ("paused", "deleted"):
+        raise PermissionError(f"Agent is {status} and cannot be updated.")
+    if status == "archived":
         raise AgentArchivedError(
             f"Agent '{agent_id}' is archived and cannot be updated. "
             f"Reclaim it with start_session(resume=true) from the same live "
@@ -516,8 +518,10 @@ async def validate_update_admission_async(
 
     # Check for loop pattern BEFORE processing
     _t_loop = time.perf_counter()
-    is_loop, loop_reason = await loop.run_in_executor(None, detect_loop_pattern, agent_id)
+    is_loop, loop_reason = await loop.run_in_executor(None, detect_loop_pattern, agent_id, meta)
     _perf_record_ms("ode.loop_detect_ms", (time.perf_counter() - _t_loop) * 1000.0)
+    if local_hold(agent_id).pause:
+        raise PermissionError("Agent is paused. Use self_recovery before checking in.")
     if is_loop and meta is None:
         raise PermissionError("Agent metadata unavailable during loop detection")
     if is_loop and posture == "observe":
@@ -642,8 +646,15 @@ async def _confirm_pause(agent_id: str, token: str) -> str:
 def _report_intervening_state(result, state, effect, actuation_id, now):
     """Preserve the durable receipt while reporting the current write gate."""
     held = state in ("replacement", "unconfirmed")
-    action = "proceed" if state == "active" else "pause"
-    if state == "active":
+    released = state in ("active", "waiting_input")
+    reused = effect == CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
+    applied = not reused or held
+    action = "proceed" if released and not reused else "pause"
+    if released and reused:
+        # Releasing the earlier generation cannot clear this check-in's
+        # independent recommendation. Our attempted write was refused.
+        note = "The earlier pause was released. Stop this line of work. No new pause was applied."
+    elif released:
         note = "The circuit breaker pause was applied and then released."
     elif state == "replacement":
         note = "A newer durable pause is in effect."
@@ -655,8 +666,10 @@ def _report_intervening_state(result, state, effect, actuation_id, now):
     status = "paused" if held else state
     result.update(paused=held, circuit_breaker_triggered=False, lifecycle_status=status)
     result["enforcement"].update(
-        applied=True, mode="circuit_breaker", actor="agent_loop_detection",
-        effect=effect, actuation_id=actuation_id, applied_at=now,
+        applied=applied, durable=applied, mode="circuit_breaker",
+        actor="agent_loop_detection" if applied else None,
+        effect=effect if applied else None, actuation_id=None if reused else actuation_id,
+        applied_at=None if reused else now,
         effective_action=action, lifecycle_status=status, note=note,
     )
     result["decision"] = {"action": action, "reason": note}
@@ -857,7 +870,8 @@ async def execute_admitted_update_async(
                     task.add_done_callback(_background_tasks.discard)
                 except Exception as e:
                     logger.debug(f"Could not broadcast circuit_breaker_trip: {e}")
-            result["enforcement"]["durable"] = durable_pause_applied
+            if intervening is None:
+                result["enforcement"]["durable"] = durable_pause_applied
             if pause_persistence_error:
                 result["enforcement"]["persistence_error"] = pause_persistence_error
 

@@ -1,5 +1,6 @@
 """Deterministic registry ordering. No sleeps or background load timing."""
 import asyncio
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -462,39 +463,72 @@ def test_async_lifecycle_reads_go_through_registry():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("posture", ["observe", "enforce"])
-async def test_loop_hit_after_eviction_uses_captured_row(monkeypatch, key, posture):
+@pytest.mark.parametrize("cooldown", [True, False])
+async def test_loop_hit_after_eviction_uses_captured_row(monkeypatch, key, cooldown):
     from src import agent_loop_detection as ald
 
-    registry.agent_metadata[key] = row(key)
+    meta = registry.agent_metadata[key] = row(key)
+    now = datetime.now(timezone.utc)
+    if cooldown:
+        registry.hold_cooldown(key, (now + timedelta(seconds=30)).isoformat())
+    else:
+        meta.recent_update_timestamps = [now.isoformat()] * 3
+        meta.recent_decisions = ["proceed"] * 3
+    monkeypatch.setattr("src.agent_process_mgmt.SERVER_START_TIME", datetime.now() - timedelta(hours=1))
     monkeypatch.setattr(ald, "agent_metadata", registry.agent_metadata)
     monkeypatch.setattr(ald, "verify_agent_ownership", lambda *a: (True, None))
-    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", posture)
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
+    loop = asyncio.get_running_loop()
+    dispatch = loop.run_in_executor
 
-    def detect(agent_id):
-        registry.evict(agent_id)
-        return True, "Rapid-fire updates detected"
+    def evict_before_worker(executor, fn, *args):
+        if fn is ald.detect_loop_pattern:
+            registry.evict(key)
+        return dispatch(executor, fn, *args)
 
-    monkeypatch.setattr(ald, "detect_loop_pattern", detect)
-    if posture == "enforce":
-        with pytest.raises(ald.LoopDetectedError):
-            await ald.validate_update_admission_async(key, "key")
-        assert registry.local_hold(key).cooldown
-    else:
-        admission = await ald.validate_update_admission_async(key, "key")
-        assert admission.posture == "observe"
+    monkeypatch.setattr(loop, "run_in_executor", evict_before_worker)
+    with pytest.raises(ald.LoopDetectedError, match="cooldown active" if cooldown else "Rapid-fire"):
+        await ald.validate_update_admission_async(key, "key")
+    assert registry.local_hold(key).cooldown
     assert key not in registry.agent_metadata
 
 
-def test_worker_read_cannot_race_membership_check(monkeypatch, key):
+def test_worker_read_cannot_miss_cooldown_after_eviction(monkeypatch, key):
     from src import agent_loop_detection as ald
 
-    class EvictOnMembership(dict):
-        def __contains__(self, item):
-            return self.pop(item, None) is not None
+    monkeypatch.setattr(ald, "agent_metadata", registry.agent_metadata)
+    registry.agent_metadata[key] = row(key)
+    registry.hold_cooldown(key, (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat())
+    registry.evict(key)
+    hit, reason = ald.detect_loop_pattern(key)
+    assert hit and "cooldown active" in reason
 
-    monkeypatch.setattr(ald, "agent_metadata", EvictOnMembership({key: row(key)}))
-    assert ald.detect_loop_pattern(key) == (False, "")
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("posture", ["enforce", "observe"])
+async def test_incident_changes_reach_stored_row_with_local_hold(monkeypatch, key, posture):
+    from src import agent_loop_detection as ald
+
+    monkeypatch.setattr(ald, "agent_metadata", registry.agent_metadata)
+    monkeypatch.setattr(ald, "verify_agent_ownership", lambda *a: (True, None))
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", posture)
+    monkeypatch.setattr("src.agent_process_mgmt.SERVER_START_TIME", datetime.now() - timedelta(hours=1))
+    meta = registry.agent_metadata[key] = row(key)
+    meta.recent_update_timestamps = [datetime.now(timezone.utc).isoformat()] * 3
+    meta.recent_decisions = ["proceed"] * 3
+    meta.loop_incidents = [{} for _ in range(20)]
+    registry.record_attempt(key, "2026-01-01T00:00:00Z")
+    if posture == "enforce":
+        with pytest.raises(ald.LoopDetectedError):
+            await ald.validate_update_admission_async(key, "key")
+        assert meta.loop_detected_at
+    else:
+        await ald.validate_update_admission_async(key, "key")
+        assert meta.loop_incidents[-1]["advisory"]
+        meta.loop_cooldown_until = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+        await ald.validate_update_admission_async(key, "key")
+        assert meta.loop_cooldown_until is None
+    assert len(meta.loop_incidents) == 20
 
 
 @pytest.mark.asyncio
@@ -559,3 +593,53 @@ async def test_deletion_preserves_test_agent_label(monkeypatch, key):
     assert await agent_storage.delete_agent(key)
     assert key not in registry.agent_metadata
     assert emit.call_args.kwargs["label"] == meta.label
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["resume", "expire", "response", "archive", "delete"])
+async def test_evicted_transition_uses_durable_label(monkeypatch, key, transition):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(registry._model, "agent_metadata", registry.agent_metadata)
+    emit = MagicMock()
+    monkeypatch.setattr(registry._model, "_emit_lifecycle_event", emit)
+    registry.evict(key)
+    db = AsyncMock()
+    db.get_agent_label.return_value = "cli-pytest-resume"
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    db.resume_agent_if_pause_token.return_value = db.expire_pause_if_token.return_value = {"applied": True}
+    event = {"event": "resumed"}
+    if transition == "resume":
+        await agent_storage.resume_agent_if_pause_token(
+            key, expected_pause_token="token", dialectic_condition_additions=[], lifecycle_event=event,
+        )
+    elif transition == "expire":
+        await agent_storage.expire_pause_if_token(key, expected_pause_token="token", lifecycle_event=event)
+    elif transition == "response":
+        await agent_storage.transition_response_state(
+            key, transition="resume_paused", expected_pause_token="token", lifecycle_event=event,
+        )
+    elif transition == "archive":
+        await agent_storage.archive_agent(key)
+    else:
+        await agent_storage.delete_agent(key)
+    assert emit.call_args.kwargs["label"] == "cli-pytest-resume"
+    assert key not in registry.agent_metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["lite", "full", "summary"])
+async def test_listing_discloses_unreadable_identities(monkeypatch, key, mode):
+    from src.mcp_handlers.lifecycle import query
+
+    registry.evict(key)
+    registry.evict(str(uuid4()))
+    monkeypatch.setattr(registry, "_read_agent_metadata", AsyncMock(side_effect=ConnectionError))
+    server = make_mock_server(agent_metadata=registry.agent_metadata)
+    with patch_lifecycle_server(server):
+        result = parse_result(await query.handle_list_agents({
+            "lite": mode == "lite", "summary_only": mode == "summary", "include_metrics": False,
+        }))
+    data = result.get("data", result)
+    assert data["partial"] is True and data["omitted_count"] == 2
+    assert key not in str(data)

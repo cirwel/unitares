@@ -256,18 +256,24 @@ async def test_pause_overtaken_before_reporting(monkeypatch, status, reused):
         auto_recovery=True, after_pause=status, reused=reused,
     )
     result = run.result
-    action = "proceed" if status == "active" else "pause"
+    released = status in ("active", "waiting_input")
+    action = "proceed" if released and not reused else "pause"
     assert result["decision"]["action"] == action
     assert result["policy_evaluation"]["action"] == "pause"
     assert result["paused"] is result["circuit_breaker_triggered"] is False
     receipt = result["enforcement"]
-    assert receipt["applied"] is receipt["durable"] is True
+    assert receipt["applied"] is receipt["durable"] is (not reused)
     assert receipt["effective_action"] == action
-    assert receipt["actuation_id"] == run.durable_pause.await_args.kwargs["lifecycle_event"]["actuation_id"]
+    if reused:
+        assert not receipt.get("actuation_id")
+        assert "applied and then released" not in str(result)
+    else:
+        assert receipt["actuation_id"] == run.durable_pause.await_args.kwargs["lifecycle_event"]["actuation_id"]
     for response in (result, _compact_enforcement(receipt)):
         assert response["auto_recovery_initiated"] is False
-        if status == "active":
+        if released:
             assert "released" in response["auto_recovery_note"]
+            assert "Do not continue check-ins" not in str(response)
         else:
             assert status in response["auto_recovery_note"]
             assert "released" not in response["auto_recovery_note"]
@@ -415,3 +421,28 @@ async def test_pause_event_keeps_pre_eviction_label(monkeypatch):
         monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE, after_pause="evicted",
     )
     assert emit.call_args.kwargs["label"] == "e2e-pause-agent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["archived", "deleted", "missing", "waiting_input", "active"])
+@pytest.mark.parametrize("reused", [False, True])
+async def test_formatted_transition_does_not_offer_recovery_without_a_hold(monkeypatch, status, reused):
+    from copy import deepcopy
+    from src.mcp_handlers.middleware.envelope_step import build_experience_envelope
+    from src.mcp_handlers.response_formatter import format_response
+
+    run = await _check_in_through_real_estimator(
+        monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE, after_pause=status, reused=reused,
+    )
+    open_gate = status in ("active", "waiting_input")
+    for mode in ("compact", "receipt", "mirror", "minimal", "standard", "full"):
+        args = {"response_mode": mode}
+        formatted = format_response(deepcopy(run.result), args)
+        envelope = build_experience_envelope("sync_state", "process_agent_update", formatted, args)
+        state = envelope.get("state_summary", envelope)
+        assert state["action"] == ("proceed" if open_gate and not reused else "pause"), mode
+        assert "self_recovery" not in str(envelope), mode
+        if not open_gate:
+            assert status in envelope["next_action"], mode
+        elif reused:
+            assert "released" in envelope["next_action"], mode

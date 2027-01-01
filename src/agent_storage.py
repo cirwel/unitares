@@ -325,12 +325,26 @@ async def update_agent(
     return True
 
 
-def notify_transition(agent_id: str, event: dict[str, Any], *, label: str | None = None) -> None:
-    """Emit the existing audit/broadcast without mutating a detached registry entry."""
-    from src.agent_metadata_model import _emit_lifecycle_event, agent_metadata
+async def _transition_label(agent_id: str, db) -> str:
+    """Capture the broadcast filter before a write can evict the registry row."""
+    from src.agent_metadata_model import agent_metadata
 
-    if label is None:
-        label = getattr(agent_metadata.get(agent_id), "label", None)
+    row = agent_metadata.get(agent_id)
+    if row is not None:
+        return getattr(row, "label", None) or ""
+    try:
+        label = await db.get_agent_label(agent_id)
+        return label if isinstance(label, str) else ""
+    except Exception as exc:
+        # An unavailable display label must not prevent a lifecycle write.
+        logger.debug("Transition label unavailable: %s", type(exc).__name__)
+        return ""
+
+
+def notify_transition(agent_id: str, event: dict[str, Any], *, label: str) -> None:
+    """Emit the existing audit/broadcast without mutating a detached registry entry."""
+    from src.agent_metadata_model import _emit_lifecycle_event
+
     _emit_lifecycle_event(
         agent_id, event.get("event", ""), event.get("reason"),
         event.get("timestamp") or datetime.now(timezone.utc).isoformat(),
@@ -346,12 +360,14 @@ async def transition_response_state(
     await _ensure_db_ready()
     from src.agent_metadata_persistence import evict, local_hold
     observed = local_hold(agent_id)
-    result = await get_db().transition_response_state(
+    db = get_db()
+    label = await _transition_label(agent_id, db)
+    result = await db.transition_response_state(
         agent_id, transition=transition, lifecycle_event=lifecycle_event,
         expected_pause_token=expected_pause_token,
     )
     if result:
-        notify_transition(agent_id, lifecycle_event)
+        notify_transition(agent_id, lifecycle_event, label=label)
         evict(agent_id, release=observed if transition != "complete" else None)
     return result
 
@@ -479,7 +495,9 @@ async def resume_agent_if_pause_token(
     await _ensure_db_ready()
     from src.agent_metadata_persistence import evict, local_hold
     observed = local_hold(agent_id)
-    result = await get_db().resume_agent_if_pause_token(
+    db = get_db()
+    label = await _transition_label(agent_id, db)
+    result = await db.resume_agent_if_pause_token(
         agent_id,
         expected_pause_token=expected_pause_token,
         dialectic_condition_additions=dialectic_condition_additions,
@@ -487,7 +505,7 @@ async def resume_agent_if_pause_token(
     )
     if result.get("applied"):
         if not (result.get("already_active") or result.get("repaired_stale_pause_token")):
-            notify_transition(agent_id, lifecycle_event)
+            notify_transition(agent_id, lifecycle_event, label=label)
         evict(agent_id, release=observed)
     return result
 
@@ -508,14 +526,16 @@ async def expire_pause_if_token(
     await _ensure_db_ready()
     from src.agent_metadata_persistence import evict, local_hold
     observed = local_hold(agent_id)
-    result = await get_db().expire_pause_if_token(
+    db = get_db()
+    label = await _transition_label(agent_id, db)
+    result = await db.expire_pause_if_token(
         agent_id,
         expected_pause_token=expected_pause_token,
         lifecycle_event=lifecycle_event,
     )
     if result.get("applied"):
         if not (result.get("already_active") or result.get("repaired_stale_pause_token")):
-            notify_transition(agent_id, lifecycle_event)
+            notify_transition(agent_id, lifecycle_event, label=label)
         evict(agent_id, release=observed)
     return result
 
@@ -551,11 +571,12 @@ async def archive_agent(
         else datetime.now(timezone.utc)
     )
     from src.agent_metadata_persistence import evict
+    label = await _transition_label(agent_id, db)
     if not await db.archive_agent(agent_id, disabled_at):
         return False
     notify_transition(agent_id, {
         "event": "archived", "reason": lifecycle_event, "timestamp": disabled_at.isoformat(),
-    })
+    }, label=label)
     evict(agent_id)
 
     logger.info("Archived agent")
@@ -574,9 +595,8 @@ async def delete_agent(agent_id: str) -> bool:
     await _ensure_db_ready()
     db = get_db()
 
-    from src.agent_metadata_model import agent_metadata
     from src.agent_metadata_persistence import evict
-    label = getattr(agent_metadata.get(agent_id), "label", None) or ""
+    label = await _transition_label(agent_id, db)
     persisted = await db.update_identity_status(
         agent_id=agent_id,
         status="deleted",

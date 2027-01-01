@@ -636,7 +636,7 @@ async def test_process_update_authenticated_async_tolerates_missing_meta(monkeyp
     # Skip loop detection
     monkeypatch.setattr(
         agent_loop_detection, "detect_loop_pattern",
-        lambda agent_id: (False, ""),
+        lambda agent_id, admission_row: (False, ""),
     )
     # Hydration: no-op
     monkeypatch.setattr(
