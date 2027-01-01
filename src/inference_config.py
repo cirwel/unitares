@@ -34,7 +34,7 @@ SUPPORTED_VERSION = 1
 
 # --- vocabularies (proposal 2.3, 2.4) ---------------------------------------
 
-FAMILIES: tuple[str, ...] = ("anthropic", "openai", "google", "meta", "zhipu", "xai", "unknown")
+FAMILIES: tuple[str, ...] = ("anthropic", "openai", "google", "meta", "zhipu", "xai", "deepseek", "unknown")
 _OTHER_FAMILY = re.compile(r"^other:[a-z0-9][a-z0-9-]{0,39}$")
 EGRESS_CLASSES: tuple[str, ...] = ("public_only", "agent_work", "operator_private")
 DECLARED_KINDS: tuple[str, ...] = ("openai_http", "cli")
@@ -47,7 +47,7 @@ JOB_MODES: Mapping[str, str] = {
     "pr_review": "collect_families",
 }
 JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
-JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 6}
+JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 7}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
     "cannot_read_project",
@@ -66,6 +66,7 @@ BUILTIN_DEFAULT_FAMILY: Mapping[str, str] = {
     "hermes:host-adapter": "zhipu",
     "muse:host-adapter": "meta",
     "grok:host-adapter": "xai",
+    "opencode:host-adapter": "deepseek",
 }
 _BUILTIN_FIELDS = {"enabled", "family"}
 _COMMON_DECLARED = {"kind", "model", "family", "egress_class", "may_approve", "enabled", "timeout_s"}
@@ -165,6 +166,8 @@ def _infer_family_from_model(value: str) -> str:
         return "xai"
     if "muse" in alpha_tokens:
         return "meta"
+    if "deepseek" in alpha_tokens:
+        return "deepseek"
     return "unknown"
 
 
@@ -172,6 +175,7 @@ _BUILTIN_MODEL_ENV: Mapping[str, str] = {
     "hermes:host-adapter": "UNITARES_HERMES_MODEL",
     "muse:host-adapter": "UNITARES_MUSE_MODEL",
     "grok:host-adapter": "UNITARES_GROK_MODEL",
+    "opencode:host-adapter": "UNITARES_OPENCODE_MODEL",
 }
 
 
@@ -180,8 +184,9 @@ def _builtin_default_family(host_id: str, environ: Mapping[str, str] | None = No
 
     Hermes is a multi-provider harness whose shipped default model is
     ``z-ai/glm-5.3`` (``zhipu``), even when ``UNITARES_HERMES_PROVIDER`` is
-    switched to another provider. Muse and Grok likewise run whatever model
-    ``UNITARES_MUSE_MODEL`` / ``UNITARES_GROK_MODEL`` names. When an operator
+    switched to another provider.     Muse, Grok and OpenCode likewise run whatever model
+    ``UNITARES_MUSE_MODEL`` / ``UNITARES_GROK_MODEL`` /
+    ``UNITARES_OPENCODE_MODEL`` names. When an operator
     overrides one of those models without declaring an explicit ``family`` in
     the hosts file, derive the family from that configured model rather than
     silently retaining the shipped default and defeating caller-family
@@ -448,7 +453,8 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
     env = os.environ if environ is None else environ
     model_override_key = tuple(
         (env.get(name) or "").strip()
-        for name in ("UNITARES_HERMES_MODEL", "UNITARES_MUSE_MODEL", "UNITARES_GROK_MODEL")
+        for name in ("UNITARES_HERMES_MODEL", "UNITARES_MUSE_MODEL", "UNITARES_GROK_MODEL",
+                     "UNITARES_OPENCODE_MODEL")
     )
     try:
         info = path.stat()

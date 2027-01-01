@@ -138,6 +138,12 @@ _THOROUGH_HOST_ROUTES = {
         "grok_host_adapter",
         "operator_authorized_external",
     ),
+    "opencode:host-adapter": (
+        "agent_orchestrator",
+        "opencode:host-adapter",
+        "opencode_host_adapter",
+        "operator_authorized_external",
+    ),
 }
 
 _STANDARD_HOST_ROUTES = {
@@ -372,6 +378,8 @@ def _family_of(value: Any) -> str | None:
         return "xai"
     if tokens & {"muse", "meta", "llama"}:
         return "meta"
+    if "deepseek" in tokens:
+        return "deepseek"
     return None
 
 

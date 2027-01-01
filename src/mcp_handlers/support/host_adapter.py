@@ -2,13 +2,14 @@
 
 This wires the `codex:host-adapter` / `claude:host-adapter` /
 `antigravity:host-adapter` / `hermes:host-adapter` / `muse:host-adapter` /
-`grok:host-adapter` registry entries (see ``inference_registry.py``) into a
+`grok:host-adapter` / `opencode:host-adapter` registry entries (see ``inference_registry.py``) into a
 *working* path. It does NOT add a metered model-API dependency (CLAUDE.md
 execution-cost policy): it drives the operator's **subscription-auth CLIs** —
 Codex app-server with a ``codex exec`` compatibility fallback (ChatGPT
 subscription, ``~/.codex/auth.json``), ``claude -p`` (Claude subscription),
 Antigravity ``agy -p`` (Google subscription, via ``antigravity_cli_client.py``),
-Hermes, Muse Code, and Grok Build (via ``grok_cli_client.py``). Provider-reported usage and cost metadata are preserved when the
+Hermes, Muse Code, Grok Build (via ``grok_cli_client.py``), and OpenCode
+(via ``opencode_cli_client.py``). Provider-reported usage and cost metadata are preserved when the
 CLI exposes them; subscription-backed does not mean zero-cost.
 
 Architecture (the load-bearing decision): strong models run for *minutes*, so they
@@ -170,6 +171,13 @@ _HOST_COMMANDS = {
         'exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null',
         "xai_grok",
     ),
+    "opencode:host-adapter": (
+        "opencode",
+        # The client owns the empty workspace, isolated deny-all config,
+        # --file prompt, and standalone OpenCode run; see opencode_cli_client.py.
+        'exec "$HA_PYTHON" "$HA_OPENCODE_CLIENT" </dev/null',
+        "deepseek_opencode",
+    ),
 }
 
 #: host_id -> the launch profile scripts/ops/orchestrator-profiles.py writes.
@@ -180,6 +188,7 @@ _HOST_PROFILES = {
     "hermes:host-adapter": "host.hermes",
     "muse:host-adapter": "host.muse",
     "grok:host-adapter": "host.grok",
+    "opencode:host-adapter": "host.opencode",
 }
 
 #: Hosts that can read a project (``project_dir``). agy has no file access that
@@ -190,6 +199,7 @@ PROJECT_READING_HOSTS = frozenset({"claude:host-adapter", "codex:host-adapter"})
 #: codex profile has none: its max_runtime_ms is the backstop.
 _PROFILES_WITH_TIMEOUT = frozenset({
     "host.claude", "host.antigravity", "host.hermes", "host.muse", "host.grok",
+    "host.opencode",
 })
 
 #: The profiles' HA_TIMEOUT_S pattern allows three digits.
@@ -203,12 +213,14 @@ _CLI_ENV_OVERRIDES = {
     "hermes:host-adapter": "UNITARES_HERMES_CLI",
     "muse:host-adapter": "UNITARES_MUSE_CLI",
     "grok:host-adapter": "UNITARES_GROK_CLI",
+    "opencode:host-adapter": "UNITARES_OPENCODE_CLI",
 }
 
 _ANTIGRAVITY_RESULT_SCHEMA = "unitares.antigravity_cli_result.v1"
 _HERMES_RESULT_SCHEMA = "unitares.hermes_cli_result.v1"
 _MUSE_RESULT_SCHEMA = "unitares.muse_cli_result.v1"
 _GROK_RESULT_SCHEMA = "unitares.grok_cli_result.v1"
+_OPENCODE_RESULT_SCHEMA = "unitares.opencode_cli_result.v1"
 
 #: Unknown disabled-host names already warned about, so a typo logs once per
 #: process rather than on every availability probe.
@@ -230,6 +242,8 @@ _HOST_ALIASES = {
     "meta": "muse:host-adapter",
     "grok": "grok:host-adapter",
     "xai": "grok:host-adapter",
+    "opencode": "opencode:host-adapter",
+    "deepseek": "opencode:host-adapter",
     # Not "gemini": UNITARES_DIALECTIC_REVIEWER_HOST=gemini means the external
     # OpenAI-compatible reviewer, and the two must not share a name.
 }
@@ -294,6 +308,8 @@ def _configured_cli_override(host_id: str) -> str:
         return os.environ.get("UNITARES_MUSE_CLI", "").strip()
     if host_id == "grok:host-adapter":
         return os.environ.get("UNITARES_GROK_CLI", "").strip()
+    if host_id == "opencode:host-adapter":
+        return os.environ.get("UNITARES_OPENCODE_CLI", "").strip()
     return ""
 
 
@@ -315,6 +331,11 @@ def _configured_muse_model() -> str:
 def _configured_grok_model() -> str:
     """Default model for grok:host-adapter (empty -> client default 'grok-4.7')."""
     return os.environ.get("UNITARES_GROK_MODEL", "").strip()
+
+
+def _configured_opencode_model() -> str:
+    """Default model for opencode:host-adapter (empty -> client default DeepSeek)."""
+    return os.environ.get("UNITARES_OPENCODE_MODEL", "").strip()
 
 
 _GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool, float, bool]] = {}
@@ -493,14 +514,14 @@ def orchestrator_profiles_enabled() -> bool:
     )
 
 
-#: The Codex, Claude, Antigravity, Hermes, Muse and Grok adapters are an operator
+#: The Codex, Claude, Antigravity, Hermes, Muse, Grok and OpenCode adapters are an operator
 #: extension, not part of the default install: they run through the agent
 #: orchestrator (elixir/agent_orchestrator, launchd only), which no Compose
 #: service starts.
 HOST_ADAPTER_EXTENSION = "agent_orchestrator"
 HOST_ADAPTER_EXTENSION_NOTE = (
     "Operator extension, off on a default install: the Codex, Claude, "
-    "Antigravity, Hermes, Muse and Grok adapters run through the agent "
+    "Antigravity, Hermes, Muse, Grok and OpenCode adapters run through the agent "
     "orchestrator, which the default install does not start. It serves "
     "delegate_inference and consult(effort='thorough'). An operator turns it "
     "on by running the orchestrator, setting UNITARES_HOST_ADAPTER_ENABLED=1 "
@@ -510,7 +531,7 @@ HOST_ADAPTER_EXTENSION_NOTE = (
 
 
 _DIRECT_NOTE = (
-    "This server runs the Codex, Claude, Antigravity, Hermes, Muse and Grok "
+    "This server runs the Codex, Claude, Antigravity, Hermes, Muse, Grok and OpenCode "
     "adapters itself, through the command-line tools signed in on its machine. "
     "They serve delegate_inference and consult(effort='thorough'). "
     "other_models in its settings.toml turns them on or off; "
@@ -961,7 +982,7 @@ def _extract_envelope_result(
     reporting: str,
     unavailable: str,
 ) -> tuple[str, Dict[str, Any]]:
-    """Unwrap a one-shot client's JSON envelope (Muse, Grok)."""
+    """Unwrap a one-shot client's JSON envelope (Muse, Grok, OpenCode)."""
     payload: Dict[str, Any] = {}
     for candidate in reversed(_codex_jsonl_payloads(output_lines)):
         if candidate.get("schema") == schema:
@@ -1044,6 +1065,11 @@ def extract_cli_result(
         return _extract_envelope_result(
             output_lines, schema=_GROK_RESULT_SCHEMA, source="Grok Build",
             reporting="reported_by_grok_json", unavailable="unavailable_from_grok_json",
+        )
+    if family == "deepseek_opencode":
+        return _extract_envelope_result(
+            output_lines, schema=_OPENCODE_RESULT_SCHEMA, source="OpenCode",
+            reporting="reported_by_opencode_json", unavailable="unavailable_from_opencode_json",
         )
     if family != "anthropic_claude":
         return _extract_text(output_lines, family=family), {"warnings": []}
@@ -1197,6 +1223,9 @@ def _raw_spawn_spec(
             "HA_GROK_CLIENT": str(
                 Path(__file__).with_name("grok_cli_client.py")
             ),
+            "HA_OPENCODE_CLIENT": str(
+                Path(__file__).with_name("opencode_cli_client.py")
+            ),
             # Ahead of invoke_host_adapter's await window, so a hung or over-budget agy/hermes
             # is reported by the client's own envelope rather than surfacing
             # as an await timeout on a child that is still running.
@@ -1253,6 +1282,10 @@ def _raw_spawn_spec(
             spec["env"]["HA_DEFAULT_MODEL"] = default_model
     elif host_id == "grok:host-adapter":
         default_model = _configured_grok_model()
+        if default_model:
+            spec["env"]["HA_DEFAULT_MODEL"] = default_model
+    elif host_id == "opencode:host-adapter":
+        default_model = _configured_opencode_model()
         if default_model:
             spec["env"]["HA_DEFAULT_MODEL"] = default_model
     if cd:
@@ -1435,7 +1468,8 @@ def _terminal_result(
             adapter_error = "Claude CLI reported an error result" + (
                 f": {detail}" if detail else ""
             )
-    elif family in ("openai_codex", "google_antigravity", "zhipu_hermes", "meta_muse", "xai_grok"):
+    elif family in ("openai_codex", "google_antigravity", "zhipu_hermes", "meta_muse", "xai_grok",
+                    "deepseek_opencode"):
         provider_errors = provider_metadata.get("provider_errors")
         if isinstance(provider_errors, list) and provider_errors:
             adapter_ok = False
@@ -1445,6 +1479,7 @@ def _terminal_result(
                 "zhipu_hermes": "Hermes CLI",
                 "meta_muse": "Muse CLI",
                 "xai_grok": "Grok Build",
+                "deepseek_opencode": "OpenCode",
             }[family]
             adapter_error = f"{source} reported: {provider_errors[-1]}"
     if adapter_ok and terminal_answer_error:
