@@ -117,10 +117,10 @@ ANTI-PATTERN (for client/harness authors): do not auto-inject continuity_token b
 - **Timeout:** 5s
 - **Related:** `identity`, `start_session`
 
-Bind this MCP transport session to an agent onboarded elsewhere; for a fresh identity use onboard.
+Bind this MCP transport session to an agent onboarded elsewhere; for a fresh identity use start_session.
 Requires client_session_id and resume=true (or strict=true); re-points the session and never mints on an unknown id.
 
-Attach this MCP transport session to an agent onboarded elsewhere, such as by a session-start hook that onboarded over REST under a different session key. Requires client_session_id and an explicit resume=true (or strict=true), and it re-points the session, replacing whatever agent it was bound to, so later calls are attributed there. It never mints: an unknown client_session_id is an error — use onboard for a fresh identity.
+Attach this MCP transport session to an agent onboarded elsewhere, such as by a session-start hook that onboarded over REST under a different session key. Requires client_session_id and an explicit resume=true (or strict=true), and it re-points the session, replacing whatever agent it was bound to, so later calls are attributed there. It never mints: an unknown client_session_id is an error — use start_session for a fresh identity.
 
 ### `get_trajectory_status`
 
@@ -154,7 +154,7 @@ Scores a trajectory_signature you supply against the calling agent's stored curr
 - **Related:** `identity`, `agent`
 
 List live execution contexts bound to one agent to detect concurrent bindings; for behavioral continuity use verify_trajectory_identity.
-Defaults to your bound agent; live means seen within 5 minutes via onboard(process_fingerprint=...).
+Defaults to your bound agent; live means seen within 5 minutes via start_session(process_fingerprint=...).
 
 Lists the live execution contexts bound to one agent, defaulting to yours, and sets concurrent_binding_detected when two or more distinct contexts are live: the diagnostic for two processes sharing one identity. Live means last seen within 5 minutes, only an onboard call carrying a process_fingerprint ever writes a row, and a database failure returns an empty list rather than an error, so an empty result never proves nothing is attached. For behavioral continuity rather than process attachment, use verify_trajectory_identity.
 

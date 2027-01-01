@@ -248,3 +248,33 @@ async def test_aliases_of_onboard_and_identity_do_not_take_middleware_path0(alia
 
     assert ctx.bound_agent_id != victim
     assert (ctx.identity_result or {}).get("source") != "agent_uuid_passthrough"
+
+
+@pytest.mark.asyncio
+async def test_promoted_start_session_takes_middleware_path0(monkeypatch):
+    """start_session is canonical now, so it takes PATH 0 like identity.
+
+    This is the regression guard for keying PATH 0 on the canonical name:
+    if the set drops start_session, a caller presenting agent_uuid falls
+    back to session resolution and binds someone else.
+    """
+    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
+    victim = "99999999-9999-4999-8999-999999999999"
+    db = AsyncMock()
+    db.update_session_activity = AsyncMock(return_value=True)
+    patches = [
+        patch("src.mcp_handlers.context.get_session_signals", return_value=None),
+        patch("src.mcp_handlers.identity.handlers.derive_session_key", new_callable=AsyncMock, return_value="caller-session"),
+        patch("src.mcp_handlers.context.set_session_context", return_value=MagicMock()),
+        patch("src.db.get_db", return_value=db),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        ctx = DispatchContext()
+        await resolve_identity("start_session", {"agent_uuid": victim}, ctx)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+    assert ctx.bound_agent_id == victim

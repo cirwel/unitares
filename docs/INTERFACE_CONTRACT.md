@@ -1883,14 +1883,8 @@ or reply changes, and 3.x clients need no action.
 
 ## 4.0.0 (2026-12-31)
 
-Prune two duplicate public tool spellings: search_knowledge_graph (use search_shared_memory or knowledge(action='search')) and call_model (use consult). Both names stop dispatching; their handler functions remain internal. No surviving capability changes schema or behavior.
-
-<!-- Complete before readiness: affected outputs/descriptions, compatibility,
-     changed schema digests (or why none move), and client action. -->
+Prune two duplicate public tool spellings: search_knowledge_graph (use search_shared_memory or knowledge(action='search')) and call_model (use consult). Both names stop dispatching; their handler functions remain internal. One surviving surface changes output payloads: `list_inference_hosts` and `describe_inference_host` now report `accepts_host_id_from` without the pruned name, and `describe_inference_host` recommends `consult` (previously `call_model`); no input schema changes, and callers that were already using `consult` need no action. Callers of the two pruned names must switch to the surviving spellings named above.
 
 ## 5.0.0 (2026-12-31)
 
-Promote start_session from workflow alias to the canonical registration and prune the onboard spelling. start_session keeps its digest envelope (ToolMeta.experience); no parameter or behavior changes for start_session callers. onboard stops dispatching.
-
-<!-- Complete before readiness: affected outputs/descriptions, compatibility,
-     changed schema digests (or why none move), and client action. -->
+Promote start_session from workflow alias to the canonical registration and prune the onboard spelling. start_session keeps its digest envelope (ToolMeta.experience), and its input schema digest moves because the canonical registration carries the alias-era property descriptions directly. Two behavior notes: REST `start_session` now routes through dispatch (previously a direct handler) so the envelope applies there as it did on MCP, and `start_session(agent_uuid=...)` now takes the middleware PATH 0 passthrough like `identity`, because the name is canonical rather than an alias. onboard stops dispatching; the Python and Elixir SDK onboarding methods now call `start_session` and unwrap the envelope, so SDK callers need no action.

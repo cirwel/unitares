@@ -374,6 +374,10 @@ def run_onboard(
     if with_bootstrap:
         arguments["initial_state"] = _build_bootstrap_initial_state()
 
+    # Full mode keeps the canonical payload under raw_governance; the cache
+    # fields (session_resolution_source, continuity token support) live
+    # there, not in the envelope lifts.
+    arguments.setdefault("response_mode", "full")
     raw = post_json(url, {"name": "start_session", "arguments": arguments}, timeout, auth_token)
     parsed = unwrap_tool_response(raw)
 
@@ -403,7 +407,7 @@ def run_onboard(
         "uuid": parsed.get("uuid") or parsed.get("agent_uuid"),
         "agent_id": parsed.get("agent_id") or parsed.get("resolved_agent_id") or "",
         "client_session_id": parsed.get("client_session_id", ""),
-        "session_resolution_source": parsed.get("session_resolution_source", ""),
+        "session_resolution_source": parsed.get("session_resolution_source") or (parsed.get("raw_governance") or {}).get("session_resolution_source", ""),
         "display_name": parsed.get("display_name", ""),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -416,7 +420,7 @@ def run_onboard(
         "client_session_id": new_cache["client_session_id"],
         "continuity_token": parsed.get("continuity_token") or (parsed.get("rebind") or {}).get("continuity_token", ""),
         "session_resolution_source": new_cache["session_resolution_source"],
-        "continuity_token_supported": parsed.get("continuity_token_supported", False),
+        "continuity_token_supported": parsed.get("continuity_token_supported", (parsed.get("raw_governance") or {}).get("continuity_token_supported", False)),
         "display_name": new_cache["display_name"],
     }
 

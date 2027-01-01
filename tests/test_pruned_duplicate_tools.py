@@ -48,9 +48,12 @@ def test_retired_names_are_absent_from_the_interface_contract():
 
 
 def test_survivors_remain_dispatchable():
+    from src.mcp_handlers.tool_stability import list_all_aliases
+
     registry = get_tool_registry()
+    aliases = list_all_aliases()
     for name in SURVIVORS:
-        assert name in registry or name in TOOL_META_BY_NAME
+        assert name in registry or name in aliases, f"{name} not dispatchable"
 
 
 def test_internal_search_handler_still_importable_for_the_router():

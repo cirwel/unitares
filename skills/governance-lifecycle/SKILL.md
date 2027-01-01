@@ -241,7 +241,7 @@ MCP, REST, and stdio start with a **14-tool progressive surface**. Use
 `list_tools(lite=true)` for the contract version and full name index,
 `describe_tool(tool_name=..., action=...)` for full parameter text, and
 `use_tool(tool_name=..., arguments={...})` for omitted tools.
-`UNITARES_TOOL_ADVERTISEMENT=full` advertises all 53 schemas (45 registered + 8
+`UNITARES_TOOL_ADVERTISEMENT=full` advertises all 50 schemas (43 registered + 7
 workflow aliases); legacy `GOVERNANCE_TOOL_MODE` is ignored.
 
 - **Advertised by default (14 tools — call directly):**

@@ -364,7 +364,7 @@ class TestInvocationRoutingDisclosure:
 
         assert _recommended_tool(None) is None
         assert _recommended_tool({}) is None
-        assert _recommended_tool({"accepts_host_id_from": "call_model"}) is None
+        assert _recommended_tool({"accepts_host_id_from": "consult"}) is None
         assert _recommended_tool({"accepts_host_id_from": []}) is None
 
 

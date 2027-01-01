@@ -469,7 +469,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                 "workflow": [
                     "1. Install: pip install openai",
                     "2. Restart MCP server",
-                    "3. Retry call_model tool"
+                    "3. Retry consult (effort='standard')"
                 ]
             }
         )
@@ -508,17 +508,18 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # nothing routes to stays unreachable no matter how configured it is, so
         # reporting it as "not available" would send the caller off to enable a
         # flag that cannot help. Say the true thing first.
-        if str(host.get("provider_kind") or "").endswith("_host_adapter"):
+        _adapter_host = str(host.get("provider_kind") or "").endswith("_host_adapter")
+        if _adapter_host or "consult" not in (host.get("accepts_host_id_from") or []):
             return InferenceOutcome.failed(
-                f"Inference host '{host_id}' is registered but not reachable from consult",
+                f"Inference host '{host_id}' is registered but not reachable from the standard inference lane",
                 code="INFERENCE_HOST_UNREACHABLE",
                 category="validation_error",
                 details={"host": host, "accepts_host_id_from": host.get("accepts_host_id_from") or []},
                 recovery={
                     "action": (
-                        "Pick a host whose accepts_host_id_from includes consult. "
-                        "The Claude, Codex and Antigravity strong-model hosts run through "
-                        "delegate_inference instead."
+                        "Pick an ollama or hf host for consult(effort='standard'). "
+                        "The Claude, Codex, Antigravity and Hermes strong-model hosts "
+                        "run through consult(effort='thorough') or delegate_inference."
                     ),
                     "related_tools": ["list_inference_hosts", "delegate_inference"],
                 },
@@ -646,7 +647,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                         "1. Get free token: https://huggingface.co/settings/tokens",
                         "2. Set: export HF_TOKEN=your_token",
                         "3. Restart MCP server",
-                        "4. Retry call_model tool"
+                        "4. Retry consult (effort='standard')"
                     ]
                 }
             )
@@ -734,7 +735,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                         "workflow": [
                             "1. Install & run Ollama: ollama serve (recommended - free, local)",
                             "2. Or get HF token: https://huggingface.co/settings/tokens",
-                            "3. Retry call_model tool"
+                            "3. Retry consult (effort='standard')"
                         ]
                     }
                 )

@@ -71,14 +71,24 @@ def _consume_coro(coro, name=None):
 @pytest.mark.asyncio
 async def test_http_onboard_audit_row_carries_minted_uuid():
     """End-to-end through execute_http_tool: the JSONL tracker (same agent_id
-    the DB write receives) gets the minted UUID, not None."""
+    the DB write receives) gets the minted UUID, not None.
+
+    start_session has no direct HTTP handler any more (it goes through
+    dispatch so the experience envelope applies), so this exercises the
+    production fallback branch with dispatch stubbed at its boundary.
+    """
+    from src.services import http_tool_service
     from src.services.http_tool_service import execute_http_tool
 
     mock_tracker = MagicMock()
-    direct_handler = AsyncMock(return_value={"success": True, "uuid": MINTED})
+    assert http_tool_service.get_direct_http_tool_handler("start_session") is None
 
-    with patch("src.services.http_tool_service.get_direct_http_tool_handler",
-               return_value=direct_handler), \
+    async def _dispatch(name, args):
+        from mcp.types import TextContent
+
+        return [TextContent(type="text", text='{"success": true, "agent_uuid": "' + MINTED + '"}')]
+
+    with patch.object(http_tool_service, "execute_http_dispatch_fallback", side_effect=_dispatch), \
          patch("src.tool_usage_tracker.get_tool_usage_tracker", return_value=mock_tracker), \
          patch("src.background_tasks.create_tracked_task", side_effect=_consume_coro):
         await execute_http_tool("start_session", {"force_new": True})

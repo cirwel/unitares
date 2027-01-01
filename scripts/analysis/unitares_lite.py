@@ -117,7 +117,7 @@ def onboard_cmd(name=None):
     
     if result.get("success"):
         agent_id = result.get("agent_id") or result.get("result", {}).get("agent_id")
-        uuid = result.get("uuid") or result.get("result", {}).get("uuid")
+        uuid = result.get("uuid") or result.get("agent_uuid") or result.get("result", {}).get("uuid")
         print(f"✅ Onboarded!")
         if agent_id:
             print(f"   Agent ID: {agent_id}")

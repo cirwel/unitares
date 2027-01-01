@@ -46,11 +46,18 @@ defmodule UnitaresSdk.Identity do
   cleanly but named no agent is not an identity, and treating it as one is how
   a client ends up writing under a phantom.
   """
-  @spec from_onboard(map()) :: {:ok, map()} | :error
-  def from_onboard(r) when is_map(r) do
+  @spec from_onboard(any()) :: {:ok, map()} | :error
+  def from_onboard(r) when not is_map(r), do: :error
+
+  def from_onboard(r) do
     # start_session answers in the experience envelope: the uuid is lifted
     # as agent_uuid, with the canonical payload under raw_governance.
-    uuid = Map.get(r, "uuid") || Map.get(r, "agent_uuid")
+    uuid =
+      case Map.get(r, "uuid") do
+        "" -> Map.get(r, "agent_uuid")
+        nil -> Map.get(r, "agent_uuid")
+        value -> value
+      end
 
     cond do
       is_binary(uuid) and uuid != "" ->

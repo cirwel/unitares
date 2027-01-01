@@ -3787,7 +3787,7 @@ async def handle_verify_trajectory_identity(arguments: Dict[str, Any]) -> Sequen
     agent_uuid = get_context_agent_id()
 
     if not agent_uuid:
-        return error_response("Identity not resolved. Call identity() or onboard() first.")
+        return error_response("Identity not resolved. Call identity() or start_session() first.")
 
     trajectory_signature = arguments.get("trajectory_signature")
     if not trajectory_signature or not isinstance(trajectory_signature, dict):
@@ -3840,7 +3840,7 @@ async def handle_get_trajectory_status(arguments: Dict[str, Any]) -> Sequence[Te
     agent_uuid = get_context_agent_id()
 
     if not agent_uuid:
-        return error_response("Identity not resolved. Call identity() or onboard() first.")
+        return error_response("Identity not resolved. Call identity() or start_session() first.")
 
     try:
         from src.trajectory_identity import get_trajectory_status
