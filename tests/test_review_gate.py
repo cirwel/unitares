@@ -3627,9 +3627,17 @@ def test_switched_off_cap_never_caps_a_p2_fix_loop(monkeypatch):
     assert rounds.count == 5 and not rounds.capped()
 
 
-def test_switched_off_cap_shows_the_round_without_a_limit(monkeypatch):
+@pytest.mark.parametrize("count, advice", [
+    (2, ""), (3, "reassess scope"), (4, "reassess scope"),
+    (5, "record in the PR summary why you’ll simplify, split or continue"),
+    (9, "record in the PR summary why you’ll simplify, split or continue"),
+])
+def test_advisory_scope_checkpoints(monkeypatch, count, advice):
     monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", False)
-    assert rg.round_note(rg.CodexRounds(4)) == " · review cycle 4"
+    rounds = rg.CodexRounds(count)
+    suffix = f" ({advice})" if advice else ""
+    assert rg.round_note(rounds) == f" · review cycle {count}{suffix}"
+    assert not rounds.exhausted(joining=False)
 
 
 def _capped(repo, monkeypatch, verifier="", answers=()):
@@ -3762,7 +3770,17 @@ def test_an_unlabelled_local_finding_is_severe():
     # be routed to fix verification because it carried no label.
     assert rg.CodexRounds(3, "", [{"body": "1. loses data on retry"}]).last_severe
     assert rg.CodexRounds(3, "", [{"body": "1. [P3] typo"}]).capped()
-    assert "[P0] or [P1]" in rg.REVIEW_PROMPT
+
+
+@pytest.mark.parametrize("prompt", [rg.REVIEW_PROMPT, rg.antigravity_prompt("master", "h")],
+                         ids=["checkout", "antigravity"])
+def test_review_prompts_classify_each_finding_for_followup(prompt):
+    assert "Start every finding with its severity" in prompt
+    assert "[P0] or [P1]" in prompt and "[P2] or [P3]" in prompt
+    assert "An unlabelled finding is treated as [P1]" in prompt
+    assert "introduces the defect, exposes an existing defect," in prompt
+    assert "or leaves it unchanged" in prompt
+    assert rg.partial_finding_count(prompt) == 0
 
 
 def test_a_disposed_round_is_answered_and_not_another_round():
@@ -8524,7 +8542,9 @@ def test_advisory_count_runs_a_full_review_past_three_cycles(repo, monkeypatch, 
     _posted, ran = _advisory_full_review(repo, monkeypatch)
     assert rg.cmd_review(SimpleNamespace(reviewer=None, budget=30, fresh=True)) == 0
     assert ran
-    assert "budget exhausted" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[review] After 3 full cycles, reassess scope." in out
+    assert "budget exhausted" not in out
 
 
 def test_advisory_count_does_not_hold_a_review_on_unknown_history(repo, monkeypatch, capsys):

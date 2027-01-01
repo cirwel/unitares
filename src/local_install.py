@@ -1016,10 +1016,19 @@ def _connection(target: str | list[str], port: int) -> tuple[bool, str]:
             if command[:len(prefix)] != prefix:
                 continue
             args = command[len(prefix):]
-            root = [arg for arg in args if arg not in {"--workspace-inspect", "--workspace-record"}]
-            if len(root) == 1 and root[0].startswith("--workspace="):
-                root = root[0].split("=", 1)
-            if not args or (len(root) == 2 and root[0] == "--workspace" and Path(root[1]).is_absolute()):
+            options = iter(args)
+            paths = {}
+            for arg in options:
+                if arg in {"--workspace-inspect", "--workspace-record"}:
+                    continue
+                name, equals, path = arg.partition("=")
+                if name not in {"--workspace", "--workspace-registry"}:
+                    return False, ""
+                value = path if equals else next(options, "")
+                if not Path(value).is_absolute():
+                    return False, ""
+                paths[name] = value
+            if not args or "--workspace" in paths:
                 return True, "stdio, starts or joins UNITARES"
     return False, ""
 
@@ -1513,13 +1522,15 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
     parser.add_argument("--workspace", type=Path, metavar="ROOT",
                         help="stdio only: add local workspace status for one trusted absolute directory")
+    parser.add_argument("--workspace-registry", type=Path, metavar="FILE",
+                        help="add local study lookup from an absolute trusted JSON map under the selected workspace scope")
     parser.add_argument("--workspace-inspect", action="store_true",
-                        help="also let this client read the brief and check sources offline")
+                        help="let this client check briefs, sources, linked run metadata and selected registry evidence offline")
     parser.add_argument("--workspace-record", action="store_true",
                         help="also let this client record local study attempts")
     args = parser.parse_args(argv)
     workspace = None
-    if args.workspace is None and (args.workspace_inspect or args.workspace_record):
+    if args.workspace is None and (args.workspace_inspect or args.workspace_record or args.workspace_registry):
         parser.error("workspace permissions require --workspace ROOT")
     if args.workspace is not None:
         if args.command or sys.stdin.isatty():
@@ -1529,9 +1540,10 @@ def cli_main(argv: list[str] | None = None) -> int:
         from src.workspace_bridge import WorkspaceBridge
 
         try:
-            workspace = WorkspaceBridge(args.workspace, inspect=args.workspace_inspect, record=args.workspace_record)
+            workspace = WorkspaceBridge(args.workspace, inspect=args.workspace_inspect, record=args.workspace_record,
+                                        registry=args.workspace_registry)
         except (ValueError, OSError, RuntimeError):
-            parser.error("select an existing, accessible POSIX workspace directory")
+            parser.error("select an existing, accessible POSIX workspace directory and a valid registry if requested")
     try:
         if fcntl is None:
             raise LocalInstallError("Windows is not supported yet; run it inside WSL, or use the Docker install")
