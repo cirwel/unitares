@@ -299,21 +299,38 @@ def test_watchdog_skip_ports_opt_out_never_skips_governance(tmp_path):
     curl.chmod(0o755)
     trace = tmp_path / 'trace'
     log = tmp_path / 'log'
+    extra = tmp_path / 'extra.tsv'
+    extra.write_text('external\thttp://configured.invalid:8768/check\t200\t10\n')
     env = dict(
-        os.environ,
         PATH=str(bin_dir) + ':' + os.environ['PATH'],
         PROBE_TRACE=str(trace),
         UNITARES_HEALTH_LOG=str(log),
         UNITARES_PYTHON=sys.executable,
-        # 8767 is role=governance (must still be probed); 876 is a partial
-        # prefix (must not match 8768/8767); 8768 & 8770 are optional ports.
-        UNITARES_HEALTH_SKIP_PORTS='8767, 8768, 8770, 876',
+        UNITARES_HEALTH_EXTRA_PROBES=str(extra),
     )
-    env.pop('UNITARES_HEALTH_EXTRA_PROBES', None)
+    for value in ('', '876,87680', '87 68'):
+        env['UNITARES_HEALTH_SKIP_PORTS'] = value
+        trace.write_text('')
+        subprocess.run(['bash', str(ops / WATCHDOG.name)], env=env, check=True)
+        assert ':8768/health' in trace.read_text()
+        assert not log.exists() or not log.read_text()
+
+    trace.write_text('')
+    env['UNITARES_HEALTH_SKIP_PORTS'] = '8767, 8768 , 8770'
     subprocess.run(['bash', str(ops / WATCHDOG.name)], env=env, check=True)
     probed = trace.read_text()
-    assert ':8767/health' in probed
+    assert probed.count(':8767/health') == 2  # health and database pool
+    assert 'http://configured.invalid:8768/check' in probed
     assert ':8788/health' in probed
     assert ':8768/health' not in probed
     assert ':8770/health' not in probed
-    assert not log.exists() or 'FAIL' not in log.read_text()
+    lines = log.read_text().splitlines()
+    assert len(lines) == 2
+    assert all('] SKIP ' in line and 'UNITARES_HEALTH_SKIP_PORTS' in line for line in lines)
+    assert ':8768/health' in lines[0] and ':8770/health' in lines[1]
+
+    # An unrecorded exemption must not suppress monitoring.
+    trace.write_text('')
+    env['UNITARES_HEALTH_LOG'] = str(tmp_path / 'missing' / 'log')
+    subprocess.run(['bash', str(ops / WATCHDOG.name)], env=env, check=True, capture_output=True)
+    assert ':8768/health' in trace.read_text() and ':8770/health' in trace.read_text()

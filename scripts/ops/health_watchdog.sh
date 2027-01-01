@@ -1,7 +1,7 @@
 #!/bin/bash
 # UNITARES health watchdog with explicit optional external probes
 # Runs every 5 minutes via launchd. Logs failures to /tmp/unitares_health.log.
-# Exits silently on success — only writes when something is wrong.
+# Logs explicit skips as SKIP. A healthy run with no skips is silent.
 #
 # The governance-host probe roster is NOT maintained here. It comes from the
 # port registry in scripts/dev/ports_catalog.py, because a hand-kept list is how
@@ -11,7 +11,8 @@
 # surfaces.
 #
 # Add a service to PORTS with a `health` block and it is monitored from the next
-# run. Forget to, and tests/test_ports_catalog_health_coverage.py fails.
+# run unless the deployment lists its port in UNITARES_HEALTH_SKIP_PORTS.
+# Governance is always checked, including the database pool on success.
 
 LOG="${UNITARES_HEALTH_LOG:-/tmp/unitares_health.log}"
 MAX_LOG_LINES=500
@@ -61,27 +62,16 @@ if [ -f "$REPO/scripts/dev/ports_catalog.py" ]; then
 fi
 
 if [ -n "$roster" ]; then
-    skip_csv=",${UNITARES_HEALTH_SKIP_PORTS:-},"
-    skip_csv="${skip_csv// /}"
     while IFS=$'\t' read -r name url accepted role; do
         [ -n "$url" ] || continue
         if [ "$role" = "governance" ]; then
             governance_listed=1
-        elif [ -n "${UNITARES_HEALTH_SKIP_PORTS:-}" ]; then
-            # Deployment wrappers may opt out optional governance-host services
-            # that are retired on a host via UNITARES_HEALTH_SKIP_PORTS (comma-
-            # separated ports, e.g. 8768,8770). The governance role is never
-            # skippable.
-            hostport="${url#*://}"
-            hostport="${hostport%%/*}"
-            probe_port=""
-            case "$hostport" in
-                *:*) probe_port="${hostport##*:}" ;;
-            esac
-            if [ -n "$probe_port" ]; then
-                case "$skip_csv" in
-                    *",$probe_port,"*) continue ;;
-                esac
+        elif [[ -n "${UNITARES_HEALTH_SKIP_PORTS:-}" && "$url" =~ ^https?://[^/]+:([0-9]+)/ ]]; then
+            # Match an entire numeric field. Never join digits across a space.
+            port_pattern="(^|,)[[:blank:]]*${BASH_REMATCH[1]}[[:blank:]]*(,|$)"
+            if [[ "$UNITARES_HEALTH_SKIP_PORTS" =~ $port_pattern ]]; then
+                # If the log is unwritable, keep monitoring the service.
+                echo "[$(ts)] SKIP $name ($url) via UNITARES_HEALTH_SKIP_PORTS" >> "$LOG" && continue
             fi
         fi
         if check "$name" "$url" "$accepted"; then
