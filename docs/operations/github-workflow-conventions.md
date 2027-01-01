@@ -996,6 +996,11 @@ update-branch loop (`unitares-governance-plugin` uses manual
   without withdrawing `approved-to-merge`. `merge after #N` (or `owner/repo#N`)
   holds until `#N` merges/closes (unreadable dependencies hold). Only PRs
   targeting `master` are queued.
+- **Waiting for required checks.** An unarmed PR keeps its turn for five
+  observations of missing or pending required checks. On the sixth, the
+  queue records `required-wait` and considers later PRs. The original PR
+  keeps its priority and still needs every required check. A new head,
+  renewed approval or a completed evaluation resets the wait.
 - **Failed checks & infra retries:**
   - Up-to-date head failures re-run failed Actions jobs once with
     `merge-retried` (applied before re-run, removed if nothing started), then
