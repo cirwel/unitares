@@ -108,9 +108,9 @@ plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
 family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
 Muse Code uses the `muse` CLI (`muse:host-adapter`, default `muse-wonder-1.0`).
 Grok uses the optional Grok Build SDK (`grok:host-adapter`, default `grok-4.7`)
-when `cursor_sdk` is importable in the interpreter the server or orchestrator
-runs (`pip install cursor-sdk`). A saved Grok Build login is enough; the consult
-lane does not take `CURSOR_API_KEY`.
+when `cursor_sdk` is importable under `-I` by the server Python, or by the
+interpreter named in `UNITARES_GROK_CLI` (`pip install cursor-sdk`). A saved
+Grok Build login is enough; the consult lane does not take `CURSOR_API_KEY`.
 
 **With the one-command install (`uvx unitares`)**, check `list_inference_hosts`
 and sign in to the corresponding CLI on the server machine. Look for

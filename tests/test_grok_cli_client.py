@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import types
 
@@ -96,6 +97,7 @@ def test_grok_client_ignores_cursor_api_key(monkeypatch):
     fake.LocalAgentOptions = _Local
     monkeypatch.setitem(sys.modules, "cursor_sdk", fake)
     out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setenv("CURSOR_API_KEY", "cursor_should_not_be_used")
     rc = gc.run({
         "HA_PROMPT": "advise",
         "HA_MODEL": "grok-4.7",
@@ -103,6 +105,7 @@ def test_grok_client_ignores_cursor_api_key(monkeypatch):
     }, out=out, err=err)
     assert rc == 0, err.getvalue()
     assert seen["api_key"] is None
+    assert "CURSOR_API_KEY" not in os.environ
 
 
 def test_grok_client_times_out(monkeypatch):
@@ -140,7 +143,7 @@ def test_raw_spawn_forwards_grok_default_model(monkeypatch):
     monkeypatch.setenv("UNITARES_GROK_MODEL", "grok-4.7")
     spec = ha._raw_spawn_spec(
         "grok:host-adapter",
-        'exec "$HA_CLI" "$HA_GROK_CLIENT" </dev/null',
+        'exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null',
         "/usr/bin/python3",
         "advise",
         timeout_s=30,
@@ -174,4 +177,4 @@ def test_grok_host_family_schema_and_profile():
     assert req["profile"] == "host.grok"
     _cli, shell_command, family = ha._HOST_COMMANDS["grok:host-adapter"]
     assert family == "xai_grok"
-    assert shell_command == 'exec "$HA_CLI" "$HA_GROK_CLIENT" </dev/null'
+    assert shell_command == 'exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null'

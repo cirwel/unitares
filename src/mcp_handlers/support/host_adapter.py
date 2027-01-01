@@ -167,7 +167,7 @@ _HOST_COMMANDS = {
         # The client owns the empty workspace and a tools=[] Grok Build SDK
         # run; see grok_cli_client.py. HA_CLI is the interpreter that can
         # import cursor_sdk, which may differ from the server's HA_PYTHON.
-        'exec "$HA_CLI" "$HA_GROK_CLIENT" </dev/null',
+        'exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null',
         "xai_grok",
     ),
 }
@@ -318,7 +318,7 @@ def _configured_grok_model() -> str:
 
 
 _GROK_SDK_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
-_GROK_SDK_PROBE_TTL_S = 30.0
+_GROK_SDK_PROBE_TTL_S = 300.0
 
 
 def grok_sdk_available(python: Optional[str] = None) -> bool:
@@ -340,7 +340,7 @@ def grok_sdk_available(python: Optional[str] = None) -> bool:
             [interpreter, "-I", "-c", "import cursor_sdk"],
             check=False,
             capture_output=True,
-            timeout=10,
+            timeout=2,
         )
         available = completed.returncode == 0
     except Exception:  # noqa: BLE001

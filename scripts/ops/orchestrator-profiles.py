@@ -876,7 +876,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"orchestrator-profiles: no {name} CLI found; host.{host} omitted",
                   file=sys.stderr)
     grok_override = settings.get("UNITARES_GROK_CLI", "").strip()
-    grok_python = os.path.abspath(os.path.expanduser(grok_override)) if grok_override else python
+    if grok_override:
+        grok_candidate = Path(os.path.expanduser(grok_override))
+        if not grok_candidate.is_absolute():
+            raise SystemExit(f"the grok CLI override must be an absolute path: {grok_override}")
+        grok_python = os.path.abspath(grok_candidate)
+    else:
+        grok_python = python
     found["grok"] = grok_python if _python_imports_cursor_sdk(grok_python) else None
     if found["grok"] is None:
         print("orchestrator-profiles: cursor_sdk not importable; host.grok omitted",

@@ -87,6 +87,8 @@ def _load_sdk() -> Any:
 
 
 def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.stderr) -> int:
+    os.environ.pop("CURSOR_API_KEY", None)
+    os.environ.pop("XAI_API_KEY", None)
     try:
         prompt = environ.get("HA_PROMPT", "")
         if not prompt.strip():
@@ -186,10 +188,10 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
         ok = status in ("finished", "complete", "completed", "") and bool(response.strip())
         if ok:
             error = None
-        elif not response.strip():
-            error = "Grok Build returned an empty response"
+        elif status not in ("finished", "complete", "completed", ""):
+            error = f"Grok Build run ended as {status}"
         else:
-            error = f"Grok Build run ended as {status}" if status else "Grok Build returned an empty response"
+            error = "Grok Build returned an empty response"
         _emit(out, {
             "schema": RESULT_SCHEMA,
             "status": "SUCCESS" if ok else "ERROR",
@@ -206,7 +208,14 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
 
 
 def main() -> int:
-    return run(dict(os.environ))
+    rc = run(dict(os.environ))
+    if rc == 124:
+        # A hung SDK call lives on a non-daemon worker thread. Returning would
+        # keep this one-shot process alive until that call finished.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(124)
+    return rc
 
 
 if __name__ == "__main__":
