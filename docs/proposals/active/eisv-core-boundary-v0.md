@@ -537,40 +537,13 @@ contract's tested-claims ledger.
 
 ### 11.1 Advisory consult (architecture and science)
 
-One `consult` (purpose `critique`, effort `thorough`, consultation
-`93fbdd25-aea9-4b7e-9cd7-770cc429bd94`) against the first draft returned 18
-findings, 5 marked blocking, plus 9 omissions. Its authority is advisory; it is
-not a governed review. Dispositions:
+One `consult` (purpose `critique`, effort `thorough`, consultation `93fbdd25-aea9-4b7e-9cd7-770cc429bd94`) against the first draft returned 18 findings, 5 marked blocking, plus 9 omissions. Its authority is advisory; it is not a governed review. Every finding was accepted into the section where it now lives (Sections 2, 3, 4.1–4.6, 5.3, 5.4, 6, 7, 8.1, 8.2 and 9), with three qualifications:
 
-| # | Finding (severity) | Disposition |
-|---|---|---|
-| 1 | In-process `seq` and per-process NDJSON cannot deliver exactly-once or durable order (blocking) | **Accepted.** Stages 1–2 are best-effort and observational; exactly-once, idempotency, and durable `seq` moved to Stage 3 (4.1, 4.5). |
-| 2 | "Gaps block" contradicts "no runtime change" (blocking) | **Accepted.** The live path never blocks or retries; only the out-of-process replay stalls; lossy streams labelled (4.5). |
-| 3 | Non-durable ids cannot become the living key (blocking) | **Accepted, first option.** Pre-read ids are diagnostic-only and never continued (2, 4.1). The alternative, a durable append boundary before the read, is **rejected** as a schema change inside the read window. |
-| 4 | The "neutral" checkpoint embedded EISV inputs, recreating the reverse dependency (major) | **Accepted.** Inputs moved to an adapter-owned, versioned input snapshot (3, 4.2). |
-| 5 | A shadow can perturb the live instrument without writing (blocking) | **Accepted.** Stage 2 runs out of process; Stage 1 copies only already-computed values and emits off-lock; latency and lock-hold measured (7, 8.1). |
-| 6 | Side-input snapshot timing unspecified (major) | **Accepted.** One snapshot point, per-field source, read time, purity; uncapturable inputs named rather than captured by modifying internals (4.2). |
-| 7 | Parity tuning could become an outcome proxy (major) | **Accepted.** Preregistered parity plan and a scientific firewall (8.2). |
-| 8 | Regime tagging does not protect against selection (major) | **Accepted.** Stated as metadata, not correction (5.3, 9). |
-| 9 | Unchanged columns and joins do not preserve the instrument (blocking) | **Accepted.** Instrument-preservation contract as the Stage 1 gate (8.1). |
-| 10 | Refusal capture premature and ambiguous (major) | **Accepted at first, then reversed in part by the governed review (11.2, condition 5).** The taxonomy is now fixed before code (4.6) and Stage 1 records refusals only where the class is already known at an existing return point, with no added error-path work. The consult's concern about changing error-path work is kept as that constraint. |
-| 11 | Single `prediction_id` field loses phase-5 multiplicity (major) | **Accepted.** Cardinality-aware children in the target; excluded from Stages 1–2 (4.1, 4.4). |
-| 12 | Diagnostic file is an ungoverned behavioral log (major) | **Accepted.** Minimization, permissions, rotation, deletion, no text or session derivatives (6). |
-| 13 | Ownership asserted without enforcement (minor) | **Partially accepted.** Stage 1 adds an import-boundary test; the module ownership map, mutation permissions, and forbidden cross-store transaction checks belong to Stage 3 and are named there, not built now. |
-| 14 | Live output is not an oracle (major) | **Accepted.** Parity reported as agreement with the implementation, plus independent contract tests (8.2). |
-| 15 | Float tolerance near discontinuities (minor) | **Accepted.** Exact equality for discrete fields; threshold-straddling differences are mismatches (8.2). |
-| 16 | Retrospective path repair (major) | **Accepted.** Immutable runs, new run id on any non-identical resume, never joined into the read (4.3, 5.4). |
-| 17 | "After the read is reported" is too weak (major) | **Accepted.** Preservation horizon until the operator declares the report final, plus an immutable read extract (9). |
-| 18 | "Identical monitor state" not observable (minor) | **Accepted.** Enumerated state plus the next *N* updates (8.1). |
+- **Durable pre-read ids (finding 3):** the alternative, a durable append boundary before the read, is **rejected** as a schema change inside the read window. Pre-read ids are diagnostic-only and never continued.
+- **Refusal capture (finding 10):** accepted at first, then reversed in part by the governed review (11.2, condition 5). Stage 1 records refusals only where the class is already known at an existing return point, with no added error-path work.
+- **Ownership enforcement (finding 13):** partially accepted. Stage 1 adds an import-boundary test; the module ownership map, mutation permissions and forbidden cross-store transaction checks belong to Stage 3.
 
-Omissions: idempotency and retry, lock and transaction boundary, `recorded_at`
-and clock semantics, flag scoping and rollback, the scientific firewall, sink
-governance, and the validity disclaimer are now addressed in 4.1, 4.5, 6, 7,
-8.1, 8.2, and 9. **Pre-read capture repairs** are recorded as a separate hazard
-(9) and left to their own check. The **complete estimator input inventory** is
-not produced by this document: it is a deliverable of the first implementation issue (14), because
-producing it by reading the code now would be the unverified description the
-parity test exists to replace.
+The omissions are addressed in 4.1, 4.5, 6, 7, 8.1, 8.2 and 9. **Pre-read capture repairs** are a separate hazard (9), left to their own check. The **complete estimator input inventory** is a deliverable of the first implementation issue (14), because producing it by reading the code now would be the unverified description the parity test exists to replace. The full disposition table is in the [earlier text](https://github.com/cirwel/unitares/blob/1b13f15/docs/proposals/active/eisv-core-boundary-v0.md#111-advisory-consult-architecture-and-science).
 
 ### 11.2 Governed architecture review
 
@@ -613,18 +586,13 @@ stays unresolved pending the operator.
 
 ### 11.3 Pull-request review by Codex
 
-An explicit Codex review of PR #2278 at commit `226cbdc6` (`codex exec`,
-read-only sandbox, spawned through the agent orchestrator, exit 0) returned
-**`VERDICT: FINDINGS(5)`**. Each finding was checked against the cited source
-before disposition; all five hold.
+A Codex review of PR #2278 at commit `226cbdc6` returned five findings. Each was checked against the source; all five are accepted into the sections they name:
 
-| # | Finding | Disposition |
-|---|---|---|
-| 1 | The seam cannot capture the inputs the estimator used: `effective_dt`, raw tool-usage statistics, and continuity metrics are locals inside `GovernanceMonitor.process_update`, so "same-point snapshot" contradicts "not captured" | **Accepted.** The pre-read snapshot is declared partial by construction, replays are `replayable: false`, parity cannot be exact on fields those inputs reach, and exact capture waits for post-horizon instrumentation (4.2, 12). |
-| 2 | Work inside the per-agent lock changes contention, and the estimator's elapsed-time scaling depends on wall time, so enabling Stage 1 can move later `recorded_at` values and transitions; fixtures cannot prove production equivalence | **Accepted.** Stage 1 does no work inside the lock (4.1, 7); fixtures cover a saturating gap (8.1); production equivalence is not claimed, which reinforces keeping the flag off on the read-feeding deployment (7). |
-| 3 | The registered join selects the latest state across every identity row sharing `o.agent_id`, so per-identity checkpoints need an explicit legacy mapping and tie policy | **Partly accepted, corrected later the same day.** The mapping requirement stands (7). The premise of several identity rows per `agent_id`, and of ties, does not: `core.identities.agent_id` is unique (`identities_agent_id_key`) and `core.agent_state` is unique on `(identity_id, recorded_at)`, verified against the live and test schemas while building the Section 14 harness. The fixture this finding first added to 8.1 and 14 was impossible and has been removed. |
-| 4 | Phase 5 does not always mint one prediction per evidence row: explicit ids are reused, and nothing is minted without confidence | **Accepted.** Statement corrected (4.4); reuse and no-confidence rules fixed (4.6). |
-| 5 | Prediction binding is not the only grading path: auto outcomes record calibration from the check-in's own confidence with no prediction id | **Accepted.** Coupling table corrected (1); unbound grading defined and assigned to the consuming assessor (4.6). |
+1. The pre-read snapshot is **partial by construction**: `effective_dt`, raw tool-usage statistics and continuity metrics are locals inside `GovernanceMonitor.process_update`. Replays are `replayable: false`, parity cannot be exact on fields those inputs reach, and exact capture waits for post-horizon instrumentation (4.2, 12).
+2. Work inside the per-agent lock changes contention, and elapsed-time scaling depends on wall time, so Stage 1 does no work inside the lock (4.1, 7) and fixtures cover a saturating gap (8.1). Production equivalence is not claimed, which reinforces keeping the flag off on the read-feeding deployment (7).
+3. Per-identity checkpoints need an explicit legacy mapping (7). The finding's premise of several identity rows per `agent_id`, and of ties, does not hold: `core.identities.agent_id` is unique (`identities_agent_id_key`) and `core.agent_state` is unique on `(identity_id, recorded_at)`.
+4. Phase 5 does not always mint one prediction per evidence row (explicit ids are reused, nothing is minted without confidence): corrected in 4.4, rules fixed in 4.6.
+5. Auto outcomes grade from the check-in's own confidence with no prediction id: the coupling table is corrected (1), and unbound grading is defined and assigned to the consuming assessor (4.6).
 
 ## 12. Open operator decisions
 

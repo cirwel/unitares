@@ -1,0 +1,1 @@
+- **docs:** trims review history and superseded self-corrections from the BEAM-verbs capability proposal (now under the 800-line cap) and the EISV core-boundary proposal, keeping every decision, ratified condition and open question; full review tables link to their last commit.
