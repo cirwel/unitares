@@ -371,6 +371,7 @@ class TestSafetyNetResume:
     async def test_safe_agent_is_resumed(self, safe_monitor):
         """Low-risk/no-void agent resumes regardless of legacy C(V) direction."""
         meta = _make_metadata(status="paused")
+        meta._registry_version = 1
         pause_token = meta.paused_at
         resume = AsyncMock(return_value={
             "applied": True,

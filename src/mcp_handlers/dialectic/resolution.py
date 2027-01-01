@@ -267,8 +267,6 @@ async def execute_resolution(
     
     # Resume the agent (if paused - skip if discovery dispute)
     status_changed = False
-    publish = True
-    committed_without_baseline = False
     if enforce_pause_token:
         with track_registry_write(agent_id) as write:
             baseline = None
@@ -322,11 +320,7 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        # A successful CAS still reports the durable release on a cold
-        # lookup failure. A competing invalidation makes that status unknown.
-        committed_without_baseline = meta is None and baseline is None and not write.read.generations
-        publish = await write.can_publish(cold_fill=baseline)
-        if publish:
+        if await write.can_publish(cold_fill=baseline):
             # The durable writer owns the bounded tail. Never merge it with
             # pre-commit conditions that may have been evicted by the cap.
             publish_dialectic_release(
@@ -426,11 +420,11 @@ async def execute_resolution(
             # Don't fail resolution if discovery update fails
 
     # A registry reload can replace the object while persistence is awaited.
-    meta = mcp_server.agent_metadata.get(agent_id, meta if publish else None)
+    meta = mcp_server.agent_metadata.get(agent_id)
     result = {
         "success": True,
         "agent_id": agent_id,
-        "new_status": getattr(meta, "status", "active" if publish or committed_without_baseline else "unknown"),
+        "new_status": getattr(meta, "status", "unknown"),
         "applied_conditions": applied_conditions,
         "resolution_hash": resolution.hash(),
         "status_changed": status_changed,

@@ -19,6 +19,7 @@ agent_storage.persist_runtime_state() so values survive force-reload.
 import asyncio
 import json
 from copy import deepcopy
+from functools import partial
 
 import pytest
 from tests.lifecycle_auth import operator_caller, no_operator, bound_caller
@@ -31,7 +32,7 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from tests.helpers import (
-    make_agent_meta,
+    make_agent_meta as make_meta,
     make_mock_server,
     make_monitor,
     patch_agent_storage,
@@ -40,6 +41,7 @@ from tests.helpers import (
 
 
 AGENT_ID = "agent-under-test"
+make_agent_meta = partial(make_meta, _registry_version=1)
 
 
 def _server_with_agent(meta):
@@ -626,6 +628,36 @@ class TestExecuteResolutionPersistsRuntimeState:
         assert during == [None]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("second_read", [None, RuntimeError("reload failed")])
+    async def test_cold_resume_reports_unknown_after_eviction(self, monkeypatch, second_read):
+        from src import agent_metadata_persistence as persistence
+        from src.mcp_handlers.dialectic import resolution as handler
+
+        session = MagicMock(paused_agent_id=AGENT_ID, reviewer_agent_id="independent",
+                            paused_agent_state={}, discovery_id=None)
+        resolution = MagicMock(action="resume", conditions=[], root_cause="correction")
+        server = make_mock_server()
+        server.agent_metadata = {}
+        server.load_metadata_async = AsyncMock()
+        lookup = AsyncMock(side_effect=[RuntimeError("cold miss"), second_read])
+
+        async def resume(*args, **kwargs):
+            server.agent_metadata[AGENT_ID] = make_agent_meta(status="paused", _registry_version=4)
+            return {"applied": True}
+
+        monkeypatch.setattr(handler, "mcp_server", server)
+        monkeypatch.setattr(persistence, "agent_metadata", server.agent_metadata)
+        monkeypatch.setattr(persistence, "load_agent_metadata_from_postgres", lookup)
+        monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
+        monkeypatch.setattr("src.agent_storage.resume_agent_if_pause_token", resume)
+        result = await handler.execute_resolution(
+            session, resolution, record_outcome=False, expected_pause_token="T1", enforce_pause_token=True,
+        )
+        assert result["status_changed"] and lookup.await_count == 2
+        assert AGENT_ID not in server.agent_metadata
+        assert result["new_status"] == "unknown"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("timing", ["before_commit", "after_commit", "newer_pause"])
     @pytest.mark.parametrize("initial", ["cold", "active", "different_token", "lookup_failure"])
     async def test_token_resume_during_registry_read(self, monkeypatch, timing, initial):
@@ -635,7 +667,9 @@ class TestExecuteResolutionPersistsRuntimeState:
 
         token = "2026-04-16T10:00:00+00:00"
         def paused():
-            return AgentMetadata(AGENT_ID, "paused", "created", "updated", paused_at=token)
+            meta = AgentMetadata(AGENT_ID, "paused", "created", "updated", paused_at=token)
+            meta._registry_version = 1
+            return meta
 
         session = MagicMock(paused_agent_id=AGENT_ID, reviewer_agent_id="independent",
                             paused_agent_state={}, discovery_id=None)
@@ -645,6 +679,7 @@ class TestExecuteResolutionPersistsRuntimeState:
         server.load_metadata_async = AsyncMock()
         if initial == "active":
             server.agent_metadata[AGENT_ID] = AgentMetadata(AGENT_ID, "active", "created", "updated")
+            server.agent_metadata[AGENT_ID]._registry_version = 1
         if initial == "different_token":
             server.agent_metadata[AGENT_ID] = paused()
             server.agent_metadata[AGENT_ID].paused_at = "different"
@@ -677,9 +712,9 @@ class TestExecuteResolutionPersistsRuntimeState:
         monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
         monkeypatch.setattr(persistence, "_read_agent_metadata", AsyncMock(return_value=committed))
         monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
-        lookup = AsyncMock(return_value=paused())
-        if initial == "lookup_failure":
-            lookup.side_effect = RuntimeError("single read unavailable")
+        # A fill during a cold commit requires a fresh read of the durable winner.
+        first = RuntimeError("single read unavailable") if initial == "lookup_failure" else paused()
+        lookup = AsyncMock(side_effect=[first, page if timing == "newer_pause" else committed])
         monkeypatch.setattr(persistence, "load_agent_metadata_from_postgres", lookup)
         refresh = asyncio.create_task(persistence.load_metadata_async(force=True))
         await ready.wait()
@@ -691,9 +726,15 @@ class TestExecuteResolutionPersistsRuntimeState:
         finally:
             publish.set()
             await refresh
-        assert server.agent_metadata[AGENT_ID] is (committed if timing == "after_commit" else page)
+        cold = initial in ("cold", "lookup_failure")
+        reread = cold and timing != "after_commit"
+        assert lookup.await_count == int(cold) + int(reread)
+        refreshed = timing == "after_commit" or (reread and timing != "newer_pause")
+        assert server.agent_metadata[AGENT_ID] is (committed if refreshed else page)
         page = server.agent_metadata[AGENT_ID]
-        if initial == "different_token" and timing == "after_commit":
+        if initial == "lookup_failure" and timing == "after_commit":
+            assert result["new_status"] == "unknown"  # Refresh is still pending at return.
+        elif initial == "different_token" and timing == "after_commit":
             assert result["new_status"] == "paused"  # Unrelated cached hold at return.
         else:
             assert result["new_status"] == page.status
@@ -1098,6 +1139,7 @@ class TestCircuitBreakerPersistsRuntimeState:
         live = AgentMetadata(AGENT_ID, "active", old, old, total_updates=1)
         live.add_recent_update(old, "guide")
         page = AgentMetadata(AGENT_ID, "active", old, old, total_updates=1)
+        live._registry_version = page._registry_version = 1
         pause = timing in ("older_pause", "newer_pause", "early_older_pause")
         if pause:
             page.status, page.paused_at = "paused", later if timing == "newer_pause" else old

@@ -1233,6 +1233,7 @@ class TestMarkResponseComplete:
     async def test_successful_mark_complete(self, mock_server):
         """Happy path: marks response as complete."""
         meta = _make_metadata()
+        meta._registry_version = 1
         mock_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \
@@ -1252,6 +1253,7 @@ class TestMarkResponseComplete:
     async def test_includes_summary_in_lifecycle(self, mock_server):
         """Summary argument is recorded in lifecycle event."""
         meta = _make_metadata()
+        meta._registry_version = 1
         mock_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \

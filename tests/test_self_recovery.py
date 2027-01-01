@@ -556,7 +556,7 @@ class TestQuickResume:
         }
         mock_server.get_or_create_monitor.return_value = mock_monitor
 
-        mock_meta = MagicMock()
+        mock_meta = MagicMock(_registry_version=1)
         mock_meta.status = status
         mock_meta.paused_at = None
         metadata = MagicMock()

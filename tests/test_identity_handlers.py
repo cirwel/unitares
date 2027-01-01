@@ -4043,7 +4043,7 @@ class TestHandleOnboardV2:
         from src.mcp_handlers.identity.handlers import handle_onboard_v2
 
         test_uuid = str(uuid.uuid4())
-        archived = SimpleNamespace(status="archived", archived_at="earlier", paused_at="resolved")
+        archived = SimpleNamespace(_registry_version=1, status="archived", archived_at="earlier", paused_at="resolved")
         patch_onboard_deps.agent_metadata[test_uuid] = archived
         patch_onboard_deps.load_metadata_async = AsyncMock()
         monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
@@ -4083,7 +4083,7 @@ class TestHandleOnboardV2:
                 )
                 return "active"
 
-            row = SimpleNamespace(status="active", archived_at=None, paused_at=None)
+            row = SimpleNamespace(_registry_version=2, status="active", archived_at=None, paused_at=None)
             if reactivated == "waiting_input":
                 row.status, row.response_completed = "waiting_input", True
             elif reactivated == "rearchived":

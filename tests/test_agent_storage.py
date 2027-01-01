@@ -1487,7 +1487,7 @@ class TestDeleteAgent:
     @pytest.mark.asyncio
     async def test_memory_is_published_after_both_writes(self):
         db = _mock_db()
-        with patch("src.agent_metadata_persistence.agent_metadata", {"agent-1": object()}), \
+        with patch("src.agent_metadata_persistence.agent_metadata", {"agent-1": MagicMock(_registry_version=1)}), \
              patch("src.agent_storage.get_db", return_value=db), \
              patch("src.agent_metadata_persistence.mirror_status_to_dict") as mirror:
             async def write_fields(**kwargs):
@@ -2318,6 +2318,7 @@ async def test_reactivation_does_not_lift_a_mirrored_rearchive(monkeypatch, meth
     monkeypatch.setattr(agent_storage, "get_db", lambda: db)
     old = "2025-01-01T00:00:00+00:00"
     live = AgentMetadata(agent_id="agent", api_key="k", status="archived", created_at=old, last_update=old, archived_at=old)
+    live._registry_version = 1
     monkeypatch.setattr(p, "agent_metadata", {"agent": live})
     observed = p.cached_lifecycle(live)
     if method == "update":

@@ -115,6 +115,7 @@ async def _check_in_through_real_estimator(
     monkeypatch.setenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "0")
 
     meta = _fresh_meta()
+    meta._registry_version = 1
     monitor = UNITARESMonitor(AGENT_UUID, load_state=False)
     cache = {AGENT_UUID: meta}
     db = MagicMock()

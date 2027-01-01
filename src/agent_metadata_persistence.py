@@ -370,23 +370,45 @@ async def _load_metadata_from_postgres_async() -> dict:
     return result
 
 
+def _positive_version(version: object) -> int:
+    """Zero denotes an occupied slot without usable ordering evidence."""
+    return version if type(version) is int and version > 0 else 0
+
+
+def _registry_version(meta: AgentMetadata | None) -> int | None:
+    """Reserve None exclusively for a cold slot."""
+    return None if meta is None else _positive_version(getattr(meta, "_registry_version", None))
+
+
+def _cache_blocked(agent_id: str) -> bool:
+    return any(
+        agent_id in read.generations or (read.writing and read.agent_id == agent_id)
+        for read in list(_refresh_changes.values())
+    )
+
+
 async def cache_current_metadata(cache, registry, agent_id: str, meta: AgentMetadata) -> bool:
     """Fill Redis only while this record is current, including across the SET."""
-    if registry.get(agent_id) is not meta or meta.status == "deleted":
+    if (registry.get(agent_id) is not meta or meta.status == "deleted"
+            or not _registry_version(meta) or _cache_blocked(agent_id)):
         return False
     payload = meta.to_dict()
     for field in ("_registry_version", "_loop_clear_id"):
         if field in vars(meta):
             payload[field] = getattr(meta, field)
-    try:
-        written = await asyncio.wait_for(cache.set(agent_id, payload, ttl=300), timeout=1.0)
-    finally:
-        # A delayed SET can land after a transition's invalidation.
-        stale = registry.get(agent_id) is not meta or any(
-            getattr(meta, key) != value for key, value in payload.items()
-        )
-        if stale:
-            await asyncio.wait_for(cache.invalidate(agent_id), timeout=1.0)
+    with _track_read(agent_id) as read:
+        try:
+            written = await asyncio.wait_for(cache.set(agent_id, payload, ttl=300), timeout=1.0)
+        finally:
+            # A delayed SET can land after a transition's invalidation, even
+            # when the writer has already finished and left the object intact.
+            stale = (
+                bool(read.generations) or _cache_blocked(agent_id)
+                or registry.get(agent_id) is not meta
+                or any(getattr(meta, key) != value for key, value in payload.items())
+            )
+            if stale:
+                await asyncio.wait_for(cache.invalidate(agent_id), timeout=1.0)
     return written and not stale
 
 
@@ -535,6 +557,7 @@ class _Refresh:
     agent_id: str | None = None  # None for a bulk read
     generations: dict[str, int] = field(default_factory=dict)
     superseded: bool = False
+    writing: bool = False
 
     def invalidate(self, key: str) -> None:
         if self.agent_id is None or self.agent_id == key:
@@ -571,10 +594,8 @@ class _RegistryWrite:
 
     @property
     def changed(self) -> bool:
-        live = agent_metadata.get(self.agent_id)
-        if live is None or self.read.generations:
-            return True
-        return getattr(live, "_registry_version", 0) != (self.version or 0)
+        live_version = _registry_version(agent_metadata.get(self.agent_id))
+        return bool(self.read.generations) or not self.version or live_version != self.version
 
     async def can_publish(self, *, cold_fill: AgentMetadata | None = None) -> bool:
         """Check immediately after the write, with no await before publication.
@@ -585,8 +606,8 @@ class _RegistryWrite:
         """
         key = self.agent_id
         # Only a write that started cold and tracked its own lookup may
-        # install a baseline. An evicted unversioned entry is not version 0.
-        if (cold_fill is not None and self.version is None
+        # install its versioned baseline into a still-empty slot.
+        if (self.version is None and _registry_version(cold_fill)
                 and not self.read.generations and key not in agent_metadata):
             agent_metadata[key] = cold_fill
             return True
@@ -616,7 +637,8 @@ def track_registry_write(agent_id: str):
     """Observe local commits, confirmed deletions and versioned fills across a write."""
     with _track_read(agent_id) as read:
         live = agent_metadata.get(agent_id)
-        yield _RegistryWrite(agent_id, read, getattr(live, "_registry_version", 0) if live is not None else None)
+        read.writing = True
+        yield _RegistryWrite(agent_id, read, _registry_version(live))
 
 
 async def _reload_registry_entry(agent_id: str) -> AgentMetadata | None:
@@ -654,16 +676,16 @@ async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata |
 async def read_cached_metadata(cache, agent_id: str) -> AgentMetadata | None:
     """Restore private ordering evidence and reject a hit racing a known write."""
     from src.agent_state import AgentMetadata
-    if any(agent_id in read.generations for read in list(_refresh_changes.values())):
+    if _cache_blocked(agent_id):
         return None
     with _track_read(agent_id) as read:
         value = await asyncio.wait_for(cache.get(agent_id), timeout=1.0)
-        if read.generations or not value:
+        if read.generations or _cache_blocked(agent_id) or not value:
             return None
         fields = dict(value)
         version = fields.pop("_registry_version", 0)
         clear = fields.pop("_loop_clear_id", None)
-        if type(version) is not int or version < 0:
+        if not _positive_version(version):
             return None
         meta = AgentMetadata(**fields)
         meta._registry_version = version

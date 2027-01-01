@@ -1129,6 +1129,7 @@ class TestSafetyNetResume:
             recent_update_timestamps=["a", "b"],
             recent_decisions=["pause", "pause"],
         )
+        meta._registry_version = 1
         meta.add_lifecycle_event = MagicMock()
 
         monitor = MagicMock()

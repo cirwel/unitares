@@ -408,7 +408,7 @@ class TestMarkResponseComplete:
 
     @pytest.mark.asyncio
     async def test_mark_complete_success(self, mock_mcp_server):
-        meta = make_agent_meta(status="active")
+        meta = make_agent_meta(_registry_version=1, status="active")
         mock_mcp_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_mcp_server, require_registered=("agent-1", None)), \
@@ -430,7 +430,7 @@ class TestMarkResponseComplete:
 
     @pytest.mark.asyncio
     async def test_mark_complete_with_summary(self, mock_mcp_server):
-        meta = make_agent_meta(status="active")
+        meta = make_agent_meta(_registry_version=1, status="active")
         mock_mcp_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_mcp_server, require_registered=("agent-1", None)), \

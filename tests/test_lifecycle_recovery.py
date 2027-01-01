@@ -41,7 +41,7 @@ class TestSelfRecoveryReview:
 
     @pytest.mark.asyncio
     async def test_recovery_success(self, server):
-        meta = make_agent_meta(status="paused")
+        meta = make_agent_meta(_registry_version=1, status="paused")
         server.agent_metadata = {"agent-1": meta}
         server.get_or_create_monitor.return_value = make_monitor(coherence=0.8, I=0.3, S=0.5)
 
@@ -94,7 +94,7 @@ class TestSelfRecoveryReview:
     async def test_reviewed_recovery_untraps_exact_non_authored_phi_cold_start(
         self, server
     ):
-        meta = make_agent_meta(status="paused")
+        meta = make_agent_meta(_registry_version=1, status="paused")
         server.agent_metadata = {"agent-1": meta}
         server.get_or_create_monitor.return_value = make_monitor(
             coherence=0.8,

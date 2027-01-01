@@ -133,7 +133,7 @@ async def test_async_entry_point_no_op_on_fresh_pause():
 
 @pytest.mark.asyncio
 async def test_async_entry_point_expires_stale_pause():
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
     meta.__dict__["_pause_ttl_recovery_refusal"] = {
@@ -161,7 +161,7 @@ async def test_async_entry_point_expires_stale_pause():
 
 @pytest.mark.asyncio
 async def test_async_entry_point_reconciles_already_active_without_expiry_event():
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (
         datetime.now(timezone.utc) - timedelta(hours=73)
@@ -199,7 +199,7 @@ async def test_async_entry_point_reconciles_already_active_without_expiry_event(
 
 @pytest.mark.asyncio
 async def test_async_entry_point_reconciles_cleaned_stale_durable_token():
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (
         datetime.now(timezone.utc) - timedelta(hours=73)
@@ -255,7 +255,7 @@ async def test_async_entry_point_keeps_pause_when_durable_resume_fails():
 @pytest.mark.asyncio
 async def test_async_entry_point_preserves_concurrent_newer_pause_generation():
     old_token = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
-    meta = MagicMock(status="paused", paused_at=old_token)
+    meta = MagicMock(_registry_version=1, status="paused", paused_at=old_token)
     meta.status = "paused"
     meta.paused_at = old_token
     meta.add_lifecycle_event = MagicMock()
@@ -320,7 +320,7 @@ async def test_async_entry_point_names_required_durable_repair(
     reason, expected_text
 ):
     token = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
-    meta = MagicMock(status="paused", paused_at=token)
+    meta = MagicMock(_registry_version=1, status="paused", paused_at=token)
     meta.status = "paused"
     meta.paused_at = token
     meta.add_lifecycle_event = MagicMock()
@@ -456,7 +456,7 @@ def test_sync_entry_point_no_op_on_fresh_pause():
 @pytest.mark.asyncio
 async def test_sync_entry_point_expires_stale_pause_under_running_loop():
     """The current sync call stays blocked until the scheduled CAS commits."""
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
     meta.add_lifecycle_event = MagicMock()
@@ -481,7 +481,7 @@ async def test_sync_entry_point_expires_stale_pause_under_running_loop():
 
 @pytest.mark.asyncio
 async def test_sync_entry_point_records_repair_guidance_after_failed_attempt():
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (
         datetime.now(timezone.utc) - timedelta(hours=73)

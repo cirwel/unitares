@@ -1748,7 +1748,7 @@ class TestMarkResponseComplete:
 
     @pytest.mark.asyncio
     async def test_mark_complete_success(self, server):
-        meta = make_agent_meta(status="active")
+        meta = make_agent_meta(_registry_version=1, status="active")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
@@ -1766,7 +1766,7 @@ class TestMarkResponseComplete:
 
     @pytest.mark.asyncio
     async def test_mark_complete_with_summary(self, server):
-        meta = make_agent_meta(status="active")
+        meta = make_agent_meta(_registry_version=1, status="active")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
@@ -1848,7 +1848,7 @@ class TestResumeAgent:
 
     @pytest.mark.asyncio
     async def test_resume_paused_agent(self, server):
-        meta = make_agent_meta(status="paused", paused_at="2026-01-01T00:00:00+00:00")
+        meta = make_agent_meta(_registry_version=1, status="paused", paused_at="2026-01-01T00:00:00+00:00")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
@@ -2394,7 +2394,7 @@ class TestGetAgentMetadataEdgeCases:
         from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
 
         cached_data = {
-            "status": "active",
+            "_registry_version": 1, "status": "active",
             "label": "CachedAgent",
             "tags": [],
             "notes": "",
@@ -2427,7 +2427,7 @@ class TestGetAgentMetadataEdgeCases:
     async def test_get_metadata_redis_cache_hit_with_monitor(self, server):
         """Lines 517-526: Cache hit with monitor state."""
         cached_data = {
-            "status": "active", "label": "Cached", "tags": [], "notes": "",
+            "_registry_version": 1, "status": "active", "label": "Cached", "tags": [], "notes": "",
             "purpose": None, "total_updates": 10,
             "last_update": datetime.now(timezone.utc).isoformat(),
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -2466,7 +2466,7 @@ class TestGetAgentMetadataEdgeCases:
         check-in moved the database and the live record to 1, and every get
         for the rest of the TTL still answered 0 with the old last_update.
         """
-        live = make_agent_meta(label="Live", total_updates=1)
+        live = make_agent_meta(_registry_version=1, label="Live", total_updates=1)
         server.agent_metadata = {"agent-uuid-123": live}
         server.monitors = {}
 
@@ -2502,7 +2502,7 @@ class TestGetAgentMetadataEdgeCases:
         from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
 
         agent_id = "agent-uuid-123"
-        live = make_agent_meta(status="active")
+        live = make_agent_meta(_registry_version=1, status="active")
         server.agent_metadata = {agent_id: live}
         server.monitors = {}
         cache = AsyncMock()

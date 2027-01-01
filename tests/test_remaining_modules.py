@@ -1411,6 +1411,7 @@ class TestExecuteResolution:
         resolution.hash.return_value = "abc123"
 
         meta = _FakeMetaForResolution(status=status)
+        meta._registry_version = 1
         mock_server = MagicMock()
         mock_server.agent_metadata = {"agent-1": meta}
         mock_server.load_metadata = MagicMock()

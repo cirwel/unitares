@@ -29,6 +29,7 @@ sys.path.insert(0, str(project_root))
 def _fake_agent_row(agent_id: str) -> SimpleNamespace:
     return SimpleNamespace(
         agent_id=agent_id,
+        registry_version=1,
         status="active",
         created_at=None,
         last_activity_at=None,
@@ -408,7 +409,7 @@ async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(m
     loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
     loaded.status = "archived"
     live.status = "active" if case in ("mid_read_archive", "early_edit") else "archived"
-    loaded._registry_version = 2 if case == "rearchived" else 0
+    loaded._registry_version = 2 if case == "rearchived" else 1
     if case == "resolved_token":
         loaded.paused_at = live.paused_at = "resolved"
     if case == "new_pause":
@@ -1448,4 +1449,101 @@ async def test_evicted_or_missing_unversioned_slot_blocks_publication(monkeypatc
     with p.track_registry_write("agent") as write:
         cache.clear()
     assert not await write.can_publish()
+    assert not cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cold", "version"), [(True, 0), (True, 3), (False, 0), (False, -1)])
+async def test_unobserved_or_unversioned_entries_require_reconciliation(monkeypatch, cold, version):
+    from src import agent_metadata_persistence as p
+
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live._registry_version = version
+    fresh = deepcopy(live)
+    fresh.status, fresh._registry_version = "paused", 4
+    cache = {} if cold else {"agent": live}
+    redis = AsyncMock()
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr(p, "_read_agent_metadata", AsyncMock(return_value=fresh))
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis)
+    with p.track_registry_write("agent") as write:
+        cache["agent"] = live
+    assert write.changed
+    assert not await write.can_publish()
+    redis.invalidate.assert_awaited_once_with("agent")
+    assert cache["agent"] is fresh
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["pending", "reload", "delayed_set", "unversioned"])
+async def test_redis_fill_requires_a_stable_version(monkeypatch, race):
+    from src import agent_metadata_persistence as p
+
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live._registry_version = 0 if race == "unversioned" else 1
+    cache = {"agent": live}
+    redis = AsyncMock()
+    redis.set.return_value = True
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis)
+    fills = []
+
+    async def fill():
+        fills.append(await p.cache_current_metadata(redis, cache, "agent", live))
+
+    async def reload(key):
+        redis.invalidate.assert_awaited_once_with(key)
+        await fill()
+        return None
+
+    async def delayed_set(*args, **kwargs):
+        p.mark_registry_change("agent")
+        return True
+
+    if race == "reload":
+        monkeypatch.setattr(p, "_read_agent_metadata", reload)
+        with p.track_registry_write("agent") as write:
+            p.mark_registry_change("agent")
+        assert not await write.can_publish()
+    elif race == "pending":
+        with p.track_registry_write("agent"):
+            await fill()
+    else:
+        redis.set.side_effect = delayed_set
+        await fill()
+    assert fills == [False]
+    if race == "delayed_set":
+        redis.invalidate.assert_awaited_once_with("agent")
+    else:
+        redis.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, 0, -1, True, "3"])
+async def test_unversioned_cache_cannot_supply_a_cold_baseline(monkeypatch, version):
+    from src import agent_metadata_persistence as p
+
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live._registry_version = version
+    redis = AsyncMock()
+    redis.get.return_value = dict(live.to_dict(), _registry_version=version)
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis)
+    monkeypatch.setattr(p, "agent_metadata", {})
+    assert await p.read_cached_metadata(redis, "agent") is None
+    with p.track_registry_write("agent") as write:
+        pass
+    assert not await write.can_publish(cold_fill=live)
+    assert not p.agent_metadata
+
+
+@pytest.mark.asyncio
+async def test_evicted_null_version_cannot_be_mistaken_for_a_cold_start(monkeypatch):
+    from src import agent_metadata_persistence as p
+
+    cache = {"agent": SimpleNamespace(_registry_version=None)}
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
+    with p.track_registry_write("agent") as write:
+        cache.clear()
+    assert not await write.can_publish(cold_fill=SimpleNamespace(_registry_version=1))
     assert not cache

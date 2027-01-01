@@ -871,6 +871,7 @@ def _paused_recovery_server(agent_uuid):
         agent_id=agent_uuid, status="paused", created_at=now, last_update=now,
         total_updates=4, paused_at=now,
     )
+    meta._registry_version = 1
     server = SimpleNamespace(
         agent_metadata={agent_uuid: meta}, monitors={},
         get_or_create_monitor=MagicMock(side_effect=AssertionError("monitor created")),
