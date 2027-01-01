@@ -2,7 +2,7 @@
 
 Completed, parked, superseded, negative-result and dated records. **Archive placement does not reject an idea, retire a capability, or override a status or stop rule.** Parked work remains available to resume under its stated gates.
 
-Records that nothing depends on have left the tree. Their rows link to the last commit that held them, so each stays readable and citable. Records that frozen or registered documents, a grant application, SQL migrations or tests depend on stay here, with everything they link to.
+Records that nothing depends on have left the tree. Their rows link to the last commit that held them, so each stays readable and citable. Records that frozen or registered documents, a grant application, SQL migrations, tests or running code depend on stay here, with everything they link to.
 
 [Proposal guide](../README.md) · [Migration inventory](../../dev/proposals-layout-2347.json)
 

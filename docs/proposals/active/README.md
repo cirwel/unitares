@@ -92,9 +92,9 @@ These documents stay at their archive paths because live code, tests and the ind
 
 | Document | Status |
 |---|---|
-| [`eisv-fixed-point-calibration-gap-v0.md`](https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/eisv-fixed-point-calibration-gap-v0.md) | **Built** · The S-setpoint fix it proposes has been **on by default** since #1133 (merged 2026-06-28; `UNITARES_S_SETPOINT`); `config/governance_config.py` cites this document as its spec. The body's "not yet a change" status records 2026-06-24 |
+| [`eisv-fixed-point-calibration-gap-v0.md`](../archive/eisv-fixed-point-calibration-gap-v0.md) | **Built** · The S-setpoint fix it proposes has been **on by default** since #1133 (merged 2026-06-28; `UNITARES_S_SETPOINT`); `config/governance_config.py` cites this document as its spec. The body's "not yet a change" status records 2026-06-24 |
 | [`redis-retirement-phase-1-plan.md`](../archive/redis-retirement-phase-1-plan.md) | **Built (partial)** · Phase 1A shipped 2026-06-28 (#1122, #1123, #1129, #1135): mirror tables, shadow dual-write and parity check. The shadow is default-off in code and on in the reference deployment (`UNITARES_SESSION_MIRROR_SHADOW=1`); the apply path is off. Cited by `src/` and four test files; the soak runbook is `docs/operations/redis-retirement-soak-runbook.md` |
-| [`inference-delegation-capability-registry-v0.md`](https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/inference-delegation-capability-registry-v0.md) | **Built (partial)** · The registry and `delegate_inference` shipped (#1304, #1713, #1894; `src/mcp_handlers/support/inference_registry.py`, `delegated_inference.py`), with Codex and Claude host adapters; `UNITARES_HOST_ADAPTER_ENABLED=1` on the reference deployment. The body still reads as a v0 scoping proposal |
+| [`inference-delegation-capability-registry-v0.md`](../archive/inference-delegation-capability-registry-v0.md) | **Built (partial)** · The registry and `delegate_inference` shipped (#1304, #1713, #1894; `src/mcp_handlers/support/inference_registry.py`, `delegated_inference.py`), with Codex and Claude host adapters; `UNITARES_HOST_ADAPTER_ENABLED=1` on the reference deployment. The body still reads as a v0 scoping proposal |
 
 ## Pending operator decisions
 
