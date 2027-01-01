@@ -204,6 +204,23 @@ def test_timed_out_grok_probe_is_retried_on_resolve(monkeypatch):
     assert ha.grok_sdk_probe_timed_out() is False
 
 
+def test_profile_mode_requires_grok_cli_override(monkeypatch):
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
+    ha._GROK_SDK_PROBE_CACHE.clear()
+    assert ha.resolve_host_cli("grok:host-adapter") is None
+
+    async def _invoke():
+        return await ha.invoke_host_adapter("grok:host-adapter", "advise", timeout_s=5)
+
+    import asyncio
+    result = asyncio.run(_invoke())
+    assert result["ok"] is False
+    assert "UNITARES_GROK_CLI" in result["error"]
+    assert "host.grok" in result["error"]
+
+
 def test_grok_override_must_be_absolute(monkeypatch):
     monkeypatch.setenv("UNITARES_GROK_CLI", "relative/python")
     monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")

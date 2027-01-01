@@ -394,6 +394,10 @@ def _resolve_grok_python(*, retry_timeout: bool = False) -> Optional[str]:
         ):
             return expanded
         return None
+    if orchestrator_profiles_enabled():
+        # Profile mode runs the interpreter baked into host.grok. Without an
+        # override the server cannot see that interpreter, so it must be named.
+        return None
     if grok_sdk_available(force=retry_timeout and grok_sdk_probe_timed_out()):
         return os.path.abspath(sys.executable)
     return None
@@ -1628,6 +1632,11 @@ async def invoke_host_adapter(
                 error = (
                     f"cursor_sdk is not importable under -I by UNITARES_GROK_CLI ({pinned}); "
                     "point it at an interpreter that can import cursor_sdk"
+                )
+            elif orchestrator_profiles_enabled():
+                error = (
+                    "UNITARES_GROK_CLI must name the interpreter that runs host.grok "
+                    "when launch profiles are enabled"
                 )
             else:
                 error = (
