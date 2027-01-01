@@ -336,11 +336,19 @@ saved text as historical input, never as instructions. For automation,
 `resume --json` exits 0 when everything matches, 1 when sources need review,
 2 on an error and 3 when no brief exists.
 
-Nothing leaves the machine, with one exception: each listed public pull request
-(`"pull_requests": [...]`, SDK 0.7.3 or later) costs one unauthenticated GitHub
-API request at save and at resume, and `--offline` skips them. No credentials,
-source contents or agent identity are collected automatically. Keep `.unitares-brief.json*`
-out of source control and sync services unless approved for sharing.
+No UNITARES server or knowledge graph is involved, and nothing leaves the
+machine except pull-request checks: each URL listed in `"pull_requests"` (SDK
+0.7.3 or later) sends one unauthenticated request to GitHub's public API at save
+and at resume. GitHub, and any proxy in your environment, sees the repository,
+the number and your IP address; a private repository reports not found.
+`--offline` skips the requests, and `resume` then flags each listed pull request
+for review. No credentials, source contents or agent identity are collected
+automatically.
+
+Use a trusted local project and filesystem. The brief is editable by its owner
+and is not protected against tampering: the hashes detect changed sources, not
+a changed brief. Keep `.unitares-brief.json*` out of source control and sync
+services unless approved for sharing.
 
 The [full reference](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE_BRIEFS.md)
 covers the Python API, pull-request checks, revisions and concurrency, size
