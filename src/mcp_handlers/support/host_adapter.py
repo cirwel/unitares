@@ -380,7 +380,7 @@ def grok_sdk_available(python: Optional[str] = None, *, force: bool = False) -> 
     return available
 
 
-def _resolve_grok_python() -> Optional[str]:
+def _resolve_grok_python(*, retry_timeout: bool = False) -> Optional[str]:
     """Grok consult runs through cursor_sdk, not a grok CLI binary."""
     override = _configured_cli_override("grok:host-adapter")
     if override:
@@ -389,16 +389,17 @@ def _resolve_grok_python() -> Optional[str]:
             return None
         expanded = os.path.abspath(expanded)
         if _is_executable(expanded) and grok_sdk_available(
-            expanded, force=grok_sdk_probe_timed_out(expanded)
+            expanded,
+            force=retry_timeout and grok_sdk_probe_timed_out(expanded),
         ):
             return expanded
         return None
-    if grok_sdk_available(force=grok_sdk_probe_timed_out()):
+    if grok_sdk_available(force=retry_timeout and grok_sdk_probe_timed_out()):
         return os.path.abspath(sys.executable)
     return None
 
 
-def resolve_host_cli(host_id: str) -> Optional[str]:
+def resolve_host_cli(host_id: str, *, retry_timeout: bool = False) -> Optional[str]:
     """Resolve a host CLI even when a launchd service has a sparse ``PATH``.
 
     Operator overrides win, then the inherited PATH, then conservative
@@ -429,7 +430,7 @@ def resolve_host_cli(host_id: str) -> Optional[str]:
                 return os.path.abspath(venv_text)
 
     if host_id == "grok:host-adapter":
-        return _resolve_grok_python()
+        return _resolve_grok_python(retry_timeout=retry_timeout)
 
     discovered = shutil.which(cli)
     if discovered:
@@ -1592,7 +1593,9 @@ async def invoke_host_adapter(
 
     cli, shell_cmd, family = spec_def
     if host_id == "grok:host-adapter":
-        cli_path = await asyncio.to_thread(resolve_host_cli, host_id)
+        cli_path = await asyncio.to_thread(
+            resolve_host_cli, host_id, retry_timeout=True
+        )
     else:
         cli_path = resolve_host_cli(host_id)
     if cli_path is None:

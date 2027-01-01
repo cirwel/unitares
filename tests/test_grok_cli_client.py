@@ -188,13 +188,18 @@ def test_timed_out_grok_probe_is_retried_on_resolve(monkeypatch):
             raise subprocess.TimeoutExpired(cmd="python", timeout=4)
         return types.SimpleNamespace(returncode=0)
 
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
     monkeypatch.setattr(subprocess, "run", _probe)
     ha._GROK_SDK_PROBE_CACHE.clear()
     assert ha.grok_sdk_available() is False
     assert ha.grok_sdk_probe_timed_out() is True
     assert ha.grok_sdk_available() is False
     assert calls["count"] == 1
-    assert ha.resolve_host_cli("grok:host-adapter") == os.path.abspath(sys.executable)
+    assert ha.resolve_host_cli("grok:host-adapter") is None
+    assert calls["count"] == 1
+    assert ha.resolve_host_cli("grok:host-adapter", retry_timeout=True) == os.path.abspath(
+        sys.executable
+    )
     assert calls["count"] == 2
     assert ha.grok_sdk_probe_timed_out() is False
 
