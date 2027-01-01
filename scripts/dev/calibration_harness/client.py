@@ -70,7 +70,7 @@ class GovernanceClient:
     # --- governance verbs ------------------------------------------------
     def onboard(self, display_name: str, *, spawn_reason: str = "new_session") -> Identity:
         res = self.call(
-            "onboard",
+            "start_session",
             {
                 "force_new": True,
                 "name": display_name,

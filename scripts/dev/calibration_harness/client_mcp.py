@@ -59,13 +59,13 @@ class MCPGovernanceClient:
 
     # --- governance verbs (continuity_token threaded for strong tier) ----
     def onboard(self, display_name: str, *, spawn_reason: str = "new_session") -> Identity:
-        res = self.call("onboard", {"force_new": True, "name": display_name, "spawn_reason": spawn_reason})
+        res = self.call("start_session", {"force_new": True, "name": display_name, "spawn_reason": spawn_reason, "response_mode": "full"})
         agent_uuid = _first(res, "uuid", "agent_uuid", "agent_id")
         if not agent_uuid:
-            raise GovernanceError(f"onboard returned no agent uuid; keys={list(res)}")
-        ct = res.get("continuity_token")
+            raise GovernanceError(f"start_session returned no agent uuid; keys={list(res)}")
+        ct = res.get("continuity_token") or (res.get("rebind") or {}).get("continuity_token") or (res.get("raw_governance") or {}).get("continuity_token")
         if not ct:
-            raise GovernanceError("onboard returned no continuity_token; cannot reach strong tier")
+            raise GovernanceError("start_session returned no continuity_token; cannot reach strong tier")
         return Identity(
             agent_uuid=str(agent_uuid),
             client_session_id=_first(res, "client_session_id", "session_id"),

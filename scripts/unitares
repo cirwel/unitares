@@ -390,7 +390,7 @@ import json, os
 try:
     data = json.loads(os.environ["BODY"])
     r = data.get("result") or {}
-    print((r.get("client_session_id") or "") + "\t" + (r.get("continuity_token") or "") + "\t" + (r.get("uuid") or ""))
+    print((r.get("client_session_id") or "") + "\t" + (r.get("continuity_token") or (r.get("rebind") or {}).get("continuity_token") or "") + "\t" + (r.get("uuid") or r.get("agent_uuid") or ""))
 except Exception:
     print("\t\t")
 ')

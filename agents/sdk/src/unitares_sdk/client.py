@@ -64,7 +64,14 @@ def _unwrap_start_session_envelope(raw):
         return raw
     inner = raw.get("raw_governance")
     if not isinstance(inner, dict):
-        return raw
+        merged = dict(raw)
+        if not merged.get("uuid") and raw.get("agent_uuid"):
+            merged["uuid"] = raw["agent_uuid"]
+        rebind = raw.get("rebind")
+        if isinstance(rebind, dict) and not merged.get("continuity_token"):
+            if rebind.get("continuity_token"):
+                merged["continuity_token"] = rebind["continuity_token"]
+        return merged
     merged = dict(inner)
     if not merged.get("uuid") and raw.get("agent_uuid"):
         merged["uuid"] = raw["agent_uuid"]

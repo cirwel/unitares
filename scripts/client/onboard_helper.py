@@ -400,7 +400,7 @@ def run_onboard(
         "server_url": server_url,
         "agent_name": agent_name,
         "slot": slot or "",
-        "uuid": parsed.get("uuid"),
+        "uuid": parsed.get("uuid") or parsed.get("agent_uuid"),
         "agent_id": parsed.get("agent_id") or parsed.get("resolved_agent_id") or "",
         "client_session_id": parsed.get("client_session_id", ""),
         "session_resolution_source": parsed.get("session_resolution_source", ""),
