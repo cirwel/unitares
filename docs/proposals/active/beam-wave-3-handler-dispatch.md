@@ -420,14 +420,9 @@ crossing cost is amortized. Rows whose callers are §5.1 coordination moved to
 | `dialectic_protocol.py:746-779` | `_conditions_conflict` | Regex + term-overlap heuristics; pure; synthesize bundle (1.5 µs) |
 | `mcp_handlers/support/condition_parser.py` | `parse_condition` ONLY | Pure text → ParsedCondition; ports-or-bundles. (`apply_condition` is async state-mutation taking `mcp_server` — moved under §5.1's `execute_resolution` port, v0.3.3.) |
 
-*Calibration row removed (v0.3.3): `backfill_calibration_from_dialectic` is
-its own MCP tool, not a helper-crossing question;
-`update_calibration_from_dialectic`(+`_disagreement`) are **live-wired** in the
-synthesis-convergence path (`resolution_helpers.py::_finalize_converged_synthesis`,
-verified 2026-12-31), firing at most once per resolved session: production-rare,
-not dead. Their crossing rides the synthesis-finalize surface (§5.1) at the
-implementation PR; no pre-gate action. (A council refuted an earlier draft's
-"imported-never-called" reading as a head-capped-sweep artefact.)*
+*Calibration row removed (v0.3.3): `backfill_calibration_from_dialectic` is its own MCP tool, not a helper-crossing question.
+`update_calibration_from_dialectic`(+`_disagreement`) are **live-wired** in `resolution_helpers.py::_finalize_converged_synthesis` (verified 2026-12-31), firing at most once per resolved session: rare, not dead (a council refuted the earlier "imported-never-called" reading).
+Their crossing rides the synthesis-finalize surface (§5.1) at the implementation PR; no pre-gate action.*
 
 ### 5.3 Boundary cases
 
