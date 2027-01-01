@@ -426,14 +426,21 @@ def parse_opencode_events(stdout: str) -> dict[str, Any]:
             last_finish_reason = str(part.get("reason") or "").strip().lower()
             raw_tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else part.get("usage")
             if isinstance(raw_tokens, dict):
+                cache = raw_tokens.get("cache") if isinstance(raw_tokens.get("cache"), dict) else {}
                 parsed_tokens = {
                     "input": raw_tokens.get("input") or raw_tokens.get("input_tokens") or 0,
                     "output": raw_tokens.get("output") or raw_tokens.get("output_tokens") or 0,
-                    "cache_read": raw_tokens.get("cache_read") or raw_tokens.get("cached_tokens") or 0,
+                    "cache_read": (
+                        raw_tokens.get("cache_read")
+                        or raw_tokens.get("cached_tokens")
+                        or cache.get("read")
+                        or 0
+                    ),
+                    "cache_write": cache.get("write") or raw_tokens.get("cache_write") or 0,
                     "reasoning": raw_tokens.get("reasoning") or raw_tokens.get("reasoning_tokens") or 0,
                 }
                 total = 0
-                for key in ("input", "output", "cache_read", "reasoning"):
+                for key in ("input", "output", "cache_read", "cache_write", "reasoning"):
                     value = parsed_tokens[key]
                     if isinstance(value, int):
                         total += value
@@ -566,7 +573,15 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
         err.write(f"opencode_cli_client: {refusal}\n")
         return refusal.code
 
-    with tempfile.TemporaryDirectory(prefix="unitares-opencode-lane-") as root:
+    try:
+        workspace_root = tempfile.TemporaryDirectory(prefix="unitares-opencode-lane-")
+    except OSError as exc:
+        msg = f"could not create the OpenCode temporary directory: {exc}"
+        _emit(out, _error_envelope(msg, 2))
+        err.write(f"opencode_cli_client: {msg}\n")
+        return 2
+
+    with workspace_root as root:
         if not _isolated(root):
             msg = (
                 "the temporary directory is inside a project (a parent holds "

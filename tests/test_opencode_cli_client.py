@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 
 from src import inference_config as ic
@@ -93,17 +94,22 @@ def test_parse_opencode_events_keeps_reported_tokens():
         json.dumps({"type": "step_start", "sessionID": "ses_1"}),
         json.dumps({"type": "text", "sessionID": "ses_1", "part": {"text": "hello"}}),
         json.dumps({"type": "step_finish", "sessionID": "ses_1",
-                    "part": {"reason": "stop", "tokens": {"input": 11, "output": 3, "reasoning": 2}}}),
+                    "part": {"reason": "stop", "tokens": {
+                        "input": 11, "output": 3, "reasoning": 2,
+                        "cache": {"read": 4, "write": 1},
+                    }}}),
     ])
     parsed = oc.parse_opencode_events(stdout)
     assert parsed["tokens"]["input"] == 11
     assert parsed["tokens"]["output"] == 3
     assert parsed["tokens"]["reasoning"] == 2
-    assert parsed["tokens"]["total"] == 16
+    assert parsed["tokens"]["cache_read"] == 4
+    assert parsed["tokens"]["cache_write"] == 1
+    assert parsed["tokens"]["total"] == 21
 
 
-def test_live_opencode_debug_shapes_are_accepted(monkeypatch):
-    """OpenCode 2.6.7 debug config/agents use plural permissions and agents."""
+def test_captured_opencode_debug_shapes_are_accepted(monkeypatch):
+    """Fixture copied from OpenCode 2.6.7 `debug config` / `debug agents`."""
     config = [{
         "type": "document",
         "info": {
@@ -261,6 +267,24 @@ def test_non_deepseek_opencode_model_is_refused():
     assert oc.resolve_model({"HA_MODEL": "opencode/deepseek-v4.1-flash-free"}) == (
         "opencode/deepseek-v4.1-flash-free"
     )
+
+
+def test_installed_opencode_accepts_locked_consult_config(tmp_path):
+    cli = os.environ.get("UNITARES_OPENCODE_CLI") or ""
+    if not cli:
+        from shutil import which
+        cli = which("opencode") or ""
+    if not cli:
+        import pytest
+        pytest.skip("opencode CLI is not installed")
+    xdg = tmp_path / "xdg"
+    workspace = tmp_path / "workspace"
+    xdg.mkdir()
+    workspace.mkdir()
+    oc._write_locked_config(xdg)
+    env = oc.opencode_env({"HOME": str(tmp_path), "PATH": os.environ.get("PATH", ""),
+                           "USER": os.environ.get("USER", "")}, str(xdg))
+    assert oc.verify_effective_config(cli, env, str(workspace), __import__("time").monotonic() + 30) is None
 
 
 def test_opencode_host_family_schema_and_profile():
