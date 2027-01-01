@@ -114,6 +114,9 @@ def resolve_model(environ: dict[str, str]) -> str:
     prefix = model.split("/", 1)[0].lower()
     if prefix in LOCAL_PREFIXES or model.lower().startswith("local-"):
         raise Refusal("HA_MODEL names a local or disallowed OpenCode model")
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", model.lower()) if tok}
+    if "deepseek" not in tokens:
+        raise Refusal("HA_MODEL must name a hosted DeepSeek model")
     return model
 
 
@@ -678,8 +681,11 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             error = "OpenCode CLI returned an empty response"
         elif not error and served:
             prefix = served.split("/", 1)[0].lower()
+            tokens = {tok for tok in re.split(r"[^a-z0-9]+", served.lower()) if tok}
             if prefix in LOCAL_PREFIXES or served.lower().startswith("local-"):
                 error = f"OpenCode executed a local or disallowed model {served!r}"
+            elif "deepseek" not in tokens:
+                error = f"OpenCode executed a non-DeepSeek model {served!r}"
 
         ok = (
             effective_exit == 0

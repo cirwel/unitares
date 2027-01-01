@@ -194,6 +194,18 @@ def test_local_opencode_model_is_refused():
         raise AssertionError("local model was accepted")
 
 
+def test_non_deepseek_opencode_model_is_refused():
+    try:
+        oc.resolve_model({"HA_MODEL": "anthropic/claude-opus-4-6"})
+    except oc.Refusal as refusal:
+        assert "DeepSeek" in str(refusal)
+    else:
+        raise AssertionError("non-DeepSeek model was accepted")
+    assert oc.resolve_model({"HA_MODEL": "opencode/deepseek-v4.1-flash-free"}) == (
+        "opencode/deepseek-v4.1-flash-free"
+    )
+
+
 def test_opencode_host_family_schema_and_profile():
     assert ic.BUILTIN_DEFAULT_FAMILY["opencode:host-adapter"] == "deepseek"
     assert "deepseek" in ic.FAMILIES
