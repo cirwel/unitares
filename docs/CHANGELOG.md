@@ -9,9 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- **merge queue:** a red `master` no longer parks the PRs the queue updates onto it. When every failing check on a PR also fails on `master`, the queue spends no re-run and no `merge-retried` on it, takes off one it already spent (once per approval), and updates the PR once `master` is green; the PR is reported as waiting on `master` (`base-red`), not as stuck or adoptable. On 2027-01-01 an expired test fixture turned `master` red and left #3853 and #3802 parked until their labels were removed by hand.
-
 ---
 
 ## [6.0.0] - 2026-12-31
