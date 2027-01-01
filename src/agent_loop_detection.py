@@ -742,24 +742,25 @@ async def execute_admitted_update_async(
             current = agent_metadata.get(agent_id, meta)
             publish = pause_event not in (getattr(current, "lifecycle_events", None) or [])
             if reused_pause_generation:
-                # A release may have mutated this same object while the
-                # actuator was waiting. Only a stable binding proves reuse.
+                # The database establishes reuse even if a concurrent refresh
+                # makes it unsafe to publish the token into the current cache.
                 try:
-                    publish = await confirm_pause_binding(agent_id, cache_pause_token, current)
+                    durable_pause_applied, publish = await confirm_pause_binding(
+                        agent_id, cache_pause_token, current,
+                    )
                 except Exception as exc:
                     logger.warning("Cannot confirm reused pause: %s", type(exc).__name__)
                     publish = False
                 current = agent_metadata.get(agent_id, current)
             meta = current
             publish = publish and meta.status in ("active", "waiting_input", "paused")
-            if durable_pause_applied:
+            if durable_pause_applied and not reused_pause_generation:
                 accepted = accept_committed_pause(agent_id, meta, pause_event, observed_token=observed_token)
                 publish = publish and accepted
             else:
-                publish = publish and meta.paused_at in (None, cache_pause_token)
                 if reused_pause_generation:
                     mark_registry_change(agent_id)
-                    durable_pause_applied = publish
+                publish = publish and meta.paused_at in (None, cache_pause_token)
             if publish:
                 meta_state = getattr(meta, "__dict__", {})
                 ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")
@@ -770,8 +771,7 @@ async def execute_admitted_update_async(
                     meta_state.pop("_pause_ttl_recovery_refusal", None)
                 meta.status = "paused"
                 meta.paused_at = cache_pause_token
-            # A newly committed pause is an actuation even if a refresh
-            # already saw it. Reuse and local fallback require publication.
+            # Only an in-memory fallback requires successful publication.
             if durable_pause_applied or publish:
                 actuation_id = mark_circuit_breaker_enforcement_applied(
                     result,
@@ -837,7 +837,7 @@ async def execute_admitted_update_async(
                 elif auto_recovery and (durable_pause_applied or reused_pause_generation):
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = (
-                        "Could not confirm the current pause generation. "
+                        "Could not confirm the current pause generation in the local cache. "
                         "Run self_recovery(action='check') before requesting recovery."
                     )
                 elif auto_recovery:

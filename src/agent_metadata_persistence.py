@@ -560,18 +560,23 @@ def mark_registry_change(agent_id: str) -> None:
         read.invalidate(agent_id)
 
 
-async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata) -> bool:
-    """Require a stable, authoritative binding before reusing a pause."""
+async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata) -> tuple[bool, bool]:
+    """Return whether the durable pause matches and whether it is safe to mirror."""
     from src import agent_storage
 
     with _track_read(agent_id) as read:
         binding = await agent_storage.read_authoritative_pause_binding(agent_id)
-        if read.generations or agent_metadata.get(agent_id) is not meta:
-            return False
+        if read.generations:
+            # A local commit (possibly a release) overtook the first snapshot.
+            # Recheck the binding, leaving publication to the concurrent writer.
+            binding = await agent_storage.read_authoritative_pause_binding(agent_id)
+    confirmed = binding.get("status") == "paused" and binding.get("pause_token") == token
+    if read.generations or agent_metadata.get(agent_id) is not meta:
+        return confirmed, False
     if binding.get("status") == "active" and meta.status == "paused" and meta.paused_at == token:
         # A stale copy of this exact generation may already be cached.
         publish_pause_release(agent_id, meta, token, None)
-    return binding.get("status") == "paused" and binding.get("pause_token") == token
+    return confirmed, confirmed
 
 
 async def read_cached_metadata(cache, agent_id: str) -> AgentMetadata | None:

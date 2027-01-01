@@ -303,7 +303,7 @@ class IdentityMixin:
                       FROM core.agents a JOIN core.identities i ON i.agent_id = a.id
                      WHERE a.id = $1 AND (
                          (i.status = 'archived' AND a.status IN ('archived', 'active', 'waiting_input', 'paused'))
-                         OR (i.status = 'active' AND a.status = 'active'
+                         OR (i.status = a.status AND i.status IN ('active', 'paused')
                              AND i.disabled_at IS NULL AND a.archived_at IS NULL)
                      )
                      FOR UPDATE OF a, i
@@ -312,8 +312,10 @@ class IdentityMixin:
                 )
                 if row is None:
                     return None
-                if row["identity_status"] == "active":
+                if row["identity_status"] != "archived":
                     # Another proved resume won the locks. Never write over it.
+                    if row["identity_status"] == "paused":
+                        return "paused"
                     return "active" if row.get("pause_token") is None else None
                 target = _archive_resume_status(agent_id, row)
                 agent = await conn.execute(

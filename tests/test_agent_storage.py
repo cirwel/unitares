@@ -477,7 +477,7 @@ class TestUpdateAgent:
             row={"agent_status": "active", "identity_status": "active", "pause_token": None},
         )
         assert await db.reactivate_archived_agent("agent-1")
-        assert "i.status = 'active'" in conn.fetchrow.await_args.args[0]
+        assert "i.status = a.status" in conn.fetchrow.await_args.args[0]
         conn.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -2361,6 +2361,12 @@ async def test_sweep_archive_restores_durable_pause_and_allows_recovery(monkeypa
             assert await _archive_one_agent(key, meta, "Inactive for 72 hours")
             assert (await db.get_identity(key)).status == "archived"
             assert await db.reactivate_archived_agent(key) == "paused"
+            # A second caller observed the same archive before the first
+            # committed. Its locked read must succeed without another write.
+            version = "SELECT version FROM core.registry_versions WHERE agent_id = $1"
+            restored = await conn.fetchval(version, key)
+            assert await db.reactivate_archived_agent(key) == "paused"
+            assert await conn.fetchval(version, key) == restored
             row = await conn.fetchrow(
                 """SELECT a.status, i.status, a.archived_at, i.disabled_at, i.metadata->>'paused_at'
                      FROM core.agents a JOIN core.identities i ON i.agent_id = a.id WHERE a.id=$1""", key,

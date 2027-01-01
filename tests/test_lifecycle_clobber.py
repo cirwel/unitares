@@ -1219,8 +1219,8 @@ class TestCircuitBreakerPersistsRuntimeState:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("replacement", [
-        None, "resumed", "still_paused", "failed_read", "raced_read",
-        "released_in_place", "release_during_binding", "stale_paused", "resumed_no_auto",
+        None, "resumed", "still_paused", "failed_read", "raced_read", "refreshed_pause", "newer_pause",
+        "released_in_place", "release_during_binding", "stale_paused", "resumed_no_auto", "different_token",
     ])
     async def test_existing_durable_pause_generation_is_reused(self, replacement):
         from src import agent_loop_detection as ald
@@ -1269,23 +1269,30 @@ class TestCircuitBreakerPersistsRuntimeState:
             "status": "active" if released else "paused",
             "pause_token": None if released else "pause-existing",
         })
-        uncertain = replacement in ("failed_read", "raced_read")
+        raced = replacement in ("raced_read", "refreshed_pause", "newer_pause")
 
         async def reread(*args):
             if replacement == "failed_read":
                 raise RuntimeError("registry unavailable")
-            cache[AGENT_ID] = make_agent_meta(status="active", loop_cooldown_until=None)
+            token = {"refreshed_pause": "pause-existing", "newer_pause": "pause-later"}.get(replacement)
+            cache[AGENT_ID] = make_agent_meta(
+                status="paused" if token else "active", paused_at=token, loop_cooldown_until=None,
+            )
             return {"status": "paused", "pause_token": "pause-existing"}
 
-        if uncertain:
+        if replacement == "different_token":
+            binding.return_value = {"status": "paused", "pause_token": "pause-later"}
+        if raced or replacement == "failed_read":
             binding.side_effect = reread
         if replacement == "release_during_binding":
             async def stale_binding(*args):
+                if binding.await_count > 1:
+                    return {"status": "active", "pause_token": None}
                 release()
                 return {"status": "paused", "pause_token": "pause-existing"}
             binding.side_effect = stale_binding
-        uncertain = uncertain or released or replacement == "release_during_binding"
-        auto = uncertain and replacement != "resumed_no_auto"
+        uncertain = released or replacement in ("failed_read", "release_during_binding", "different_token")
+        auto = (uncertain or raced) and replacement != "resumed_no_auto"
         trips = []
         with patch.object(p, "agent_metadata", cache), \
              patch.object(ald, "_governance_pause_timestamps", trips), \
@@ -1309,7 +1316,8 @@ class TestCircuitBreakerPersistsRuntimeState:
                 )
 
         meta = cache[AGENT_ID]
-        binding.assert_awaited_once_with(AGENT_ID)
+        binding.assert_awaited_with(AGENT_ID)
+        assert binding.await_count == (2 if replacement == "release_during_binding" else 1)
         enforcement = result["enforcement"]
         if uncertain:
             assert (meta.status, meta.paused_at) == ("active", None)
@@ -1332,9 +1340,17 @@ class TestCircuitBreakerPersistsRuntimeState:
                 assert compact["auto_recovery_initiated"] is False
                 assert compact["auto_recovery_note"] == result["auto_recovery_note"]
         else:
-            assert meta.status == "paused"
-            assert meta.paused_at == "pause-existing"
             assert enforcement["applied"] is enforcement["durable"] is True
+            assert not enforcement.get("failure")
+            if replacement == "refreshed_pause":
+                assert result["auto_recovery_initiated"] is True
+            if replacement in ("raced_read", "newer_pause"):
+                expected = ("active", None) if replacement == "raced_read" else ("paused", "pause-later")
+                assert (meta.status, meta.paused_at) == expected
+                assert result["auto_recovery_initiated"] is False
+                recovery.assert_not_called()
+            else:
+                assert (meta.status, meta.paused_at) == ("paused", "pause-existing")
             assert enforcement["reused_pause_generation"] is True
             assert enforcement["effect"] == "durable_pause_generation_already_present"
             assert len(trips) == 1
