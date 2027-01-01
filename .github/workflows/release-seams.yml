@@ -68,6 +68,21 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: python scripts/ci/changelog_direct_edit.py --base "origin/$BASE_REF"
 
+      # A PR that changes a shipped path carries its own entry, or a claim in
+      # its diff that no release user can observe the change, so the release
+      # cut stops writing entries for other agents' work
+      # (docs/changelog.d/README.md). The title reaches the script through the
+      # environment, never through the shell.
+      - name: PRs that change shipped paths add a changelog entry
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
+        run: python scripts/ci/changelog_entry.py --base "origin/$BASE_REF"
+
       - name: Independently versioned series are level with their consumers
         run: python scripts/ci/release_series_drift.py
 

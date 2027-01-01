@@ -1,0 +1,267 @@
+"""The per-PR changelog entry check (scripts/ci/changelog_entry.py).
+
+Run the way CI runs it: as a subprocess against a throwaway repository with a
+`pr` branch checked out and `master` as the base.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = {
+    "scripts/ci/changelog_entry.py": REPO_ROOT / "scripts/ci/changelog_entry.py",
+    "scripts/ci/changelog_coverage.py": REPO_ROOT / "scripts/ci/changelog_coverage.py",
+    "scripts/dev/changelog_assemble.py": REPO_ROOT / "scripts/dev/changelog_assemble.py",
+}
+CI_ENV = ("GITHUB_EVENT_NAME", "PR_AUTHOR", "PR_TITLE", "PR_NUMBER", "PR_CREATED_AT",
+          "GITHUB_HEAD_REF", "GITHUB_STEP_SUMMARY")
+ENTRY = "docs/changelog.d/added-mine.md"
+EXEMPT = "docs/changelog.d/exempt-mine.md"
+WHY = "the helper is imported only by the test suite and ships in no package."
+
+
+class Repo:
+    def __init__(self, path: Path):
+        self.path = path
+        self.git("init", "-q", "-b", "master")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+
+    def git(self, *args: str, env: dict[str, str] | None = None) -> str:
+        return subprocess.run(["git", "-C", str(self.path), *args], capture_output=True,
+                              text=True, check=True, env={**os.environ, **(env or {})}
+                              ).stdout.strip()
+
+    def commit(self, subject: str, files: dict[str, str | None], date: str | None = None) -> None:
+        for relative, content in files.items():
+            target = self.path / relative
+            if content is None:
+                target.unlink()
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        self.git("add", "-A")
+        env = {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date} if date else None
+        self.git("commit", "-q", "-m", subject, env=env)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Repo:
+    """master: a release tag, one merged PR (#20) with its entry, then `pr` checked out."""
+    r = Repo(tmp_path)
+    r.commit("chore: seed", {"VERSION": "1.0.0\n", "src/app.py": "v1\n",
+                              "docs/changelog.d/README.md": "# fragments\n"})
+    r.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+    r.commit("feat: alpha (#20)", {"src/alpha.py": "alpha\n",
+                                   "docs/changelog.d/added-alpha.md": "- **alpha:** new.\n"})
+    r.git("checkout", "-q", "-b", "pr")
+    return r
+
+
+def run(repo: Repo, **env: str) -> subprocess.CompletedProcess:
+    for relative, source in SCRIPTS.items():
+        target = repo.path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    environment = {k: v for k, v in os.environ.items() if k not in CI_ENV}
+    environment.update({"GITHUB_EVENT_NAME": "pull_request", "PR_NUMBER": "30", **env})
+    return subprocess.run(
+        [sys.executable, str(repo.path / "scripts/ci/changelog_entry.py"), "--base", "master"],
+        capture_output=True, text=True, cwd=repo.path, env=environment)
+
+
+def test_a_shipped_change_without_an_entry_fails_and_says_how_to_fix_it(repo: Repo):
+    repo.commit("feat: mine", {"src/app.py": "v2\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "src/app.py" in result.stderr
+    assert "docs/changelog.d/<section>-<slug>.md" in result.stderr
+    assert "exempt-<slug>.md" in result.stderr
+    assert "#30" in result.stderr
+
+
+def test_an_added_entry_passes(repo: Repo):
+    repo.commit("feat: mine", {"src/app.py": "v2\n", ENTRY: "- **mine:** new.\n"})
+    result = run(repo)
+    assert result.returncode == 0, result.stderr
+    assert f"entry: {ENTRY}" in result.stdout
+
+
+@pytest.mark.parametrize("path", [
+    "tests/test_app.py",
+    "agents/sdk/tests/test_client.py",
+    "elixir/lease_plane/test/lease_test.exs",
+    ".github/workflows/ci.yml",
+    "scripts/dev/review.sh",
+    "docs/proposals/active/idea.md",
+    "AGENTS.md",
+])
+def test_internal_paths_need_no_entry(repo: Repo, path: str):
+    repo.commit("test: mine", {path: "x\n"})
+    result = run(repo)
+    assert result.returncode == 0, result.stderr
+    assert "only internal paths" in result.stdout
+
+
+@pytest.mark.parametrize("path", [
+    ".github/workflows/publish-sdk.yml",
+    ".github/workflows/promote-release.yml",
+    "docs/operations/OPERATOR_RUNBOOK.md",
+    "docs/public-site/index.md",
+    "skills/knowledge-graph/SKILL.md",
+    "brand-new-top-level/file.txt",
+])
+def test_shipped_paths_include_release_workflows_and_anything_unlisted(repo: Repo, path: str):
+    repo.commit("chore: mine", {path: "x\n"})
+    assert run(repo).returncode == 1
+
+
+def test_an_exemption_claim_passes_and_is_printed_beside_the_paths_it_covers(repo: Repo):
+    repo.commit("refactor: mine", {"src/app.py": "v2\n", EXEMPT: f"no-user-effect: {WHY}\n"})
+    result = run(repo)
+    assert result.returncode == 0, result.stderr
+    assert f"exemption: no-user-effect: {WHY}" in result.stdout
+    assert "covers shipped path: src/app.py" in result.stdout
+
+
+@pytest.mark.parametrize("body", [
+    "no-user-effect\n",
+    "no-user-effect: tidy\n",
+    "covered-elsewhere: described under the alpha entry already.\n",
+    "release-chore: this is the release bookkeeping for one point oh.\n",
+])
+def test_an_exemption_without_a_reason_and_sentence_does_not_count(repo: Repo, body: str):
+    repo.commit("refactor: mine", {"src/app.py": "v2\n", EXEMPT: body})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "not a valid exemption" in result.stderr
+
+
+def test_a_follow_up_may_cite_its_number_in_an_existing_entry(repo: Repo):
+    repo.commit("fix: alpha follow-up", {
+        "src/alpha.py": "alpha2\n",
+        "docs/changelog.d/added-alpha.md": "- **alpha:** new, and its edge case (#30).\n"})
+    result = run(repo, PR_NUMBER="30")
+    assert result.returncode == 0, result.stderr
+    assert "cites #30" in result.stdout
+
+
+def test_editing_an_existing_entry_without_citing_this_pr_does_not_count(repo: Repo):
+    repo.commit("fix: alpha follow-up", {
+        "src/alpha.py": "alpha2\n",
+        "docs/changelog.d/added-alpha.md": "- **alpha:** new, and its edge case.\n"})
+    assert run(repo, PR_NUMBER="30").returncode == 1
+
+
+def test_citing_a_longer_number_is_not_citing_this_one(repo: Repo):
+    repo.commit("fix: alpha follow-up", {
+        "src/alpha.py": "alpha2\n",
+        "docs/changelog.d/added-alpha.md": "- **alpha:** new (#300).\n"})
+    assert run(repo, PR_NUMBER="30").returncode == 1
+
+
+def test_a_revert_of_an_unreleased_change_may_declare_it_superseded(repo: Repo):
+    repo.commit("revert: alpha", {
+        "src/alpha.py": None,
+        "docs/changelog.d/added-alpha.md": None,
+        EXEMPT: "superseded #20: alpha is reverted before any release shipped it.\n"})
+    result = run(repo)
+    assert result.returncode == 0, result.stderr
+    assert "exemption: superseded #20" in result.stdout
+
+
+def test_a_revert_of_a_released_change_needs_an_entry(repo: Repo):
+    repo.git("checkout", "-q", "master")
+    repo.git("tag", "-a", "v1.1.0", "-m", "v1.1.0")
+    repo.git("checkout", "-q", "pr")
+    repo.commit("revert: alpha", {
+        "src/alpha.py": None,
+        EXEMPT: "superseded #20: alpha is reverted, it shipped in one point one.\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "did not merge after the last release" in result.stderr
+
+
+def test_an_entry_and_a_no_user_effect_claim_contradict(repo: Repo):
+    repo.commit("feat: mine", {"src/app.py": "v2\n", ENTRY: "- **mine:** new.\n",
+                               EXEMPT: f"no-user-effect: {WHY}\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "keep the one that is true" in result.stderr
+
+
+def test_the_release_pull_request_is_exempt(repo: Repo):
+    repo.commit("chore(release): prepare 1.1.0", {
+        "VERSION": "1.1.0\n", "docs/changelog.d/added-alpha.md": None, "src/app.py": "v2\n"})
+    result = run(repo)
+    assert result.returncode == 0, result.stderr
+    assert "changes VERSION" in result.stdout
+
+
+def test_a_release_title_alone_is_not_an_exemption(repo: Repo):
+    repo.commit("chore(release): publish 1.0.0", {"src/app.py": "v2\n"})
+    assert run(repo, PR_TITLE="chore(release): publish 1.0.0").returncode == 1
+
+
+def test_an_inert_dependabot_bump_is_exempt(repo: Repo):
+    repo.commit("build(deps): bump actions/checkout from 4 to 5",
+                {".github/workflows/ci.yml": "uses: actions/checkout@v5\n",
+                 "Dockerfile": "FROM python@sha256:abc\n"})
+    result = run(repo, PR_AUTHOR="dependabot[bot]",
+                 PR_TITLE="build(deps): bump actions/checkout from 4 to 5")
+    assert result.returncode == 0, result.stderr
+    assert "inert" in result.stdout
+
+
+def test_a_dependabot_major_runtime_bump_is_held_to_an_entry(repo: Repo):
+    repo.commit("build(deps): bump mcp from 1.29.0 to 2.1.1",
+                {"requirements.txt": "mcp==2.1.1\n"})
+    result = run(repo, PR_AUTHOR="dependabot[bot]",
+                 PR_TITLE="build(deps): bump mcp from 1.29.0 to 2.1.1")
+    assert result.returncode == 1
+    assert "major move" in result.stderr
+
+
+def test_a_pr_opened_before_the_check_landed_is_exempt(repo: Repo):
+    repo.git("checkout", "-q", "master")
+    repo.commit("ci: changelog entry check (#25)",
+                {"scripts/ci/changelog_entry.py": "# landed\n"}, date="2027-01-02T00:00:00+00:00")
+    repo.git("checkout", "-q", "pr")
+    repo.git("merge", "-q", "--no-edit", "master")
+    repo.commit("feat: mine", {"src/app.py": "v2\n"})
+    result = run(repo, PR_CREATED_AT="2027-01-01T12:00:00Z")
+    assert result.returncode == 0, result.stderr
+    assert "before this check landed" in result.stdout
+    assert run(repo, PR_CREATED_AT="2027-01-03T12:00:00Z").returncode == 1
+
+
+def test_other_events_are_a_quiet_pass(repo: Repo):
+    repo.commit("feat: mine", {"src/app.py": "v2\n"})
+    result = run(repo, GITHUB_EVENT_NAME="push")
+    assert result.returncode == 0
+    assert "skipping" in result.stdout
+
+
+def test_the_step_summary_names_the_missing_entry(repo: Repo, tmp_path: Path):
+    repo.commit("feat: mine", {"src/app.py": "v2\n"})
+    summary = tmp_path / "summary.md"
+    run(repo, GITHUB_STEP_SUMMARY=str(summary))
+    text = summary.read_text(encoding="utf-8")
+    assert "### Changelog entry" in text and "src/app.py" in text
+
+
+def test_the_workflow_runs_the_check_on_pull_requests_with_the_title_in_the_environment():
+    workflow = (REPO_ROOT / ".github/workflows/release-seams.yml").read_text(encoding="utf-8")
+    step = workflow.split("- name: PRs that change shipped paths add a changelog entry", 1)[1]
+    step = step.split("- name:", 1)[0]
+    assert "if: github.event_name == 'pull_request'" in step
+    assert "PR_TITLE: ${{ github.event.pull_request.title }}" in step
+    assert "python scripts/ci/changelog_entry.py" in step
+    run_line = next(line for line in step.splitlines() if "run:" in line)
+    assert "${{" not in run_line

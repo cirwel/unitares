@@ -274,6 +274,44 @@ def _release(repo: Repo, cited: str = "- **things:** alpha (#10)") -> None:
     })
 
 
+def test_a_change_to_internal_paths_only_is_excluded_but_counted(repo: Repo):
+    """Tests, CI and design documents move nothing a release user can observe."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("test: cover alpha (#12)", {"tests/test_alpha.py": "def test(): pass\n"})
+    repo.commit("ci: lint (#13)", {".github/workflows/lint.yml": "on: push\n",
+                                    "docs/proposals/active/idea.md": "# idea\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "1 of 1 cited" in result.stdout
+    assert "2 internal-only change(s) excluded" in result.stdout
+
+
+def test_a_release_workflow_is_a_shipped_path(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("ci: publish differently (#12)",
+                {".github/workflows/publish-sdk.yml": "on: push\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 1
+    assert "#12" in result.stdout
+
+
+def test_no_user_effect_on_a_shipped_path_is_listed_for_the_release_review(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("refactor: beta (#12)", {"src/beta.py": "beta\n"})
+    repo.commit("revert: gamma (#13)", {"src/gamma.py": "gamma\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- changelog-coverage-exempt: #13 superseded -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "exemptions by reason: no-user-effect 1, superseded 1" in result.stdout
+    assert "1 change(s) to shipped paths are declared no-user-effect" in result.stdout
+    assert "#12  refactor: beta (#12)  [src/beta.py]" in result.stdout
+    assert "#13  revert" not in result.stdout
+
+
 def test_an_inert_dependency_bump_is_excluded_but_counted(repo: Repo):
     """An action pin, a digest and a dev-tooling manifest move nothing a reader
     of the entry can observe; the merge proves it and no line is required."""
@@ -429,7 +467,7 @@ FRAGMENT_README = "docs/changelog.d/README.md"
 def test_a_release_tree_still_holding_a_fragment_fails(repo: Repo):
     """Assembly was skipped: the entry cites everything but ships without #11's."""
     repo.commit("feat: alpha (#10)")
-    repo.commit("feat: beta (#11)", {FRAGMENT: "- **beta:** new (#11).\n"})
+    repo.commit("feat: beta (#11)", {FRAGMENT: "- **beta:** new (#11).\n", "src/beta.py": "beta\n"})
     _release(repo, cited="- **things:** alpha and beta (#10, #11)")
     result = _run(repo.path, COVERAGE)
     assert result.returncode == 1
@@ -484,7 +522,7 @@ def test_list_mode_reports_a_leftover_fragment_without_failing(repo: Repo):
 def test_post_release_commits_before_tagging_stay_out_of_coverage_and_fragments(repo: Repo):
     """After the release commit lands on master, an ordinary PR that merges
     before the operator pushes v1.1.0 must not turn coverage or fragment gates red."""
-    repo.commit("feat: alpha (#10)", {FRAGMENT: "- **alpha:** new (#10).\n"})
+    repo.commit("feat: alpha (#10)", {FRAGMENT: "- **alpha:** new (#10).\n", "src/alpha.py": "alpha\n"})
     repo._git("rm", "-q", FRAGMENT)
     _release(repo, cited="- **things:** alpha (#10)")
     # Post-release PR lands on master before v1.1.0 is tagged:

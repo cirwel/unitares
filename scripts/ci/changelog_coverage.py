@@ -31,14 +31,17 @@ Exemptions are listed in the diff, in the file the release ships, next to the
 entry they justify -- which is the point. A silent allowance would reproduce
 the failure one layer up.
 
-Two shapes are excluded without a declaration, and both are counted and
+Some shapes are excluded without a declaration, and each is counted and
 printed so the exclusion is visible: the release's own `chore(release)`
 bookkeeping, which cannot cite itself, and a dependabot `build(deps)` /
 `build(deps-dev)` bump that the merge itself proves inert (see
 DEPENDENCY_BUMP below: nothing but manifests, lockfiles, digests and action
 pins in the diff, and no major move of a runtime pin). A bump that fails that
 proof, and any other `build:` subject, is an ordinary change and must be
-cited or declared.
+cited or declared. A third shape is excluded the same way: a change whose
+diff touches only internal paths (INTERNAL_PREFIXES: tests, CI, contributor
+tooling, design and study documents), which no release user can observe.
+Every other path counts as shipped, so an unlisted path is held to a citation.
 
 The denominator comes from `git log --first-parent`, matching either a squash
 subject's trailing `(#N)` or a merge commit's `Merge pull request #N`. The first
@@ -137,6 +140,68 @@ EXEMPT_LINE = re.compile(
     r"<!--\s*changelog-coverage-exempt:\s*#?(\d+)\s+([a-z-]+)\s*-->"
 )
 
+# Paths whose changes no operator, MCP, REST or SDK client, plugin or skill
+# user, or site reader can observe: tests, CI, contributor tooling, design and
+# study documents, and the rule files for agents working on this repository.
+# A pull request that changes nothing else needs no changelog entry, so the
+# release cut excludes it (counted and printed, like an inert dependency bump)
+# and `changelog_entry.py` asks it for nothing. Every other path counts as
+# shipped, a path added later included: an unlisted path asks for an entry,
+# never the reverse. docs/operations/ is shipped because it holds the operator
+# runbooks; its contributor documents are named one by one in INTERNAL_FILES.
+INTERNAL_PREFIXES = (
+    ".github/",
+    "tests/",
+    "scripts/ci/",
+    "scripts/dev/",
+    "scripts/eval/",
+    "scripts/git-hooks/",
+    "docs/proposals/",
+    "docs/evaluations/",
+    "docs/analysis/",
+    "docs/plans/",
+    "docs/dev/",
+    "docs/changelog.d/",
+    "formal/",
+    "data/v7-fhat/",
+    "skills/.attestations/",
+)
+INTERNAL_FILES = {
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".gitignore",
+    "docs/CHANGELOG.md",
+    "docs/EVALUATION_INDEX.md",
+    "docs/operations/RELEASE_PROCESS.md",
+    "docs/operations/github-workflow-conventions.md",
+    "docs/operations/local-pr-review.md",
+}
+# A test directory anywhere: agents/sdk/tests/, elixir/<app>/test/.
+INTERNAL_DIRS = {"tests", "test"}
+# Workflows that build, publish or promote what users install are shipped,
+# although the rest of .github/ is not.
+SHIPPED_WORKFLOWS = (
+    ".github/workflows/publish-",
+    ".github/workflows/promote-release.",
+    ".github/workflows/homebrew-",
+)
+
+
+def is_internal(path: str) -> bool:
+    """True when a change to `path` is invisible to every user of a release."""
+    if path.startswith(SHIPPED_WORKFLOWS):
+        return False
+    if path in INTERNAL_FILES or path.startswith(INTERNAL_PREFIXES):
+        return True
+    parts = path.split("/")
+    return parts[-1] == "conftest.py" or any(part in INTERNAL_DIRS for part in parts[:-1])
+
+
+def shipped_paths(paths: list[str]) -> list[str]:
+    """The paths a release user could observe a change to, in input order."""
+    return [path for path in paths if not is_internal(path)]
+
 
 def _git(*args: str) -> str:
     return subprocess.run(
@@ -170,9 +235,19 @@ def same_major_move(subject: str) -> bool | None:
     return None
 
 
+def changed_paths(sha: str) -> list[str]:
+    """Paths the first-parent merge `sha` changed, renames as delete plus add."""
+    return _git("diff", "--name-only", "--no-renames", f"{sha}^1", sha).splitlines()
+
+
 def bump_hold_reason(sha: str, subject: str) -> str | None:
     """Why a dependabot bump must still be cited, or None when it is inert."""
-    files = _git("diff", "--name-only", f"{sha}^1", sha).splitlines()
+    return bump_hold_reason_for(_git("diff", "--name-only", f"{sha}^1", sha).splitlines(),
+                                subject)
+
+
+def bump_hold_reason_for(files: list[str], subject: str) -> str | None:
+    """`bump_hold_reason` for a change given as its paths and its subject."""
     for path in files:
         if not (RUNTIME_MANIFEST.search(path) or INERT_PIN.search(path)):
             return f"touches {path}, which is not a dependency pin"
@@ -516,6 +591,17 @@ def main() -> int:
     considered = {n: subj for n, subj in merged.items()
                   if not RELEASE_CHORE.match(subj)
                   and (not DEPENDENCY_BUMP.match(subj) or n in held)}
+    # A change to internal paths only (INTERNAL_PREFIXES) is excluded like an
+    # inert bump: counted, printed, and decided by the paths, not by a claim.
+    shipped: dict[int, list[str]] = {}
+    internal_only = 0
+    for n in list(considered):
+        paths = shipped_paths(changed_paths(merged_with_sha[n][1]))
+        if paths:
+            shipped[n] = paths
+        else:
+            internal_only += 1
+            del considered[n]
     chores = sum(1 for s in merged.values() if RELEASE_CHORE.match(s))
     bumps = excluded_bumps
     cited = cited_prs(section)
@@ -533,8 +619,24 @@ def main() -> int:
     print(f"[changelog-coverage] {len(considered) - len(missing)} of "
           f"{len(considered)} cited in the entry "
           f"({chores} release-chore excluded, {bumps} dependency bump(s) excluded, "
+          f"{internal_only} internal-only change(s) excluded, "
           f"{len(held)} dependency bump(s) held to a citation, "
           f"{len(exempt)} declared exempt)")
+    if exempt:
+        by_reason: dict[str, int] = {}
+        for reason in exempt.values():
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+        print("[changelog-coverage] exemptions by reason: "
+              + ", ".join(f"{reason} {count}" for reason, count in sorted(by_reason.items())))
+    # `no-user-effect` on a change to a shipped path is a claim the paths do
+    # not support, so the release review reads each one against its diff.
+    claims = sorted(n for n, reason in exempt.items()
+                    if reason == "no-user-effect" and n in shipped)
+    if claims:
+        print(f"[changelog-coverage] {len(claims)} change(s) to shipped paths are "
+              "declared no-user-effect; the release review checks each:")
+        for num in claims:
+            print(f"  #{num}  {merged[num]}  [{shipped[num][0]}]")
 
     failed = bool(leftovers)
 

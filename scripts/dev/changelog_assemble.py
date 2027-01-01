@@ -14,6 +14,15 @@ stable. The release cut folds them in with this script, as its first step and
 before the version header is written, so `scripts/ci/changelog_coverage.py`
 keeps checking the assembled entry unchanged.
 
+An exemption fragment, `docs/changelog.d/exempt-<slug>.md`, is a pull request's
+claim that it changed nothing a release user can observe although it touched a
+shipped path (`scripts/ci/changelog_entry.py`). Its body is one reason and one
+sentence, `no-user-effect: <why>` or `superseded #N: <why>` for a revert of an
+unreleased change. The fold writes it into the release entry as the
+`<!-- changelog-coverage-exempt: #N reason -->` line the coverage gate reads,
+with the sentence on a comment line below it, taking N from the commit that
+added the file. It refuses to fold one whose pull request it cannot name.
+
 Usage:
     python3 scripts/dev/changelog_assemble.py --check     # validate, exit 1 on a bad fragment
     python3 scripts/dev/changelog_assemble.py --preview   # print what would be folded in
@@ -57,6 +66,14 @@ SECTION_RANK = {heading: rank for rank, heading in enumerate(SECTIONS.values())}
 # Files in the fragment directory that are not fragments.
 NOT_FRAGMENTS = {"README.md"}
 
+# `exempt-<slug>.md`: a declaration, not an entry. Reasons come from the
+# coverage gate's closed set, less the two a pull request cannot declare for
+# itself: release-chore (the release's own bookkeeping, excluded by title) and
+# covered-elsewhere (a follow-up cites its number in the existing entry).
+EXEMPT_SECTION = "exempt"
+EXEMPTION = re.compile(r"^(no-user-effect|superseded #([1-9][0-9]*)):[ \t]+(\S.*)$", re.DOTALL)
+MIN_REASON_CHARS = 20
+
 FRAGMENT_NAME = re.compile(
     r"^(?P<section>[a-z]+)-(?P<slug>[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)\.md$"
 )
@@ -77,8 +94,29 @@ class Fragment:
     body: str     # stripped of surrounding blank lines
 
 
-def _fragment_pr(root: Path, rel: str) -> int | None:
-    """PR number from the most recent first-parent commit that added `rel`."""
+@dataclass(frozen=True)
+class Exemption:
+    path: Path
+    pr: int | None      # the pull request that added the file
+    reason: str         # no-user-effect or superseded
+    supersedes: int | None
+    why: str            # one paragraph
+
+    def lines(self) -> list[str]:
+        """The release-entry lines; call only with `pr` known."""
+        numbers = [self.supersedes, self.pr] if self.supersedes else [self.pr]
+        refs = ", ".join(f"#{n}" for n in numbers)
+        return [*(f"<!-- changelog-coverage-exempt: #{n} {self.reason} -->" for n in numbers),
+                f"<!-- {refs}: {self.why} -->"]
+
+
+def _fragment_pr(root: Path, rel: str, follow: bool = True) -> int | None:
+    """PR number from the most recent first-parent commit that added `rel`.
+
+    `follow=False` for an exemption file: many carry similar text, and
+    `--follow` pairs a new file with an older one of the same content and
+    names the older file's pull request.
+    """
     if not (root / ".git").exists():
         return None
     proc = subprocess.run(
@@ -88,7 +126,7 @@ def _fragment_pr(root: Path, rel: str) -> int | None:
             str(root),
             "log",
             "--first-parent",
-            "--follow",
+            "--follow" if follow else "--no-renames",
             "-n",
             "1",
             "--diff-filter=A",
@@ -143,9 +181,31 @@ def fragment_paths(root: Path) -> list[Path]:
                   if p.is_file() and p.relative_to(directory).as_posix() not in NOT_FRAGMENTS)
 
 
-def load(root: Path) -> tuple[list[Fragment], list[str]]:
-    """(valid fragments, problems). Any problem means nothing may be folded in."""
+def _exemption(root: Path, path: Path, rel: str, problems: list[str]) -> Exemption | None:
+    text = " ".join(path.read_text(encoding="utf-8").split())
+    match = EXEMPTION.match(text)
+    if not match:
+        problems.append(
+            f"{rel}: an exemption's body is `no-user-effect: <why>` or "
+            "`superseded #N: <why>`, one reason and one sentence")
+        return None
+    reason, supersedes, why = match.group(1), match.group(2), match.group(3)
+    if len(why) < MIN_REASON_CHARS:
+        problems.append(f"{rel}: say in a sentence what changed and why no "
+                        "release user can observe it")
+        return None
+    if "--" in why:
+        problems.append(f"{rel}: the sentence may not contain `--`, which "
+                        "would end the HTML comment it is folded into")
+        return None
+    return Exemption(path, _fragment_pr(root, rel, follow=False),
+                     reason.split(" ")[0], int(supersedes) if supersedes else None, why)
+
+
+def load_all(root: Path) -> tuple[list[Fragment], list[Exemption], list[str]]:
+    """(entries, exemptions, problems). Any problem means nothing may be folded in."""
     fragments: list[Fragment] = []
+    exemptions: list[Exemption] = []
     problems: list[str] = []
     for path in fragment_paths(root):
         rel = path.relative_to(root).as_posix()
@@ -161,10 +221,15 @@ def load(root: Path) -> tuple[list[Fragment], list[str]]:
                 "digits and hyphens")
             continue
         section = match.group("section")
+        if section == EXEMPT_SECTION:
+            exemption = _exemption(root, path, rel, problems)
+            if exemption:
+                exemptions.append(exemption)
+            continue
         if section not in SECTIONS:
             problems.append(
                 f"{rel}: unknown section {section!r}; use one of: "
-                + ", ".join(SECTIONS))
+                + ", ".join([*SECTIONS, EXEMPT_SECTION]))
             continue
         body = path.read_text(encoding="utf-8").strip("\n").rstrip()
         if not body.strip():
@@ -183,6 +248,12 @@ def load(root: Path) -> tuple[list[Fragment], list[str]]:
             continue
         body = _attach_pr(body, _fragment_pr(root, rel))
         fragments.append(Fragment(path, SECTIONS[section], body))
+    return fragments, exemptions, problems
+
+
+def load(root: Path) -> tuple[list[Fragment], list[str]]:
+    """(valid entry fragments, problems); exemptions are validated, not returned."""
+    fragments, _exemptions, problems = load_all(root)
     return fragments, problems
 
 
@@ -214,7 +285,8 @@ def _unreleased_bounds(lines: list[str]) -> tuple[int, int]:
     return start, end
 
 
-def assemble_text(text: str, fragments: list[Fragment]) -> str:
+def assemble_text(text: str, fragments: list[Fragment],
+                  exemptions: list[Exemption] | None = None) -> str:
     """The changelog with every fragment folded into `## [Unreleased]`.
 
     A fragment joins the top of its existing subsection, matching the newest-
@@ -260,6 +332,15 @@ def assemble_text(text: str, fragments: list[Fragment]) -> str:
             new = [f"### {heading}\n", *block, "\n"]
         lines[insert_at:insert_at] = new
 
+    if exemptions:
+        start, end = _unreleased_bounds(lines)
+        block = [line + "\n"
+                 for exemption in sorted(exemptions, key=lambda e: e.path.name)
+                 for line in exemption.lines()]
+        if lines[end - 1].strip():
+            block.insert(0, "\n")
+        lines[end:end] = block
+
     return "".join(lines)
 
 
@@ -282,16 +363,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
-    fragments, problems = load(root)
+    fragments, exemptions, problems = load_all(root)
     if problems:
         _print_problems(problems)
         return 1
 
     if args.check:
-        print(f"[changelog-assemble] {len(fragments)} fragment(s), all valid")
+        also = f" and {len(exemptions)} exemption(s)" if exemptions else ""
+        print(f"[changelog-assemble] {len(fragments)} fragment(s){also}, all valid")
         return 0
 
-    if not fragments:
+    if not fragments and not exemptions:
         print("[changelog-assemble] no fragments to fold in")
         return 0
 
@@ -302,20 +384,34 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"<!-- {member.path.relative_to(root).as_posix()} -->")
                 print(member.body)
             print()
+        for exemption in sorted(exemptions, key=lambda e: e.path.name):
+            print(f"<!-- {exemption.path.relative_to(root).as_posix()} -->")
+            if exemption.pr is None:
+                print(f"(pull request unknown until merged) {exemption.reason}: {exemption.why}")
+            else:
+                print("\n".join(exemption.lines()))
         return 0
+
+    unnamed = [e for e in exemptions if e.pr is None]
+    if unnamed:
+        _print_problems([
+            f"{e.path.relative_to(root).as_posix()}: no first-parent commit that "
+            "added it names a pull request, so its exemption line cannot be "
+            "written; fold in a checkout where it is merged" for e in unnamed])
+        return 1
 
     changelog = root / CHANGELOG
     try:
-        updated = assemble_text(changelog.read_text(encoding="utf-8"), fragments)
+        updated = assemble_text(changelog.read_text(encoding="utf-8"), fragments, exemptions)
     except ValueError as error:
         print(f"[changelog-assemble] {error}", file=sys.stderr)
         return 1
     changelog.write_text(updated, encoding="utf-8")
-    for member in fragments:
+    for member in [*fragments, *exemptions]:
         member.path.unlink()
-    print(f"[changelog-assemble] folded {len(fragments)} fragment(s) into "
-          f"`## [Unreleased]` and deleted them; stage the changelog and the "
-          f"deletions together")
+    print(f"[changelog-assemble] folded {len(fragments)} fragment(s) and "
+          f"{len(exemptions)} exemption(s) into `## [Unreleased]` and deleted "
+          f"them; stage the changelog and the deletions together")
     return 0
 
 
