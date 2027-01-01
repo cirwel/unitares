@@ -995,6 +995,30 @@ async def test_preference_controls_selection_without_silent_failover(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_explicit_only_applies_only_to_unpinned_delegation(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    hosts = ["claude:host-adapter", "codex:host-adapter"]
+    path = tmp_path / "hosts.json"
+    path.write_text(json.dumps({"version": 1, "jobs": {"consult.thorough": {
+        "prefer": hosts, "explicit_only": [hosts[0]]}}}))
+    path.chmod(0o600)
+    monkeypatch.setenv(di.inference_config.HOSTS_FILE_ENV, str(path))
+    monkeypatch.setattr(di, "list_inference_hosts", lambda **_: [dict(_claude_host(), host_id=h) for h in hosts])
+    monkeypatch.setattr(di, "get_inference_host", lambda hid: dict(_claude_host(), host_id=hid))
+    invoke = AsyncMock(return_value={"ok": False, "error": "test refusal",
+                                    "dispatch_phase": "spawn_rejected", "provenance": {}})
+    monkeypatch.setattr(di, "invoke_host_adapter", invoke)
+    await di.handle_delegate_inference({"prompt": "review"})
+    await di.handle_delegate_inference({"prompt": "review", "host_id": hosts[0]})
+    monkeypatch.setattr(di, "list_inference_hosts", lambda **_: [_claude_host()])
+    blocked = _payload(await di.handle_delegate_inference({"prompt": "review"}))
+    assert blocked["error_code"] == "INFERENCE_HOST_UNAVAILABLE"
+    assert "host_id" in blocked["recovery"]["action"]
+    assert [call.args[0] for call in invoke.await_args_list] == [hosts[1], hosts[0]]
+
+
+@pytest.mark.asyncio
 async def test_explicit_host_overrides_deployment_preference(monkeypatch):
     from unittest.mock import AsyncMock
 
