@@ -10,7 +10,13 @@ from mcp.shared.message import SessionMessage
 
 
 _LOCAL = frozenset(
-    {"workspace_status", "workspace_resume", "study_start", "study_finish"}
+    {
+        "workspace_status",
+        "workspace_find",
+        "workspace_resume",
+        "study_start",
+        "study_finish",
+    }
 )
 
 
@@ -49,13 +55,18 @@ def _error(request, text: str) -> SessionMessage:
 
 class WorkspaceBridge:
     def __init__(
-        self, root: Path | None = None, *, inspect: bool = False, record: bool = False
+        self,
+        root: Path | None = None,
+        *,
+        inspect: bool = False,
+        record: bool = False,
+        registry: Path | None = None,
     ):
         self.app = None
         if root is not None:
             from src._workspace.workspace_agent import server
 
-            self.app = server(root, inspect=inspect, record=record)
+            self.app = server(root, inspect=inspect, record=record, registry=registry)
         self.pending: dict[int | str, str] = {}
         self.tools: dict[str, dict] = {}
         self.ready = False
@@ -82,7 +93,7 @@ class WorkspaceBridge:
                     # Preserve governance while keeping reserved calls local.
                     self.tools = {}
             return None
-        if self.app is None:
+        if self.app is None and request.method != "tools/call":
             return None
         if request.method == "tools/list":
             self.pending[request.id] = "next" if params.get("cursor") else "first"
@@ -145,6 +156,8 @@ class WorkspaceBridge:
                 hint = "Add --workspace /project for local tools."
             elif not self.tools:
                 hint = "Local workspace tools unavailable."
+            elif "workspace_find" in self.tools:
+                hint = "Study registry available. Call workspace_find."
             else:
                 marker = self.app.instructions.partition(".")[0]
                 hint = (
