@@ -98,7 +98,6 @@ before retrying. Exclude both `.unitares-brief.json` and
 `.unitares-brief.json.*` from unintended sharing. An abrupt process or system
 failure can leave a temporary file behind.
 
-For repeat use, give your assistant the
+For study tracking or repeat handoffs, share the
 [handoff instructions](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE.md)
-at project start. They assume an installed SDK and an assistant with shell
-access. The SDK itself never edits agent configuration or runs a background job.
+with an assistant that has SDK and shell access. The SDK itself never edits agent configuration or runs a background job.
