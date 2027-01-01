@@ -1,0 +1,1 @@
+- **docs:** removes 39 archived proposals (about 65,000 words) from the tree. Each keeps its row in `docs/proposals/archive/README.md`, and every reference to one now links to the last commit that held it. Records that frozen or registered documents, a grant application, SQL migrations or tests depend on stay in the archive, with everything they link to.

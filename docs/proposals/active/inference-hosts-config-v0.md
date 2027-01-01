@@ -58,7 +58,7 @@ This page also holds the open items and section maps of two related designs:
 | **Test a second server** | Pass against one non-Ollama server (vLLM or llama.cpp) in CI or a recorded run before claiming any OpenAI-compatible server works | endpoint 5.2 |
 
 A comparison tool, and models that take part as identified agents, are open items
-of the earlier [delegation proposal](../archive/inference-delegation-capability-registry-v0.md).
+of the earlier [delegation proposal](https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/inference-delegation-capability-registry-v0.md).
 
 ## Section map
 

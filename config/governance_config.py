@@ -1503,7 +1503,7 @@ _apply_class_calibration_overlay()
 # baseline (complexity=0.5), but the *measured* healthy S is 0.17–0.31 per class
 # (HEALTHY_OPERATING_POINT_BY_CLASS). That offset makes the manifold readout
 # unthresholdable as a control signal (a healthy agent reads ~0.17, below the
-# 0.40 critical line). See docs/proposals/archive/eisv-fixed-point-calibration-gap-v0.md.
+# 0.40 critical line). See https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/eisv-fixed-point-calibration-gap-v0.md.
 #
 # Fix: decay S toward a per-class setpoint σ instead of toward 0, i.e.
 # `-μ(S - σ)`. Choosing σ = healthy_S − S_SETPOINT_DRIVER_OFFSET lands the S
