@@ -324,6 +324,83 @@ def test_mode_filtered_server_preserves_custom_and_explicit_instructions():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mcp_session_id", [None, "shared-connection"], ids=["shim-only", "both-headers"]
+)
+async def test_mcp_shim_caller_proof_after_onboarding(
+    monkeypatch, _isolate_db_backend, mcp_session_id
+):
+    """Verify record_result attribution with the headers a shim forwards."""
+    from src.mcp_handlers.context import (
+        get_session_resolution_source,
+        get_session_signals,
+    )
+    from src.mcp_handlers.identity import stable_session
+    from src.mcp_handlers.middleware import identity_step
+
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+    monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "t" * 32)
+    monkeypatch.setattr(identity_step, "_transport_identity_cache", {})
+    db = _isolate_db_backend
+    db.is_substrate_earned.return_value = False
+    db.create_or_get_thread.return_value = {"thread_id": "test", "created": True}
+    db.claim_thread_position.return_value = 1
+    headers = {"X-Session-ID": "uhaa-shim:owner"}
+    if mcp_session_id:
+        headers["Mcp-Session-Id"] = mcp_session_id
+    writes = []
+
+    async def record(arguments):
+        signals = get_session_signals()
+        assert signals.x_session_id == headers["X-Session-ID"]
+        assert signals.mcp_session_id == mcp_session_id
+        writes.append((arguments["agent_id"], get_session_resolution_source()))
+        return {"success": True, "outcome_id": "test", "agent_id": arguments["agent_id"]}
+
+    monkeypatch.setattr("src.outcomes.record_outcome", record)
+
+    async def call(client, tool, **arguments):
+        result = await client.call_tool(tool, arguments)
+        assert not result.model_dump(by_alias=True)["isError"]
+        return json.loads(result.content[0].text)
+
+    outcome = {"outcome_type": "task_completed"}
+    async with (
+        _mounted_mcp_app() as app,
+        _open_mcp_session(app, "/mcp/", headers=headers) as owner,
+    ):
+        await owner.initialize()
+        bound = await call(owner, "start_session", force_new=True)
+        assert bound["success"] and bound["is_new"]
+        uid, proof = bound["agent_uuid"], bound["client_session_id"]
+        assert proof and proof not in headers.values()
+        # Supply the single database row. Core verifies the actual onboarding ID.
+        monkeypatch.setattr(
+            stable_session, "_candidates", AsyncMock(return_value=[{"agent_id": uid}])
+        )
+
+        plain = await call(owner, "record_result", **outcome)
+        if not mcp_session_id:
+            assert plain["success"] and plain["agent_uuid"] == uid
+            assert writes == [(uid, "x_session_id")]
+            return
+
+        assert writes == []
+        assert plain["status"] == "identity_required" and plain["refused"] is True
+
+        payload = await call(owner, "record_result", client_session_id=proof, **outcome)
+        assert payload["success"] and payload["agent_uuid"] == uid
+        assert writes == [(uid, "explicit_client_session_id")]
+
+        # A successful write must leave a sibling sharing both headers unproven.
+        async with _open_mcp_session(app, "/mcp/", headers=headers) as sibling:
+            await sibling.initialize()
+            refused = await call(sibling, "record_result", **outcome)
+            assert len(writes) == 1
+            assert refused["status"] == "identity_required" and refused["refused"] is True
+
+
+@pytest.mark.asyncio
 async def test_auth_gate_parity_across_mcp_routes(monkeypatch):
     monkeypatch.setenv("UNITARES_MCP_BEARER_TOKENS", "secret-test-token")
     httpx = mcp_httpx()
