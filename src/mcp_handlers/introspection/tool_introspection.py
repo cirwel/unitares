@@ -796,7 +796,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         "quick_start": {
             "new_agent": [
                 "1. Call start_session(force_new=true) - creates a fresh process identity",
-                "2. Save uuid and client_session_id from the response",
+                "2. Save agent_uuid and client_session_id from the response",
                 "3. Pass client_session_id on later check-ins and writes",
                 "4. Use parent_agent_id only for a real handoff from a finished predecessor",
                 f"5. Use {SET_DISPLAY_NAME_CALL} only to set a cosmetic label"

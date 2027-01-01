@@ -601,7 +601,7 @@ class GovernanceClient:
         retry: bool = True,
         **kwargs: Any,
     ) -> OnboardResult:
-        """Register with governance. Maps to server tool: onboard.
+        """Register with governance. Maps to server tool: start_session.
 
         parent_agent_id/spawn_reason: opt-in lineage tracking. When provided,
         the server persists a parent link in core.identities so spawned agents

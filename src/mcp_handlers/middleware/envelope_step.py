@@ -1,10 +1,9 @@
 """Post-execution step: normalized agent-experience envelope.
 
-Alias-gated: only calls invoked via an `experience=True` alias in
-tool_stability (start_session, sync_state, check_working_state,
-search_shared_memory, store_finding, update_finding, record_result,
-request_review) get their response reshaped. Canonical tool names stay
-byte-identical, so no existing client contract changes.
+Only calls whose ToolMeta carries experience=True (the promoted workflow
+names: start_session, sync_state, check_working_state, search_shared_memory,
+store_finding, update_finding, record_result, request_review) get their
+response reshaped. Every other tool name stays byte-identical.
 
 Envelope shape (friendly fields first, raw payload available on demand):
 

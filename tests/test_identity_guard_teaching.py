@@ -229,36 +229,20 @@ def test_no_alias_points_at_a_path0_name():
         )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["sync_state"])
-async def test_aliases_of_onboard_and_identity_do_not_take_middleware_path0(alias, monkeypatch):
-    monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
-    victim = "99999999-9999-4999-8999-999999999999"
-    db = AsyncMock()
-    db.update_session_activity = AsyncMock(return_value=True)
-    resolve_mock = AsyncMock(return_value={
-        "resume_failed": True,
-        "error": "session_resolve_miss",
-        "session_key": "caller-session",
-    })
-    patches = [
-        patch("src.mcp_handlers.context.get_session_signals", return_value=None),
-        patch("src.mcp_handlers.identity.handlers.derive_session_key", new_callable=AsyncMock, return_value="caller-session"),
-        patch("src.mcp_handlers.identity.handlers.resolve_session_identity", resolve_mock),
-        patch("src.mcp_handlers.context.set_session_context", return_value=MagicMock()),
-        patch("src.db.get_db", return_value=db),
-    ]
-    for p in patches:
-        p.start()
-    try:
-        ctx = DispatchContext()
-        await resolve_identity(alias, {"agent_uuid": victim}, ctx)
-    finally:
-        for p in reversed(patches):
-            p.stop()
+def test_path0_gate_is_keyed_on_the_invoked_name():
+    """The PATH 0 condition must stay on the invoked name, never canonical.
 
-    assert ctx.bound_agent_id != victim
-    assert (ctx.identity_result or {}).get("source") != "agent_uuid_passthrough"
+    Guards identity_step's `name in ("identity", "start_session")` check:
+    keying it on canonical_name would let any future alias of those names
+    enter PATH 0 silently (see test_no_alias_points_at_a_path0_name).
+    """
+    import inspect
+
+    from src.mcp_handlers.middleware import identity_step
+
+    source = inspect.getsource(identity_step.resolve_identity)
+    assert 'name in ("identity", "start_session")' in source
+    assert 'canonical_name in ("identity", "start_session")' not in source
 
 
 @pytest.mark.asyncio
