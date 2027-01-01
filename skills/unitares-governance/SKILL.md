@@ -95,7 +95,7 @@ These are the primary workflow tools; raw implementation tools such as
 1.13.0 and later keeps one complete negotiated catalog, including routers,
 diagnostics, and installed plugins, while advertising a small progressive
 starting surface by default. Use `list_tools(lite=true)` for the live contract
-and complete capability-name index, `list_tools(lite=false)` for rich metadata,
+and server capability index, `list_tools(lite=false)` for rich metadata,
 `describe_tool` for action parameters, and `use_tool` to invoke a capability
 omitted from the initial listing through its normal middleware. Operators can
 set `UNITARES_TOOL_ADVERTISEMENT=full` to advertise every schema up front; old
