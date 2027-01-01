@@ -34,6 +34,46 @@ def _validated_graph_name(graph_name: Optional[str] = None) -> str:
     return raw
 
 
+async def supersession_gaps(
+    conn: asyncpg.Connection, pairs: Set[Tuple[str, str]]
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Inspect exactly the supplied replacement links, including typed-reply fallback."""
+    all_dst_ids = sorted({dst for _, dst in pairs})
+    non_superseded_targets: List[Dict[str, str]] = []
+    if all_dst_ids:
+        target_rows = await conn.fetch(
+            """
+            SELECT id, status
+            FROM knowledge.discoveries
+            WHERE id = ANY($1::text[]) AND status IS DISTINCT FROM 'superseded'
+            ORDER BY created_at ASC, id ASC
+            """,
+            all_dst_ids,
+        )
+        non_superseded_targets = [
+            {"discovery_id": r["id"], "status": r["status"]} for r in target_rows
+        ]
+
+    superseded_rows = await conn.fetch(
+        """
+        SELECT d.id, d.created_at
+        FROM knowledge.discoveries d
+        WHERE d.status = 'superseded'
+          AND NOT EXISTS (
+              SELECT 1 FROM knowledge.discoveries reply
+              WHERE reply.response_to_id = d.id
+                AND reply.response_type = 'supersedes'
+          )
+        ORDER BY d.created_at ASC, d.id ASC
+        """
+    )
+    covered_dst_ids = {dst for _, dst in pairs}
+    unresolved_superseded_ids = [
+        r["id"] for r in superseded_rows if r["id"] not in covered_dst_ids
+    ]
+    return non_superseded_targets, unresolved_superseded_ids
+
+
 async def reconcile_supersedes(
     db_url: str,
     *,
@@ -128,39 +168,9 @@ async def reconcile_supersedes(
             sql_only = sorted(sql_pairs - age_pairs)
 
         union_pairs = age_pairs | sql_pairs
-        all_dst_ids = sorted({dst for _, dst in union_pairs})
-        non_superseded_targets: List[Dict[str, str]] = []
-        if all_dst_ids:
-            target_rows = await conn.fetch(
-                """
-                SELECT id, status
-                FROM knowledge.discoveries
-                WHERE id = ANY($1::text[]) AND status IS DISTINCT FROM 'superseded'
-                ORDER BY created_at ASC, id ASC
-                """,
-                all_dst_ids,
-            )
-            non_superseded_targets = [
-                {"discovery_id": r["id"], "status": r["status"]} for r in target_rows
-            ]
-
-        superseded_rows = await conn.fetch(
-            """
-            SELECT d.id, d.created_at
-            FROM knowledge.discoveries d
-            WHERE d.status = 'superseded'
-              AND NOT EXISTS (
-                  SELECT 1 FROM knowledge.discoveries reply
-                  WHERE reply.response_to_id = d.id
-                    AND reply.response_type = 'supersedes'
-              )
-            ORDER BY d.created_at ASC, d.id ASC
-            """
+        non_superseded_targets, unresolved_superseded_ids = await supersession_gaps(
+            conn, union_pairs
         )
-        covered_dst_ids = {dst for _, dst in union_pairs}
-        unresolved_superseded_ids = [
-            r["id"] for r in superseded_rows if r["id"] not in covered_dst_ids
-        ]
 
         return {
             "apply": apply,
@@ -207,7 +217,9 @@ def main(argv: List[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    report = asyncio.run(reconcile_supersedes(args.db_url, apply=args.apply, graph_name=args.graph))
+    report = asyncio.run(
+        reconcile_supersedes(args.db_url, apply=args.apply, graph_name=args.graph)
+    )
     if args.json:
         print(json.dumps(report, indent=2))
     else:

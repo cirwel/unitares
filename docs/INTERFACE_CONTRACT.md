@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.12.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.14.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1837,3 +1837,46 @@ knowledge(action='audit') takes optional exclude_types and exclude_tags, applied
   `surface_sha256` move. No other capability's digest moves.
 - **Client action:** none required. A client that pins digests refreshes the
   two above.
+
+## 3.13.0 (2026-12-29)
+
+`file_claim(action="claim")` with a nonempty `work` label now reports other
+agents using the same label even when absolute paths differ. A successful
+claim with matches includes `related_claims` (one example per other holder,
+up to three, using the proven check response shape) and `has_more_related`.
+Labels match exactly after trimming. They never grant exclusivity or let an
+override end another checkout's claim. Exact path conflicts are unchanged.
+
+The description now explains the unfiltered bound check. Older servers omit
+the advisory fields. Existing clients need no changes. Neither input schema
+digests nor the surface digest change because only tool prose and optional
+response fields changed.
+
+## 3.14.0 (2026-12-31)
+
+Adds `agent_mail`, a router with the actions `list` (the default) and `read`.
+It reads the operator's agent mailbox, the email-ingress Worker that the
+`unitares-mail` CLI reads on the mailbox's host, so an agent running elsewhere
+can check mail. It never acknowledges, replies, sends or serves attachments.
+
+- Both actions need an identity the caller proves on the call. An unproven
+  call is refused with `IDENTITY_REQUIRED`, whatever `STRICT_IDENTITY_REQUIRED`
+  says. Both are `pre_onboard`, so a call with no proof mints no identity.
+- The request must also have been admitted on a credential rather than its
+  network address alone: from the server's own machine, with a validated OAuth
+  token or the operator token, or on an MCP or REST surface the operator gated
+  with a credential for every request. Otherwise it is refused with
+  `MAIL_READ_NOT_PERMITTED`. Each read writes an `agent_mail_read` audit row
+  naming the agent, action and message id, never the mail's content. The row
+  is written before any mail is returned, and a read whose row cannot be
+  written returns nothing (`MAIL_AUDIT_UNAVAILABLE`).
+- Until the operator sets `UNITARES_AGENT_MAIL_URL` and
+  `UNITARES_AGENT_MAIL_TOKEN`, or `UNITARES_AGENT_MAIL_CONFIG`, both actions
+  answer `MAIL_NOT_CONFIGURED`.
+- `list` leaves out unverified (`EXTERNAL`) mail unless `include_external=true`.
+  `read` returns the body inside the mailbox's `<untrusted_email_...>` fence.
+
+The tool is hidden: it is not in the default progressive `tools/list`, and
+clients reach it through `list_tools`, `describe_tool` and `use_tool`. The
+surface digest moves because a tool was added. No existing tool's input schema
+or reply changes, and 3.x clients need no action.

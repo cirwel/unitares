@@ -356,7 +356,9 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 3.10.0 (2026-12-27): consult gains optional project_dir, which lets the claude and codex hosts read one operator-listed project; off until the operator lists one. A failed attempt carries a closed reason.
 # 3.11.0 (2026-12-28): Add hermes:host-adapter (Hermes Agent, zhipu family / Nous Portal GLM-5.3) to consult, delegate_inference, and list_inference_hosts.
 # 3.12.0 (2026-12-28): knowledge(action='audit') takes optional exclude_types and exclude_tags, applied before top_stale is cut to top_n, and its reply adds top_stale_matching_total, top_stale_truncated and top_stale_exclusions; bucket counts are unchanged.
-INTERFACE_CONTRACT_VERSION = "3.12.0"
+# 3.13.0 (2026-12-29): file_claim reports other agents using the same work label across checkouts. Each agent can still claim its own files.
+# 3.14.0 (2026-12-31): Adds agent_mail, a hidden read-only router (list, read) over the operator's agent mailbox. Both actions need an identity proven on the call and a credentialed request, and answer MAIL_NOT_CONFIGURED until the operator configures the mailbox; no existing tool changes.
+INTERFACE_CONTRACT_VERSION = "3.14.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

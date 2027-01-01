@@ -142,7 +142,8 @@ validate membership only, not the transition. Treat the lifecycle as advisory.
 - `knowledge.discovery_edges` — canonical PostgreSQL edge table storing
   `related`, `responds_to`, and `supersedes` edges.
 - **supersession** — marks the old row `status="superseded"` and records a
-  `supersedes` edge to the successor in `knowledge.discovery_edges`. Via store
+  `supersedes` edge from the successor to the old row in
+  `knowledge.discovery_edges`. Via store
   (`supersedes=<old_id>`) and `knowledge(action="supersede")` the edge and status
   flip are written in PostgreSQL; via update (`superseded_by=<new_id>`) the
   caller must also pass `status="superseded"`. Reopening a row (`status="open"`)
@@ -164,6 +165,84 @@ validate membership only, not the transition. Treat the lifecycle as advisory.
   claim's `verified_claim_sha256` is preserved in `closure_evidence` and reads
   surface `verification_stale=true`
   (`verification_state="claim_modified_after_verification"`).
+
+## Checking graph integrity
+
+Run [kg_integrity.py](../../scripts/diagnostics/kg_integrity.py) from the
+repository root. It uses `DB_POSTGRES_URL` or localhost port 5432, database
+`governance`. Each run reads all statuses and epochs in one PostgreSQL
+`REPEATABLE READ READ ONLY` transaction. The report goes to stdout as JSON.
+It has no repair mode. The default output omits discovery IDs, text, tags
+and vectors. Use `--sample-ids 10` for bounded local investigation.
+
+```bash
+python3 scripts/diagnostics/kg_integrity.py
+python3 scripts/diagnostics/kg_integrity.py --model bge-m3 --check-content 12
+python3 scripts/diagnostics/kg_integrity.py --compare-age
+```
+
+Keep the timestamped reports in restricted storage to compare successive
+runs for the **same database and model**. A zero exit code means collection
+completed. Exit 2 indicates a failed snapshot, an unavailable requested
+comparison or invalid arguments. Review the reported differences separately.
+A deployment can have known historical exceptions. Never suppress new rows
+just because the total matches a previous count.
+
+- **Links.** Check row-declared links against SQL edges and inspect missing
+  endpoints and disagreeing response types. Current supersession counts
+  exclude edges retired on reopen. The legacy comparison includes those
+  edges because they are still stored. The report uses the
+  [reconciliation helper](../../scripts/diagnostics/reconcile_supersedes_edges.py)
+  with active SQL edges to separate superseded rows with only a typed reply
+  from rows with neither an incoming edge nor a reply. Check targets in
+  other statuses separately.
+  The [retirement decision, section 5](../proposals/active/age-projection-retirement-v0.md)
+  preserves the historical unlinked cohort. A related link alone cannot
+  identify a successor.
+- **Tags.** Search and concept extraction read `knowledge.discoveries.tags`.
+  Check distinct (discovery ID, tag) pairs against `knowledge.discovery_tags`
+  in both directions. A discovery can have missing and extra pairs at once.
+- **Concepts.** [ConceptExtractor](../../src/concept_extraction.py) groups tags,
+  takes the union of their discoveries and derives relations from shared
+  members. Check whether missing memberships concern discoveries created
+  after the corresponding concept was updated. Repeat after the next
+  extraction before diagnosing persistent drift.
+- **Embeddings.** Inspect `--model numpy` for pinned local MiniLM,
+  `--model minilm` for Sentence Transformers MiniLM, or `--model bge-m3`.
+  The default follows the diagnostic process's environment. Counts separate
+  missing vectors, label mismatches, orphan rows and older timestamps.
+  Changes to status alone can advance a discovery's timestamp.
+  `--check-content N` takes up to N matching vectors, older timestamps first
+  and then most recently updated discoveries within each group. After closing
+  the transaction it re-encodes the serving input (summary, newline, bounded
+  details) using cached local weights. Inspect the median and maximum cosine
+  distance and invalid-vector count. Larger distances mean less agreement.
+  Token truncation, model revisions and numerical variation limit what can be
+  inferred about edits. The sample is targeted and gives no corpus-wide stale
+  rate. The default run loads no model.
+
+### Decision, implementation and deployment evidence
+
+1. **Decision.** The [AGE retirement record](../proposals/active/age-projection-retirement-v0.md)
+   explains the intended architecture and the separate restore and removal checks.
+2. **Merged behavior.** The [factory](../../src/knowledge_graph.py) selects
+   PostgreSQL. [Migration 089](../../db/postgres/migrations/089_knowledge_postgres_parity.sql)
+   creates SQL concept tables. The extractor regenerates them from the current
+   corpus and embeddings. It can produce different clusters from a historical run.
+3. **Deployment.** Check `health_check(lite=false)` under `checks.knowledge_graph`
+   for the running backend and `retrieval_config.embedding_model`. Verify
+   `pg_extension` and the tables on that same deployment separately. A
+   retired extension may still be installed.
+
+Before physical removal, use `--compare-age [SCHEMA]` to inspect retained
+label tables via SQL (default `DB_AGE_GRAPH` or `governance_graph`).
+Missing labels make that comparison unavailable. Inspect counts of
+legacy-only discovery and concept IDs, changed labels and tag sets, exact
+memberships, coverage of distinct discoveries and unresolved endpoints. Compare unordered concept
+pairs separately from their strengths because either orientation may be
+stored. Equal totals can conceal different members. Preserve the legacy
+snapshot until differences are accounted for and the separate metadata,
+backup and restore checks in the retirement record are complete.
 
 ## Usage / read auditing
 
