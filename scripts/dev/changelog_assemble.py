@@ -86,6 +86,8 @@ TRAILING_PR = re.compile(r"\(#(\d+)\)$")
 MERGE_PR = re.compile(r"^Merge pull request #(\d+)\b")
 PR_REF = re.compile(r"#(\d+)")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+# Only an exact rename (`git mv`) carries a fragment's PR to its new name.
+RENAME_SIMILARITY = "100%"
 NON_PROSE_CONTINUATION = re.compile(r"^\s*(?:```|~~~|[-*+]\s|\d+\.\s|<!--)")
 
 
@@ -112,65 +114,57 @@ class Exemption:
                 f"<!-- {refs}: {self.why} -->"]
 
 
-def _fragment_pr(root: Path, rel: str) -> int | None:
-    """PR number from the most recent first-parent commit that added `rel`."""
-    if not (root / ".git").exists():
-        return None
-    proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "log",
-            "--first-parent",
-            "--follow",
-            "-n",
-            "1",
-            "--diff-filter=A",
-            "--format=%s",
-            "--",
-            rel,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        return None
-    subject = proc.stdout.strip()
-    match = MERGE_PR.match(subject) or TRAILING_PR.search(subject)
-    return int(match.group(1)) if match else None
+def fragment_origins(root: Path, paths: list[str]) -> dict[str, int | None]:
+    """For each fragment path, the PR that first added it (None when no commit
+    that added it names a PR).
 
-
-def _origin_pr(root: Path, rel: str) -> int | None:
-    """PR that first added `rel`, following renames but never copies.
-
-    Walks the first-parent history of the fragment directory newest first.
-    Rename detection there pairs a deleted file with an added one in the same
-    commit, so a file renamed by a later PR keeps the PR that wrote it, while
-    a new file with the same text as an existing one stays its own. (`git log
-    --follow` pairs such files and names the older file's PR.)
+    Walks the first-parent history of the fragment directory newest first,
+    with each merge shown against its first parent, and follows a file back
+    only through an exact rename (`git mv`): 100% similarity, a delete and an
+    add in one commit. A new file, even with text like an existing or deleted
+    one, stays its own, and so does an entry rewritten under a new name.
+    (`git log --follow` pairs a new file with an older one of similar text
+    and names the older file's PR.) `changelog_entry.py` reads renames the
+    same way.
     """
-    if not (root / ".git").exists():
-        return None
+    origins: dict[str, int | None] = {path: None for path in paths}
+    if not paths or not (root / ".git").exists():
+        return origins
     proc = subprocess.run(
-        ["git", "-C", str(root), "log", "--first-parent", "--find-renames",
-         "--name-status", "--format=%x00%s", "--", FRAGMENT_DIR.as_posix()],
+        ["git", "-C", str(root), "log", "--first-parent", "--diff-merges=first-parent",
+         f"--find-renames={RENAME_SIMILARITY}", "--name-status", "--format=%x00%s",
+         "--", FRAGMENT_DIR.as_posix()],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
-        return None
-    path = rel
+        return origins
+    tracked = {path: path for path in paths}  # current path -> name in older history
     for block in proc.stdout.split("\0")[1:]:
+        if not tracked:
+            break
         subject, _, changes = block.partition("\n")
+        added: set[str] = set()
+        renamed: dict[str, str] = {}  # new name -> old name, within this commit
         for line in changes.splitlines():
             fields = line.split("\t")
-            status = fields[0][:1] if fields else ""
-            if status == "A" and len(fields) == 2 and fields[1] == path:
+            if fields[0].startswith("A") and len(fields) == 2:
+                added.add(fields[1])
+            elif fields[0].startswith("R") and len(fields) == 3:
+                renamed[fields[2]] = fields[1]
+        # Decide each file from the commit's state as a whole: a rename into a
+        # name wins over an add of the name it left.
+        for current, name in list(tracked.items()):
+            if name in renamed:
+                tracked[current] = renamed[name]
+            elif name in added:
                 match = MERGE_PR.match(subject) or TRAILING_PR.search(subject)
-                return int(match.group(1)) if match else None
-            if status == "R" and len(fields) == 3 and fields[2] == path:
-                path = fields[1]
-    return None
+                origins[current] = int(match.group(1)) if match else None
+                del tracked[current]
+    return origins
+
+
+def _origin_pr(root: Path, rel: str) -> int | None:
+    return fragment_origins(root, [rel])[rel]
 
 
 def _attach_pr(body: str, pr: int | None) -> str:
@@ -281,7 +275,7 @@ def load_all(root: Path) -> tuple[list[Fragment], list[Exemption], list[str]]:
                 f"{rel}: a fragment may not contain a heading ({headings[0]!r}); "
                 "the file name chooses the section")
             continue
-        body = _attach_pr(body, _fragment_pr(root, rel))
+        body = _attach_pr(body, _origin_pr(root, rel))
         fragments.append(Fragment(path, SECTIONS[section], body))
     return fragments, exemptions, problems
 

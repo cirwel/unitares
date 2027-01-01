@@ -509,3 +509,54 @@ def test_a_number_in_a_comment_does_not_stop_the_pr_number_being_attached(tmp_pa
     result = _run(root)
     assert result.returncode == 0, result.stderr
     assert "- **feature:** adds the feature (#30).\n" in _unreleased(_changelog(root))
+
+
+def _git_checkout(tmp_path: Path):
+    root = _checkout(tmp_path, {})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("add", "docs")
+    git("commit", "-q", "-m", "chore: seed")
+    return root, git
+
+
+def test_an_exemption_merged_by_a_merge_commit_names_its_pr(tmp_path: Path):
+    root, git = _git_checkout(tmp_path)
+    git("checkout", "-q", "-b", "pr-80")
+    (root / "docs" / "changelog.d" / "exempt-merged.md").write_text(
+        f"no-user-effect: {WHY}\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: inner commit without a reference")
+    git("checkout", "-q", "master")
+    git("merge", "--no-ff", "-q", "pr-80", "-m", "Merge pull request #80 from cirwel/pr-80")
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    assert "<!-- changelog-coverage-exempt: #80 no-user-effect -->" in _unreleased(_changelog(root))
+
+
+def test_a_move_plus_a_new_file_at_the_old_name_is_read_by_path(tmp_path: Path):
+    """Git reports this commit as the old name modified and the new name added
+    (no rename: nothing was deleted), so each path keeps its own history: the
+    old name stays #70's and the new name is #71's. Both stay exempt."""
+    root, git = _git_checkout(tmp_path)
+    (root / "docs" / "changelog.d" / "exempt-zeta.md").write_text(
+        f"no-user-effect: {WHY}\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: zeta (#70)")
+    git("mv", "docs/changelog.d/exempt-zeta.md", "docs/changelog.d/exempt-alpha.md")
+    (root / "docs" / "changelog.d" / "exempt-zeta.md").write_text(
+        "no-user-effect: a different helper moves and nothing ships to users.\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: alpha (#71)")
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    section = _unreleased(_changelog(root))
+    assert "<!-- changelog-coverage-exempt: #70 no-user-effect -->" in section
+    assert "<!-- changelog-coverage-exempt: #71 no-user-effect -->" in section
+    assert "<!-- #70: a different helper moves and nothing ships to users. -->" in section
+    assert f"<!-- #71: {WHY} -->" in section

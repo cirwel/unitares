@@ -27,6 +27,9 @@ on:
     branches: [ master, main, 'release/**' ]
   pull_request:
     branches: [ master, main, 'release/**' ]
+    # `edited` too: changelog_entry.py reads the title, and a retitle or a
+    # new base branch pushes no commit.
+    types: [ opened, synchronize, reopened, edited ]
 
 permissions:
   contents: read

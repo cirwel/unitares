@@ -395,16 +395,49 @@ def test_renaming_an_existing_entry_is_not_a_new_entry(repo: Repo):
     assert run(repo, PR_NUMBER="30").returncode == 1
 
 
-def test_a_renamed_entry_that_cites_this_pr_counts(repo: Repo):
+def test_an_entry_rewritten_under_a_new_name_is_a_new_entry(repo: Repo):
+    """Only `git mv` keeps a fragment's PR; rewritten text is this PR's entry,
+    as the assembler also reads it."""
     repo.commit("fix: alpha edge case", {
         "src/alpha.py": "alpha2\n",
         "docs/changelog.d/added-alpha.md": None,
+        "docs/changelog.d/fixed-alpha.md": "- **alpha:** new, and its edge case.\n"})
+    result = run(repo, PR_NUMBER="30")
+    assert result.returncode == 0, result.stderr
+    assert "entry: docs/changelog.d/fixed-alpha.md" in result.stdout
+
+
+def test_a_moved_entry_that_now_cites_this_pr_counts(repo: Repo):
+    """A `git mv` plus an added citation line stays a rename only when git
+    still pairs the files exactly, so here the citation goes in the moved file
+    in a second commit."""
+    repo.git("mv", "docs/changelog.d/added-alpha.md", "docs/changelog.d/fixed-alpha.md")
+    repo.git("commit", "-q", "-m", "docs: move alpha")
+    repo.commit("fix: alpha edge case", {
+        "src/alpha.py": "alpha2\n",
         "docs/changelog.d/fixed-alpha.md": "- **alpha:** new, and its edge case (#30).\n"})
     result = run(repo, PR_NUMBER="30")
-    # Git, and the assembler with it, reads a rewritten one-line file as new,
-    # which credits it to this PR; either reading passes.
     assert result.returncode == 0, result.stderr
     assert "docs/changelog.d/fixed-alpha.md" in result.stdout
+
+
+def test_a_revert_whose_claim_resembles_the_deleted_one_is_still_its_own(repo: Repo):
+    long = ("no-user-effect: moves the internal helper into src/beta.py so only\n"
+            "the test suite imports it and nothing ships to users at all.\n")
+    repo.git("checkout", "-q", "master")
+    repo.commit("refactor: beta (#22)", {"src/beta.py": "beta\n",
+                                         "docs/changelog.d/exempt-beta.md": long})
+    repo.git("checkout", "-q", "pr")
+    repo.git("merge", "-q", "--no-edit", "master")
+    repo.commit("revert: beta", {
+        "src/beta.py": None,
+        "docs/changelog.d/exempt-beta.md": None,
+        "docs/changelog.d/exempt-revert-beta.md": (
+            "superseded #22: moves the internal helper into src/beta.py so only\n"
+            "the test suite imports it and nothing ships to users at all.\n")})
+    result = run(repo)
+    assert result.returncode == 0, result.stderr
+    assert "exemption: superseded #22" in result.stdout
 
 
 def test_a_citation_inside_an_html_comment_does_not_count(repo: Repo):
@@ -467,3 +500,23 @@ def test_editing_an_existing_exemption_is_checked_too(repo: Repo):
 def test_the_script_reference_pattern_reads_both_spellings():
     assert SCRIPT_REF.findall("run ./scripts/ci/x.py, then scripts/dev/y.sh") == [
         "scripts/ci/x.py", "scripts/dev/y.sh"]
+
+
+def test_a_revert_must_delete_the_reverted_entry_even_after_a_rename(repo: Repo):
+    repo.git("checkout", "-q", "master")
+    repo.git("mv", "docs/changelog.d/added-alpha.md", "docs/changelog.d/fixed-alpha.md")
+    repo.git("commit", "-q", "-m", "docs: file alpha under fixed (#23)")
+    repo.git("checkout", "-q", "pr")
+    repo.git("merge", "-q", "--no-edit", "master")
+    repo.commit("revert: alpha", {
+        "src/alpha.py": None,
+        EXEMPT: "superseded #20: alpha is reverted before any release shipped it.\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "docs/changelog.d/fixed-alpha.md is still here" in result.stderr
+
+
+def test_the_workflow_reruns_the_check_when_a_pr_is_edited():
+    workflow = (REPO_ROOT / ".github/workflows/release-seams.yml").read_text(encoding="utf-8")
+    trigger = workflow.split("pull_request:", 1)[1].split("permissions:", 1)[0]
+    assert "types: [ opened, synchronize, reopened, edited ]" in trigger

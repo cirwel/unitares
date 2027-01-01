@@ -33,9 +33,9 @@ It runs only for a `pull_request` event; any other event is a quiet pass.
 Usage:
     python scripts/ci/changelog_entry.py [--base origin/master]
 
-Environment, set by .github/workflows/release-seams.yml: PR_NUMBER, PR_TITLE,
-PR_AUTHOR, PR_CREATED_AT, GITHUB_HEAD_REF, GITHUB_EVENT_NAME and
-GITHUB_STEP_SUMMARY.
+Environment: PR_NUMBER, PR_TITLE, PR_AUTHOR and PR_CREATED_AT, set by
+.github/workflows/release-seams.yml, and GITHUB_EVENT_NAME and
+GITHUB_STEP_SUMMARY, set by GitHub Actions.
 """
 
 from __future__ import annotations
@@ -78,13 +78,15 @@ def changes(base: str) -> list[tuple[str, str]]:
 
 
 def fragment_changes(base: str) -> list[tuple[str, str]]:
-    """(status, path) under docs/changelog.d/ with renames detected.
+    """(status, path) under docs/changelog.d/, exact renames detected.
 
-    A renamed fragment is an existing entry, as the assembler reads it (it
-    credits the PR that first added the file), so it reports as `M`, not `A`.
+    A fragment moved by `git mv` is an existing entry, as the assembler reads
+    it (it credits the PR that first added the file), so it reports as `M`.
+    Anything else with a new name, similar text included, is a new file, as
+    the assembler also reads it.
     """
-    out = _git("diff", "--name-status", "--find-renames", base, "HEAD",
-               "--", FRAGMENT_DIR).stdout
+    out = _git("diff", "--name-status", f"--find-renames={assemble.RENAME_SIMILARITY}",
+               base, "HEAD", "--", FRAGMENT_DIR).stdout
     rows = []
     for line in out.splitlines():
         fields = line.split("\t")
@@ -137,15 +139,14 @@ def unreleased_merge(number: int, base_ref: str) -> str | None:
     return None
 
 
-def fragments_added_by(sha: str) -> list[str]:
-    """The fragments, entries and exemptions alike, the merge `sha` added."""
-    out = _git("diff", "--name-only", "--diff-filter=A", "--no-renames", f"{sha}^1", sha,
-               "--", FRAGMENT_DIR, check=False).stdout
-    return [path for path in out.splitlines() if not path.endswith("/README.md")]
-
-
-def _exists_at_head(path: str) -> bool:
-    return _git("cat-file", "-e", f"HEAD:{path}", check=False).returncode == 0
+def fragments_of(number: int) -> list[str]:
+    """Fragments at HEAD, entries and exemptions alike, that #number wrote,
+    followed through any later rename."""
+    out = _git("ls-tree", "-r", "--name-only", "HEAD", "--", FRAGMENT_DIR,
+               check=False).stdout
+    paths = [path for path in out.splitlines() if not path.endswith("/README.md")]
+    origins = assemble.fragment_origins(REPO_ROOT, paths)
+    return sorted(path for path, origin in origins.items() if origin == number)
 
 
 def _summary(lines: list[str]) -> None:
@@ -233,14 +234,13 @@ def main(argv: list[str] | None = None) -> int:
             reason, supersedes, why = parsed
             text = f"{reason}{f' #{supersedes}' if supersedes else ''}: {why}"
             if supersedes:
-                merge = unreleased_merge(supersedes, args.base)
-                if merge is None:
+                if unreleased_merge(supersedes, args.base) is None:
                     problems.append(
                         f"{path} declares #{supersedes} superseded, but #{supersedes} did "
                         "not merge after the last release: a revert of a released "
                         "change is a change users see, so it needs an entry")
                     continue
-                kept = [frag for frag in fragments_added_by(merge) if _exists_at_head(frag)]
+                kept = fragments_of(supersedes)
                 if kept:
                     problems.append(
                         f"{path} declares #{supersedes} superseded, but its fragment "
