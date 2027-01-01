@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -650,22 +651,28 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
         shutil.rmtree(local_install.server_home(), ignore_errors=True)
 
 
-def test_the_database_lock_is_in_this_home_not_shared_by_every_user(tmp_path):
+def test_the_database_lock_is_in_this_home_not_shared_by_every_user(short_home):
     """In the shared temporary directory it belongs to whoever ran UNITARES
     first on the machine, and no other user's database could start."""
     pytest.importorskip("pixeltable_pgserver")
-    probe = (
+    start = (
         "import sys, pathlib; from src.local_install import _database_package\n"
-        "server = _database_package(pathlib.Path(sys.argv[1])).PostgresServer\n"
-        "with server._lock: pass\n"
+        "home = pathlib.Path(sys.argv[1])\n"
+        "_database_package(home).get_server(home / 'database').cleanup()\n"
     )
-    shared_tmp = tmp_path / "tmp"
+    shared_tmp = short_home / "tmp"
     shared_tmp.mkdir()
     (shared_tmp / ".lockfile").mkdir()  # Cannot be opened, whoever runs this test.
     env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"} | {"TMPDIR": str(shared_tmp)}
-    ran = subprocess.run([sys.executable, "-c", probe, str(tmp_path)], cwd=REPO, env=env, capture_output=True, text=True)
+    ran = subprocess.run([sys.executable, "-c", start, str(short_home)], cwd=REPO, env=env, capture_output=True, text=True)
     assert ran.returncode == 0, ran.stderr
-    assert (tmp_path / "database.lock").is_file()
+    assert (short_home / "database.lock").is_file()
+
+
+def test_a_database_package_without_that_lock_still_starts(tmp_path, monkeypatch):
+    package = types.SimpleNamespace(PostgresServer=types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", package)
+    assert local_install._database_package(tmp_path) is package
 
 
 def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
@@ -739,6 +746,41 @@ def test_stop_ends_the_database_even_after_an_earlier_crash(short_home):
     assert (pgdata / "postmaster.pid").exists()
     server.cleanup()
     assert not (pgdata / "postmaster.pid").exists()
+
+
+def test_stop_ends_what_a_killed_server_left_running(short_home, capsys):
+    """`kill -9` on the process that holds the lock leaves the other two."""
+    pytest.importorskip("pixeltable_pgserver")
+    program = short_home / "app" / "version" / "src" / "mcp_server.py"
+    elsewhere = short_home / "elsewhere" / "src" / "mcp_server.py"
+    for script in (program, elsewhere):
+        script.parent.mkdir(parents=True)
+        script.write_text("import time; time.sleep(600)")
+    start = (
+        "import os, signal, sys, pathlib; from src import local_install as li\n"
+        "home = pathlib.Path(sys.argv[1])\n"
+        "li._start_database(li._database_package(home), home / 'database')\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    assert subprocess.run([sys.executable, "-c", start, str(short_home)], cwd=REPO).returncode == -signal.SIGKILL
+    database = int((short_home / "database" / "postmaster.pid").read_text().split()[0])
+    os.kill(database, 0)
+    left, other = (subprocess.Popen([sys.executable, str(script)]) for script in (program, elsewhere))
+    try:
+        with local_install._only_server(short_home):
+            assert local_install._end_leftovers(short_home) is False  # Not a crash: that server is running.
+        assert left.poll() is None
+
+        assert local_install._stop(short_home) == 0
+        assert "Your data is kept" in capsys.readouterr().out
+        left.wait(timeout=10)
+        assert not (short_home / "database" / "postmaster.pid").exists()
+        assert other.poll() is None
+        assert local_install._stop(short_home) == 1
+    finally:
+        for process in (left, other):
+            process.kill()
+            process.wait()
 
 
 def test_database_is_created_once_updated_with_a_backup_and_never_replaced(private_database, short_home):

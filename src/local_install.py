@@ -38,7 +38,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from typing import Any, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -716,7 +716,9 @@ def _database_package(home: Path) -> Any:
     import pixeltable_pgserver
 
     shared = pixeltable_pgserver.PostgresServer
-    shared._lock = type(shared._lock)(home / "database.lock")
+    lock = getattr(shared, "_lock", None)
+    if lock is not None:  # Else a newer version locks in some other way: use that.
+        shared._lock = type(lock)(home / "database.lock")
     return pixeltable_pgserver
 
 
@@ -972,9 +974,49 @@ def _show_status(home: Path) -> int:
     return 0
 
 
+def _end_leftovers(home: Path) -> bool:
+    """End what this home's killed server left running; whether there was any.
+
+    Its HTTP process and database outlive it. Both are recognized by a path in
+    this home on their command line, never by a recorded pid, which may belong
+    to another program by now. Holding the lock proves they have no server.
+    """
+    import psutil
+
+    def running(belongs: Callable[[list[str]], bool]) -> list[Any]:
+        return [process for process in psutil.process_iter(["cmdline"]) if belongs(process.info["cmdline"] or [])]
+
+    def is_server(command: list[str]) -> bool:
+        return any(word.startswith(f"{home}/app/") and word.endswith("/src/mcp_server.py") for word in command)
+
+    def is_database(command: list[str]) -> bool:
+        return Path(command[0]).name == "postgres" and str(home / "database") in command if command else False
+
+    if not home.is_dir():
+        return False
+    with _only_server(home) as mine:
+        if not mine:
+            return False
+        # The database goes last, and SIGINT is its orderly stop that does not wait for clients.
+        found = False
+        for belongs, polite in ((is_server, signal.SIGTERM), (is_database, signal.SIGINT)):
+            processes = running(belongs)
+            for process in processes:
+                with contextlib.suppress(psutil.Error):
+                    process.send_signal(polite)
+                    found = True
+            for process in psutil.wait_procs(processes, timeout=30)[1]:
+                with contextlib.suppress(psutil.Error):
+                    process.kill()
+        return found
+
+
 def _stop(home: Path) -> int:
     pid = _server_pid(home)
     if pid is None:
+        if _end_leftovers(home):
+            print("UNITARES had crashed. What was left of it is stopped. Your data is kept.")
+            return 0
         print("UNITARES was not started by this install; nothing to stop.")
         return 1
     with contextlib.suppress(ProcessLookupError):  # It ended by itself just now.
