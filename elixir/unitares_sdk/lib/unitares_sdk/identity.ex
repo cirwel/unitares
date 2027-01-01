@@ -47,16 +47,30 @@ defmodule UnitaresSdk.Identity do
   a client ends up writing under a phantom.
   """
   @spec from_onboard(map()) :: {:ok, map()} | :error
-  def from_onboard(%{"uuid" => uuid} = r) when is_binary(uuid) and uuid != "" do
-    {:ok,
-     %{
-       agent_id: uuid,
-       client_session_id: Map.get(r, "client_session_id"),
-       continuity_token: Map.get(r, "continuity_token")
-     }}
-  end
+  def from_onboard(r) when is_map(r) do
+    # start_session answers in the experience envelope: the uuid is lifted
+    # as agent_uuid, with the canonical payload under raw_governance.
+    uuid = Map.get(r, "uuid") || Map.get(r, "agent_uuid")
 
-  def from_onboard(_), do: :error
+    cond do
+      is_binary(uuid) and uuid != "" ->
+        {:ok,
+         %{
+           agent_id: uuid,
+           client_session_id: Map.get(r, "client_session_id"),
+           continuity_token:
+             Map.get(r, "continuity_token") ||
+               get_in(r, ["rebind", "continuity_token"]) ||
+               get_in(r, ["raw_governance", "continuity_token"])
+         }}
+
+      is_map(Map.get(r, "raw_governance")) ->
+        from_onboard(Map.get(r, "raw_governance"))
+
+      true ->
+        :error
+    end
+  end
 
   @doc """
   Build check-in arguments, **structurally unable to carry `agent_id`**.

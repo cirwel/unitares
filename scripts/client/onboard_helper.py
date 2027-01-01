@@ -414,7 +414,7 @@ def run_onboard(
         "uuid": new_cache["uuid"],
         "agent_id": new_cache["agent_id"],
         "client_session_id": new_cache["client_session_id"],
-        "continuity_token": parsed.get("continuity_token", ""),
+        "continuity_token": parsed.get("continuity_token") or (parsed.get("rebind") or {}).get("continuity_token", ""),
         "session_resolution_source": new_cache["session_resolution_source"],
         "continuity_token_supported": parsed.get("continuity_token_supported", False),
         "display_name": new_cache["display_name"],

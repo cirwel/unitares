@@ -342,7 +342,7 @@ def main() -> int:
         {"name": "quick-demo-agent", "model_type": "resident_agent", "force_new": True},
     )
     session = onboard["client_session_id"]
-    print(f"   agent_uuid       = {onboard['uuid']}")
+    print(f"   agent_uuid       = {onboard.get('uuid') or onboard.get('agent_uuid')}")
     print(f"   client_session   = {session}")
     print(f"   thread           = {onboard.get('welcome', '').rsplit(' ', 1)[-1]}")
 
