@@ -289,13 +289,15 @@ async def test_hydration_without_a_mark_reads_nothing():
         assert not hasattr(monitor, HISTORY_ATTR)
 
 
-def test_a_new_monitor_is_marked_for_restore_only_with_prior_activity():
+def test_a_new_monitor_skips_restore_only_for_known_zero_activity():
     from src import agent_lifecycle
 
-    for total_updates, expected in ((3, True), (0, False)):
+    for total_updates, expected in ((3, True), (0, False), (None, True)):
         agent_id = f"stated-confidence-mark-{total_updates}"
         meta = SimpleNamespace(total_updates=total_updates)
-        with patch.object(agent_lifecycle, "get_or_create_metadata", return_value=meta), \
+        cached = {} if total_updates is None else {agent_id: meta}
+        with patch.object(agent_lifecycle, "agent_metadata", cached), \
+             patch.object(agent_lifecycle, "get_or_create_metadata", return_value=meta), \
              patch.object(agent_lifecycle, "load_monitor_state", return_value=None), \
              patch.dict(agent_lifecycle.monitors, {}, clear=False):
             monitor = agent_lifecycle.get_or_create_monitor(agent_id)

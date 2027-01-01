@@ -118,6 +118,7 @@ async def _check_in_through_real_estimator(
 
     meta = _fresh_meta()
     meta._registry_version = 1
+    meta.api_key = held_key
     monitor = UNITARESMonitor(AGENT_UUID, load_state=False)
     cache = {AGENT_UUID: meta}
     db = MagicMock()
@@ -145,24 +146,26 @@ async def _check_in_through_real_estimator(
             return {"status": "paused", "pause_token": pause_token()}
         if after_pause == "paused":
             # A concurrent reader refills the evicted slot while the authoritative
-            # read is pending. The row may carry a local key or just a verifier.
-            await ald.fill_registry(key)
+            # read is pending. PostgreSQL returns only a verifier.
+            await ald.read_metadata(key)
             return {"status": "paused", "pause_token": pause_token()}
         return {"status": after_pause, "pause_token": None}
 
     db.read_authoritative_pause_binding = AsyncMock(side_effect=read_binding)
     broadcast = AsyncMock()
 
-    async def read_committed(key):
+    async def read_identity(key):
+        from tests.test_agent_storage import _make_identity
+
         assert key == AGENT_UUID and key not in cache
-        committed = _fresh_meta()
-        committed.api_key = held_key
-        committed.api_key_hash = "stored-hash"
-        committed.status = "paused"
-        committed.paused_at = pause_token()
-        committed.lifecycle_events = [durable_pause.await_args.kwargs["lifecycle_event"]]
-        committed._registry_version = 3
-        return committed
+        return _make_identity(key, status="paused", metadata={
+            "paused_at": pause_token(),
+            "lifecycle_events": [durable_pause.await_args.kwargs["lifecycle_event"]],
+        })
+
+    db.get_identity = AsyncMock(side_effect=read_identity)
+    db.get_latest_agent_state = AsyncMock(return_value=None)
+    db.get_agent_label = AsyncMock(return_value=None)
 
     with patch.object(ald, "agent_metadata", cache), \
          patch("src.agent_metadata_persistence.agent_metadata", cache), \
@@ -176,7 +179,7 @@ async def _check_in_through_real_estimator(
              AsyncMock(return_value=False),
          ), \
          patch.object(agent_storage, "get_db", return_value=db), \
-         patch("src.agent_metadata_persistence._read_agent_metadata", read_committed), \
+         patch("src.db.get_db", return_value=db), \
          patch(
              "src.broadcaster.broadcaster_instance.broadcast_event",
              broadcast,
@@ -197,7 +200,8 @@ async def _check_in_through_real_estimator(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("held_key", "after_pause"), [("test-key", "paused"), (None, "paused"), (None, "evicted")])
+@pytest.mark.parametrize("held_key", ["test-key", None])
+@pytest.mark.parametrize("after_pause", ["paused", "evicted"])
 async def test_recovery_requires_local_credential_after_pause_refill(monkeypatch, held_key, after_pause):
     from src.mcp_handlers.response_formatter import _compact_enforcement
 
@@ -218,6 +222,10 @@ async def test_recovery_requires_local_credential_after_pause_refill(monkeypatch
         )
         await asyncio.gather(*tasks)
 
+    if after_pause == "paused":
+        assert run.meta.api_key_hash and not run.meta.api_key
+    else:
+        assert run.meta is None
     compact = _compact_enforcement(run.result["enforcement"])
     for response in (run.result, compact):
         assert response["auto_recovery_initiated"] is bool(held_key)
@@ -234,7 +242,7 @@ async def test_recovery_requires_local_credential_after_pause_refill(monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["active", "waiting_input", "archived", "deleted", "missing", "other_token"])
+@pytest.mark.parametrize("status", ["active", "waiting_input", "archived", "deleted", "missing"])
 async def test_applied_pause_released_before_reporting(monkeypatch, status):
     from src.mcp_handlers.response_formatter import _compact_enforcement
 
@@ -262,6 +270,25 @@ async def test_applied_pause_released_before_reporting(monkeypatch, status):
     run.binding.assert_awaited_once_with(AGENT_UUID)
     run.broadcast.assert_not_called()
     worker.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reused", [False, True])
+async def test_replacement_pause_still_holds_without_announcing_the_old_trip(monkeypatch, reused):
+    trips = []
+    monkeypatch.setattr(ald, "_governance_pause_timestamps", trips)
+    run = await _check_in_through_real_estimator(
+        monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE,
+        auto_recovery=True, after_pause="other_token", reused=reused,
+    )
+    assert run.result["paused"] is True
+    assert run.result["decision"]["action"] == "pause"
+    receipt = run.result["enforcement"]
+    assert receipt["applied"] and receipt["effective_action"] == "pause"
+    assert "newer" in receipt["note"]
+    assert run.result["auto_recovery_initiated"] is False
+    assert not trips
+    run.broadcast.assert_not_called()
 
 
 @pytest.mark.asyncio

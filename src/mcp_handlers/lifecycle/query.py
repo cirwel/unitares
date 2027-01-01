@@ -11,7 +11,7 @@ from typing import Any, Optional, Sequence
 from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
-from src.agent_metadata_persistence import effective_metadata, fill_registry
+from src.agent_metadata_persistence import read_metadata, registry_snapshot
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 from ..types import ToolArgumentsDict
 from ..support.agent_auth import require_registered_agent_async as require_registered_agent
@@ -807,6 +807,7 @@ _LITE_DEFAULT_RECENT_DAYS = 7
 async def _list_agents_lite(
     arguments: ToolArgumentsDict,
     *,
+    metadata: dict,
     caller_uuid: Optional[str],
     operator_caller: bool,
 ) -> Sequence[TextContent]:
@@ -837,7 +838,7 @@ async def _list_agents_lite(
     ghost_count = 0
     ephemeral_count = 0
     test_count = 0
-    for agent_id, meta in list(mcp_server.agent_metadata.items()):
+    for agent_id, meta in metadata.items():
         total_all += 1
         # Ghost: no label, no purpose, zero state observations — session artifact
         has_label = bool(getattr(meta, 'label', None))
@@ -903,7 +904,7 @@ async def _list_agents_lite(
     # Always include the requesting agent even if filtered out
     caller_in_list = caller_uuid and any(a["id"] == caller_uuid for a in agents)
     if caller_uuid and not caller_in_list:
-        caller_meta = mcp_server.agent_metadata.get(caller_uuid)
+        caller_meta = metadata.get(caller_uuid)
         if caller_meta:
             caller_label = getattr(caller_meta, 'label', None)
             caller_public = disambiguate_public_handle(
@@ -985,6 +986,7 @@ async def _list_agents_lite(
 async def _list_agents_full(
     arguments: ToolArgumentsDict,
     *,
+    metadata: dict,
     caller_uuid: Optional[str],
     operator_caller: bool,
 ) -> Sequence[TextContent]:
@@ -1025,7 +1027,7 @@ async def _list_agents_full(
     agents_list = []
 
     # First pass: collect all matching agents (without loading monitors)
-    for agent_id, meta in list(mcp_server.agent_metadata.items()):
+    for agent_id, meta in metadata.items():
         if not filters.matches(
             agent_id, meta, server=mcp_server, auto_hide_ghosts=False
         ):
@@ -1264,7 +1266,7 @@ async def _list_agents_full(
                     aid = agent_info["_agent_uuid"]
                     identity = identities.get(aid)
                     if identity and identity.metadata:
-                        meta_obj = mcp_server.agent_metadata.get(aid)
+                        meta_obj = metadata.get(aid)
                         tier_info = await resolve_trust_tier(
                             aid,
                             identity.metadata,
@@ -1359,18 +1361,19 @@ async def _list_agents_full(
 async def handle_list_agents(arguments: ToolArgumentsDict) -> Sequence[TextContent]:
     """List monitored agents through the compact or detailed projection."""
     try:
-        from src.agent_metadata_persistence import fill_evicted
-        await fill_evicted(mcp_server.agent_metadata)
+        metadata = await registry_snapshot(mcp_server.agent_metadata)
         caller_uuid = _context_agent_id()
         operator_caller = _is_operator_request()
         if _should_use_lite_mode(arguments):
             return await _list_agents_lite(
                 arguments,
+                metadata=metadata,
                 caller_uuid=caller_uuid,
                 operator_caller=operator_caller,
             )
         return await _list_agents_full(
             arguments,
+            metadata=metadata,
             caller_uuid=caller_uuid,
             operator_caller=operator_caller,
         )
@@ -1412,7 +1415,7 @@ async def handle_get_agent_metadata(arguments: Sequence[TextContent]) -> list:
                         key = target_agent
                     except ValueError:
                         key = await get_db().find_agent_by_label(target_agent)
-                    if key and await fill_registry(key, cache=mcp_server.agent_metadata):
+                    if key and await read_metadata(key, cache=mcp_server.agent_metadata):
                         agent_id = key
                 except Exception as exc:
                     logger.warning("Agent lookup failed: %s", type(exc).__name__)
@@ -1440,7 +1443,7 @@ async def handle_get_agent_metadata(arguments: Sequence[TextContent]) -> list:
             return [error]  # Returns onboarding guidance if not registered
         caller_uuid = caller_uuid or agent_id
 
-    meta = effective_metadata(agent_id, await fill_registry(agent_id, cache=mcp_server.agent_metadata))
+    meta = await read_metadata(agent_id, cache=mcp_server.agent_metadata)
     if meta is None:
         return [error_response("Agent not found", error_code="AGENT_NOT_FOUND")]
     monitor = mcp_server.monitors.get(agent_id)

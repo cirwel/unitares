@@ -33,7 +33,7 @@ from mcp.types import TextContent
 from datetime import datetime, timezone
 import json
 
-from src.agent_metadata_persistence import effective_metadata, fill_registry, record_attempt
+from src.agent_metadata_persistence import read_metadata, record_attempt
 from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..utils import (
     success_response,
@@ -281,8 +281,9 @@ async def handle_check_recovery_options(arguments: Dict[str, Any]) -> Sequence[T
     
     agent_uuid = resolve_agent_uuid(arguments, agent_id)
 
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
     if not assessor_enabled():
-        return _recovery_options_without_assessor(agent_uuid)
+        return _recovery_options_without_assessor(meta)
 
     # Get current metrics (coherence is compatibility-only diagnostic context;
     # risk and void supply recovery authority).
@@ -293,7 +294,7 @@ async def handle_check_recovery_options(arguments: Dict[str, Any]) -> Sequence[T
         metrics = monitor.get_metrics()
 
         coherence = safe_float(monitor.state.coherence, 0.5)
-        risk_authority = read_risk_authority(metrics)
+        risk_authority = read_risk_authority(metrics, meta=meta)
         risk_score = risk_authority.risk
         void_active = bool(monitor.state.void_active)
         void_value = safe_float(monitor.state.V, 0.0)
@@ -323,7 +324,6 @@ async def handle_check_recovery_options(arguments: Dict[str, Any]) -> Sequence[T
             "resolution": "Wait for risk to decrease or request human review",
         })
     
-    meta = effective_metadata(agent_uuid, mcp_server.agent_metadata.get(agent_uuid))
     status = getattr(meta, "status", None)
     recovery_needed = (
         True if status in ("paused", "waiting_input", "moderate")
@@ -429,14 +429,13 @@ async def handle_check_recovery_options(arguments: Dict[str, Any]) -> Sequence[T
         "recommendations": recommendations,
     })
 
-def _recovery_options_without_assessor(agent_uuid: str) -> Sequence[TextContent]:
+def _recovery_options_without_assessor(meta) -> Sequence[TextContent]:
     """self_recovery(action='check') on a server with no assessor.
 
     No monitor is created and no reading is reported: there is no risk or
     void reading to gate recovery, so status alone says whether recovery is
     needed, and nothing blocks it.
     """
-    meta = effective_metadata(agent_uuid, mcp_server.agent_metadata.get(agent_uuid))
     status = getattr(meta, "status", None)
     recovery_needed = (
         True if status in ("paused", "waiting_input", "moderate")
@@ -503,7 +502,7 @@ async def _quick_resume_reading(agent_uuid: str):
 
     # Uninitialized agents (0 check-ins) have default EISV values (~0.5) which
     # aren't meaningful for safety — skip strict thresholds, only check void.
-    meta = await fill_registry(agent_uuid, cache=mcp_server.agent_metadata)
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
     if meta and getattr(meta, 'total_updates', 0) == 0:
         checks = {"no_void": not void_active}
         authoritative_inputs = ("void_active", "status")
@@ -590,7 +589,7 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
 
     # Mark recovery attempt so loop detector grants a 120s grace period.
     # Set before safety checks so even failed attempts suppress Pattern 2/5/6.
-    meta_early = mcp_server.agent_metadata.get(agent_uuid)
+    meta_early = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
     target = _recovery_target(meta_early)
     if meta_early:
         recovery_attempt_at = datetime.now(timezone.utc).isoformat()
@@ -630,7 +629,7 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
         }
 
     # Check status
-    meta = mcp_server.agent_metadata.get(agent_uuid) or meta_early
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
     if not meta:
         return [error_response("Agent not found")]
     
@@ -836,7 +835,7 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
     # and never server-verified, so they are not an authorization primitive;
     # only the X-Unitares-Operator token (UNITARES_OPERATOR_TOKENS allowlist)
     # grants operator standing here.
-    meta = mcp_server.agent_metadata.get(caller_uuid)
+    meta = await read_metadata(caller_uuid, cache=mcp_server.agent_metadata)
     if not meta:
         return [error_response("Caller not found")]
 
@@ -856,7 +855,7 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
         )]
     
     # Get target agent
-    target_meta = await fill_registry(target_agent_id, cache=mcp_server.agent_metadata)
+    target_meta = await read_metadata(target_agent_id, cache=mcp_server.agent_metadata)
     if not target_meta:
         return [error_response(f"Target agent '{target_agent_id}' not found")]
     

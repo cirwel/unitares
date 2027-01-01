@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 from ..decorators import mcp_tool
 from ..utils import success_response, error_response
+from src.agent_metadata_persistence import read_metadata, registry_snapshot
 from src.diagnostic_visibility import can_read_diagnostics, diagnostic_response
 from src.grounding.class_indicator import NON_REASONING_TAGS
 from src.logging_utils import get_logger
@@ -311,7 +312,8 @@ def _live_lineage_parent_ids(
 
 
 def _live_child_uuids(
-    current_time, window_minutes: float = LINEAGE_SUCCESSION_FRESH_WINDOW_MINUTES
+    current_time, window_minutes: float = LINEAGE_SUCCESSION_FRESH_WINDOW_MINUTES,
+    *, metadata_values: Sequence[Any] | None = None,
 ) -> set:
     """UUIDs of the active, recent SUCCESSION children feeding _live_lineage_parent_ids.
 
@@ -320,7 +322,8 @@ def _live_child_uuids(
     declared parents — the seed set for transitive succession-ancestor lookups.
     """
     children: set = set()
-    for meta in list(mcp_server.agent_metadata.values()):
+    values = metadata_values if metadata_values is not None else list(mcp_server.agent_metadata.values())
+    for meta in values:
         parent = getattr(meta, "parent_agent_id", None)
         if not parent:
             continue
@@ -808,7 +811,9 @@ async def _archive_superseded_parents(current_time) -> list:
 
     from .helpers import _archive_one_agent
 
-    live_parent_ids = _live_lineage_parent_ids(current_time)
+    metadata = await registry_snapshot(mcp_server.agent_metadata)
+    values = list(metadata.values())
+    live_parent_ids = _live_lineage_parent_ids(current_time, metadata_values=values)
     if not live_parent_ids:
         return results
 
@@ -827,7 +832,7 @@ async def _archive_superseded_parents(current_time) -> list:
     # SHADOW (default): measure-only — log what the relational CTE expansion
     # WOULD add, and drive nothing.
     try:
-        child_uuids = _live_child_uuids(current_time)
+        child_uuids = _live_child_uuids(current_time, metadata_values=values)
         if _transitive_archival_enabled():
             from .lineage_reachability import reachable_ancestors
             ancestors = await reachable_ancestors(child_uuids)
@@ -839,7 +844,7 @@ async def _archive_superseded_parents(current_time) -> list:
     except Exception as e:  # pragma: no cover - must never block archival
         logger.debug("transitive lineage step failed: %s", type(e).__name__)
 
-    for agent_id, meta in list(mcp_server.agent_metadata.items()):
+    for agent_id, meta in metadata.items():
         if meta.status != "active":
             continue
         if not _is_superseded_by_lineage(agent_id, meta, live_parent_ids):
@@ -961,7 +966,7 @@ async def _try_recover_agent(stuck: dict, note_cooldown_minutes: float) -> list:
         )
 
         if is_safe:
-            meta = mcp_server.agent_metadata.get(agent_id)
+            meta = await read_metadata(agent_id, cache=mcp_server.agent_metadata)
             if not meta:
                 return results
 
@@ -1107,7 +1112,7 @@ async def run_stuck_agent_sweep(arguments: Dict[str, Any], *, auto_recover: bool
         # dispatching _detect_stuck_agents to a worker thread so concurrent
         # onboarding/check-in mutations cannot raise
         # "RuntimeError: dictionary changed size during iteration".
-        metadata_items = list(mcp_server.agent_metadata.items())
+        metadata_items = list((await registry_snapshot(mcp_server.agent_metadata)).items())
         monitors_map = (
             dict(mcp_server.monitors.items())
             if hasattr(mcp_server.monitors, "items")

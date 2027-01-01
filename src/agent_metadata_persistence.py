@@ -554,14 +554,24 @@ async def fill_registry(key: str, *, force: bool = False, cache=None) -> AgentMe
         return None
     if not force and (current := cache.get(key)) is not None:
         return current
-    started = generation(key)
-    row = await _read_agent_metadata(key)
-    if row is not None:
-        _install(key, row, started, cache)
-    elif started == generation(key) and force and key in cache:
-        evict(key, deletion=True)
-        cache.pop(key, None)
-    return cache.get(key)
+    # A committed write can empty the slot during a read. Retry once against
+    # the new generation. Persistent churn is a lookup failure, not absence.
+    for _ in range(2):
+        started = generation(key)
+        row = await _read_agent_metadata(key)
+        if deleted(key):
+            return None
+        if started != generation(key):
+            if key in cache:
+                return cache[key]
+            continue
+        if row is not None:
+            _install(key, row, started, cache)
+        elif force and key in cache:
+            evict(key, deletion=True)
+            cache.pop(key, None)
+        return cache.get(key)
+    raise RuntimeError("Agent registry changed repeatedly during lookup")
 
 
 async def load_agent_metadata_from_postgres(agent_id: str) -> AgentMetadata | None:
@@ -583,10 +593,16 @@ def keep_recovery_attempt(target: AgentMetadata, attempt: str | None) -> None:
             target.recovery_attempt_at = attempt
 
 
-async def fill_evicted(cache: dict) -> None:
-    """Listings also need the identities invalidated since their last bulk load."""
+async def read_metadata(key: str, *, cache=None) -> AgentMetadata | None:
+    """Read a lifecycle view. Missing identities return None, failed reads raise."""
+    return effective_metadata(key, await fill_registry(key, cache=cache))
+
+
+async def registry_snapshot(cache: dict) -> dict[str, AgentMetadata]:
+    """Refill invalidated identities, then overlay holds in one synchronous pass."""
     for key in _generations.keys() - cache.keys() - _tombstones.keys():
         await fill_registry(key, cache=cache)
+    return {key: effective_metadata(key, meta) for key, meta in cache.items() if not deleted(key)}
 
 
 async def load_metadata_async(force: bool = False) -> None:

@@ -47,6 +47,44 @@ sys.path.insert(0, str(project_root))
 from tests.helpers import parse_result
 
 
+@pytest.mark.asyncio
+async def test_heartbeat_cannot_create_a_credential_for_an_unknown_agent(monkeypatch):
+    from src import agent_metadata_persistence as registry, mcp_server_std
+
+    cache = {}
+    monkeypatch.setattr(mcp_server_std, "agent_metadata", cache)
+    monkeypatch.setattr(registry, "agent_metadata", cache)
+    monkeypatch.setattr(registry, "ensure_metadata_loaded", lambda: None)
+    monkeypatch.setattr(registry, "_read_agent_metadata", AsyncMock(return_value=None))
+    monkeypatch.setattr("src.mcp_handlers.identity_bootstrap.is_strict_identity_required", lambda: False)
+    with patch("src.mcp_handlers.core.handle_process_agent_update", new_callable=AsyncMock) as update:
+        await mcp_server_std.inject_lightweight_heartbeat("unknown", "activity", {}, MagicMock())
+    assert not cache
+    update.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_preserves_reloaded_credential(monkeypatch):
+    import hashlib
+    from src import agent_identity_auth, mcp_server_std, agent_metadata_persistence as registry
+    from src.agent_metadata_model import AgentMetadata
+
+    cache = {}
+    key = "agent-before-heartbeat"
+    meta = AgentMetadata(key, "active", "created", "updated",
+                         api_key_hash=hashlib.sha256(b"original-key").hexdigest())
+    monkeypatch.setattr(mcp_server_std, "agent_metadata", cache)
+    monkeypatch.setattr(agent_identity_auth, "agent_metadata", cache)
+    monkeypatch.setattr(registry, "_read_agent_metadata", AsyncMock(return_value=meta))
+    with patch("src.agent_storage.update_agent", new_callable=AsyncMock) as persist, \
+         patch("src.mcp_handlers.core.handle_process_agent_update", new_callable=AsyncMock) as update:
+        await mcp_server_std.inject_lightweight_heartbeat(key, "activity", {}, MagicMock())
+    assert cache[key] is meta and not meta.api_key
+    assert agent_identity_auth.verify_agent_ownership(key, "original-key")[0]
+    persist.assert_not_called()
+    update.assert_not_called()
+
+
 # ============================================================================
 # Test: _normalize_http_proxy_base
 # ============================================================================

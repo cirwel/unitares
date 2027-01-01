@@ -32,7 +32,14 @@ async def test_inflight_read_cannot_install_into_evicted_slot(monkeypatch, key, 
     db = AsyncMock()
     monkeypatch.setattr(agent_storage, "get_db", lambda: db)
 
+    fresh = row(key, 8, "archived")
+    reads = 0
+
     async def snapshot(*args):
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            return fresh
         stale = row(key)
         if delete:
             assert await agent_storage.delete_agent(key)
@@ -43,11 +50,30 @@ async def test_inflight_read_cannot_install_into_evicted_slot(monkeypatch, key, 
 
     if single:
         monkeypatch.setattr(registry, "_read_agent_metadata", snapshot)
-        await registry.fill_registry(key, force=True)
+        result = await registry.fill_registry(key, force=True)
+        if not delete:
+            assert result is cache[key] is fresh
+            assert reads == 2
+            return
+        assert result is None and reads == 1
     else:
         monkeypatch.setattr(registry, "_load_metadata_from_postgres_async", snapshot)
         await registry.load_metadata_async(force=True)
     assert key not in cache
+
+
+@pytest.mark.asyncio
+async def test_repeated_eviction_is_not_absence(monkeypatch, key):
+    async def interrupted(key):
+        registry.evict(key)
+        return row(key)
+
+    read = AsyncMock(side_effect=interrupted)
+    monkeypatch.setattr(registry, "_read_agent_metadata", read)
+    with pytest.raises(RuntimeError, match="changed"):
+        await registry.fill_registry(key)
+    assert read.await_count == 2
+    assert key not in registry.agent_metadata and not registry.deleted(key)
 
 
 @pytest.mark.asyncio
@@ -282,3 +308,154 @@ async def test_closed_slot_refuses_after_deletion_even_on_new_read(monkeypatch, 
     monkeypatch.setattr(registry, "_load_metadata_from_postgres_async", AsyncMock(return_value={key: row(key)}))
     await registry.load_metadata_async(force=True)
     assert key not in registry.agent_metadata and registry.deleted(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("have_history", [True, False])
+async def test_review_after_attempt_eviction_never_promotes_lost_risk(monkeypatch, key, have_history):
+    from src import agent_lifecycle
+    from src.mcp_handlers.lifecycle.operations import handle_self_recovery_review
+    from tests.test_agent_storage import _make_identity
+    from tests.test_monitor_hydration import _FakeStateRow
+
+    meta = registry.agent_metadata[key] = row(key, status="paused")
+    meta.paused_at, meta.total_updates = "pause", 12
+    db = AsyncMock()
+    db.get_identity.return_value = _make_identity(key, status="paused")
+    db.get_agent_state_history.return_value = [
+        _FakeStateRow(E=0.7, I=0.8, S=0.1, V=0.0, coherence=0.55,
+                      regime="DIVERGENCE", state_json={"risk_score": 0.91, "verdict": "high-risk"})
+    ] if have_history else []
+    db.get_latest_agent_state.return_value = None
+    db.transition_response_state.return_value = "paused"
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    monkeypatch.setattr(agent_lifecycle, "agent_metadata", registry.agent_metadata)
+    monkeypatch.setattr(agent_lifecycle, "monitors", {})
+    monkeypatch.setattr(agent_lifecycle, "load_monitor_state", lambda _: None)
+    monkeypatch.setattr(registry, "_read_agent_metadata", AsyncMock(return_value=meta))
+    monkeypatch.setattr("src.mcp_handlers.utils.verify_agent_ownership", lambda *a: True)
+    monkeypatch.setattr("src.mcp_handlers.knowledge.handlers.store_discovery_internal", AsyncMock())
+    server = make_mock_server(agent_metadata=registry.agent_metadata)
+    server.get_or_create_monitor = agent_lifecycle.get_or_create_monitor
+    with patch_lifecycle_server(server, require_registered=(key, None)):
+        result = parse_result(await handle_self_recovery_review({
+            "agent_id": key, "reflection": "I reduced the task and checked my assumptions.",
+        }))
+    db.update_identity_metadata.assert_awaited_once()
+    db.get_agent_state_history.assert_awaited_once()
+    db.transition_response_state.assert_not_called()
+    data = result.get("data", result)
+    assert data["action"] == "not_resumed" and "risk_ok" in data["failed_checks"]
+    assert data["metrics"]["risk_score"] == (0.91 if have_history else None)
+
+
+@pytest.mark.asyncio
+async def test_safety_net_reads_evicted_pause_token(monkeypatch, key):
+    from src import agent_loop_detection as ald
+    from tests.helpers import make_monitor
+
+    registry.evict(key)
+    paused = row(key, status="paused")
+    paused.paused_at = "committed-token"
+    monkeypatch.setattr(registry, "_read_agent_metadata", AsyncMock(return_value=paused))
+    monkeypatch.setattr(ald, "agent_metadata", registry.agent_metadata)
+    monkeypatch.setattr(ald, "monitors", {key: make_monitor(mean_risk=0.2)})
+    resume = AsyncMock(return_value={"applied": True})
+    monkeypatch.setattr(agent_storage, "resume_agent_if_pause_token", resume)
+    await ald._safety_net_resume(key, "review failed")
+    resume.assert_awaited_once()
+    assert resume.await_args.kwargs["expected_pause_token"] == paused.paused_at
+
+
+@pytest.mark.asyncio
+async def test_quick_resume_rechecks_after_attempt_eviction(monkeypatch, key):
+    from src.mcp_handlers.lifecycle import self_recovery
+
+    server = make_mock_server(agent_metadata=registry.agent_metadata)
+    meta = registry.agent_metadata[key] = row(key, status="paused")
+    meta.paused_at = "original"
+    db = AsyncMock()
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr(self_recovery, "verify_agent_ownership", lambda *a: True)
+    monkeypatch.setattr(self_recovery, "assessor_enabled", lambda: False)
+    async def read_after_commit(key):
+        if read.await_count == 1:
+            registry.evict(key)
+            return meta
+        return row(key, 9, "archived")
+
+    read = AsyncMock(side_effect=read_after_commit)
+    monkeypatch.setattr(registry, "_read_agent_metadata", read)
+    with patch_lifecycle_server(server, require_registered=(key, None)):
+        result = parse_result(await self_recovery.handle_quick_resume({"agent_id": key}))
+    assert "archived" in result["error"]
+    assert read.await_count == 2
+    db.transition_response_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["ping", "archive", "stuck", "lite", "full"])
+async def test_fleet_reads_refill_and_apply_local_holds(monkeypatch, key, operation):
+    from src.mcp_handlers.lifecycle import operations, query, stuck
+
+    server = make_mock_server(agent_metadata=registry.agent_metadata)
+    registry.evict(key)
+    meta = row(key)
+    meta.label = "test-agent"
+    meta.last_update = meta.created_at = "2026-01-01T00:00:00Z"
+    read = AsyncMock(return_value=meta)
+    monkeypatch.setattr(registry, "_read_agent_metadata", read)
+    if operation != "archive":
+        registry.hold_pause(key, "local")
+    with patch_lifecycle_server(server):
+        if operation == "ping":
+            data = parse_result(await operations.handle_ping_agent({"agent_id": key}))
+            assert data.get("data", data)["lifecycle_status"] == "paused"
+        elif operation == "archive":
+            data = parse_result(await operations.handle_archive_old_test_agents({"dry_run": True}))
+            assert data.get("data", data)["would_archive_count"] == 1
+        elif operation == "stuck":
+            seen = {}
+            def detect(*args, metadata_items, monitors_map):
+                seen.update(metadata_items)
+                return []
+            monkeypatch.setattr(stuck, "_detect_stuck_agents", detect)
+            monkeypatch.setattr(stuck, "_load_agent_report_cadences", AsyncMock(return_value={}))
+            await stuck.run_stuck_agent_sweep({}, auto_recover=False)
+            assert seen[key].status == "paused"
+        else:
+            data = parse_result(await query.handle_list_agents({
+                "lite": operation == "lite", "status_filter": "paused",
+                "include_test_agents": True, "recent_days": 0, "grouped": False,
+                "include_metrics": False,
+            }))
+            agents = data.get("data", data)["agents"]
+            assert len(agents) == 1
+            assert agents[0]["status" if operation == "lite" else "lifecycle_status"] == "paused"
+    read.assert_awaited_once_with(key)
+    assert meta.status == "active"
+
+
+def test_async_lifecycle_reads_go_through_registry():
+    """Direct reads miss committed evictions and process-local holds."""
+    import ast
+    from pathlib import Path
+
+    src = Path(registry.__file__).parent
+    paths = [src / "mcp_handlers" / "lifecycle" / f"{name}.py"
+             for name in ("operations", "query", "self_recovery", "stuck")]
+    violations = []
+    for path in [*paths, src / "agent_loop_detection.py"]:
+        for fn in ast.parse(path.read_text()).body:
+            if not isinstance(fn, ast.AsyncFunctionDef):
+                continue
+            # The update writer needs the live slot for counters and credentials.
+            if path.name == "agent_loop_detection.py" and fn.name == "execute_admitted_update_async":
+                continue
+            for call in ast.walk(fn):
+                if isinstance(call, ast.Call) and ast.unparse(call.func) in {
+                    "agent_metadata.get", "mcp_server.agent_metadata.get"
+                }:
+                    violations.append(f"{path.name}:{call.lineno}")
+    assert not violations

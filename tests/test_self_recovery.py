@@ -364,7 +364,7 @@ class TestCheckRecoveryOptions:
             "mean_risk": risk,
         }
         mock_server.get_or_create_monitor.return_value = mock_monitor
-        mock_server.agent_metadata = {"test-uuid": MagicMock(status=status)}
+        mock_server.agent_metadata = {"test-uuid": MagicMock(status=status, total_updates=0)}
         return mock_server
 
     @pytest.mark.asyncio

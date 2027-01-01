@@ -130,7 +130,7 @@ async def manual_archive_liveness_signals(
 
 def _recovery_target(meta) -> tuple[str, str | None]:
     """Snapshot the pause before awaiting a safety reading or logging a reflection."""
-    if meta is not None and meta.status == "paused":
+    if meta is not None and meta.status == "paused" and getattr(meta, "_local_pause", False) is not True:
         return "resume_paused", meta.paused_at
     return "recover", None
 

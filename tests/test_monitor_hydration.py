@@ -272,7 +272,7 @@ async def test_factory_marks_needs_hydration_when_file_missing_and_meta_has_acti
     monkeypatch.setattr(ams, "get_state_file", lambda _aid: tmp_path / "missing.json")
 
     fake_meta = MagicMock(total_updates=9)
-    with patch("src.agent_lifecycle.get_or_create_metadata", return_value=fake_meta):
+    with patch.dict("src.agent_lifecycle.agent_metadata", {agent_id: fake_meta}):
         monitor = get_or_create_monitor(agent_id)
 
     assert monitor._needs_hydration is True
@@ -295,11 +295,22 @@ async def test_factory_does_not_mark_needs_hydration_for_genuinely_new_agent(tmp
     monkeypatch.setattr(ams, "get_state_file", lambda _aid: tmp_path / "missing.json")
 
     fake_meta = MagicMock(total_updates=0)
-    with patch("src.agent_lifecycle.get_or_create_metadata", return_value=fake_meta):
+    with patch.dict("src.agent_lifecycle.agent_metadata", {agent_id: fake_meta}):
         monitor = get_or_create_monitor(agent_id)
 
     assert monitor._needs_hydration is False
     monitors.pop(agent_id, None)
+
+
+def test_factory_hydrates_unknown_activity_before_first_bulk_load(monkeypatch):
+    from src import agent_lifecycle
+
+    key = "missing-before-load"
+    monkeypatch.setattr(agent_lifecycle, "monitors", {})
+    monkeypatch.setattr(agent_lifecycle, "agent_metadata", {})
+    monkeypatch.setattr(agent_lifecycle, "load_monitor_state", lambda _: None)
+    monkeypatch.setattr(agent_lifecycle, "get_or_create_metadata", lambda _: MagicMock(total_updates=0))
+    assert agent_lifecycle.get_or_create_monitor(key)._needs_hydration is True
 
 
 @pytest.mark.asyncio
@@ -317,7 +328,7 @@ async def test_factory_marks_legacy_file_for_authority_hydration(tmp_path, monke
     monkeypatch.setattr(ams, "get_state_file", lambda _aid: tmp_path / "any.json")
 
     fake_meta = MagicMock(total_updates=9)
-    with patch("src.agent_lifecycle.get_or_create_metadata", return_value=fake_meta), \
+    with patch.dict("src.agent_lifecycle.agent_metadata", {agent_id: fake_meta}), \
          patch("src.agent_lifecycle.load_monitor_state", return_value=fake_state):
         monitor = get_or_create_monitor(agent_id)
 

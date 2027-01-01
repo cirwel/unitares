@@ -16,11 +16,8 @@ from src.dialectic_reviewed_work import (
     read_reviewed_work_authorship,
 )
 from src.coherence_provenance import coherence_role_for_source
-from ..utils import (
-    success_response,
-    error_response,
-    require_registered_agent,
-)
+from ..utils import success_response, error_response
+from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..support.coerce import (
     LimitError,
     coerce_bool,
@@ -251,7 +248,7 @@ async def _handle_request_dialectic_review(
     """
     # Require a registered agent and use authoritative UUID for internal IDs
     # (Same pipeline as onboard/identity — dialectic was previously wonky using get_bound_agent_id)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 

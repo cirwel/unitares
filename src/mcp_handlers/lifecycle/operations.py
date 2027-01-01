@@ -10,7 +10,7 @@ from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
 from src import agent_storage
-from src.agent_metadata_persistence import effective_metadata, record_attempt
+from src.agent_metadata_persistence import read_metadata, record_attempt, registry_snapshot
 from src.checkin_assessor import assessor_enabled
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 from ..support.agent_auth import require_registered_agent_async as require_registered_agent
@@ -67,21 +67,19 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
 
     await mcp_server.load_metadata_async()
 
-    if agent_uuid not in mcp_server.agent_metadata:
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
+    if meta is None:
         return agent_not_found_error(agent_id)
-
-    meta = mcp_server.agent_metadata[agent_uuid]
 
     denied = require_owner_or_operator(agent_uuid, arguments, action="resume", display_id=agent_id)
     if denied:
         return denied
 
-    view = effective_metadata(agent_uuid, meta)
     # A paused agent may not lift its own pause here: that skipped
     # self_recovery's risk gate entirely. A pause ends through self_recovery,
     # dialectic, an operator or a safety net, or it expires. The agent itself
     # may still resume from waiting_input and unstick itself while active.
-    if view.status == "paused":
+    if meta.status == "paused":
         from ..identity.operator import is_operator_caller
 
         if not is_operator_caller():
@@ -94,13 +92,13 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
                 details={
                     "error_type": "pause_self_resume_refused",
                     "agent_id": agent_id,
-                    "paused_at": view.paused_at,
+                    "paused_at": meta.paused_at,
                     "status": "paused",
                 },
-                recovery=paused_refusal_recovery(view, agent_uuid),
+                recovery=paused_refusal_recovery(meta, agent_uuid),
             )]
 
-    if view.status == "paused":
+    if meta.status == "paused":
         target = _recovery_target(meta)
     elif meta.status == "active" and arguments.get("unstick", False):
         target = ("unstick", None)
@@ -172,7 +170,7 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
             caller_agent_id=caller_id,
         )
 
-    meta = mcp_server.agent_metadata.get(agent_uuid)
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
     if meta is None:
         return agent_not_found_error(agent_id)
     summary = arguments.get("summary", "")
@@ -335,7 +333,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         )]
 
     # 4. Get current metrics
-    meta = mcp_server.agent_metadata.get(agent_uuid)
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
     if not meta:
         return agent_not_found_error(agent_id)
 
@@ -383,7 +381,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         metrics = monitor.get_metrics()
 
         coherence = safe_float(monitor.state.coherence, 0.5)
-        risk_authority = read_risk_authority(metrics)
+        risk_authority = read_risk_authority(metrics, meta=meta)
         risk_score = risk_authority.risk
         void_active = bool(monitor.state.void_active)
         void_value = safe_float(monitor.state.V, 0.0)
@@ -689,7 +687,7 @@ async def handle_ping_agent(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             return [error_response("agent_id required or must be bound to session")]
 
         # Check if agent exists
-        meta = mcp_server.agent_metadata.get(agent_id)
+        meta = await read_metadata(agent_id, cache=mcp_server.agent_metadata)
         if not meta:
             return [error_response(f"Agent {agent_id} not found")]
 
@@ -822,7 +820,7 @@ async def handle_archive_old_test_agents(arguments: Dict[str, Any]) -> Sequence[
     archived_agents = []
     candidates = []
 
-    for agent_id, meta in list(mcp_server.agent_metadata.items()):
+    for agent_id, meta in (await registry_snapshot(mcp_server.agent_metadata)).items():
         if meta.status in ("archived", "deleted"):
             continue
 
@@ -924,7 +922,7 @@ async def handle_archive_orphan_agents(arguments: Dict[str, Any]) -> Sequence[Te
 
     eligible_metadata = {
         agent_id: meta
-        for agent_id, meta in mcp_server.agent_metadata.items()
+        for agent_id, meta in (await registry_snapshot(mcp_server.agent_metadata)).items()
         if agent_update_count(meta) <= max_updates
     }
 

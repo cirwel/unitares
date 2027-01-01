@@ -143,7 +143,7 @@ async def mint(
          patch("asyncio.create_task", side_effect=_discard_task), \
          patch("src.mcp_handlers.shared.get_mcp_server", return_value=server), \
          patch("src.mcp_handlers.identity.shared._register_uuid_prefix"), \
-         patch("src.agent_storage.update_agent", AsyncMock(return_value=True)):
+         patch("src.agent_storage.get_db", return_value=db):
         result = await handlers.handle_onboard_v2(dict(resolved))
     return json.loads(result[0].text)
 
