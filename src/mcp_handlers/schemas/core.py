@@ -1525,7 +1525,8 @@ class ConsultParams(AgentIdentityMixin):
         None,
         description=(
             "Ask 2 or 3 distinct CLI hosts (claude:host-adapter, "
-            "codex:host-adapter, antigravity:host-adapter, hermes:host-adapter) "
+            "codex:host-adapter, antigravity:host-adapter, hermes:host-adapter, "
+            "muse:host-adapter, grok:host-adapter, opencode:host-adapter) "
             "the same brief in parallel; each answer comes back separately under "
             "members, with its own audit record. Needs cloud_allowed; effort is "
             "thorough, allow_degraded false, and host_id unset. Nothing combines "
@@ -1555,7 +1556,8 @@ class ConsultParams(AgentIdentityMixin):
             ".unitares can go to the provider, so omit it unless the question "
             "needs the code. Git history is not readable: paste the diff. Needs "
             "thorough effort, cloud_allowed, no allow_degraded, and a caller on "
-            "the server's machine. In host_ids, antigravity answers from the brief."
+            "the server's machine. In host_ids, antigravity, hermes, muse, "
+            "grok and opencode answer from the brief."
         ),
         json_schema_extra={"brief": "Let claude/codex hosts read one operator-listed project."},
     )
@@ -1591,6 +1593,9 @@ class ConsultParams(AgentIdentityMixin):
                 "codex:host-adapter",
                 "antigravity:host-adapter",
                 "hermes:host-adapter",
+                "muse:host-adapter",
+                "grok:host-adapter",
+                "opencode:host-adapter",
             ) else "standard"
         ),
         description=(
@@ -1651,7 +1656,8 @@ class ListInferenceHostsParams(AgentIdentityMixin):
         None,
         description=(
             "Optional provider kind filter, e.g. ollama, hf, codex_host_adapter, "
-            "claude_host_adapter, antigravity_host_adapter, hermes_host_adapter."
+            "claude_host_adapter, antigravity_host_adapter, hermes_host_adapter, "
+            "muse_host_adapter, grok_host_adapter, opencode_host_adapter."
         ),
     )
 

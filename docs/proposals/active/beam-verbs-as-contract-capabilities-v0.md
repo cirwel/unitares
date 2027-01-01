@@ -5,37 +5,7 @@ delivery and provenance shapes below are proposed for implementation review.**
 Nothing here authorizes a cutover, changes Wave 3's scope, or proposes retiring an HTTP route. It asks one
 question and proposes an answer to be argued with.
 
-**Review history:** two adversarial passes (2026-08-28), followed by the
-2026-08-30 dialectic recorded in §8e and merged in PR #2032. The 2026-09-07
-source review for #1998 proposes the bounded shapes in §§6 and 8g; it does not
-certify their implementation.
-
-The document was written in a single pass from a reading of the tree. The first source
-re-derivation folded four blockers where they land: the mint-time assurance
-gate (§2, §7), `inbox` being a consuming mutation with an unresolved ack/retry
-gap (§8, §9, §11), the contract-representability gap (§4), and a corrected risk
-statement for widening `validate_path` (§9). A third pass on 2026-08-29 added
-§8a-c: a concurrency defect that neither original candidate addressed, a third
-candidate for §8, and the gaps that section still does not cover. A second
-source re-derivation found
-four more constraints: an agent-facing lease mutation cannot inherit the live
-route's permissive `:log` authorization (§7), `status` needs an agent-visible
-scope and redaction contract (§3, §7), timer separation belongs at the
-accountable dispatch boundary rather than in a duplicate SDK client (§5, §6),
-and retries need a stable logical operation with a fresh single-use attestation
-per attempt (§8). §5 was subsequently settled by the operator on 2026-08-29.
-Claims outside the reviewed citations should still be treated as unverified until
-re-derived from the tree.
-
-One `consult(purpose="critique")` pass was run on 2026-08-28 (consultation
-`d1e98e34`, route `ollama` / `gemma4:latest`, `cost_class: local_free`,
-degraded from `thorough` to `standard_local` because `privacy=local` forbids the
-cloud lane). **That is advisory tool evidence and explicitly not peer review** —
-the tool returns `can_satisfy_peer_review: false`, and `request_review` is the
-governed verb. Three of its findings survived checking and are folded into §2,
-§3 and §11; §9's `validate_path` prerequisite was found while checking it, not
-by it. Two of its objections were refuted against the source and are recorded in
-§13 so the next reader does not re-raise them.
+**Review history:** two adversarial passes and one advisory local `consult` (2026-08-28; advisory tool evidence, not peer review, whose surviving findings are folded into §§2, 3 and 11 and refuted ones recorded in §13); the 2026-08-30 dialectic (§8e, merged in PR #2032); and the 2026-09-07 source review for #1998, which proposes the bounded shapes in §§6 and 8g and does not certify their implementation. §5 was settled by the operator on 2026-08-29. Claims outside the reviewed citations are unverified until re-derived from the tree.
 
 **The question.** Which lease-plane (BEAM) operations should become agent-facing
 capabilities in `unitares.interface-contract.v1`, which must stay reachable only
@@ -123,14 +93,7 @@ messaging ran over the knowledge graph for months, and
 damage: on 2026-08-27, 49 of 60 KG writes were channel traffic, evicting genuine
 open findings from `scan-actors.sh`'s six-row window.
 
-Why the KG? The honest version of this claim is weaker than it wants to be. What
-is measured is that the KG *was* the reachable surface and *was* the one used;
-the inference that reachability is what selected it is a claim about motive, and
-no telemetry establishes motive. **Read it as the best available explanation,
-not as a measured cause** — §12's first disconfirmer is precisely the test that
-would refute it. It is offered because the alternative explanations are weaker,
-not because it is proven: nobody chose the KG for its addressing, its read
-state, or its lifetime, since it has none of the three.
+Why the KG? What is measured is that the KG *was* the reachable surface and *was* the one used. That reachability selected it is a claim about motive, and no telemetry establishes motive: **read it as the best available explanation, not a measured cause.** §12's first disconfirmer tests it. Nobody chose the KG for its addressing, its read state, or its lifetime, since it has none of the three.
 
 If that reading holds, leaving the correct substrate behind a bearer token and a
 signing dance recreates the same pressure, aimed the other way.
@@ -139,12 +102,7 @@ signing dance recreates the same pressure, aimed the other way.
 
 The discriminator is **not** "is it implemented on BEAM."
 
-It is honestly **three** tests. An earlier draft hid the first by listing
-"operator authority" as though it were a caller shape. It is not — an operator
-is a caller like any other; what excludes force-release is the *authority the
-action requires*, which is a property of the operation. The third test prevents
-"an agent can choose it" from externalizing every low-level state transition.
-So, in order:
+There are **three** tests. "Operator authority" is not a caller shape (an operator is a caller like any other); what excludes force-release is the *authority the action requires*, a property of the operation. The third test prevents "an agent can choose it" from externalizing every low-level state transition. In order:
 
 1. **Does the action require an authority an agent cannot hold?** If yes, it is
    never a capability, whoever calls it. This is what excludes force-release,
@@ -199,8 +157,7 @@ The end state this document wants is a capability record in
 `unitares.interface-contract.v1` whose coordination authority is the BEAM
 route and whose agent-facing adapter preserves governance assurance. The
 adapter is part of the security boundary, not a disposable forwarding shim.
-**That composite implementation is not representable today, and an earlier
-draft of this section overstated how close it is.** `_capability_record`
+**That composite implementation is not representable today.** `_capability_record`
 (in `src/interface_contract.py`) can only describe tools that exist in the
 `@mcp_tool` registry:
 `get_public_tool_definitions` filters every definition against that registry,
@@ -225,8 +182,7 @@ the choice is explicit, not assumed away:
 This document leans **(b)** for the first slice — contract machinery should be
 extended for a second consumer, not speculatively for the first, and naming a
 route directly must never imply that governance's security adapter may be
-bypassed. It records the disagreement with its own earlier draft rather than
-hiding it.
+bypassed.
 
 Two conventions this must follow:
 
@@ -453,16 +409,7 @@ idempotency key — `send_message` omits `message_id` on insert
 same message twice.
 
 Neither gap is an argument for keeping the credential dance: the raw HTTP
-caller faces both today. **But the reason the earlier draft gave for urgency
-was wrong, and it is worth stating plainly rather than quietly deleting.** That
-draft asserted a capability makes retries *routine* — "adapters retry on
-timeout; a human copy-pasting curl does not" — as though it were an observed
-property of this plane. It is not. No `msg` adapter exists. The one existing
-caller refuses to retry by design: `_call_beam` in `src/wave3a_beam_proxy.py`
-documents itself as *"No retries — §3.2 is 'single attempt, hard timeout,
-fallback to Python.'"* And the lease SDK retries exactly one condition —
-`agents/sdk/src/unitares_sdk/lease_plane/client.py:301,312-313`, *"Only
-`held_by_other` triggers retry"* — never an ambiguous timeout.
+caller faces both today. Capability exposure does not by itself make retries routine: no `msg` adapter exists, the Wave 3a proxy's BEAM caller is single-attempt by design (`_call_beam` in `src/wave3a_beam_proxy.py`: *"No retries — §3.2 is 'single attempt, hard timeout, fallback to Python.'"*), and the lease SDK retries only `held_by_other`, never an ambiguous timeout (`agents/sdk/src/unitares_sdk/lease_plane/client.py:301,312-313`).
 
 The honest form of the argument is **conditional**: idempotency is required *if
 and when* ambiguous-result retries are promised to a caller. That is a choice
@@ -584,39 +531,9 @@ taken from the verdict.
 
 ### 8e. Review record — 2026-08-30
 
-Dialectic session `4de62e1513fff9ff`, reviewer `DialecticReviewer_d0711023`,
-backend `codex:host-adapter`, `degraded: false`. Verdict: **rejected**, with
-the paused agent's agreement recorded and the session left open — a paused
-agent cannot clear its own session over a standing rejection.
+Dialectic session `4de62e1513fff9ff` (reviewer backend `codex:host-adapter`, not degraded) first **rejected** this section. Its four findings were re-derived against `origin/master` `4e1b652b` and corrected in §§8 and 9: the retry premise was unsupported, §8b and §9 disagreed on whether (c) was adopted, "permanently consumes" overstated the inbox loss (rows persist to TTL; inbox visibility is what is lost), and the server-generated `message_id` citation was imprecise. It also surfaced the duplicate-responder trade now in §8b.
 
-Four findings, each re-derived against `origin/master` `4e1b652b` before being
-written into this document:
-
-1. **The retry premise was unsupported.** Corrected in §8 above. This was the
-   load-bearing claim of the section and it was an assumption about adapters in
-   general presented as a fact about this plane.
-2. **§8b and §9 contradicted each other** on whether (c) was adopted. Corrected
-   in §9 at that time; neither (a) nor (c) had then been chosen. §8g records
-   the subsequent proposed first-slice shape.
-3. **"Permanently consumes" overstated the failure.** Rows persist to TTL;
-   the loss is of inbox visibility. Corrected in §8 above, and it slightly
-   *favours* (c).
-4. **Citation precision** on the server-generated `message_id`. Corrected in §8
-   above.
-
-Recorded here because the errors were in text this RFC had already carried
-through two prior adversarial passes and one merge. A reviewer that only
-confirms is not doing the job; this one changed four claims and improved a
-fifth — the duplicate-responder trade now in §8b, which no earlier pass caught
-because the earlier passes and the author shared the same framing.
-
-**Resolved 2026-08-30T02:30Z, `action: resume`.** The reviewer ratified on the
-stated ground that the response "satisfies the central objection through
-independently described tree evidence, not mere assent." It also noted that the
-author's condition list was *abbreviated*, and that ratification is subject to
-the fuller set below. That distinction is the reason this subsection exists: an
-agreement reached by deferring would have resolved the session just as cleanly
-and left the document wrong.
+**Resolved 2026-08-30T02:30Z, `action: resume`.** The reviewer ratified on the ground that the response "satisfies the central objection through independently described tree evidence, not mere assent", **subject to the fuller condition set in §8f**, not the author's abbreviated list.
 
 ### 8f. Ratified conditions — binding on the `msg` slices
 
@@ -727,13 +644,12 @@ Solving provenance does not remove the operator's footprint objection, strict
 ownership blocker or status-visibility requirement. Documentation approval alone
 does not establish runtime readiness.
 
-**Steps 1 and 2 also have a concrete prerequisite this document originally
-missed.**
+**Steps 1 and 2 also have a concrete prerequisite.**
 `mint_lease_attestation` (`src/lease_attestation.py`) refuses any method/path pair outside the calling mint site's
 declared scope, and no mint site declares `/v1/msg/send` or `/v1/msg/inbox`, so the server-side
 minting helper that §7's invariant depends on **cannot mint a proof for
 `/v1/msg/send` or `/v1/msg/inbox` today**. Be precise about what widening that
-allowlist changes, because an earlier draft overstated it: every attestation
+allowlist changes: every attestation
 carries an exact `pth` claim and BEAM compares it against the exact request
 path (`federated_identity_verifier.ex:95`, `claims["pth"] == context.path`),
 so **no already-minted token gains an audience from a wider allowlist** — a
@@ -783,8 +699,8 @@ the wrong one.
   internal temporal logic — timeouts, supervisors, reaper cadence. Publishing
   them as capabilities makes the agent-facing contract an externalized copy of
   the plane's state machine, and a copy is free to drift from its original.
-  `status` is genuinely read-only and does not carry this risk. `inbox` was
-  mis-filed alongside it in an earlier draft: **as built** it is a consuming
+  `status` is genuinely read-only and does not carry this risk. `inbox` is not:
+  **as built** it is a consuming
   mutation with a delivery-state transition behind it (§8) and belongs with the
   mutating verbs. §8b's candidate (c) would move it back by making it write
   nothing — which is an argument for (c), not a reason to reclassify it before
@@ -837,9 +753,7 @@ the wrong one.
 
 ## 13. Objections already checked and refuted
 
-Recorded so the next reader does not spend the same effort. Both came from the
-§0 advisory pass; both are wrong against the source, and saying so is cheaper
-than letting them resurface.
+Both came from the advisory pass and are wrong against the source. They are recorded so they do not resurface.
 
 **"Collapsing the credential dance risks a stale token used outside its intended
 window."** No. The attestation is request-bound to method, path, and body hash,

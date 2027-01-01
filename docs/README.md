@@ -61,8 +61,8 @@ Project status & policies: [roadmap](ROADMAP.md),
   [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md),
   [`T3_CODE.md`](integration/T3_CODE.md),
   [`REMOTE_CONNECTORS.md`](integration/REMOTE_CONNECTORS.md),
-  [`INTENT_MAP.md`](integration/INTENT_MAP.md) *(draft)*,
-  [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md) *(draft)*
+  [`INTENT_MAP.md`](integration/INTENT_MAP.md),
+  [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md)
 
 ## Operations & developer internals
 
@@ -70,10 +70,10 @@ Project status & policies: [roadmap](ROADMAP.md),
   [Operator runbook](operations/OPERATOR_RUNBOOK.md),
   [port registry](operations/DEFINITIVE_PORTS.md),
   [database architecture](operations/database_architecture.md),
+  [offline record export](operations/OFFLINE_EXPORT.md),
   [deployment-data caveat](operations/DEPLOYMENT_DATA_CAVEAT.md).
 - **`dev/`** — developer-internal references:
   [`CANONICAL_SOURCES.md`](dev/CANONICAL_SOURCES.md) (dispute resolution),
-  [`DRIFT_LEDGER.md`](dev/DRIFT_LEDGER.md) (guard/seam index),
   [`GOVERNANCE_SENSITIVITY.md`](dev/GOVERNANCE_SENSITIVITY.md),
   [`KNOWLEDGE_GRAPH_SEMANTICS.md`](dev/KNOWLEDGE_GRAPH_SEMANTICS.md),
   [`SESSION_KEY_DERIVATION.md`](dev/SESSION_KEY_DERIVATION.md),
@@ -97,7 +97,7 @@ Project status & policies: [roadmap](ROADMAP.md),
 
 ## Sibling repos
 
-- Paper: [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159))
+- Companion EISV paper (Feb–Apr 2026 study): [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159))
 - Plugin (skills & hooks): [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin)
 - Discord bridge: [`unitares-discord-bridge`](https://github.com/cirwel/unitares-discord-bridge)
 - Pi embodiment: [`anima-mcp`](https://github.com/cirwel/anima-mcp)

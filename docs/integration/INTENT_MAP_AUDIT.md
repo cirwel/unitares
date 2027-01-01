@@ -3,8 +3,8 @@
 **Status: audit from 2026-10-10, host-selection fix updated 2026-10-13.** Companion to the
 [intent map](INTENT_MAP.md), which is the agent-facing front door. This page
 holds the surface audit behind it: where several tools serve one need, needs
-no single tool expresses, tools hidden from the initial listing, and a
-proposed check for additions. Pointers name the source each observation rests
+no single tool expresses, tools hidden from the initial listing, and the
+check for additions. Pointers name the source each observation rests
 on; if the catalog disagrees, the catalog wins.
 
 ## Overlaps and gaps
@@ -48,9 +48,9 @@ the questions at the end are for the maintainer.
 1. *"A strong model that is not family X."* Named-host selection is now
    expressible through `consult.host_id`; a family-exclusion selector remains
    absent. Automatic routing still excludes the caller's inferred family.
-2. *"A cloud model, chosen by me, as advice."* Selecting one of the five
-   existing hosts is now supported directly by `consult`. Exact model
-   overrides remain on hidden `call_model` and `delegate_inference`.
+2. *"A cloud model, chosen by me, as advice."* Select a configured
+   host with `consult(host_id=...)`. For hosted model overrides, see the
+   [model call options](INTENT_MAP.md#model-calls).
 3. *"A strong model, on the record, chosen by me."* `request_review` has no
    reviewer field; the backend is deployment config, and the default reviewer
    is the local model.
@@ -58,8 +58,8 @@ the questions at the end are for the maintainer.
    `observe` report lifecycle and EISV state; check-in text is kept only as a
    bounded excerpt in each state row (`report_excerpt`), and `cirs_protocol` state announcements carry EISV state, not a
    task (`src/mcp_handlers/cirs/state.py`).
-5. *Coordinating over a surface.* No lease or claim tool is in the catalog;
-   `cirs_protocol` is the only live channel and is lost on restart.
+5. *Exclusive editing.* `file_claim` declares planned edits to other agents.
+   Exclusive edit leases are separate from those advisory claims.
 
 **Hidden tools that a listed need depends on** (absent from
 `PROGRESSIVE_MODE_TOOLS`)
@@ -67,8 +67,7 @@ the questions at the end are for the maintainer.
 - Revising a finding needs `update_finding`. `src/tool_modes.py` says why it
   is hidden: advertising it costs ~3.4 KB against a down-only byte ratchet.
 - Host discovery needs hidden `list_inference_hosts`; selecting a known host
-  uses advertised `consult`. Exact model overrides still need `call_model` or
-  `delegate_inference`.
+  uses advertised `consult`. Select a local model with `consult(model=...)`.
 - Advancing an open review needs `dialectic`.
 - Tier and advertisement disagree: `leave_note` and `health_check` are tier
   `essential` but hidden; `self_recovery` is tier `common` but advertised.
@@ -82,7 +81,7 @@ the questions at the end are for the maintainer.
 - Should `dialectic(action="consult")` get a name that does not collide with
   `consult`?
 
-## Adding to the surface (proposal)
+## Adding to the surface
 
 ### Implemented friction fix: explicit advisory host selection
 
@@ -129,7 +128,5 @@ Before a new tool, alias, action or model channel is added:
    "A different transport or host" is an implementation reason, not a need.
 3. Update the intent map (and this audit, if it adds an overlap) in the same PR.
 
-The check only works where agents and contributors already look, so one way
-to place it would be a checkbox in the PR template and one line in the shared
-AGENTS.md/CLAUDE.md contract; neither has been edited. This is a proposal for
-the maintainer, not an adopted rule.
+The registry test checks each first-party public name against the **By need**
+table. Reviewers assess the explanation of why existing tools fall short.

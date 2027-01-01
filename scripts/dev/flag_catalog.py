@@ -152,6 +152,19 @@ INDIRECT_FLAGS = (
 # Settings whose first reader's docstring describes that reader, not the
 # setting. These outrank every inferred purpose.
 PURPOSES = {
+    "UNITARES_AGENT_MAIL_URL": (
+        "Agent mailbox (email-ingress Worker) base URL for agent_mail; https, "
+        "or http on loopback. Unset, with no UNITARES_AGENT_MAIL_CONFIG, agent_mail is off"
+    ),
+    "UNITARES_AGENT_MAIL_TOKEN": (
+        "Bearer token agent_mail sends to UNITARES_AGENT_MAIL_URL; set both "
+        "or neither, and not with UNITARES_AGENT_MAIL_CONFIG"
+    ),
+    "UNITARES_AGENT_MAIL_CONFIG": (
+        "Path of a unitares-mail config.json (url, token) for agent_mail, used "
+        "instead of the URL and token variables; owned by the server's user, mode "
+        "0600, not a symlink"
+    ),
     "UNITARES_DIALECTIC_CONTINUATION_WAIT_S": (
         "Per-synthesis response window; hard continuation cap is three windows "
         "(spawn cap adds setup/model grace)"

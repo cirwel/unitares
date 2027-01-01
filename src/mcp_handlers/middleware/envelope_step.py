@@ -1252,7 +1252,7 @@ def build_experience_envelope(
         next_action = (
             "Save agent_uuid and client_session_id, then check in with "
             "sync_state(response_text='...', complexity=0.5, "
-            "client_session_id=...) as you work."
+            "client_session_id=...) at milestones (a handoff, a revised belief)."
         )
         state_summary = _lift(
             payload,

@@ -10,6 +10,9 @@ or [User Manual](../manual/README.md).
 - [`DEFINITIVE_PORTS.md`](DEFINITIVE_PORTS.md) — service and port registry.
 - [`database_architecture.md`](database_architecture.md) — PostgreSQL/schema
   ownership and Redis posture.
+- [`OFFLINE_EXPORT.md`](OFFLINE_EXPORT.md) — offline, read-only record export
+  (`unitares export`), bundle format, AAT/OTLP deviations, verification, and
+  Collector replay.
 - [`DEPLOYMENT_DATA_CAVEAT.md`](DEPLOYMENT_DATA_CAVEAT.md) — limits on what
   maintainer-deployment counts establish.
 

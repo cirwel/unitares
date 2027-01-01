@@ -212,8 +212,8 @@ jobs:
 
     - name: Validate documentation tool count against the live registry
       # The binding tool-inventory gate. The documentation-validation workflow
-      # installs no dependencies, so its own --check can only SKIP: it compares
-      # nothing and enforces nothing. This job has the full runtime tree, so
+      # installs no dependencies and does not take the count at all. This job
+      # has the full runtime tree, so
       # the count here is real, and --require-registry turns an unimportable
       # registry into a failure rather than a silent skip — the check must fail
       # toward "unknown", never toward "healthy".
@@ -356,9 +356,12 @@ jobs:
         if [ "${{ matrix.python-version }}" = "$COVERAGE_LEG" ]; then
           covargs=(--cov=src --cov=agents/sdk/src/unitares_sdk --cov=agents --cov-report=)
         fi
-        python -m pytest "${targets[@]}" -q -ra \
-          "${covargs[@]}" --durations=25 --durations-min=0.5 \
-          -p scripts.ci.shard_timing --shard-timings="$RUNNER_TEMP/shard-timing.json"
+        python scripts/ci/run_shard_parallel.py \
+          --workers auto \
+          --max-workers 4 \
+          --shard-timings="$RUNNER_TEMP/shard-timing.json" \
+          --targets "${targets[@]}" -- \
+          -q -ra "${covargs[@]}" --durations=25 --durations-min=0.5
 
     - name: Upload shard coverage data
       if: ${{ always() && matrix.python-version == env.COVERAGE_LEG }}

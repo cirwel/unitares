@@ -85,6 +85,9 @@ RELEVANT_FILES: tuple[str, ...] = (
     "src/mcp_handlers/support/claude_cli_client.py",
     "src/mcp_handlers/support/codex_app_server_client.py",
     "src/mcp_handlers/support/antigravity_cli_client.py",
+    "src/mcp_handlers/support/hermes_cli_client.py",
+    "src/mcp_handlers/support/muse_cli_client.py",
+    "src/mcp_handlers/support/grok_cli_client.py",
     "src/mcp_handlers/support/council_lane_client.py",
 )
 

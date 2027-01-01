@@ -2,7 +2,10 @@
 import importlib.util
 import json
 from pathlib import Path
+import signal
 import subprocess
+import time
+from types import SimpleNamespace
 import pytest
 
 spec = importlib.util.spec_from_file_location('review_local', Path(__file__).parents[1] / 'scripts/dev/review_local.py')
@@ -59,6 +62,102 @@ def test_context_failure_never_calls_model(repo):
         local.review(path, head, 'x' * 17000, 'gemma4', 'http://localhost', 16384, 10, forbidden)
 
 
+def test_muse_pin_uses_fetched_base_not_local_checkout(repo):
+    path, original = repo
+    policy = path / "scripts/dev/review_policy.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({"muse_glimmer_digest": "1" * 64}))
+    local.command("git", "add", "scripts", cwd=path)
+    local.command("git", "commit", "-m", "pin model", cwd=path)
+    target = local.command("git", "rev-parse", "HEAD", cwd=path).strip()
+    policy.write_text(json.dumps({"muse_glimmer_digest": "2" * 64}))
+    assert local.muse_pin(path, target) == "1" * 64
+    with pytest.raises(subprocess.CalledProcessError):
+        local.muse_pin(path, original)
+    policy.write_text("[]")
+    local.command("git", "commit", "-am", "invalid model policy", cwd=path)
+    with pytest.raises(ValueError, match="approved Muse digest"):
+        local.muse_pin(path, "HEAD")
+
+
+def test_local_review_uses_live_target_even_when_pr_base_is_stale(repo, monkeypatch):
+    path, original = repo
+    def git(*args):
+        return local.command("git", *args, cwd=path).strip()
+
+    git("remote", "add", "origin", str(path))
+    branch = "release/next"
+    policy = path / "scripts/dev/review_policy.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({"muse_glimmer_digest": "1" * 64}))
+    git("add", "scripts")
+    git("commit", "-m", "pin model")
+    git("branch", branch)
+    git("branch", "backup/refs/heads/" + branch, original)
+    snapshot = git("rev-parse", "HEAD")
+    info = {"state": "OPEN", "baseRefName": branch, "baseRefOid": original,
+            "headRefOid": original}
+    command = local.command
+    monkeypatch.setattr(local, "command", lambda *a, **kw:
+                        json.dumps(info) if a[0] == "gh" else command(*a, **kw))
+    initial = local.pr_info(path, 42)
+    assert initial["baseRefOid"] == snapshot
+    assert local.muse_pin(path, initial["baseRefOid"]) == "1" * 64
+    local.assert_current(initial, local.pr_info(path, 42))
+
+    # A changed policy need not change the PR's diff key.
+    policy.write_text(json.dumps({"muse_glimmer_digest": "2" * 64}))
+    git("commit", "-m", "rotate pin", "--", "scripts")
+    git("update-ref", "refs/heads/" + branch, "HEAD", snapshot)
+    current = local.pr_info(path, 42)
+    assert local.muse_pin(path, current["baseRefOid"]) == "2" * 64
+    with pytest.raises(ValueError, match="rerun"):
+        local.assert_current(initial, current)
+    git("branch", "-d", branch)
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        local.pr_info(path, 42)
+
+
+def test_optional_source_reduced_before_full_diff(repo):
+    path, head = repo
+    diff = "start-" + "d" * 3000 + "-end"
+    seeds = {"one": "excerpt", "two": "x" * 10000}
+    chosen = local.fitting_seeds(head, diff, seeds, 16384)
+    assert chosen == {"one": "excerpt"}
+    assert diff in local.initial_messages(head, diff, chosen)[1]["content"]
+    assert local.fitting_seeds(head, diff, {"one": "x" * 10000}, 16384) == {}
+    assert len(local.fitting_seeds(head, diff, seeds, 131072)) == 2
+
+
+@pytest.mark.parametrize("failure", ["architecture", "installed", "served", "loaded", "small", "missing", "none"])
+def test_muse_checks_each_turn(monkeypatch, failure):
+    model = "muse-glimmer-1.5:30b"
+    digest = "1" * 64
+    rounds = []
+    def api(url, route, payload, timeout):
+        assert payload is None
+        bad = (route == "/api/tags" and failure == "installed" or
+               route == "/api/ps" and len(rounds) == 2 and failure == "loaded")
+        window = {"small": 8192, "missing": None}.get(failure, 131072) if len(rounds) == 2 else 131072
+        return {"models": [{"model": model, "digest": "2" * 64 if bad else digest, "context_length": window}]}
+    def chat(*args):
+        rounds.append(1)
+        return {"model": None if failure == "served" and len(rounds) == 2 else model}
+    monkeypatch.setattr(local, "api", api)
+    monkeypatch.setattr(local, "chat", chat)
+    def run():
+        send = local.muse_transport("http://localhost", model,
+                                   "other" if failure == "architecture" else "muse_glimmer", digest)
+        for _ in range(2):
+            send("http://localhost", {"model": model, "options": {"num_ctx": 131072}}, 20)
+    if failure == "none":
+        run()
+    else:
+        with pytest.raises(ValueError, match="Muse"):
+            run()
+    assert len(rounds) == (0 if failure in ("architecture", "installed") else 2)
+
+
 def test_bare_verdict_without_source_inspection_is_unreviewed(repo):
     path, head = repo
     def response(*args):
@@ -89,9 +188,9 @@ def test_successful_tool_review_has_source_and_transcript(repo):
     assert 'SECRET' not in str(transcript)
 
 
-@pytest.mark.parametrize('changed', ['headRefOid', 'baseRefOid', 'state'])
+@pytest.mark.parametrize('changed', ['headRefOid', 'baseRefOid', 'baseRefName', 'state'])
 def test_recording_rejects_stale_or_closed_pr(changed):
-    initial = {'headRefOid': 'head', 'baseRefOid': 'base', 'state': 'OPEN'}
+    initial = {'headRefOid': 'head', 'baseRefOid': 'base', 'baseRefName': 'master', 'state': 'OPEN'}
     current = dict(initial)
     current[changed] = 'changed'
     with pytest.raises(ValueError, match='rerun'):
@@ -155,6 +254,93 @@ def test_unavailable_seed_does_not_manufacture_source_inspection(repo):
     assert local.seed_source(path, head, ['missing.py']) == {}
 
 
+@pytest.mark.chaos
+def test_late_clean_is_unreviewed(repo, monkeypatch):
+    now = 0
+    monkeypatch.setattr(local, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def late(*args):
+        nonlocal now
+        now = 11
+        return {'done': True, 'message': {'role': 'assistant',
+                'content': 'Examined the supplied source.\nVERDICT: CLEAN'}}
+
+    with pytest.raises(TimeoutError, match='UNREVIEWED'):
+        local.review(*repo, 'diff', 'gemma', 'http://localhost', 16384, 10, late,
+                     source_context={'file.py': 'original'})
+
+
+@pytest.mark.chaos
+def test_no_more_tools_at_deadline(repo, monkeypatch):
+    now = 0
+    monkeypatch.setattr(local, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def first(*args):
+        nonlocal now
+        now = 10
+        return 'original'
+
+    monkeypatch.setattr(local, 'read_file', first)
+    monkeypatch.setattr(local, 'search', lambda *args: pytest.fail('tool started after deadline'))
+    calls = [{'function': {'name': name, 'arguments': {}}} for name in ('read_file', 'search')]
+    with pytest.raises(TimeoutError, match='UNREVIEWED'):
+        local.review(*repo, 'diff', 'gemma', 'http://localhost', 16384, 10,
+                     lambda *args: {'done': True, 'message': {'role': 'assistant', 'tool_calls': calls}})
+
+
+@pytest.mark.chaos
+def test_stalled_generation_is_interrupted_and_timer_released(repo):
+    handler = signal.getsignal(signal.SIGALRM)
+
+    def stalled(*args):
+        try:
+            time.sleep(0.5)
+        except OSError:
+            pytest.fail('a connection retry swallowed the deadline')
+        pytest.fail('transport outlived its budget')
+
+    with pytest.raises(TimeoutError, match='UNREVIEWED'):
+        local.review(*repo, 'diff', 'gemma', 'http://localhost', 16384, 0.05, stalled)
+    assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+    assert signal.getsignal(signal.SIGALRM) == handler
+
+
+@pytest.mark.chaos
+@pytest.mark.parametrize('delivery', ['handler', 'pending', 'elapsed'])
+def test_alarm_during_cleanup_is_unreviewed(repo, monkeypatch, capsys, delivery):
+    handler = signal.getsignal(signal.SIGALRM)
+    set_timer = signal.setitimer
+    now = 0
+    monkeypatch.setattr(local, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def deliver_on_disarm(which, delay):
+        nonlocal now
+        result = set_timer(which, delay)
+        if delay == 0:
+            if delivery == 'pending':
+                return (0, 0)  # Timer fired but Python hasn't handled the signal yet.
+            if delivery == 'elapsed':
+                now = 10
+            else:
+                signal.raise_signal(signal.SIGALRM)
+        return result
+
+    def completed(*args):
+        return {'done': True, 'message': {'role': 'assistant', 'content': 'VERDICT: CLEAN'}}
+
+    monkeypatch.setattr(signal, 'setitimer', deliver_on_disarm)
+    monkeypatch.setattr(local, 'main', lambda argv: local.review(
+        *repo, 'diff', 'gemma', 'http://localhost', 16384, 10, completed,
+        source_context={'file.py': 'original'}))
+    try:
+        assert local.cli([]) == 2
+        assert 'UNREVIEWED' in capsys.readouterr().err
+        assert signal.getsignal(signal.SIGALRM) == handler
+        assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+    finally:
+        signal.signal(signal.SIGALRM, handler)
+
+
 def test_unposted_completed_reviews_spend_budget_without_double_counting(tmp_path):
     import json
     for i, status in enumerate(['CLEAN', 'FINDINGS', 'UNREVIEWED', 'CLEAN']):
@@ -192,7 +378,7 @@ def test_cli_missing_local_objects_reports_unreviewed(repo, monkeypatch, capsys,
     monkeypatch.setattr(gate, 'pr_rounds', lambda *a: gate.CodexRounds())
     monkeypatch.setattr(local, 'gate_module', lambda: gate)
     monkeypatch.setattr(local, 'pr_info', lambda *a: {
-        'state': 'OPEN', 'headRefOid': head, 'baseRefOid': head})
+        'state': 'OPEN', 'headRefOid': head, 'baseRefOid': head, 'baseRefName': 'master'})
     monkeypatch.setattr(local, 'api', lambda *a: {
         'details': {'format': 'gguf'}, 'capabilities': ['tools'],
         'model_info': {'general.architecture': 'gemma4', 'gemma4.context_length': 131072}})
@@ -218,9 +404,22 @@ def test_cloud_models_are_rejected_before_source_is_sent(model, metadata):
         local.local_model_architecture(model, metadata)
 
 
-def test_validated_local_architecture_does_not_depend_on_alias():
-    assert local.local_model_architecture('custom-alias', {'details': {'format': 'gguf'},
-        'model_info': {'general.architecture': 'gemma4'}, 'capabilities': ['tools']}) == 'gemma4'
+@pytest.mark.parametrize('fmt, arch', [
+    ('gguf', 'gemma4'),
+    ('safetensors', 'gemma4'),
+    ('safetensors', 'muse_glimmer'),
+])
+def test_validated_local_architecture_does_not_depend_on_alias(fmt, arch):
+    assert local.local_model_architecture('custom-alias', {'details': {'format': fmt},
+        'model_info': {'general.architecture': arch}, 'capabilities': ['tools']}) == arch
+
+
+@pytest.mark.parametrize('fmt', [None, '', 'onnx', 'cloud'])
+def test_unsupported_local_model_format_is_rejected(fmt):
+    details = {} if fmt is None else {'format': fmt}
+    with pytest.raises(ValueError, match='GGUF or safetensors'):
+        local.local_model_architecture('custom-alias', {'details': details,
+            'model_info': {'general.architecture': 'gemma4'}, 'capabilities': ['tools']})
 
 
 def budget_receipt(tmp_path, name, **fields):

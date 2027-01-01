@@ -312,7 +312,7 @@ async def test_what_is_missing_is_described_without_a_service_this_server_does_n
 
     def told() -> str:
         notes = [str(host) for host in list_inference_hosts(include_unconfigured=True) if "host-adapter" in host["host_id"]]
-        assert len(notes) == 4
+        assert len(notes) == 7
         return json.dumps([inference_extensions(), consultation._thorough_not_configured_recovery(), notes,
                            consultation._availability_skip("claude:host-adapter")])
 

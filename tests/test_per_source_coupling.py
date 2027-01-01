@@ -160,7 +160,7 @@ class TestBehavioralObsSourceDisclosure:
         m.process_update(dict(BASE))
         assert m._behavioral_obs_source in ("behavioral_sensor", "continuity_fallback")
 
-    def test_source_survives_a_save_load_round_trip(self, monkeypatch):
+    def test_source_survives_a_save_load_round_trip(self, monkeypatch, tmp_path):
         """The label must reach the persisted snapshot, not just live memory.
 
         Exercises save_persisted_state() rather than re-implementing the
@@ -168,18 +168,18 @@ class TestBehavioralObsSourceDisclosure:
         that comes back from a restart unable to say what it observed.
         """
         import json
+        import sys
         from pathlib import Path
-        from src._imports import ensure_project_root
+        import src._imports as _imports
 
+        monkeypatch.setattr(_imports, "_project_root", tmp_path)
+        monkeypatch.setattr(sys, "path", list(sys.path))
         monkeypatch.setenv("UNITARES_SENSOR_COUPLING", "behavioral_only")
         m = UNITARESMonitor(agent_id="obs_src_persist", load_state=False)
         _run(m, "physical")
         m.save_persisted_state()
 
-        state_file = (Path(ensure_project_root()) / "data" / "agents"
+        state_file = (Path(tmp_path) / "data" / "agents"
                       / "obs_src_persist_state.json")
-        try:
-            written = json.loads(state_file.read_text())
-            assert written["behavioral_eisv"]["obs_source"] == "physical"
-        finally:
-            state_file.unlink(missing_ok=True)
+        written = json.loads(state_file.read_text())
+        assert written["behavioral_eisv"]["obs_source"] == "physical"

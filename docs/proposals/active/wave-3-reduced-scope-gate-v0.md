@@ -351,7 +351,7 @@ integration).
   unchanged and now better evidenced (five releases in late July 2026 plus a major in August is
   decisive against "no maintainer responsiveness"), but **desk evidence cannot discharge
   criterion 7**, which requires a hands-on streaming spike. Full refresh in
-  `beam-wave-3-handler-dispatch.md` §v0.3.5 item 3.
+  `beam-wave-3-handler-dispatch.md` §0 (C); the original v0.3.5 item 3 is at [commit `20cf4efe9`](https://github.com/cirwel/unitares/blob/20cf4efe964766e0a10764a960c2e42a14b3daf8/docs/proposals/active/beam-wave-3-handler-dispatch.md).
 
 ---
 
@@ -436,7 +436,7 @@ That makes the observation unfalsifiable in one direction:
 the gate's own reasoning: a policy artifact read as evidence about work. State 3 (*not recorded,
 and by design cannot be*) presented as state 4 (*genuinely absent*).
 
-**Where it propagates.** `beam-wave-3-handler-dispatch.md:15` and
+**Where it propagates.** `beam-wave-3-handler-dispatch.md` §"Why criterion 8 is halted today" and
 `../archive/wave-3-go-decision-2026-08-16.md` both say the (D) halt "is satisfied by its first clause
 alone" **on exactly this observation** — the latter citing `git log --all` across 245 remote
 branches and a GitHub API 404 as two independent verifications. They are not independent; they

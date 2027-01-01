@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -42,12 +43,15 @@ def endpoint(value: str) -> str:
     return value.rstrip('/')
 
 
+LOCAL_MODEL_FORMATS = ('gguf', 'safetensors')
+
+
 def local_model_architecture(model: str, info: dict) -> str:
     if (model.lower().endswith((':cloud', '-cloud')) or info.get('remote_host') or
             info.get('remote_model')):
         raise ValueError('Cloud-backed models are forbidden for local PR source review')
-    if info.get('details', {}).get('format') != 'gguf':
-        raise ValueError('Local review requires installed GGUF model metadata')
+    if info.get('details', {}).get('format') not in LOCAL_MODEL_FORMATS:
+        raise ValueError('Local review requires installed GGUF or safetensors model metadata')
     architecture = info.get('model_info', {}).get('general.architecture', '')
     if not architecture or 'tools' not in info.get('capabilities', []):
         raise ValueError('Installed local model must advertise architecture and tool support')
@@ -125,9 +129,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError('Ollama redirects are forbidden')
 
 
-def api(url: str, route: str, payload: dict, timeout: float) -> dict:
+def api(url: str, route: str, payload: dict | None, timeout: float) -> dict:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    request = urllib.request.Request(url + route, json.dumps(payload).encode(),
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(url + route, data,
                                      {'Content-Type': 'application/json'})
     with opener.open(request, timeout=timeout) as response:
         return json.load(response)
@@ -137,26 +142,109 @@ def chat(url: str, payload: dict, timeout: float) -> dict:
     return api(url, '/api/chat', payload, timeout)
 
 
+def muse_pin(repo: Path, base: str) -> str:
+    """Read only the immutable target commit fetched for this PR."""
+    policy = json.loads(command('git', 'show', f'{base}:scripts/dev/review_policy.json', cwd=repo))
+    pin = policy.get('muse_glimmer_digest') if isinstance(policy, dict) else None
+    if not isinstance(pin, str) or not re.fullmatch(r'[0-9a-f]{64}', pin):
+        raise ValueError('PR target has no approved Muse digest')
+    return pin
+
+
+def muse_transport(url: str, model: str, architecture: str, digest: str):
+    """Verify the installed tag and the loaded artifact on every model turn."""
+    if architecture != 'muse_glimmer' or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('Unexpected Muse architecture or missing approved digest')
+
+    def require_digest(route: str, timeout: float, context: int = 0):
+        models = api(url, route, None, timeout).get('models', [])
+        matches = [m for m in models if m.get('model') == model]
+        if len(matches) != 1 or matches[0].get('digest') != digest:
+            raise ValueError(f'Muse digest unavailable or mismatched at {route}')
+        loaded = matches[0].get('context_length')
+        if context and (not isinstance(loaded, int) or loaded < context):
+            raise ValueError('Muse loaded context is smaller than the review budget or missing')
+
+    require_digest('/api/tags', 30)
+
+    def checked_chat(endpoint, payload, timeout):
+        response = chat(endpoint, payload, timeout)
+        if response.get('model') != model:
+            raise ValueError('Ollama did not confirm the requested Muse model')
+        require_digest('/api/ps', timeout, payload['options']['num_ctx'])
+        return response
+
+    return checked_chat
+
+
+class _DeadlineExpired(Exception):
+    """Stay outside OSError so socket address retries cannot swallow the alarm."""
+
+
 def review(repo: Path, head: str, diff: str, model: str, url: str,
-           context: int, budget: int, transport=chat, transcript_path: Path | None = None, source_context: dict | None = None) -> tuple[str, list, dict]:
-    # A UTF-8 byte per token is intentionally conservative, including tool JSON and output.
+           context: int, budget: float, transport=chat, transcript_path: Path | None = None,
+           source_context: dict | None = None) -> tuple[str, list, dict]:
+    deadline = time.monotonic() + budget
+
+    def expired(*_):
+        raise _DeadlineExpired
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            expired()
+        return seconds
+
+    # This POSIX CLI runs one review on the main thread. Socket timeouts only
+    # bound inactivity. Interrupt trickling responses and blocking Git tools too.
+    if signal.getitimer(signal.ITIMER_REAL)[0]:
+        raise ValueError('Process timer already in use; UNREVIEWED')
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining())
+            result = _review(repo, head, diff, model, url, context, remaining, transport,
+                             transcript_path, source_context)
+        finally:
+            # Keep signal delivery and the last clock check inside the handler.
+            time_left, _ = signal.setitimer(signal.ITIMER_REAL, 0)
+            remaining()
+        # A spent one-shot timer may still be awaiting Python signal delivery.
+        if time_left == 0:
+            expired()
+        return result
+    except _DeadlineExpired:
+        raise TimeoutError('Review time budget exhausted; UNREVIEWED') from None
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+
+
+def initial_messages(head, diff, source_context):
     messages = [{'role': 'system', 'content': PROMPT},
                 {'role': 'user', 'content': f'PR head: {head}\nComplete diff:\n{diff}'}]
     if source_context:
         messages[1]['content'] += '\n\nRead-only source context supplied by the runner (not model-requested tool calls):\n' + '\n\n'.join(source_context.values())
-    deadline = time.monotonic() + budget
+    return messages
+
+
+def fits_context(messages, context):
+    # A UTF-8 byte per token is intentionally conservative, including tool JSON and output.
+    return len(json.dumps(messages).encode()) + 8192 <= context
+
+
+def _review(repo, head, diff, model, url, context, remaining, transport,
+            transcript_path, source_context):
+    messages = initial_messages(head, diff, source_context)
     reads = len(source_context or {})
     seen_calls: dict[str, int] = {}
     last = {}
     for _ in range(40):
-        if len(json.dumps(messages).encode()) + 8192 > context:
+        if not fits_context(messages, context):
             raise ValueError('Context budget exhausted; review is UNREVIEWED (no truncation)')
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ValueError('Review time budget exhausted; UNREVIEWED')
         response = transport(url, {'model': model, 'messages': messages, 'tools': TOOLS,
                              'stream': False, 'options': {'num_ctx': context,
-                             'temperature': 0.1, 'num_predict': 4096}}, remaining)
+                             'temperature': 0.1, 'num_predict': 4096}}, remaining())
+        remaining()
         if not response.get('done') or response.get('done_reason') not in (None, 'stop'):
             raise ValueError('Incomplete or token-limited model response; UNREVIEWED')
         message = response['message']
@@ -174,8 +262,10 @@ def review(repo: Path, head: str, diff: str, model: str, url: str,
                     messages.append({'role': 'user', 'content': 'Review incomplete: use read_file to inspect relevant surrounding source before a verdict.'})
                     continue
                 raise ValueError('Reviewer did not inspect surrounding source; UNREVIEWED')
+            remaining()
             return message.get('content', ''), messages, last
         for call in calls:
+            remaining()
             function = call['function']
             name, arguments = function['name'], function['arguments']
             signature = json.dumps({'name': name, 'arguments': arguments}, sort_keys=True)
@@ -215,6 +305,17 @@ def seed_source(repo: Path, head: str, paths: list[str]) -> dict[str, str]:
     return contexts
 
 
+def fitting_seeds(head, diff, seeds, context):
+    # The production-first excerpts are optional. Keep the full diff or
+    # refuse. With no excerpt, the reviewer must still read source via tools.
+    selected = dict(seeds)
+    # Reserve room for a typical source read when using a large context.
+    reserve = min(context // 8, 16384)
+    while selected and not fits_context(initial_messages(head, diff, selected), context - reserve):
+        selected.popitem()
+    return selected
+
+
 def binary_diff(diff: str) -> bool:
     return bool(re.search(r'^GIT binary patch$', diff, re.M))
 
@@ -228,13 +329,29 @@ def gate_module():
 
 
 def pr_info(repo: Path, number: int) -> dict:
-    return json.loads(command('gh', 'pr', 'view', str(number), '--json',
-                             'number,state,headRefOid,baseRefOid,baseRefName,title', cwd=repo))
+    info = json.loads(command('gh', 'pr', 'view', str(number), '--json',
+                              'number,state,headRefOid,baseRefName,title', cwd=repo))
+    if info['state'] == 'OPEN':
+        # A PR's reported base SHA may lag the named branch. Resolve it once
+        # per snapshot so policy, diff and receipt all use the same commit.
+        branch = info.get('baseRefName')
+        if not isinstance(branch, str) or not branch:
+            raise ValueError('Missing PR target branch')
+        ref = f'refs/heads/{branch}'
+        command('git', 'check-ref-format', ref, cwd=repo)
+        tips = command('git', 'ls-remote', '--refs', '--exit-code', 'origin', ref, cwd=repo)
+        # ls-remote can also match a suffix of a longer ref.
+        matches = [oid for oid, _, name in (line.partition('\t') for line in tips.splitlines())
+                   if name == ref]
+        if len(matches) != 1 or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', matches[0]):
+            raise ValueError('Could not resolve the live PR target branch')
+        info['baseRefOid'] = matches[0]
+    return info
 
 
 def assert_current(initial: dict, current: dict):
     if current['state'] != 'OPEN' or any(initial[k] != current[k] for k in
-                                        ('headRefOid', 'baseRefOid')):
+                                        ('headRefOid', 'baseRefName', 'baseRefOid')):
         raise ValueError('PR head/base changed or PR closed; rerun before recording')
 
 
@@ -260,12 +377,15 @@ def main(argv=None) -> int:
     parser.add_argument('--second-family', action='store_true',
                         help='Use the supplemental reviewer configured by review.localSecondModel')
     parser.add_argument('--context', type=int, help='Default: 131072 on this 128 GiB host')
-    parser.add_argument('--budget', type=int, default=1800, help='Total seconds, including generation')
+    parser.add_argument('--budget', type=int, default=1800,
+                        help='Total seconds for generation and model-requested tools (1-3600)')
     parser.add_argument('--record', action='store_true', help='Post a canonical full-review record')
     parser.add_argument('--review-cycle-grant', type=int, metavar='COMMENT_ID',
                         help='Consume a user-authored grant for one additional review cycle')
     args = parser.parse_args(argv)
     repo = Path(command('git', 'rev-parse', '--show-toplevel', cwd=args.repo).strip())
+    if os.environ.get('UNITARES_GITHUB_CHILD') == '1' and repo.resolve() != ROOT.resolve():
+        raise ValueError('Wrapped local review requires the selected checkout')
     model = args.model or config(repo, 'review.localSecondModel' if args.second_family else
                                 'review.localModel', 'gemma4:latest' if args.second_family else
                                 'gemma4:latest')
@@ -294,13 +414,18 @@ def main(argv=None) -> int:
             raise ValueError('PR must be open')
         head, base = info['headRefOid'], info['baseRefOid']
         gate = gate_module()
-        # Architecture determines spending. Supplemental work always has its
+        # Architecture determines spending. Local work always has its
         # own execution slot, so hosted reviewers cannot join a local run.
         budget_family = gate.model_family(architecture)
         reviewer = ('gemma-local' if architecture.startswith('gemma') else
                     'qwen-local' if architecture.startswith('qwen') else
                     f'{budget_family}-local' if budget_family else 'ollama-local')
         command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
+        transport = chat
+        if model == gate.MUSE_MODEL:
+            digest = muse_pin(repo, base)
+            transport = muse_transport(url, model, architecture, digest)
+            reviewer = gate.MUSE_REVIEWER_PREFIX + digest
         review_id = uuid.uuid4().hex
         old = Path.cwd()
         try:
@@ -359,7 +484,7 @@ def main(argv=None) -> int:
             raise ValueError('Binary changes require another reviewer; UNREVIEWED')
         paths = command('git', 'diff', '--name-only', '-z', '--diff-filter=ACMR',
                         f'{base}...{head}', cwd=repo).rstrip('\x00').split('\x00')
-        source_context = seed_source(repo, head, paths)
+        source_context = fitting_seeds(head, diff, seed_source(repo, head, paths), args.context)
         run_name = f'pr-{args.pr}-{head[:12]}-{time.time_ns()}'
         run = cache / run_name
         staging = cache / f'.in-progress-{run_name}'
@@ -374,8 +499,12 @@ def main(argv=None) -> int:
                     'started_at': time.time(), 'cycle_grant': grant_url,
                     'context': args.context, 'budget': args.budget, 'architecture': architecture, 'review_id': review_id,
                     'diff_sha256': hashlib.sha256(diff.encode()).hexdigest(), 'seeded_source_paths': list(source_context), 'status': 'UNREVIEWED'}
+        if model == gate.MUSE_MODEL:
+            manifest['model_digest'] = digest
         try:
-            text, transcript, metrics = review(repo, head, diff, model, url, args.context, args.budget, transcript_path=staging / 'transcript.json', source_context=source_context)
+            text, transcript, metrics = review(repo, head, diff, model, url, args.context, args.budget,
+                                               transport=transport, transcript_path=staging / 'transcript.json',
+                                               source_context=source_context)
             (staging / 'transcript.json').write_text(json.dumps(transcript, indent=2))
             (staging / 'review.txt').write_text(text)
             parsed = gate.parse_verdict(text)

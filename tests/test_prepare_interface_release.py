@@ -17,6 +17,7 @@ def repo(tmp_path, monkeypatch):
         (tmp_path / p).mkdir(parents=True)
     (tmp_path / "src/interface_contract.py").write_text('INTERFACE_CONTRACT_VERSION = "1.33.0"\n')
     (tmp_path / "docs/INTERFACE_CONTRACT.md").write_text('Current version `1.33.0`\n')
+    (tmp_path / "docs/INTERFACE_CHANGELOG.md").write_text('# History\n\n## 1.33.0 (2026-10-12)\n\nEarlier.\n')
     (tmp_path / "docs/interface-contract.v1.json").write_text('{"version":"1.33.0"}\n')
     monkeypatch.setattr(release, "affected_skills", lambda root, sources: {"knowledge-graph": sorted(sources)})
     return tmp_path
@@ -35,7 +36,7 @@ def test_dry_run_is_nonmutating_and_lists_all_destinations(repo):
     before = snapshot(repo)
     result = run(repo, dry_run=True)
     assert snapshot(repo) == before
-    assert len(result['files']) == 4
+    assert len(result['files']) == 5
     assert 'src/interface_contract.py' in result['skills_to_recheck']['knowledge-graph']
 
 
@@ -46,7 +47,9 @@ def test_generation_writes_consistent_version_and_dated_note(repo, monkeypatch):
     monkeypatch.setattr(release.subprocess, 'check_output', generate)
     run(repo)
     assert json.loads((repo / 'docs/interface-contract.v1.json').read_text())['version'] == '1.34.0'
-    assert '## 1.34.0 (2026-10-13)' in (repo / 'docs/INTERFACE_CONTRACT.md').read_text()
+    assert '## 1.34.0 (2026-10-13)' in (repo / 'docs/INTERFACE_CHANGELOG.md').read_text()
+    assert '## 1.34.0' not in (repo / 'docs/INTERFACE_CONTRACT.md').read_text()
+    assert 'version `1.34.0`' in (repo / 'docs/INTERFACE_CONTRACT.md').read_text()
     assert (repo / 'docs/changelog.d/changed-preview.md').exists()
 
 
@@ -81,3 +84,21 @@ def test_real_sidecar_sources_are_discovered():
     assert 'knowledge-graph' in impacted
     assert all(paths == ['unitares/src/mcp_handlers/middleware/envelope_step.py']
                for paths in impacted.values())
+
+
+def test_missing_history_is_created_with_its_header(repo, monkeypatch):
+    (repo / 'docs/INTERFACE_CHANGELOG.md').unlink()
+    monkeypatch.setattr(release.subprocess, 'check_output', lambda *a, **kw: b'{"version":"1.34.0"}\n')
+    run(repo)
+    history = (repo / 'docs/INTERFACE_CHANGELOG.md').read_text()
+    assert history.startswith('# UNITARES interface contract: version history\n')
+    assert history.rstrip().split('\n## ')[-1].startswith('1.34.0 (2026-10-13)')
+
+
+def test_failed_generation_removes_a_history_it_created(repo, monkeypatch):
+    (repo / 'docs/INTERFACE_CHANGELOG.md').unlink()
+    before = snapshot(repo)
+    monkeypatch.setattr(release.subprocess, 'check_output', lambda *a, **kw: b'not json')
+    with pytest.raises(ValueError):
+        run(repo)
+    assert snapshot(repo) == before

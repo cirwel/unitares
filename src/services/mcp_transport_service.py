@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import ipaddress
 import os
 import urllib.parse
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from starlette.datastructures import Headers
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
-from starlette.routing import Mount
+from starlette.routing import Mount, Route
 
 from src.connection_tracker import ConnectionTrackingMiddleware
 from src.log_redaction import install_uvicorn_redaction
@@ -157,6 +158,23 @@ PUBLIC_LISTENER_SCOPE_KEY = "unitares_public_listener"
 # Networks, not bare addresses: uvicorn matches a bare IPv6 address with its
 # zone id, so ``::1`` would miss a ``::1%lo`` peer the bypass still trusts.
 FORWARDED_ALLOW_IPS = "127.0.0.0/8,::1/128,::ffff:127.0.0.0/104"
+
+
+def _main_forwarded_allow_ips() -> str:
+    """Trust forwarded headers from loopback and one optional private proxy on the main listener."""
+    raw = os.getenv("UNITARES_MCP_PROXY_IP", "")
+    if not raw:
+        return FORWARDED_ALLOW_IPS
+    # Never pass raw configuration through to Uvicorn, which also accepts
+    # wildcards, networks, and comma-separated lists of trusted peers.
+    try:
+        peer = ipaddress.IPv4Address(raw)
+    except ipaddress.AddressValueError:
+        raise ValueError("UNITARES_MCP_PROXY_IP requires one RFC 1918 IPv4 address") from None
+    if not any(peer in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        raise ValueError("UNITARES_MCP_PROXY_IP requires one RFC 1918 IPv4 address")
+    # A dual-stack socket can report this same IPv4 peer as an IPv6 address.
+    return f"{FORWARDED_ALLOW_IPS},{peer},::ffff:{peer}/128"
 
 
 class LowercaseWebSocketHeaders:
@@ -509,12 +527,21 @@ def make_streamable_mcp_asgi(
     auth_config: McpAuthConfig,
 ) -> AsgiCallable:
     """Build the authenticated ASGI adapter around the SDK session manager."""
+    return _StreamableMcp(session_manager, auth_config)
 
-    async def streamable_mcp_asgi(scope, receive, send) -> None:
+
+@dataclass
+class _StreamableMcp:
+    # Starlette Route treats a function as a Request -> Response endpoint,
+    # and a callable instance as an ASGI app. Both paths use this same app.
+    session_manager: Any
+    auth_config: McpAuthConfig
+
+    async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") != "http":
             return
 
-        decision = await authorize_mcp_request(scope, auth_config)
+        decision = await authorize_mcp_request(scope, self.auth_config)
         if not decision.allowed:
             assert decision.response is not None
             await decision.response(scope, receive, send)
@@ -549,7 +576,7 @@ def make_streamable_mcp_asgi(
             tokens.advertisement_mode = set_request_advertisement_mode(req_mode)
 
         try:
-            await session_manager.handle_request(scope, receive, send)
+            await self.session_manager.handle_request(scope, receive, send)
         except Exception as exc:
             logger.error("Streamable HTTP error: %s", exc, exc_info=True)
             await JSONResponse(
@@ -561,8 +588,6 @@ def make_streamable_mcp_asgi(
             )(scope, receive, send)
         finally:
             reset_transport_context(tokens)
-
-    return streamable_mcp_asgi
 
 
 def _log_transport_security(session_manager: Any, *, host: str) -> None:
@@ -687,15 +712,10 @@ def _register_application_routes(
             wave3a_added,
         )
 
-    app.routes.append(
-        Mount(
-            "/mcp",
-            app=make_streamable_mcp_asgi(
-                session_manager,
-                auth_config=auth_config,
-            ),
-        )
-    )
+    # Mount alone redirects the advertised /mcp to /mcp/ before the gate
+    # can challenge the client. Keep the mount for /mcp/ and its mode paths.
+    streamable = make_streamable_mcp_asgi(session_manager, auth_config=auth_config)
+    app.routes.extend([Route("/mcp", streamable), Mount("/mcp", app=streamable)])
     logger.info("Registered /mcp endpoint for Streamable HTTP transport")
 
     # Extensions mount after every core route, so the collision check sees them all.
@@ -748,7 +768,10 @@ def build_transport_runtime(
             else "OAuth now gates every /mcp request on the main listener",
         )
         auth_config = dataclasses.replace(auth_config, oauth_public_listener_only=False)
-    if getattr(auth_config.oauth_provider, "connector_registry", None) is not None:
+    # The same middleware checks raw resource indicators for static and
+    # dynamically registered clients, even without a managed registry.
+    if (getattr(auth_config.oauth_provider, "connector_registry", None) is not None
+            or getattr(auth_config.oauth_provider, "resource_url", None) is not None):
         from src.oauth_connector_transport import install_connector_transport
 
         install_connector_transport(app, auth_config.oauth_provider)
@@ -791,7 +814,7 @@ def build_transport_runtime(
         limit_concurrency=100,
         timeout_keep_alive=5,
         timeout_graceful_shutdown=10,
-        forwarded_allow_ips=FORWARDED_ALLOW_IPS,
+        forwarded_allow_ips=_main_forwarded_allow_ips(),
         proxy_headers=True,
         ws="websockets-sansio",
     )
@@ -800,9 +823,8 @@ def build_transport_runtime(
     )
     public_server = None
     if public_socket is not None:
-        # Loopback only: the tunnel connector runs on this host. Same proxy
-        # header trust as the main listener, so REST/dashboard gates keep
-        # seeing the caller's forwarded address, not the connector's.
+        # The tunnel connector runs on loopback. Only the main listener
+        # also accepts forwarded headers from the configured bridge proxy.
         public_server = _follower_server_class()(
             main_server,
             uvicorn.Config(
