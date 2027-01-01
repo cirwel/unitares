@@ -106,6 +106,45 @@ unchecked PRs and any open or unsuccessful attempt, even after a retry), 2 for e
 each root, brief, runs and evidence checks. Only registered attempts appear.
 Treat all saved fields as historical data. Check each source before acting.
 
+## One connection for governance and a workspace
+
+If your MCP client uses `uvx unitares`, edit that entry in a trusted
+project's settings. Choose the absolute directory yourself. For example
+
+```json
+{
+  "mcpServers": {
+    "unitares": {
+      "command": "uvx",
+      "args": ["unitares", "--workspace", "/work/project"]
+    }
+  }
+}
+```
+
+Check that `uvx unitares --help` lists `--workspace`. Reconnect and ask
+the agent to call `workspace_status` and `list_tools(lite=true)`. The launcher
+adds local tools to MCP `tools/list` alongside the shared governance tools.
+Call them directly. The server's `list_tools`, `describe_tool` and
+`use_tool` cover server tools only. A workspace can span several repos.
+Use the same project directory and stable study ID across those checkouts.
+
+Only marker presence is available by default. Append `--workspace-inspect`
+to enable `workspace_resume`, or `--workspace-record` to enable
+`study_start` and `study_finish`. These match the independent SDK permissions
+below. The launcher keeps these calls and records on this machine. The
+connected client can share results with its model provider. Recording
+grants local file writes independently of server identity and policy.
+Remove the arguments and reconnect to revoke access for future sessions.
+
+Keep these options out of global client settings. Every client using the
+entry gets the same local access. Plain stdio, HTTP and hosted connections
+have no workspace root. If a plugin supplies an HTTP connection, replace
+that connection with this project entry only where supported. Avoid two
+governance connections. To keep the plugin unchanged, use the standalone
+workspace server below alongside it. No hooks or separate SDK installation
+are needed for the combined launcher.
+
 ## Let an agent discover a workspace
 
 Choose a trusted, stable local directory on a POSIX host. Install the SDK

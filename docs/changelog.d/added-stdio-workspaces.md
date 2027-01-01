@@ -1,0 +1,1 @@
+- **Local workspace tools on the governance connection.** Configure a project’s stdio command as `uvx unitares --workspace /absolute/root` to discover local markers alongside governance tools. Inspection and recording have separate opt-ins. The shared HTTP service receives no project filesystem access.
