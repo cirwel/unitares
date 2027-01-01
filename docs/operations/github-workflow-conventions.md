@@ -520,6 +520,13 @@ provider limits, required family coverage and CI remain authoritative.
     back to the unseparated delta. Upstream file count is not expanded PR scope,
     and an empty author delta does not prove prior reasoning holds; reviewers
     may decline uncertain scope.
+  - **Severity evidence:** Each declared finding needs a title starting with
+    `[P2]` or `[P3]` or the matching badge for a bounded follow-up. Each
+    native inline comment needs its own title. Missing, extra or conflicting
+    titles require full review. Labels in prose cannot supply a missing title.
+    The gate recognizes two literal examples in explanations, the full
+    `[P0]/[P1]/[P2]/[P3]` scale and negative observations such as “no line
+    starts with a `[P0]` label”. Other P0/P1 mentions require full review.
   - **Scope & receipts:** Bounded follow-ups must preserve original design and
     security assumptions (reviewer confirms scope and inspects every changed
     line). Material behavior/trust-boundary changes, invalidated reasoning,

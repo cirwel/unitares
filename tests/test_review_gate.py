@@ -6062,6 +6062,71 @@ def test_full_rounds_deduplicate_receipts_and_exclude_failed_fix_dispositions():
     assert rg.codex_rounds(comments, [], []).count == 2
 
 
+@pytest.mark.parametrize("n, text, eligible", [
+    (1, "**[P3] Small omission**\nThe prompt omitted `[P0]/[P1]/[P2]/[P3]` examples.", True),
+    (2, "1. **[P2] First**\n2. [P3] Second\nNo line starts with a `[P0]` label.", True),
+    (1, "The finding mentions [P2] without a title.", False),
+    (2, "[P3] First\nUnclassified second refers to [P2].", False),
+    (2, "[P3] First\n> [P2] Quoted example\nSecond has no label.", False),
+    (2, "[P3] First\n~~~\n[P2] Code example\n~~~\nSecond has no label.", False),
+    (2, "[P3] First\n- > [P2] Quote\nSecond has no label.", False),
+    (1, "No title here.\n\n    [P2] Indented code", False),
+    (1, "No title here.\n\n\t[P3] Tab-indented code", False),
+    (1, "No title here.\n- ```\n  [P3] example\n  ```", False),
+    (1, "[P2] First\n[P3] Undeclared extra", False),
+    (1, "[P3] Minor\n[P1] Later blocker", False),
+    (1, "[P2] Ambiguous [P1] title", False),
+    (1, "[P3] Minor\nEscalated to [P1] after testing.", False),
+    (1, "[P3] Minor\nEscalated to `[P1]` after testing.", False),
+    (1, "[P2] Minor\nSeverity is `[P0]`.", False),
+    (1, "[P3] Minor\nPossible `[P0]/[P1]` issue.", False),
+    (1, "[P3] Minor\nOn re-reading, this should start with a `[P1]` label.", False),
+    (1, "[P3] Minor\nThis line starts with a `[P0]` badge.", False),
+    (1, "[P3] Minor\nNo example line starts with a `[P1]` label. Escalated to [P0].", False),
+    (1, "[P2] Minor\n2. `[P1]` unusual title", False),
+    (1, "[P0] Serious\nVerified `[P3]` example.", False),
+])
+def test_followup_severity_evidence(n, text, eligible):
+    source = full_record("old", "FINDINGS", n, False, "claude")
+    fix = full_record("new", "CLEAN", 0, False, "codex", scope="fix",
+                      from_head=source.head, from_key=source.key)
+    assert rg.fix_coverage_valid(fix, [_app_comment(source, text=text)]) is eligible
+
+
+@pytest.mark.parametrize("second, eligible", [
+    ("[P2] Second", True), ("Second mentions [P2] only in prose", False),
+    ("[P1] Serious", False), ("Unclassified\n[P2] Example", False),
+    ("[P3] Minor\nEscalated to `[P1]`.", False),
+    ("[P3] Minor\nThis should start with a `[P1]` label.", False),
+])
+def test_followup_requires_minor_title_per_native_comment(second, eligible):
+    head = "a" * 40
+    review, inline = _codex_review(1, head, "2026-10-13T20:00:00Z", findings=["P3", "P2"])
+    inline[0]["body"] += "\nNo example line starts with a `[P1]` label."
+    inline[1]["body"] = second
+    records = rg.native_records([], [review], inline, [], "old", head).records
+    fix = full_record("new", "CLEAN", 0, False, "claude", scope="fix",
+                      from_head=head, from_key="old")
+    assert rg.fix_coverage_valid(fix, [], records) is eligible
+
+
+@pytest.mark.parametrize("scope", ["full", "fix"])
+@pytest.mark.parametrize("text, eligible", [
+    ("[P2] Wording\nNo line starts with a `[P0]` label.", True),
+    ("Unclassified finding mentions [P2] in passing.", False),
+])
+def test_intermediate_review_checks_titles(scope, text, eligible, monkeypatch):
+    anchor = full_record("first", "CLEAN", 0, False, "claude")
+    middle = full_record("second", "FINDINGS", 1, False, "codex", head="c" * 40,
+                         scope=scope, from_head=anchor.head, from_key=anchor.key)
+    fix = full_record("last", "CLEAN", 0, False, "claude", head="d" * 40,
+                      scope="fix", from_head=anchor.head, from_key=anchor.key)
+    monkeypatch.setattr(rg, "_is_ancestor", lambda a, b: (a, b) in {
+        (anchor.head, middle.head), (middle.head, fix.head)})
+    comments = [_comment(anchor), _comment(middle, text=text)]
+    assert rg.fix_coverage_valid(fix, comments) is eligible
+
+
 @pytest.mark.parametrize('scope,source_severity,expected', [('full','P2',True), ('legacy','P2',False), ('full','P1',False)])
 def test_targeted_coverage_requires_full_minor_source(scope, source_severity, expected):
     source = full_record('old', 'FINDINGS', 1, False, 'codex', scope=scope)
@@ -6452,7 +6517,8 @@ def test_native_clean_receipt_after_unchanged_key_merge_uses_actual_source(carry
 
 
 def test_native_minor_findings_are_valid_targeted_source_but_not_current_full_family():
-    source=rg.Record('old','FINDINGS',1,False,'codex-native',text='1. a.py:1 [P2] bug\nTrigger input explanation.',head='a'*40,scope='full')
+    source=rg.Record('old','FINDINGS',1,False,'codex-native',text='1. a.py:1 [P2] bug\nTrigger input explanation.',head='a'*40,scope='full',
+                     inline_bodies=('[P2] bug\nTrigger input explanation.',))
     fix=full_record('new','CLEAN',0,False,'fix-verify:ollama:m',scope='fix',from_head='a'*40,from_key='old')
     assert not rg.fix_coverage_valid(fix,[])
     assert rg.fix_coverage_valid(fix,[],[source])
@@ -6463,7 +6529,8 @@ def test_native_minor_findings_are_valid_targeted_source_but_not_current_full_fa
 
 def test_native_targeted_verification_uses_real_source_before_spending(repo, monkeypatch):
     old=_git(repo,'rev-parse','HEAD');oldkey=rg.diff_key('master','HEAD')
-    source=rg.Record(oldkey,'FINDINGS',1,False,'codex-native',text='1. a.txt:1 [P2] bug',head=old,scope='full')
+    source=rg.Record(oldkey,'FINDINGS',1,False,'codex-native',text='1. a.txt:1 [P2] bug',head=old,scope='full',
+                     inline_bodies=('[P2] bug',))
     (repo/'a.txt').write_text('a fixed\n');_git(repo,'commit','-qam','fix');head=_git(repo,'rev-parse','HEAD')
     _git(repo,'config','review.verifier','ollama:m');monkeypatch.setattr(rg,'pr_comments',lambda *a:[])
     monkeypatch.setattr(rg,'read_native',lambda *a:rg.NativeReview([source]))
