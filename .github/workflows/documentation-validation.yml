@@ -54,10 +54,13 @@ jobs:
       # against the live registry with --require-registry.
       if: success()
       run: |
+        # A plain assignment fails the step under bash -e if the script
+        # fails; a pipe or a substitution inside echo would hide the exit.
+        version_output="$(python scripts/ops/version_manager.py)"
         {
           echo "## Documentation validation passed"
           echo ""
-          echo "- $(python scripts/ops/version_manager.py | head -1)"
+          echo "- ${version_output%%$'\n'*}"
           echo "- Checked: CI/Python version sync, version consistency, reader-facing documentation health."
           echo "- Tool inventory: enforced by the \`smoke\` job in the Tests workflow, not here."
         } >> "$GITHUB_STEP_SUMMARY"
