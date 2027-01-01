@@ -203,9 +203,10 @@ async def test_plain_stdio_adds_only_a_setup_hint(tmp_path, upstream):
             ("workspace_find", {"query": "sensitive"}),
             ("use_tool", {"tool_name": "workspace_find"}),
         ]:
-            assert (await client.call_tool(name, args)).model_dump(by_alias=True)[
-                "isError"
-            ]
+            rejected = (await client.call_tool(name, args)).model_dump(by_alias=True)
+            assert (
+                rejected["isError"] and "--workspace" in rejected["content"][0]["text"]
+            )
         assert not any(m["method"] == "tools/call" for m in upstream[1])
         assert [t.name for t in (await client.list_tools()).tools] == ["list_tools"]
 
@@ -378,7 +379,8 @@ async def test_registry_is_per_connection_and_read_only(tmp_path, upstream, insp
     ):
         hello = await client.initialize()
         assert (
-            "workspace_find" in hello.instructions
+            "No workspace markers" in hello.instructions
+            and "workspace_find" in hello.instructions
             and len(hello.instructions.encode()) <= 1400
         )
         tools = {t.name for t in (await client.list_tools()).tools}
@@ -403,9 +405,10 @@ async def test_registry_is_per_connection_and_read_only(tmp_path, upstream, insp
             ("workspace_find", {"study": "sample"}),
             ("use_tool", {"tool_name": "workspace_find"}),
         ]:
-            assert (await other.call_tool(name, args)).model_dump(by_alias=True)[
-                "isError"
-            ]
+            rejected = (await other.call_tool(name, args)).model_dump(by_alias=True)
+            assert (
+                rejected["isError"] and "unavailable" in rejected["content"][0]["text"]
+            )
     assert all(
         "workspace_find" not in str(m) and "sample" not in str(m) for m in messages
     )

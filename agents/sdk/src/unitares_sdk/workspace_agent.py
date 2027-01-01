@@ -118,7 +118,7 @@ def server(
         if not registry.is_absolute():
             raise ValueError("absolute registry path required")
         catalog = Registry.load(registry)
-        hint = "Study registry available. Call workspace_find."
+        hint += " Study registry available. Call workspace_find."
 
     app = MCPServer(
         "Workspace",

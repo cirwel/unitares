@@ -200,3 +200,16 @@ def test_no_matching_attempt_is_explicit(tmp_path):
     assert not Registry.model_validate(doc).find(study="new", root=root)["matches"][0][
         "needs_review"
     ]
+
+
+def test_standalone_registry_preserves_marker_hint(tmp_path):
+    from unitares_sdk.workspace_agent import server
+
+    root, path = sample(tmp_path)
+    for directory, expected in [
+        (root, "No local workspace markers found."),
+        (root / "results", "Local workspace found."),
+    ]:
+        instructions = server(directory, registry=path).instructions
+        assert instructions.startswith(expected)
+        assert "workspace_find" in instructions and "workspace_status" in instructions
