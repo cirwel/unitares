@@ -2682,20 +2682,30 @@ while read -r labelled_at n head last_act; do
     [ "$(q 'pending | length' <<<"$pr")" -eq 0 ] || continue
     failed_names=$(base_failure_names "$pr")
     log "#$n: $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE (no retry spent)"
+    kept_retried=0
     if [ "$has_retried" -eq 1 ]; then
-      if base_red_handed_back "$n" "${labelled_at:--}"; then
+      kept_retried=1
+      if [ -e "$BASE_RED_HANDBACKS_FILE" ] && [ ! -r "$BASE_RED_HANDBACKS_FILE" ]; then
+        log "#$n: hand-back record unreadable ($BASE_RED_HANDBACKS_FILE); $RETRIED_LABEL left on"
+      elif base_red_handed_back "$n" "${labelled_at:--}"; then
         log "#$n: $RETRIED_LABEL was already handed back once for this approval; left on"
       elif ! record_base_red_handback "$n" "${labelled_at:--}"; then
         log "#$n: could not record the hand-back ($BASE_RED_HANDBACKS_FILE); $RETRIED_LABEL left on"
       elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
         clear_retried_head "$n" || true
+        kept_retried=0
         log "#$n: $RETRIED_LABEL handed back; $BASE fails the same checks"
       else
         forget_base_red_handback "$n" || true
+        kept_retried=0  # tried again next tick, so the hand-back is still coming
         log "#$n: could not remove $RETRIED_LABEL; retried next tick"
       fi
     fi
-    notify "$n" base-red "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. It spends no retry on them and updates this PR once \`$BASE\` is green, when a failure of its own shows."
+    if [ "$kept_retried" -eq 1 ]; then
+      notify "$n" base-red-retried "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. \`$RETRIED_LABEL\` stays on (its one hand-back for this approval is used or could not be recorded), so the queue will not update this PR by itself. Once \`$BASE\` is green, remove \`$RETRIED_LABEL\` to give it a fresh run."
+    else
+      notify "$n" base-red "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. It spends no retry on them and updates this PR once \`$BASE\` is green, when a failure of its own shows."
+    fi
     record_observation "$pr" queued automation_broken base-red "waiting: $failed_names also failing on $BASE" "$last_act"
     continue
   fi

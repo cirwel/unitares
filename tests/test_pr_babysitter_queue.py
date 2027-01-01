@@ -2569,6 +2569,22 @@ def test_a_declared_draft_waits_for_the_base_before_the_infra_lane(tmp_path: Pat
     assert "runner" not in out
 
 
+def test_the_notice_says_whether_the_queue_will_update_the_pr(tmp_path: Path) -> None:
+    timelines = {9: _timeline(12)}
+    plain = _pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir(); second.mkdir()
+    notices = _notices(_run(first, [plain], timelines=timelines, base_checks=RED_BASE, PR_QUEUE_NOTIFY="1")[0])
+    assert len(notices) == 1 and "updates this PR once `master` is green" in notices[0]
+    retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
+    _run(second, [retried], timelines=timelines, base_checks=RED_BASE)  # spends the hand-back
+    calls, _ = _run(second, [retried], timelines=timelines, base_checks=RED_BASE, PR_QUEUE_NOTIFY="1")
+    notices = _notices(calls)
+    assert len(notices) == 1
+    assert "base-red-retried" in notices[0] and "will not update this PR by itself" in notices[0]
+    assert "updates this PR once" not in notices[0]
+
+
 def test_an_unreadable_base_falls_back_to_the_old_rule(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])],
                       base_checks="unreadable")
