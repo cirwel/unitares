@@ -374,7 +374,7 @@ def run_onboard(
     if with_bootstrap:
         arguments["initial_state"] = _build_bootstrap_initial_state()
 
-    raw = post_json(url, {"name": "onboard", "arguments": arguments}, timeout, auth_token)
+    raw = post_json(url, {"name": "start_session", "arguments": arguments}, timeout, auth_token)
     parsed = unwrap_tool_response(raw)
 
     if not is_successful_onboard(parsed):

@@ -76,7 +76,7 @@ _CONNECT_RETRYABLE = (
 )
 
 # Tools that must NOT get automatic session injection
-_IDENTITY_TOOLS = frozenset({"onboard", "identity"})
+_IDENTITY_TOOLS = frozenset({"start_session", "identity"})
 
 
 
@@ -598,8 +598,9 @@ class GovernanceClient:
 
         # A timed-out force_new may already have minted an identity. Hosts
         # without an idempotent recovery contract can disable retransmission.
-        raw = await self.call_tool("onboard", args, retry=retry)
-        _raise_if_guidance("onboard", raw)
+        args.setdefault("response_mode", "full")
+        raw = await self.call_tool("start_session", args, retry=retry)
+        _raise_if_guidance("start_session", raw)
         self._capture_identity(raw)
         # Kept off the model so callers that never look still get it verbatim;
         # OnboardResult surfaces the same dict as a typed field.

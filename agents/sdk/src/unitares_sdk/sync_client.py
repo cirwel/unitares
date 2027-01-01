@@ -53,7 +53,7 @@ _CONSULT_CLIENT_TIMEOUT_S = 495.0
 # (deprecated 2026-10-16, pruned in interface contract 4.0.0); use consult().
 
 # Tools that must NOT get automatic session injection
-_IDENTITY_TOOLS = frozenset({"onboard", "identity"})
+_IDENTITY_TOOLS = frozenset({"start_session", "identity"})
 
 
 class SyncGovernanceClient:
@@ -157,7 +157,8 @@ class SyncGovernanceClient:
         if force_new:
             args["force_new"] = True
         args.update(kwargs)
-        raw = self.call_tool("onboard", args)
+        args.setdefault("response_mode", "full")
+        raw = self.call_tool("start_session", args)
         self._capture_identity(raw)
         # RFC §7.13: capture resident name for substrate emission (mirrors UnitaresClient).
         self.resident_name = name

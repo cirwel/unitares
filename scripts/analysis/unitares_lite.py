@@ -113,7 +113,7 @@ def onboard_cmd(name=None):
     if name:
         args["name"] = name
     
-    result = call_tool("onboard", args)
+    result = call_tool("start_session", args)
     
     if result.get("success"):
         agent_id = result.get("agent_id") or result.get("result", {}).get("agent_id")

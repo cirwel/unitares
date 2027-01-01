@@ -258,7 +258,7 @@ def _build_h3_payloads(
                 "memory_identity_distinction": True,
             },
         ),
-        {"name": "onboard", "arguments": onboard_args},
+        {"name": "start_session", "arguments": onboard_args},
         _process_update_payload(
             comparison_key=comparison_key,
             task_label=spec.title,

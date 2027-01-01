@@ -61,10 +61,10 @@ class TestSessionInjection:
         assert "continuity_token" not in result
         assert result["response_text"] == "hi"
 
-    def test_skips_injection_for_onboard(self):
+    def test_skips_injection_for_start_session(self):
         client = GovernanceClient()
         client.client_session_id = "sid-123"
-        result = client._inject_session("onboard", {"name": "Test"})
+        result = client._inject_session("start_session", {"name": "Test"})
         assert "client_session_id" not in result
 
     def test_skips_injection_for_identity(self):

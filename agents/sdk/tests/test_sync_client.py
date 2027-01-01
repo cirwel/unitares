@@ -138,7 +138,7 @@ class TestSyncSessionInjection:
     def test_skips_for_identity_tools(self):
         client = SyncGovernanceClient(transport="rest")
         client.client_session_id = "sid-123"
-        assert "client_session_id" not in client._inject_session("onboard", {})
+        assert "client_session_id" not in client._inject_session("start_session", {})
         assert "client_session_id" not in client._inject_session("identity", {})
 
 
