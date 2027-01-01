@@ -2508,6 +2508,67 @@ def test_a_failed_hand_back_is_not_counted(tmp_path: Path) -> None:
     assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
 
 
+def test_a_dry_run_does_not_spend_the_hand_back(tmp_path: Path) -> None:
+    timelines = {9: _timeline(12)}
+    retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
+    calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE, PR_QUEUE_DRY_RUN="1")
+    assert calls == []
+    calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+
+
+def test_an_armed_pr_behind_with_the_bases_failures_is_disarmed_not_updated(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(3, armed_min_ago=30, state="BEHIND", checks=[_check("test", "FAILURE", run=77)])],
+        base_idle_min=20, arms={3: 30}, base_checks=RED_BASE,
+    )
+    assert calls == ["pr merge 3 -R o/r --disable-auto"]
+    assert "disarming without an update" in out
+
+
+def test_no_verdict_while_the_prs_other_checks_still_run(tmp_path: Path) -> None:
+    # `test` is red on master, but `smoke` may still fail on its own.
+    checks = [_check("test", "FAILURE", run=77), _check("smoke", "", run=78, status="IN_PROGRESS")]
+    for labels in ((LABEL,), (LABEL, RETRIED)):
+        calls, out = _run(tmp_path, [_pr(9, state="BEHIND", labels=labels, checks=checks)],
+                          timelines={9: _timeline(12)}, base_checks=RED_BASE)
+        assert calls == [], labels
+        assert "#9: test also failing" not in out
+    assert not (tmp_path / "state" / "approvals.base-red-handbacks").exists()
+
+
+def test_an_unreadable_hand_back_record_keeps_the_marker(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    record = tmp_path / "state" / "approvals.base-red-handbacks"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("7 2026-12-31T00:00:00Z\n")
+    record.chmod(0)
+    try:
+        calls, _ = _run(
+            tmp_path,
+            [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])],
+            timelines={9: _timeline(12)}, base_checks=RED_BASE,
+        )
+        assert calls == []
+    finally:
+        record.chmod(0o600)
+    assert record.read_text() == "7 2026-12-31T00:00:00Z\n"
+
+
+def test_a_declared_draft_waits_for_the_base_before_the_infra_lane(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_declared(checks=[_check("macos platform tests", "CANCELLED", run=77)])],
+        timelines={1: _declaration()},
+        base_checks=[_base_run("macos platform tests")],
+    )
+    assert calls == []
+    assert "#1 declared ready; macos platform tests also failing on master" in out
+    assert "runner" not in out
+
+
 def test_an_unreadable_base_falls_back_to_the_old_rule(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])],
                       base_checks="unreadable")

@@ -993,7 +993,8 @@ update-branch loop (`unitares-governance-plugin` uses manual
   - **Failures `master` shares:** when every failing check on a PR is also
     failing on the `master` commit the tick judges against (the newest
     finished, non-skipped run of each name, read with `filter=all`), the PR
-    waits for `master`: no re-run, no update, no `merge-retried`. One it
+    waits for `master` (first for its other checks to finish, and ahead of
+    the macOS infra lane): no re-run, no update, no `merge-retried`. One it
     already carries comes off, at most once per approval, so a flaky `master`
     cannot cycle it. It is recorded `automation_broken`/`base-red`, never
     adoptable, with one notice per head; `ready-when-validated` drafts get the

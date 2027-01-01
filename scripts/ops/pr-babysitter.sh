@@ -703,21 +703,33 @@ base_failure_names() {  # <pr-json> [jq prefix] -> its failing check names, comm
 # flaking red on a check the PR really fails would otherwise hand it back and
 # update the PR on every red-green swing, the churn #3468 stopped.
 BASE_RED_HANDBACKS_FILE="$STATE_FILE.base-red-handbacks"
-base_red_handed_back() {  # <pr> <approval-time> -> succeeds when already handed back
-  [ -f "$BASE_RED_HANDBACKS_FILE" ] && awk -v n="$1" -v t="$2" '$1 == n && $2 == t { f = 1 } END { exit !f }' "$BASE_RED_HANDBACKS_FILE"
+base_red_handed_back() {  # <pr> <approval-time> -> succeeds when already handed back, or when the record cannot be read
+  [ -e "$BASE_RED_HANDBACKS_FILE" ] || return 1
+  [ -r "$BASE_RED_HANDBACKS_FILE" ] || return 0
+  awk -v n="$1" -v t="$2" '$1 == n && $2 == t { f = 1 } END { exit !f }' "$BASE_RED_HANDBACKS_FILE"
 }
 forget_base_red_handback() {  # <pr>
   local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
   [ -f "$BASE_RED_HANDBACKS_FILE" ] || return 0
   tmp="$BASE_RED_HANDBACKS_FILE.tmp.$$"
-  awk -v n="$1" '$1 != n' "$BASE_RED_HANDBACKS_FILE" >"$tmp" && mv "$tmp" "$BASE_RED_HANDBACKS_FILE"
+  if awk -v n="$1" '$1 != n' "$BASE_RED_HANDBACKS_FILE" >"$tmp"; then
+    mv "$tmp" "$BASE_RED_HANDBACKS_FILE"
+  else
+    rm -f "$tmp"; return 1
+  fi
 }
 record_base_red_handback() {  # <pr> <approval-time>
   local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
   mkdir -p "$(dirname "$BASE_RED_HANDBACKS_FILE")" || return 1
   tmp="$BASE_RED_HANDBACKS_FILE.tmp.$$"
-  { [ ! -f "$BASE_RED_HANDBACKS_FILE" ] || awk -v n="$1" '$1 != n' "$BASE_RED_HANDBACKS_FILE"; echo "$1 $2"; } >"$tmp" \
-    && mv "$tmp" "$BASE_RED_HANDBACKS_FILE"
+  if ( if [ -e "$BASE_RED_HANDBACKS_FILE" ]; then awk -v n="$1" '$1 != n' "$BASE_RED_HANDBACKS_FILE" || exit 1; fi
+       echo "$1 $2" ) >"$tmp"; then
+    mv "$tmp" "$BASE_RED_HANDBACKS_FILE"
+  else
+    rm -f "$tmp"; return 1
+  fi
 }
 
 # <head-sha> -> {"check_runs": [every `review` run on that head]}; fails when
@@ -1779,6 +1791,17 @@ while read -r pr; do
 
   others='[rollup[] | select((.name // .context) != "review")] as $o | {statusCheckRollup: $o}'
   if [ "$(q "$others | failed | length" <<<"$pr")" -gt 0 ]; then
+    # Before the infra lane, as in the queue: failures the base shares are the
+    # base's. While its other checks still run, wait to see whether it fails
+    # anything of its own.
+    if base_explains_failures "$pr" "$others"; then
+      [ "$(q "$others | pending | length" <<<"$pr")" -eq 0 ] || continue
+      failed_names=$(base_failure_names "$pr" "$others")
+      log "#$n declared ready; $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE"
+      notify "$n" declared-base-red "$head" "not promoted yet: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. Once \`$BASE\` is green, update the branch; a failure of its own shows then."
+      record_observation "$pr" declared automation_broken base-red "waiting: $failed_names also failing on $BASE" "$declared_last_act"
+      continue
+    fi
     if [ "$INFRA_RETRY_MAX" -gt 0 ] \
        && [ "$(q "$others | pending | length" <<<"$pr")" -eq 0 ] \
        && infra_run=$(macos_runner_candidate_run "$(q -c "$others" <<<"$pr")"); then
@@ -1851,13 +1874,6 @@ while read -r pr; do
       else
         clear_unreadable "declared-infra-$n"
       fi
-    fi
-    if base_explains_failures "$pr" "$others"; then
-      failed_names=$(base_failure_names "$pr" "$others")
-      log "#$n declared ready; $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE"
-      notify "$n" declared-base-red "$head" "not promoted yet: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. Once \`$BASE\` is green, update the branch; a failure of its own shows then."
-      record_observation "$pr" declared automation_broken base-red "waiting: $failed_names also failing on $BASE" "$declared_last_act"
-      continue
     fi
     failed_names=$(q -r "$others | failed | map(.name // .context) | unique | join(\", \")" <<<"$pr")
     log "#$n declared ready but checks failed on ${head:0:8}; skipped"
@@ -2447,6 +2463,13 @@ if [ -n "$holder" ]; then
       # No grace for the script's own arm: GitHub's updater can move the head
       # within a minute, and the arm must not outlive the head it validated.
       # Disarm now and update; the queue re-arms it once the new head passes.
+      if [ "$(q 'failed | length' <<<"$holder")" -gt 0 ] && base_explains_failures "$holder"; then
+        # Its failures are the base's: an update would only run CI against
+        # the red base. Disarm and leave it to the queue's base-red wait.
+        log "#$n armed and BEHIND; $(base_failure_names "$holder") also failing on $BASE; disarming without an update"
+        act gh pr merge "$n" -R "$REPO" --disable-auto || log "#$n disarm failed"
+        exit 0
+      fi
       log "#$n armed and BEHIND; disarming to update"
       act gh pr merge "$n" -R "$REPO" --disable-auto || { log "#$n disarm failed; not updating"; exit 0; }
       update_pr_branch "$n" "$holder_head" || true
@@ -2653,8 +2676,11 @@ while read -r labelled_at n head last_act; do
   # once the base is green instead of staying parked under the marker (#3468
   # keeps a retried head off update-branch while the base is green).
   if [ "$failed" -gt 0 ] && base_explains_failures "$pr"; then
-    failed_names=$(base_failure_names "$pr")
     mark_evaluated "$n"
+    # Its other checks still running may yet fail on their own: no verdict,
+    # no update and no hand-back until they finish.
+    [ "$(q 'pending | length' <<<"$pr")" -eq 0 ] || continue
+    failed_names=$(base_failure_names "$pr")
     log "#$n: $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE (no retry spent)"
     if [ "$has_retried" -eq 1 ]; then
       if base_red_handed_back "$n" "${labelled_at:--}"; then
