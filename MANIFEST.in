@@ -1,0 +1,3 @@
+include agents/sdk/src/unitares_sdk/workspace.py
+include agents/sdk/src/unitares_sdk/studies.py
+include agents/sdk/src/unitares_sdk/workspace_agent.py
