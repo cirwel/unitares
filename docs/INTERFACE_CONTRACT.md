@@ -167,22 +167,28 @@ The two identifiers serve different jobs:
 - `version` (the current value is in the header above) is the negotiated
   interface release. Compatible additions
   advance it without forcing clients to learn a new schema family. Every release
-  is dated in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
+  is recorded in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
 
-Parameter descriptions are advertised abridged to their first sentence, and
-`describe_tool` serves the full text. Descriptions live inside the hashed
-schema, so rewording one moves its `input_schema_sha256`.
-`UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS=full` restores authored descriptions
-and `UNITARES_TOOL_SCHEMA_PROPERTY_TITLES=keep` restores generated titles.
-Neither restores parameters removed in later releases or guarantees an older
-digest. The default title policy applies on each MCP listing as well as to the
-catalog; titles are annotations, so validation is preserved while schema
+Parameter descriptions are advertised as a brief of at most 140 characters:
+an authored brief if the field has one, the whole description if it fits, or
+else its first sentence, cut on a word boundary with an ellipsis if still too
+long. `describe_tool` serves the full text. The brief lives inside the hashed
+schema, so changing a brief moves its `input_schema_sha256`; a long description
+served only by `describe_tool`, or a tool's own description, moves no input
+digest. Since 1.5.0, `UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS=full` restores
+authored descriptions and `UNITARES_TOOL_SCHEMA_PROPERTY_TITLES=keep` restores
+generated titles. Neither restores parameters removed since or guarantees an
+older digest. The default title policy applies on each MCP listing as well as
+to the catalog; titles are annotations, so validation is preserved while schema
 fingerprints still change.
 
-The MCP argument model discards undeclared arguments (since 3.1.0 a `/mcp/`
-response names them in `unknown_parameters`), and removing a parameter does not
-promise a validation error. Removing one that a handler actually reads would
-therefore silently change results. Clients generating bindings from the
+On `/mcp/`, a tool's argument model discards arguments its schema does not
+declare (since 3.1.0 the response names them in `unknown_parameters`), so
+removing a parameter does not promise a validation error, and removing one a
+handler actually reads would silently change results. The exceptions pass
+arguments through: `process_agent_update` and its alias `sync_state` keep every
+extra argument, and `request_review`, `knowledge`, `store_finding` and
+`leave_note` keep named unadvertised keys. Clients generating bindings from the
 advertised schema should regenerate them when a release removes parameters.
 
 A consolidated router advertises the union of every action's parameters,
@@ -227,9 +233,40 @@ Then run `tests/test_interface_contract.py` and the normal repository test gate.
 
 ## Rules set by later releases
 
-These release entries set rules that are still in force. Each links its full
-entry in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
+These releases set rules that are still in force. Each links its full entry in [`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md).
 
+- **Reading your own state needs proof** ([1.21.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  a pre-onboard self-read never binds from a sticky transport binding, an
+  `agent_uuid` argument or an `X-Agent-Id` header; pass your `client_session_id`,
+  an `X-Session-ID` header or a verified `continuity_token`. Naming another agent
+  through `use_tool` while bound as a different one is refused
+  (`identity_mismatch`).
+- **Archive and delete name their target** ([1.23.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  `agent(action='archive'|'delete')` act only on the UUID in `agent_id`, refusing
+  `TARGET_AGENT_REQUIRED`, `TARGET_AGENT_NOT_FOUND` or `TARGET_AGENT_UUID_REQUIRED`
+  instead of falling back to the caller.
+- **Lifecycle changes need ownership or an operator** ([1.28.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  `agent`'s `archive`, `resume` and `delete` act on the caller's own agent, or on
+  any agent with a valid `X-Unitares-Operator` token; a bound session or bearer
+  key alone gets `LIFECYCLE_NOT_OWNER_OR_OPERATOR`. `operator` is a
+  server-granted tag, not a self-claimed label.
+- **Session ids stay out of diagnostics** ([1.29.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  `list_process_bindings` returns an opaque `client_session_ref`, and
+  `admin(action='debug_context')` shows session-cache keys as references.
+- **Inferred matches get no credentials** ([1.30.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  under strict identity, `identity()` withholds `client_session_id` and
+  `continuity_token` (`credentials_withheld: {basis, hint}`) for a match made
+  only by inference, and `onboard()` refuses such a resume with
+  `status: resume_proof_required`.
+- **Keyed session ids** ([1.31.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)): the
+  stable `client_session_id` is `agent-{uuid12}-{tag}`. A legacy
+  `agent-{uuid12}` id is refused with `stable_session_id_rejected` unless
+  `UNITARES_LEGACY_SESSION_IDS` says otherwise; a verified continuity token
+  converts it.
+- **Observed agents resolve unambiguously** ([1.32.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
+  `observe(action="agent")` resolves `target_agent_id` as UUID, then listed
+  identifier, then alias, refuses a multi-match with `AMBIGUOUS_TARGET`, and
+  shows other callers a redacted id with `uuid_redacted: true`.
 - **Paused agents cannot resume themselves** ([1.49.0](INTERFACE_CHANGELOG.md#1490-2026-10-17)):
   `agent(action="resume")` on a paused agent needs a valid
   `X-Unitares-Operator` token; the agent itself gets
