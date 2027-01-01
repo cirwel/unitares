@@ -253,6 +253,7 @@ def _run(
     arm_subjects: dict[int, str] | None = None,
     expect_rc: int = 0,
     base_checks: list[dict] | str | None = None,
+    base_statuses: list[dict] | None = None,
     **env: str,
 ) -> tuple[list[str], str]:
     d = tmp_path / "gh"
@@ -270,6 +271,8 @@ def _run(
         (d / f"checkruns_{base_sha}.fail").write_text("")
     elif base_checks is not None:
         (d / f"checkruns_{base_sha}.json").write_text(json.dumps({"check_runs": base_checks}))
+    if base_statuses is not None:
+        (d / f"status_{base_sha}.json").write_text(json.dumps({"state": "failure", "statuses": base_statuses}))
     (d / "calls.log").write_text("")
     (d / "fail").write_text("\n".join(fail) + "\n")
     (d / "refuse").write_text("\n".join(refuse) + "\n")
@@ -2585,6 +2588,34 @@ def test_the_notice_says_whether_the_queue_will_update_the_pr(tmp_path: Path) ->
     assert len(notices) == 1
     assert "base-red-retried" in notices[0] and "will not update this PR by itself" in notices[0]
     assert "updates this PR once" not in notices[0]
+
+
+def _status(context: str, state: str = "FAILURE") -> dict:
+    return {"__typename": "StatusContext", "context": context, "state": state,
+            "targetUrl": "https://ci.example/build/1"}
+
+
+def test_a_status_context_the_base_shares_is_the_bases_too(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77), _status("external-ci")]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=RED_BASE,
+        base_statuses=[{"context": "external-ci", "state": "failure"}],
+    )
+    assert calls == [_arm(10)]
+    assert "#9: external-ci, test also failing on master" in out
+
+
+def test_a_status_context_the_base_does_not_share_keeps_the_old_path(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77), _status("external-ci")])],
+        base_checks=RED_BASE,
+        base_statuses=[{"context": "external-ci", "state": "success"}],
+    )
+    assert "also failing on master" not in out
+    assert f"pr edit 9 -R o/r --add-label {RETRIED}" in calls
 
 
 def test_an_unreadable_base_falls_back_to_the_old_rule(tmp_path: Path) -> None:

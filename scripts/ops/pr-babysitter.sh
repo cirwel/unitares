@@ -685,16 +685,41 @@ if [ -n "$tick_base_sha" ]; then
   fi
 fi
 
+# Commit statuses failing on the base, one context per line. Read at most once
+# a tick, and only when a PR fails a status context: the combined status lists
+# the latest state of each context. Unreadable means empty.
+base_failed_contexts=""
+base_contexts_read=0
+read_base_failed_contexts() {
+  [ "$base_contexts_read" = "1" ] && return 0
+  base_contexts_read=1
+  [ -n "$tick_base_sha" ] || return 0
+  base_failed_contexts=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/status?per_page=100" 2>/dev/null \
+    | jq -rs '[.[].statuses[]?] | map(select(.state == "failure" or .state == "error")) | .[].context' 2>/dev/null \
+    | sort -u) || base_failed_contexts=""
+}
+
 # <pr-json> [jq prefix] -> succeeds when the PR has failing checks and every
-# one of them is also failing on the base.
+# one of them is also failing on the base: check runs against the base's check
+# runs, status contexts against its commit statuses.
 base_explains_failures() {
-  [ -n "$base_failed_names" ] || return 1
-  local names name
-  names=$(q -r "${2:-.} | failed | map(.name // .context // \"\") | unique | .[]" <<<"$1") || return 1
-  [ -n "$names" ] || return 1
-  while IFS= read -r name; do
-    [ -n "$name" ] && grep -qxF -- "$name" <<<"$base_failed_names" || return 1
-  done <<<"$names"
+  local runs contexts name
+  runs=$(q -r "${2:-.} | failed | map(select(.name != null) | .name) | unique | .[]" <<<"$1") || return 1
+  contexts=$(q -r "${2:-.} | failed | map(select(.name == null) | (.context // \"\")) | unique | .[]" <<<"$1") || return 1
+  [ -n "$runs$contexts" ] || return 1
+  if [ -n "$runs" ]; then
+    [ -n "$base_failed_names" ] || return 1
+    while IFS= read -r name; do
+      [ -n "$name" ] && grep -qxF -- "$name" <<<"$base_failed_names" || return 1
+    done <<<"$runs"
+  fi
+  if [ -n "$contexts" ]; then
+    read_base_failed_contexts
+    [ -n "$base_failed_contexts" ] || return 1
+    while IFS= read -r name; do
+      [ -n "$name" ] && grep -qxF -- "$name" <<<"$base_failed_contexts" || return 1
+    done <<<"$contexts"
+  fi
 }
 base_failure_names() {  # <pr-json> [jq prefix] -> its failing check names, comma-joined
   q -r "${2:-.} | failed | map(.name // .context) | unique | join(\", \")" <<<"$1"
