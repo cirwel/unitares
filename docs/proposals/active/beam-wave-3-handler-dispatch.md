@@ -906,7 +906,7 @@ CREATE TABLE core.feature_flags (
 );
 
 INSERT INTO core.feature_flags (key, value) VALUES
-    ('identity_strict_mode', 'log'),     -- config accepts off|log|strict
+    ('identity_strict_mode', 'strict'),  -- seed from the effective config (off|log|strict); never weaken it
     ('ipua_pin_check_mode',  'strict');
 ```
 
