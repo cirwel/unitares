@@ -11,8 +11,8 @@ import json
 import time
 import fcntl
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, replace
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -41,16 +41,6 @@ UNITARES_METADATA_WRITE_JSON_SNAPSHOT = os.getenv("UNITARES_METADATA_WRITE_JSON_
 )
 
 _metadata_backend_resolved: str | None = None
-
-# Prevent fire-and-forget tasks from being GC'd (P001). See
-# src/agent_loop_detection.py:40 for the canonical pattern.
-_background_tasks: set[asyncio.Task] = set()
-
-
-def _track_background_task(task: asyncio.Task) -> None:
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
-
 
 def _resolve_metadata_backend() -> str:
     """
@@ -194,21 +184,14 @@ async def load_agent_lifecycle_from_postgres(agent_id: str) -> Optional[AgentMet
     """
     from src import agent_storage
 
+    started = generation(agent_id)
     agent = await agent_storage.get_agent(agent_id)
-    if agent is None or agent.status == "deleted":
+    if agent is None:
+        return None
+    if agent.status == "deleted" and generation(agent_id) == started:
+        evict(agent_id, deletion=True)
         return None
     return _metadata_from_agent_record(agent, datetime.now(timezone.utc).isoformat())
-
-
-async def load_agent_metadata_from_postgres(agent_id: str) -> Optional[AgentMetadata]:
-    """A commit while reading the identity, label or tier invalidates this fill."""
-    with _track_read(agent_id) as read:
-        for _ in range(3):
-            generation = read.generations.get(agent_id)
-            meta = await _read_agent_metadata(agent_id)
-            if read.generations.get(agent_id) == generation and not _behind_live_row(agent_id, meta):
-                return meta
-    raise RuntimeError("Registry changed repeatedly during metadata lookup")
 
 
 async def _read_agent_metadata(agent_id: str) -> Optional[AgentMetadata]:
@@ -220,14 +203,12 @@ async def _read_agent_metadata(agent_id: str) -> Optional[AgentMetadata]:
     first. One indexed read on ``core.identities`` plus the latest state row,
     then the same label, profile and trust-tier steps the bulk loader applies.
 
-    Does not write the cache; the caller decides where the entry goes. A
-    ``deleted`` identity is reported as not registered, matching the bulk
-    loader. Database errors propagate so the caller can fail closed.
+    Deleted rows carry their version to the installer. Database errors propagate.
     """
     from src import agent_storage
 
     agent = await agent_storage.get_agent(agent_id)
-    if agent is None or agent.status == "deleted":
+    if agent is None:
         return None
     meta = _metadata_from_agent_record(agent, datetime.now(timezone.utc).isoformat())
     # The display label's home is core.agents; the bulk loader merges it over
@@ -266,14 +247,7 @@ async def _load_metadata_from_postgres_async() -> dict:
     """
     Load agent metadata from PostgreSQL into AgentMetadata dict.
 
-    Cold-start path: shaped to avoid per-agent awaits. With ~3000 agents
-    the prior per-agent provisional-lineage fetch + per-agent
-    `metadata_cache.set` produced a ~17s first-call tax on observe (see
- `` v0.2 RESOLUTION). Now:
-    bulk PG reads up front (list_agents, get_identities_batch,
-    get_provisional_lineage_set), per-agent computation is sync
-    (compute_trust_tier with prefetched_provisional), and redis
-    hydration is fire-and-forget after the in-memory dict is ready.
+    Fetch the profile and trust inputs in batches, including on cold start.
     """
     from src import agent_storage
 
@@ -301,7 +275,7 @@ async def _load_metadata_from_postgres_async() -> dict:
             # applied at user/dashboard-facing listing surfaces, not here.
             include_unparticipated=True,
         )
-        agents.extend(a for a in page if a.status != "deleted")
+        agents.extend(page)
         if len(page) < _LOAD_PAGE_SIZE:
             break
         offset += _LOAD_PAGE_SIZE
@@ -313,7 +287,7 @@ async def _load_metadata_from_postgres_async() -> dict:
         meta = _metadata_from_agent_record(agent, now)
         result[agent.agent_id] = meta
 
-    agent_ids = list(result.keys())
+    agent_ids = [key for key, meta in result.items() if meta.status != "deleted"]
 
     # Single batch identity read shared by profile hydration + trust-tier
     # resolution. Replaces two get_identities_batch calls and removes the
@@ -379,63 +353,6 @@ def _positive_version(version: object) -> int:
 def _registry_version(meta: AgentMetadata | None) -> int | None:
     """Reserve None exclusively for a cold slot."""
     return None if meta is None else _positive_version(getattr(meta, "_registry_version", None))
-
-
-def _cache_blocked(agent_id: str) -> bool:
-    return any(
-        agent_id in read.generations or (read.writing and read.agent_id == agent_id)
-        for read in list(_refresh_changes.values())
-    )
-
-
-async def cache_current_metadata(cache, registry, agent_id: str, meta: AgentMetadata) -> bool:
-    """Fill Redis only while this record is current, including across the SET."""
-    if (registry.get(agent_id) is not meta or meta.status == "deleted"
-            or not _registry_version(meta) or _cache_blocked(agent_id)):
-        return False
-    payload = meta.to_dict()
-    for field in ("_registry_version", "_loop_clear_id"):
-        if field in vars(meta):
-            payload[field] = getattr(meta, field)
-    with _track_read(agent_id) as read:
-        try:
-            written = await asyncio.wait_for(cache.set(agent_id, payload, ttl=300), timeout=1.0)
-        finally:
-            # A delayed SET can land after a transition's invalidation, even
-            # when the writer has already finished and left the object intact.
-            stale = (
-                bool(read.generations) or _cache_blocked(agent_id)
-                or registry.get(agent_id) is not meta
-                or any(getattr(meta, key) != value for key, value in payload.items())
-            )
-            if stale:
-                await asyncio.wait_for(cache.invalidate(agent_id), timeout=1.0)
-    return written and not stale
-
-
-async def _hydrate_metadata_cache_async(snapshot: dict) -> None:
-    """Fire-and-forget redis cache hydration after the in-memory dict is
-    populated. Sequential `await metadata_cache.set` for ~3000 agents was
-    the dominant cold-start cost; doing it after `_metadata_loaded=True`
-    means observe handlers don't block on it. Errors are swallowed —
-    redis is a cross-process optimization, not the source of truth.
-    """
-    try:
-        from src.cache import get_metadata_cache
-        metadata_cache = get_metadata_cache()
-    except Exception:
-        return
-    if metadata_cache is None:
-        return
-    set_count = 0
-    for agent_id, meta in snapshot.items():
-        try:
-            if await cache_current_metadata(metadata_cache, agent_metadata, agent_id, meta):
-                set_count += 1
-        except Exception as e:
-            logger.debug(f"Failed to cache metadata for {agent_id[:8]}...: {e}")
-    if set_count:
-        logger.debug(f"Hydrated metadata cache for {set_count} agents (deferred)")
 
 
 def _parse_metadata_dict(data: dict) -> dict:
@@ -537,182 +454,118 @@ class CommittedUpdate:
         target.recent_decisions = list(self.decisions)
         _trim_detector_window(target)
 
-    def publish(self, agent_id: str, current: AgentMetadata | None) -> None:
+    def publish(self, agent_id: str, started: int) -> None:
+        unchanged = started == generation(agent_id)
         mark_registry_change(agent_id)
-        if current is not None:
+        current = agent_metadata.get(agent_id)
+        if unchanged and current is not None:
             self.apply(current)
 
 
-def cached_lifecycle(meta: AgentMetadata | None) -> tuple:
-    """Snapshot the hold before awaiting a write, including its generation."""
-    return (
-        getattr(meta, "status", None), getattr(meta, "paused_at", None),
-        getattr(meta, "last_response_at", None), getattr(meta, "archived_at", None),
-        getattr(meta, "_archive_generation", getattr(meta, "_registry_version", 0)),
-    )
+# These clocks belong to the process, never to a disposable metadata object.
+_generations: dict[str, int] = {}
+_tombstones: dict[str, int] = {}
 
 
-@dataclass
-class _Refresh:
-    """Track only agents written while this read is outstanding."""
-    agent_id: str | None = None  # None for a bulk read
-    generations: dict[str, int] = field(default_factory=dict)
-    superseded: bool = False
-    writing: bool = False
-
-    def invalidate(self, key: str) -> None:
-        if self.agent_id is None or self.agent_id == key:
-            self.generations[key] = self.generations.get(key, 0) + 1
+def generation(key: str) -> int:
+    return _generations.get(key, 0)
 
 
-_refresh_changes: dict[object, _Refresh] = {}
+def deleted(key: str) -> bool:
+    return key in _tombstones
 
 
-@contextmanager
-def _track_read(agent_id: str | None = None):
-    token = object()
-    read = _refresh_changes[token] = _Refresh(agent_id)
-    try:
-        yield read
-    finally:
-        del _refresh_changes[token]
+def mark_registry_change(key: str) -> None:
+    _generations[key] = generation(key) + 1
 
 
-def mark_registry_change(agent_id: str, *, exclude: _Refresh | None = None) -> None:
-    """Invalidate other observations without invalidating a writer's own guard."""
-    for read in list(_refresh_changes.values()):
-        if read is not exclude:
-            read.invalidate(agent_id)
+@dataclass(frozen=True)
+class LocalHold:
+    pause: str | None = None
+    cooldown: str | None = None
+    attempt: str | None = None
 
 
-@dataclass
-class _RegistryWrite:
-    """A write result can update the cache only while its observation is current."""
-
-    agent_id: str
-    read: _Refresh
-    version: int | None
-    reconciled: bool = False
-    partial: bool = False
-
-    @property
-    def changed(self) -> bool:
-        live_version = _registry_version(agent_metadata.get(self.agent_id))
-        return bool(self.read.generations) or not self.version or live_version != self.version
-
-    async def can_publish(self, *, cold_fill: AgentMetadata | None = None) -> bool:
-        """Check immediately after the write, with no await before publication.
-
-        A competing commit may have happened on either side of ours. Never
-        replay the delta. Invalidate Redis and use a guarded read for warm
-        entries. A cold slot (including a deletion) can stay cold.
-        """
-        key = self.agent_id
-        # Only a write that started cold and tracked its own lookup may
-        # install its versioned baseline into a still-empty slot.
-        if (self.version is None and _registry_version(cold_fill)
-                and not self.read.generations and key not in agent_metadata):
-            agent_metadata[key] = cold_fill
-            return True
-        if not self.changed:
-            return True
-        with _track_read(key) as read:
-            # Also block Redis fills while invalidation is in flight.
-            mark_registry_change(key)
-            generation = read.generations[key]
-            try:
-                from src.cache import get_metadata_cache
-                await asyncio.wait_for(get_metadata_cache().invalidate(key), timeout=1.0)
-            except Exception as exc:
-                logger.warning("Metadata invalidation failed: %s", type(exc).__name__)
-            if key in agent_metadata:
-                try:
-                    self.reconciled = await _reload_registry_entry(key) is not None
-                except Exception as exc:
-                    logger.warning("Metadata reconciliation failed: %s", type(exc).__name__)
-                    if read.generations[key] == generation:
-                        agent_metadata.pop(key, None)
-        return False
+_holds: dict[str, LocalHold] = {}
 
 
-@contextmanager
-def track_registry_write(agent_id: str):
-    """Observe local commits, confirmed deletions and versioned fills across a write."""
-    with _track_read(agent_id) as read:
-        live = agent_metadata.get(agent_id)
-        read.writing = True
-        yield _RegistryWrite(agent_id, read, _registry_version(live))
+def local_hold(key: str) -> LocalHold:
+    return _holds.get(key, LocalHold())
 
 
-@asynccontextmanager
-async def track_registry_updates(agent_id: str):
-    """Evict both caches if a sequence of separate commits stops partway."""
-    with track_registry_write(agent_id) as write:
-        try:
-            yield write
-        finally:
-            if write.partial:
-                # Block Redis fills until invalidation finishes. A later
-                # lookup must hydrate the row from PostgreSQL.
-                mark_registry_change(agent_id)
-                agent_metadata.pop(agent_id, None)
-                try:
-                    from src.cache import get_metadata_cache
-                    await asyncio.wait_for(get_metadata_cache().invalidate(agent_id), timeout=1.0)
-                except Exception as exc:
-                    logger.warning("Partial write cache invalidation failed: %s", type(exc).__name__)
+def hold_pause(key: str, token: str) -> None:
+    mark_registry_change(key)
+    _holds[key] = replace(local_hold(key), pause=token)
 
 
-async def _reload_registry_entry(agent_id: str) -> AgentMetadata | None:
-    fresh = await load_agent_metadata_from_postgres(agent_id)
-    if fresh is None:
-        mark_registry_change(agent_id)
-        agent_metadata.pop(agent_id, None)
-    else:
-        live = agent_metadata.get(agent_id)
-        if live is not None:
-            _merge_process_local(fresh, live)
-        agent_metadata[agent_id] = fresh
-    return fresh
+def hold_cooldown(key: str, until: str | None) -> None:
+    _holds[key] = replace(local_hold(key), cooldown=until)
 
 
-async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata | None) -> tuple[bool, bool]:
-    """Return whether the durable pause matches and whether it is safe to mirror."""
-    from src import agent_storage
-
-    with _track_read(agent_id) as read:
-        binding = await agent_storage.read_authoritative_pause_binding(agent_id)
-        if read.generations:
-            # A local commit (possibly a release) overtook the first snapshot.
-            # Recheck the binding, leaving publication to the concurrent writer.
-            binding = await agent_storage.read_authoritative_pause_binding(agent_id)
-    confirmed = binding.get("status") == "paused" and binding.get("pause_token") == token
-    if read.generations or meta is None or agent_metadata.get(agent_id) is not meta:
-        return confirmed, False
-    if binding.get("status") == "active" and meta.status == "paused" and meta.paused_at == token:
-        # A stale copy of this exact generation may already be cached.
-        publish_pause_release(agent_id, meta, token, None)
-    return confirmed, confirmed
+def record_attempt(key: str, stamp: str) -> None:
+    current = local_hold(key)
+    if not current.attempt or stamp > current.attempt:
+        _holds[key] = replace(current, attempt=stamp)
 
 
-async def read_cached_metadata(cache, agent_id: str) -> AgentMetadata | None:
-    """Restore private ordering evidence and reject a hit racing a known write."""
-    from src.agent_state import AgentMetadata
-    if _cache_blocked(agent_id):
-        return None
-    with _track_read(agent_id) as read:
-        value = await asyncio.wait_for(cache.get(agent_id), timeout=1.0)
-        if read.generations or _cache_blocked(agent_id) or not value:
-            return None
-        fields = dict(value)
-        version = fields.pop("_registry_version", 0)
-        clear = fields.pop("_loop_clear_id", None)
-        if not _positive_version(version):
-            return None
-        meta = AgentMetadata(**fields)
-        meta._registry_version = version
-        meta._loop_clear_id = clear
+def effective_metadata(key: str, meta: AgentMetadata | None) -> AgentMetadata | None:
+    """Overlay local admission state without writing it into a registry row."""
+    hold = _holds.get(key)
+    if not hold or meta is None:
         return meta
+    view = copy(meta)
+    if hold.pause and meta.status in ("active", "waiting_input"):
+        view.status, view.paused_at = "paused", hold.pause
+        view._local_pause = True
+    if hold.cooldown and (not getattr(meta, "loop_cooldown_until", None) or hold.cooldown > meta.loop_cooldown_until):
+        view.loop_cooldown_until = hold.cooldown
+    keep_recovery_attempt(view, hold.attempt)
+    return view
+
+
+def evict(key: str, *, deletion: bool = False, release: LocalHold | None = None) -> None:
+    """Invalidate even an empty slot. A delayed release cannot clear a later hold."""
+    mark_registry_change(key)
+    agent_metadata.pop(key, None)
+    if deletion:
+        _tombstones[key] = generation(key)
+    if release is not None and _holds.get(key) is release:
+        _holds.pop(key, None)
+
+
+def _install(key: str, row: AgentMetadata, started: int, cache: dict) -> None:
+    # No await between checking both clocks and installing or evicting.
+    if deleted(key) or generation(key) != started:
+        return
+    if (_registry_version(row) or 0) < (_registry_version(cache.get(key)) or 0):
+        return
+    if row.status == "deleted":
+        evict(key, deletion=True)
+        cache.pop(key, None)
+        return
+    cache[key] = row
+    if row.status == "paused" and getattr(row, "paused_at", None) and local_hold(key).pause:
+        _holds[key] = replace(_holds[key], pause=None)
+
+
+async def fill_registry(key: str, *, force: bool = False, cache=None) -> AgentMetadata | None:
+    cache = agent_metadata if cache is None else cache
+    if deleted(key):
+        return None
+    if not force and (current := cache.get(key)) is not None:
+        return current
+    started = generation(key)
+    row = await _read_agent_metadata(key)
+    if row is not None:
+        _install(key, row, started, cache)
+    elif started == generation(key) and force and key in cache:
+        evict(key, deletion=True)
+        cache.pop(key, None)
+    return cache.get(key)
+
+
+async def load_agent_metadata_from_postgres(agent_id: str) -> AgentMetadata | None:
+    return await fill_registry(agent_id, force=True)
 
 
 def _time(value: str | datetime | None) -> datetime | None:
@@ -730,234 +583,29 @@ def keep_recovery_attempt(target: AgentMetadata, attempt: str | None) -> None:
             target.recovery_attempt_at = attempt
 
 
-def accept_committed_pause(
-    agent_id: str, meta: AgentMetadata, event: dict, *, observed_token: str | None = None,
-) -> bool:
-    """A different token appearing during the write is an unfamiliar hold."""
-    mark_registry_change(agent_id)
-    return meta.paused_at in (None, observed_token, event["timestamp"])
-
-
-def _clear_pause(meta: AgentMetadata) -> None:
-    meta.status = "active"
-    meta.paused_at = None
-    meta.loop_detected_at = meta.loop_cooldown_until = None
-
-
-def publish_dialectic_release(
-    agent_id: str, original: AgentMetadata | None, token: str, event: dict, conditions: list,
-) -> None:
-    """Publish the locked condition tail even when the local cache missed the pause."""
-    mark_registry_change(agent_id)
-    current = agent_metadata.get(agent_id, original)
-    if current is None or current.status not in ("active", "paused"):
-        return
-    # A successful token CAS can repair a legacy tokenless paused cache.
-    # A different non-empty token can belong to a later generation.
-    if current.paused_at and current.paused_at != token:
-        return
-    if event in (getattr(current, "lifecycle_events", None) or []):
-        return
-    current.dialectic_conditions = conditions
-    if original is not None and original is not current and original.paused_at == token:
-        original.dialectic_conditions = conditions
-    publish_pause_release(agent_id, current, token, event)
-
-
-def publish_pause_release(
-    agent_id: str, meta: AgentMetadata, token: str | None, event: dict | None,
-    *, status_mirrored: bool = False, clear_id: str | None = None,
-) -> bool:
-    """Publish the committed event only to the generation the caller released."""
-    mark_registry_change(agent_id)
-    current = agent_metadata.get(agent_id, meta)
-    # A status mirror or a split durable row can show active with the
-    # consumed token still attached. Match the token before clearing it.
-    releasing = current.status == "paused" or (
-        current.status == "active" and (status_mirrored or token is not None)
-    )
-    if current is not meta and (not releasing or current.paused_at != token):
-        return current.status == "active" and current.paused_at is None
-    if event is None:
-        # Only a durable repair wrote a cooldown clear. An already-active
-        # read proves the cached pause is stale but says nothing about loops.
-        if clear_id:
-            _clear_pause(current)
-            current._loop_clear_id = clear_id
-        else:
-            current.status, current.paused_at = "active", None
-        return True
-    _clear_pause(current)
-    current._loop_clear_id = event["timestamp"]
-    if event["event"] == "safety_net_resumed":
-        current.recent_update_timestamps = []
-        current.recent_decisions = []
-    elif event["event"] == "resumed" and current is not meta:
-        current.dialectic_conditions = meta.dialectic_conditions
-    if status_mirrored and event in (getattr(current, "lifecycle_events", None) or []):
-        return True
-    extra = {"pause_token": token} if "pause_token" in event else {}
-    current.add_lifecycle_event(
-        event["event"], event["reason"], timestamp=event["timestamp"], **extra,
-    )
-    return True
-
-
-def response_cache_target(
-    agent_id: str, original: AgentMetadata, event: dict, transition: _Transition,
-    *, observed: tuple | None = None,
-) -> AgentMetadata | None:
-    """Even a rejected local publication invalidates a pre-commit registry page."""
-    mark_registry_change(agent_id)
-    if observed is not None and cached_lifecycle(original) != observed:
-        return None
-    current = agent_metadata.get(agent_id, original)
-    if current is not original:
-        keep_recovery_attempt(current, getattr(original, "recovery_attempt_at", None))
-        if event in current.lifecycle_events:
-            return None
-        if current.status == "paused" or (current.status == "active" and current.paused_at is not None):
-            return current if transition == ("resume_paused", current.paused_at) else None
-        if current.status not in ("active", "waiting_input") or current.paused_at is not None:
-            return None
-    return current
-
-
-def _merge_process_local(loaded: AgentMetadata, live: AgentMetadata) -> None:
-    """Only a recovery attempt and a refused admission may be absent from PG."""
-    keep_recovery_attempt(loaded, getattr(live, "recovery_attempt_at", None))
-    incidents = getattr(live, "loop_incidents", None)
-    if not incidents or not live.loop_cooldown_until:
-        return
-    incident = incidents[-1]
-    # A refused admission exists only in memory. Even a failed recovery
-    # advances the registry version. Require a new clear in that later row.
-    # The event stamp is an opaque identifier, retained beyond the event tail.
-    if not loaded.loop_cooldown_until:
-        clear = getattr(loaded, "_loop_clear_id", None)
-        observed = incident.get("registry_version", 0)
-        if (getattr(loaded, "_registry_version", 0) > observed and clear
-                and clear != getattr(live, "_loop_clear_id", None)):
-            return
-    else:
-        refused = _time(incident.get("detected_at"))
-        detected = _time(loaded.loop_detected_at)
-        if not refused or (detected and refused <= detected):
-            return
-    loaded.loop_detected_at = live.loop_detected_at
-    loaded.loop_cooldown_until = live.loop_cooldown_until
-    loaded.loop_incidents = list(incidents)
-
-
-def _behind_live_row(key: str, candidate: AgentMetadata | None) -> bool:
-    """Compare registry reads only. A confirmed deletion has no row version."""
-    if candidate is None:
-        return False
-    return getattr(candidate, "_registry_version", 0) < getattr(agent_metadata.get(key), "_registry_version", 0)
-
-
-async def _refresh_changed_rows(read: _Refresh, result: dict) -> set[str]:
-    """A row must pass both checks after the last await, including at the retry limit.
-
-    Committed versions order competing fills. A local write invalidates a
-    read even before its committed version has been fetched.
-    """
-    settled: dict[str, int] = {}
-
-    def pending() -> set[str]:
-        # A competing fill can invalidate even a previously settled row.
-        # Track it like a write, including if the reread finds a deletion.
-        for key, row in result.items():
-            if _behind_live_row(key, row):
-                read.invalidate(key)
-        return {key for key, gen in read.generations.items() if settled.get(key) != gen}
-
-    failed: set[str] = set()
-    remaining = pending()
-    for _ in range(3):
-        retry = remaining - failed
-        if not retry:
-            break
-        for key in retry:
-            if read.superseded:
-                return set()
-            generation = read.generations[key]
-            try:
-                fresh = await _read_agent_metadata(key)
-            except Exception as exc:
-                logger.warning("Keeping live metadata for %s after %s", key[:8], type(exc).__name__)
-                failed.add(key)
-                continue
-            if fresh is None:
-                result.pop(key, None)
-            else:
-                result[key] = fresh
-            settled[key] = generation
-        remaining = pending()
-    return remaining
+async def fill_evicted(cache: dict) -> None:
+    """Listings also need the identities invalidated since their last bulk load."""
+    for key in _generations.keys() - cache.keys() - _tombstones.keys():
+        await fill_registry(key, cache=cache)
 
 
 async def load_metadata_async(force: bool = False) -> None:
-    """
-    Async version of load_metadata() for use in async contexts.
+    """Merge each row independently, including explicit soft-delete records.
 
-    Directly calls the async PostgreSQL loader without sync wrappers.
-    Set force=True to reload from DB even if already loaded.
+    A missing key in offset-paged results is not proof of deletion.
     """
-    # Fast path: already loaded (unless forced)
     if _model._metadata_loaded and not force:
         return
-
     try:
-        cached_before = set(agent_metadata)
-        older = tuple(_refresh_changes)
-        with _track_read() as read:
-            result = await _load_metadata_from_postgres_async()
-            deferred = await _refresh_changed_rows(read, result)
-            if read.superseded:
-                return
-        # No await between the final generation check and publication.
-        # Retain unsettled entries locally without refreshing their Redis TTL.
-        for key in deferred:
-            result.pop(key, None)
-        for key, loaded in result.items():
-            live = agent_metadata.get(key)
-            if live is not None:
-                _merge_process_local(loaded, live)
-        # Preserve new registrations, but never resurrect a confirmed deletion.
-        retained = {
-            key: meta for key, meta in list(agent_metadata.items())
-            if key in deferred or (key not in cached_before and key not in result and key not in read.generations)
-        }
-        for token, other in list(_refresh_changes.items()):
-            if other.agent_id is None:
-                if token in older:
-                    other.superseded = True
-            elif other.agent_id not in result and other.agent_id not in retained and other.agent_id not in deferred:
-                # Absence has no registry version. Signal a confirmed deletion
-                # even if the slot was already cold when the refresh started.
-                other.invalidate(other.agent_id)
-        # CRITICAL: Use .clear()/.update() to preserve the dict reference
-        # across all modules that imported agent_metadata. No await separates
-        # the three calls, so no reader sees a partial cache.
-        agent_metadata.clear()
-        agent_metadata.update(result)
-        agent_metadata.update(retained)
+        started = _generations.copy()
+        result = await _load_metadata_from_postgres_async()
+        for key, row in result.items():
+            _install(key, row, started.get(key, 0), agent_metadata)
         _metadata_cache_state["last_load_time"] = time.time()
         _metadata_cache_state["dirty"] = False
         _model._metadata_loaded = True
         _metadata_loaded_event.set()
         logger.debug(f"Loaded {len(agent_metadata)} agents from PostgreSQL (async)")
-        # Redis cache hydration is fire-and-forget — happens after the
-        # in-memory dict is ready and the loaded event is set, so cold-
-        # start observe calls don't block on it. Snapshot the dict so
-        # later mutations don't race the hydration loop.
-        try:
-            _track_background_task(
-                asyncio.create_task(_hydrate_metadata_cache_async(dict(result)))
-            )
-        except RuntimeError:
-            pass
     except Exception as e:
         logger.error(f"Could not load metadata from PostgreSQL: {e}", exc_info=True)
         _metadata_loaded_event.set()
@@ -1047,6 +695,8 @@ def get_or_create_metadata(
     """
     ensure_metadata_loaded()
 
+    if agent_id not in agent_metadata and generation(agent_id):
+        raise ValueError("Evicted agent requires a PostgreSQL lookup")
     if agent_id not in agent_metadata:
         from src.agent_identity_auth import generate_api_key
         now = datetime.now(timezone.utc).isoformat()
@@ -1123,6 +773,9 @@ def register_minted_agent_in_dict(
     self-healing path may pass a label. Consistency is per-callsite, not
     enforced here.
     """
+    if deleted(agent_uuid):
+        return False
+    mark_registry_change(agent_uuid)
     if agent_uuid in agent_metadata:
         # Existing entry — typically from an auto-mint path that ran with
         # thread_id=None default. Backfill thread_id / node_index when this
@@ -1165,58 +818,4 @@ def register_minted_agent_in_dict(
         node_index=node_index,
         api_key=api_key,
     )
-    return True
-
-
-async def publish_reactivation(
-    agent_id: str, observed: tuple, *, target: str = "active", changed: bool = False,
-) -> bool:
-    """Publish the committed status. A differing database row supersedes it."""
-    if changed or target != "active":
-        # Reload the winner’s hold or completion evidence, even on a cold cache.
-        mark_registry_change(agent_id)
-    elif mirror_status_to_dict(agent_id, "active", reactivated=True, observed=observed):
-        return True
-    # The archive time may have appeared during the transaction. It could
-    # belong to either the consumed archive or a later one. Ask the registry.
-    fresh = await _reload_registry_entry(agent_id)
-    if fresh is None:
-        return False
-    return fresh.status == target and (target == "paused" or fresh.paused_at is None)
-
-
-def mirror_status_to_dict(
-    agent_uuid: str, status: str, *, reactivated: bool = False, observed: tuple | None = None,
-    disabled_at: datetime | None = None,
-) -> bool:
-    """Mirror a `core.identities.status` write into the in-memory dict.
-
-    S21-b §3: `db.update_identity_status` writes only PG. Without this
-    mirror, the in-memory copy stays at the prior status and
-    `require_registered_agent` returns stale-positive (live verification
-    observed 67 active/archived inversions).
-
-    Returns True if the in-memory entry was updated, False if the UUID
-    is not currently in the dict. In-flight reads still see the write.
-    """
-    mark_registry_change(agent_uuid)
-    meta = agent_metadata.get(agent_uuid)
-    if meta is None:
-        return False
-    if reactivated:
-        if meta.status not in ("archived", "active", "paused", "waiting_input"):
-            return False
-        if observed is not None and cached_lifecycle(meta) != observed:
-            return False
-        meta.paused_at = None
-        meta.response_completed = False
-    meta.status = status
-    if status == "archived":
-        meta.archived_at = (disabled_at or datetime.now(timezone.utc)).isoformat()
-        # A supplied archived_at may be reused. Distinguish even two
-        # identical local writes until a registry read supplies the version.
-        meta._archive_generation = object()
-    elif status == "active":
-        meta.archived_at = None
-    meta.last_update = datetime.now(timezone.utc).isoformat()
     return True

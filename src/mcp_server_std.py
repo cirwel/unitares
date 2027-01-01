@@ -116,7 +116,7 @@ from src.agent_state import (
     agent_metadata,
     process_mgr,
     load_metadata_async,
-    load_metadata,
+    load_metadata,  # noqa: F401 - public compatibility export
     get_or_create_metadata,
     generate_api_key,
     init_server_process,
@@ -449,9 +449,8 @@ async def inject_lightweight_heartbeat(
 ) -> None:
     """Inject a lightweight governance heartbeat (non-blocking, fire-and-forget)."""
     try:
-        load_metadata()
-
-        if agent_id not in agent_metadata:
+        from src.agent_metadata_persistence import fill_registry
+        if await fill_registry(agent_id, cache=agent_metadata) is None:
             # #425 Path E: when STRICT_IDENTITY_REQUIRED is on, do NOT
             # auto-create metadata for an unknown agent. Heartbeat for
             # an unbound agent_id is itself a side-effect of an upstream

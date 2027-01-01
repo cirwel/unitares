@@ -210,7 +210,8 @@ async def test_new_loop_refusal_keeps_existing_cooldown_effects(update_edges, mo
             before_assessment=commit_checkpoint,
         )
 
-    assert edge.meta.loop_cooldown_until is not None
+    from src.agent_metadata_persistence import local_hold
+    assert local_hold("checkpoint-agent").cooldown is not None
     assert edge.meta.loop_detected_at is not None
     assert len(edge.meta.loop_incidents) == 1
     assert edge.meta.loop_incidents[0]["cooldown_seconds"] == 5

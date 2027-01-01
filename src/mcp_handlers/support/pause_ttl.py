@@ -178,14 +178,11 @@ async def _expire_pause_durably(
     }
     try:
         from src import agent_storage
-        from src.agent_metadata_persistence import track_registry_write
-
-        with track_registry_write(agent_uuid) as write:
-            resume = await agent_storage.expire_pause_if_token(
-                agent_uuid,
-                expected_pause_token=original_paused_at,
-                lifecycle_event=lifecycle_event,
-            )
+        resume = await agent_storage.expire_pause_if_token(
+            agent_uuid,
+            expected_pause_token=original_paused_at,
+            lifecycle_event=lifecycle_event,
+        )
     except Exception as exc:  # noqa: BLE001 — a failed commit stays paused
         logger.warning(
             "[pause-ttl] durable pause expiry failed; keeping cache paused: %r",
@@ -200,7 +197,7 @@ async def _expire_pause_durably(
             "[pause-ttl] durable pause expiry refused (%s); keeping cache paused",
             resume.get("reason") or "unknown",
         )
-        from src.agent_metadata_persistence import agent_metadata, mark_registry_change
+        from src.agent_metadata_persistence import agent_metadata, evict
 
         # A refresh can replace the object without changing its version.
         current = agent_metadata.get(agent_uuid)
@@ -218,10 +215,8 @@ async def _expire_pause_durably(
                 and current_token.strip()
                 and current.status == "paused"
                 and current.paused_at == original_paused_at
-                and await write.can_publish()
             ):
-                current.paused_at = current_token
-                mark_registry_change(agent_uuid)
+                evict(agent_uuid)
         else:
             _record_ttl_recovery_refusal(
                 current,
@@ -248,17 +243,6 @@ async def _expire_pause_durably(
         )
         _emit_audit(agent_uuid, original_paused_at)
 
-    if (
-        await write.can_publish()
-        and getattr(meta, "status", None) == "paused"
-        and getattr(meta, "paused_at", None) == original_paused_at
-    ):
-        from src.agent_metadata_persistence import publish_pause_release
-
-        publish_pause_release(
-            agent_uuid, meta, original_paused_at, None if reconciled else lifecycle_event,
-            clear_id=lifecycle_event["timestamp"] if resume.get("repaired_stale_pause_token") else None,
-        )
     return True
 
 
@@ -278,9 +262,12 @@ async def maybe_auto_expire_pause_async(agent_uuid: str, meta: Any) -> bool:
         return False
 
     # Expiring one generation cannot authorize a check-in through a newer hold.
-    from src.agent_metadata_persistence import agent_metadata
+    from src.agent_metadata_persistence import effective_metadata, fill_registry
 
-    current = agent_metadata.get(agent_uuid)
+    try:
+        current = effective_metadata(agent_uuid, await fill_registry(agent_uuid))
+    except Exception:
+        return False
     return current is not None and current.status in ("active", "waiting_input")
 
 
@@ -464,6 +451,12 @@ def describe_write_gate(meta: Any) -> dict:
         return {"paused": False, "writes_held": False, "note": WAITING_INPUT_GUIDANCE}
     if status == "paused":
         paused_at = getattr(meta, "paused_at", None)
+        if getattr(meta, "_local_pause", None) is True:
+            return {
+                "paused": True, "writes_held": True, "expiry_eligible": False,
+                "held": "Check-ins and new shared-memory entries are refused.",
+                "note": "The server could not persist this pause. Use self_recovery to resume.",
+            }
         if _pause_is_stale(paused_at):
             gate = {
                 "paused": True,

@@ -11,11 +11,11 @@ from typing import Any, Optional, Sequence
 from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
-from src.agent_metadata_persistence import cache_current_metadata, read_cached_metadata
+from src.agent_metadata_persistence import effective_metadata, fill_registry
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 from ..types import ToolArgumentsDict
+from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..utils import (
-    require_registered_agent,
     success_response,
     error_response,
 )
@@ -1359,6 +1359,8 @@ async def _list_agents_full(
 async def handle_list_agents(arguments: ToolArgumentsDict) -> Sequence[TextContent]:
     """List monitored agents through the compact or detailed projection."""
     try:
+        from src.agent_metadata_persistence import fill_evicted
+        await fill_evicted(mcp_server.agent_metadata)
         caller_uuid = _context_agent_id()
         operator_caller = _is_operator_request()
         if _should_use_lite_mode(arguments):
@@ -1390,67 +1392,6 @@ async def handle_get_agent_metadata(arguments: Sequence[TextContent]) -> list:
     operator_caller = _is_operator_request()
 
     if target_agent:
-        # FAST PATH: Redis cache (by UUID), only for an agent this process does
-        # not hold. A live in-memory record is newer than any cached copy: a
-        # check-in updates it but never touches the cache, so a snapshot cached
-        # before the check-in stayed readable for its whole TTL. Reading it
-        # here also wrote it back over the live record below, so the stale
-        # counters outlived the cache entry too.
-        try:
-            from src.cache import get_metadata_cache
-            metadata_cache = get_metadata_cache()
-            cached_meta = (
-                None
-                if target_agent in mcp_server.agent_metadata
-                else await read_cached_metadata(metadata_cache, target_agent)
-            )
-            # Check again after the await: onboarding or a check-in can install
-            # a live record while the cache read is in flight, and that record
-            # is newer than the snapshot just read. Fall through to it.
-            if cached_meta and target_agent in mcp_server.agent_metadata:
-                cached_meta = None
-            if cached_meta:
-                # Found in Redis cache - use it directly
-                logger.debug(f"Metadata cache hit: {target_agent[:8]}...")
-                agent_id = target_agent
-                meta = cached_meta
-                # Fill the in-memory cache. Both membership checks above ran
-                # with no await between the second one and this write, so it
-                # never replaces a live record.
-                mcp_server.agent_metadata[agent_id] = meta
-                # Skip to response building (meta already loaded)
-                monitor = mcp_server.monitors.get(agent_id)
-                metadata_response = _metadata_dict_for_response(
-                    agent_id,
-                    meta,
-                    caller_uuid=caller_uuid,
-                    operator_caller=operator_caller,
-                )
-                # Add computed fields
-                if monitor:
-                    metadata_response["current_state"] = {
-                        "lambda1": float(monitor.state.lambda1),
-                        "coherence": float(monitor.state.coherence),
-                        "void_active": bool(monitor.state.void_active),
-                        "E": float(monitor.state.E),
-                        "I": float(monitor.state.I),
-                        "S": float(monitor.state.S),
-                        "V": float(monitor.state.V),
-                    }
-                else:
-                    metadata_response["current_state"] = None
-                metadata_response["identity_view"] = _identity_view(
-                    agent_id,
-                    meta,
-                    caller_uuid=caller_uuid,
-                    operator_caller=operator_caller,
-                )
-                # Add EISV labels (__import__('src.governance_monitor', fromlist=['UNITARESMonitor']).UNITARESMonitor imported at module level)
-                metadata_response["eisv_labels"] = __import__('src.governance_monitor', fromlist=['UNITARESMonitor']).UNITARESMonitor.get_eisv_labels()
-                return success_response(metadata_response)
-        except Exception as e:
-            logger.debug(f"Metadata cache check failed: {e}")
-
         # Look up by UUID first (in-memory cache)
         if target_agent in mcp_server.agent_metadata:
             agent_id = target_agent
@@ -1462,9 +1403,20 @@ async def handle_get_agent_metadata(arguments: Sequence[TextContent]) -> list:
                     agent_id = uuid_key
                     break
 
-            # In-memory metadata is kept current by onboard/process_agent_update.
-            # Do NOT reload from DB here — asyncpg awaits inside MCP handlers
-            # deadlock under the anyio task group (same bug as list_agents had).
+            if not agent_id:
+                from src.db import get_db
+                from uuid import UUID
+                try:
+                    try:
+                        UUID(target_agent)
+                        key = target_agent
+                    except ValueError:
+                        key = await get_db().find_agent_by_label(target_agent)
+                    if key and await fill_registry(key, cache=mcp_server.agent_metadata):
+                        agent_id = key
+                except Exception as exc:
+                    logger.warning("Agent lookup failed: %s", type(exc).__name__)
+                    return [error_response("Could not read agent registry", error_code="REGISTRY_UNAVAILABLE")]
             if not agent_id:
                 from ..identity_bootstrap import SET_DISPLAY_NAME_CALL
 
@@ -1477,26 +1429,21 @@ async def handle_get_agent_metadata(arguments: Sequence[TextContent]) -> list:
                         "note": f"If you just set a label with {SET_DISPLAY_NAME_CALL}, it may take a moment to persist. Try again in a few seconds."
                     },
                     details={
-                        "searched_in": "in-memory cache (Redis + live metadata)",
+                        "searched_in": "live metadata and PostgreSQL",
                         "suggestion": "Use UUID from agent(action='list') output, or wait a moment if you just set a label"
                     }
                 )]
     else:
         # Default: get calling agent's metadata
-        agent_id, error = require_registered_agent(arguments)
+        agent_id, error = await require_registered_agent(arguments)
         if error:
             return [error]  # Returns onboarding guidance if not registered
         caller_uuid = caller_uuid or agent_id
 
-    meta = mcp_server.agent_metadata[agent_id]
+    meta = effective_metadata(agent_id, await fill_registry(agent_id, cache=mcp_server.agent_metadata))
+    if meta is None:
+        return [error_response("Agent not found", error_code="AGENT_NOT_FOUND")]
     monitor = mcp_server.monitors.get(agent_id)
-
-    # Populate Redis cache for future lookups (best effort, non-blocking)
-    try:
-        from src.cache import get_metadata_cache
-        await cache_current_metadata(get_metadata_cache(), mcp_server.agent_metadata, agent_id, meta)
-    except Exception as e:
-        logger.debug(f"Failed to cache metadata: {e}")
 
     metadata_response = _metadata_dict_for_response(
         agent_id,

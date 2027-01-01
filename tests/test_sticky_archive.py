@@ -209,10 +209,6 @@ class TestManualArchiveMarker:
              patch(
                  "src.mcp_handlers.lifecycle.helpers._archive_one_agent",
                  new=AsyncMock(return_value=True),
-             ), \
-             patch(
-                 "src.mcp_handlers.lifecycle.mutation._invalidate_agent_cache",
-                 new=AsyncMock(),
              ):
             from src.mcp_handlers.lifecycle.mutation import handle_archive_agent
             await handle_archive_agent({
@@ -276,10 +272,6 @@ class TestManualArchiveMarker:
              patch(
                  "src.mcp_handlers.lifecycle.helpers._archive_one_agent",
                  new=AsyncMock(return_value=True),
-             ), \
-             patch(
-                 "src.mcp_handlers.lifecycle.mutation._invalidate_agent_cache",
-                 new=AsyncMock(),
              ):
             from src.mcp_handlers.lifecycle.mutation import handle_archive_agent
             await handle_archive_agent({

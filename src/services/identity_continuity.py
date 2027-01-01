@@ -76,7 +76,7 @@ def get_identity_continuity_status(
             "session_binding": "redis-backed (cross-process, fast TTL expiry)",
             "onboard_pins": "redis (30min TTL, browser fingerprint resumption)",
             "distributed_locking": "redis (prevents concurrent updates)",
-            "metadata_cache": "redis (sub-ms reads)",
+            "metadata_cache": "in-memory (per-process, no shared cache)",
         }
         degraded_capabilities: list = []
     else:

@@ -1131,9 +1131,7 @@ class TestProcessAgentUpdateExtended:
         mock_server.monitors = {}
 
         fallback_meta = _make_metadata(total_updates=1, api_key="stale-cached-key")
-        mock_server.get_or_create_metadata = MagicMock(
-            side_effect=[RuntimeError("metadata setup blew up"), fallback_meta]
-        )
+        mock_server.get_or_create_metadata = MagicMock(return_value=fallback_meta)
 
         p = self._common_patches(mock_server, agent_uuid=agent_uuid)
         # PG insert succeeds — return a real record.
@@ -1141,7 +1139,10 @@ class TestProcessAgentUpdateExtended:
             return_value=(MagicMock(api_key="test-key"), True)
         )
 
-        with self._apply_patches(p):
+        with self._apply_patches(p), patch(
+            "src.agent_metadata_persistence.fill_registry",
+            side_effect=[None, RuntimeError("metadata setup blew up")],
+        ):
             from src.mcp_handlers.core import handle_process_agent_update
             await handle_process_agent_update({
                 "response_text": "first update",

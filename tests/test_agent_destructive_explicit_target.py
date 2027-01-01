@@ -102,12 +102,6 @@ class _Bound:
                 AsyncMock(return_value=True),
             )
         )
-        s.enter_context(
-            patch(
-                "src.mcp_handlers.lifecycle.mutation._invalidate_agent_cache",
-                AsyncMock(),
-            )
-        )
         return self
 
     def __exit__(self, *exc):

@@ -830,6 +830,11 @@ def _isolate_identity_state():
         import warnings
         warnings.warn(f"test cleanup failed: {exc}", stacklevel=2)
 
+    if registry := sys.modules.get("src.agent_metadata_persistence"):
+        registry._generations.clear()
+        registry._tombstones.clear()
+        registry._holds.clear()
+
     # --- agent_state (canonical) + mcp_server_std (re-exports) agent_metadata & monitors ---
     try:
         if 'src.agent_state' in sys.modules:

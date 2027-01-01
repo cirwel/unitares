@@ -55,7 +55,7 @@ class TestPrivilegedTagGuard:
             data = _parse(result)
             assert data.get("success") is not True
             assert tag in json.dumps(data)
-            # The write must not have landed.
+            mock_storage.update_agent.assert_not_awaited()
             assert meta.tags == ["ephemeral"]
 
     @pytest.mark.asyncio
@@ -75,7 +75,10 @@ class TestPrivilegedTagGuard:
             })
             data = _parse(result)
             assert data["success"] is True
-            assert meta.tags == ["explorer", "governance"]
+            mock_storage.update_agent.assert_awaited_once()
+            assert mock_storage.update_agent.await_args.kwargs["tags"] == ["explorer", "governance"]
+            assert data.get("data", data)["tags"] == ["explorer", "governance"]
+            assert meta.tags == ["ephemeral"]  # the evicted object is never published to
 
     @pytest.mark.asyncio
     async def test_held_privileged_tags_are_preserved_not_stripped(self):
@@ -97,7 +100,11 @@ class TestPrivilegedTagGuard:
             })
             data = _parse(result)
             assert data["success"] is True
-            assert set(meta.tags) == {"persistent", "autonomous", "explorer"}
+            mock_storage.update_agent.assert_awaited_once()
+            expected = {"persistent", "autonomous", "explorer"}
+            assert set(mock_storage.update_agent.await_args.kwargs["tags"]) == expected
+            assert set(data.get("data", data)["tags"]) == expected
+            assert meta.tags == ["persistent", "autonomous"]
 
     @pytest.mark.asyncio
     async def test_holding_one_privileged_tag_does_not_grant_another(self):
@@ -117,6 +124,7 @@ class TestPrivilegedTagGuard:
             data = _parse(result)
             assert data.get("success") is not True
             assert "admin" in json.dumps(data)
+            mock_storage.update_agent.assert_not_awaited()
             assert meta.tags == ["persistent"]
 
     def test_privileged_tag_set_covers_every_live_consumer(self):

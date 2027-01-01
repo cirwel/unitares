@@ -389,7 +389,8 @@ async def _no_assessor_metrics_data(agent_id: str, server) -> Dict[str, Any]:
     monitor is created or hydrated, and no E/I/S/V, coherence, risk, verdict
     or margin is reported, because none is computed here.
     """
-    meta = server.agent_metadata.get(agent_id)
+    from src.agent_metadata_persistence import effective_metadata, fill_registry
+    meta = effective_metadata(agent_id, await fill_registry(agent_id, cache=server.agent_metadata))
     public_agent_id, unique_handle, display_name = _resolve_agent_identity_view(
         agent_id, meta
     )
@@ -519,7 +520,8 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
     except Exception:
         pass
 
-    meta = server.agent_metadata.get(agent_id)
+    from src.agent_metadata_persistence import effective_metadata, fill_registry
+    meta = effective_metadata(agent_id, await fill_registry(agent_id, cache=server.agent_metadata))
     public_agent_id, unique_handle, display_name = _resolve_agent_identity_view(
         agent_id, meta
     )
@@ -1181,7 +1183,7 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                 "present": True,
                 "session_cache": cache_health,
                 "distributed_lock": lock_health,
-                "features": ["session_cache", "distributed_locking", "rate_limiting", "metadata_cache"],
+                "features": ["session_cache", "distributed_locking", "rate_limiting"],
             }
             try:
                 redis = await get_redis()
@@ -1201,12 +1203,12 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                     try:
                         # Count keys per prefix in parallel with a per-prefix ceiling.
                         # Sequential materializing scans (`len([k async for k in scan_iter(...)])`)
-                        # blew the 15s probe budget once `session:*` and `agent_meta:*` grew past
+                        # blew the 15s probe budget once `session:*` grew past
                         # ~10K keys combined. `_bounded_scan_count` streams the cursor without
                         # materializing the key list and short-circuits at `cap`, returning
                         # `f"{cap}+"` so operators still see an "above ceiling" signal.
-                        labels = ("sessions", "rate_limits", "metadata", "locks")
-                        patterns = ("session:*", "rate_limit:*", "agent_meta:*", "lock:*")
+                        labels = ("sessions", "rate_limits", "locks")
+                        patterns = ("session:*", "rate_limit:*", "lock:*")
                         # Read cap/page from module namespace so test patches and operator
                         # overrides take effect without per-call argument plumbing.
                         results = await asyncio.gather(

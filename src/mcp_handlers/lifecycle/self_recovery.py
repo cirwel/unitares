@@ -33,9 +33,9 @@ from mcp.types import TextContent
 from datetime import datetime, timezone
 import json
 
-from src.agent_metadata_persistence import keep_recovery_attempt
+from src.agent_metadata_persistence import effective_metadata, fill_registry, record_attempt
+from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..utils import (
-    require_registered_agent,
     success_response,
     error_response,
     verify_agent_ownership
@@ -275,7 +275,7 @@ async def handle_check_recovery_options(arguments: Dict[str, Any]) -> Sequence[T
         - metrics: dict - current governance metrics
         - recommendations: list - what to do next
     """
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
     
@@ -323,7 +323,7 @@ async def handle_check_recovery_options(arguments: Dict[str, Any]) -> Sequence[T
             "resolution": "Wait for risk to decrease or request human review",
         })
     
-    meta = mcp_server.agent_metadata.get(agent_uuid)
+    meta = effective_metadata(agent_uuid, mcp_server.agent_metadata.get(agent_uuid))
     status = getattr(meta, "status", None)
     recovery_needed = (
         True if status in ("paused", "waiting_input", "moderate")
@@ -436,7 +436,7 @@ def _recovery_options_without_assessor(agent_uuid: str) -> Sequence[TextContent]
     void reading to gate recovery, so status alone says whether recovery is
     needed, and nothing blocks it.
     """
-    meta = mcp_server.agent_metadata.get(agent_uuid)
+    meta = effective_metadata(agent_uuid, mcp_server.agent_metadata.get(agent_uuid))
     status = getattr(meta, "status", None)
     recovery_needed = (
         True if status in ("paused", "waiting_input", "moderate")
@@ -503,7 +503,7 @@ async def _quick_resume_reading(agent_uuid: str):
 
     # Uninitialized agents (0 check-ins) have default EISV values (~0.5) which
     # aren't meaningful for safety — skip strict thresholds, only check void.
-    meta = mcp_server.agent_metadata.get(agent_uuid)
+    meta = await fill_registry(agent_uuid, cache=mcp_server.agent_metadata)
     if meta and getattr(meta, 'total_updates', 0) == 0:
         checks = {"no_void": not void_active}
         authoritative_inputs = ("void_active", "status")
@@ -572,7 +572,7 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
     2. self_recovery_review - moderate states, reflection required
     3. Human escalation - unsafe states
     """
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
     
@@ -594,6 +594,7 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
     target = _recovery_target(meta_early)
     if meta_early:
         recovery_attempt_at = datetime.now(timezone.utc).isoformat()
+        record_attempt(agent_uuid, recovery_attempt_at)
         try:
             await agent_storage.persist_runtime_state(
                 agent_uuid,
@@ -610,8 +611,6 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
                 error_category="system_error",
                 details={"agent_id": agent_id, "cause": str(e)},
             )]
-        keep_recovery_attempt(meta_early, recovery_attempt_at)
-        keep_recovery_attempt(mcp_server.agent_metadata.get(agent_uuid, meta_early), recovery_attempt_at)
 
     no_assessor = not assessor_enabled()
     if no_assessor:
@@ -631,7 +630,7 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
         }
 
     # Check status
-    meta = mcp_server.agent_metadata.get(agent_uuid)
+    meta = mcp_server.agent_metadata.get(agent_uuid) or meta_early
     if not meta:
         return [error_response("Agent not found")]
     
@@ -817,7 +816,7 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
         force: bool - Skip soft safety checks (still respects hard limits)
     """
     # Get caller identity
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
     
@@ -857,7 +856,7 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
         )]
     
     # Get target agent
-    target_meta = mcp_server.agent_metadata.get(target_agent_id)
+    target_meta = await fill_registry(target_agent_id, cache=mcp_server.agent_metadata)
     if not target_meta:
         return [error_response(f"Target agent '{target_agent_id}' not found")]
     

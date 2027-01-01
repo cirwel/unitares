@@ -40,7 +40,6 @@ from .redis_client import (
 from .session_cache import SessionCache, get_session_cache
 from .distributed_lock import DistributedLock, get_distributed_lock
 from .rate_limiter import RateLimiter, get_rate_limiter
-from .metadata_cache import MetadataCache, get_metadata_cache
 
 __all__ = [
     # Redis client
@@ -66,6 +65,4 @@ __all__ = [
     "RateLimiter",
     "get_rate_limiter",
     # Metadata cache
-    "MetadataCache",
-    "get_metadata_cache",
 ]

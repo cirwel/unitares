@@ -164,10 +164,6 @@ class TestManualArchiveGuard:
                  new=AsyncMock(return_value=True),
              ) as mock_arch, \
              patch(
-                 "src.mcp_handlers.lifecycle.mutation._invalidate_agent_cache",
-                 new=AsyncMock(),
-             ), \
-             patch(
                  "src.mcp_handlers.identity.process_binding.get_live_bindings",
                  new=AsyncMock(return_value=meta._live_bindings),
              ):

@@ -98,23 +98,6 @@ def test_pause_is_stale_respects_env_var_override(monkeypatch):
         importlib.reload(pause_ttl)
 
 
-def test_publish_expiry_keeps_the_committed_event_and_clears_the_token():
-    from src.agent_metadata_model import AgentMetadata
-    from src.agent_metadata_persistence import publish_pause_release
-
-    token = "2026-05-09T04:38:00+00:00"
-    meta = AgentMetadata("expiry", "paused", token, token, paused_at=token)
-    event = {
-        "event": "pause_auto_expired", "timestamp": "2026-05-12T04:39:00+00:00",
-        "reason": f"pause from {token} aged out", "pause_token": token,
-    }
-    with patch("src.agent_metadata_model._emit_lifecycle_event"):
-        assert publish_pause_release("expiry", meta, token, event)
-    assert meta.status == "active"
-    assert meta.paused_at is None
-    assert meta.lifecycle_events == [event]
-
-
 # ─── maybe_auto_expire_pause_async (process_agent_update path) ─────────
 
 
@@ -146,12 +129,12 @@ async def test_async_entry_point_expires_stale_pause():
         "src.agent_storage.expire_pause_if_token",
         new_callable=AsyncMock,
         return_value={"applied": True, "pause_token": meta.paused_at},
-    ) as mock_persist:
+    ) as mock_persist, patch("src.agent_metadata_persistence.fill_registry", return_value=MagicMock(status="active")):
         expired = await maybe_auto_expire_pause_async("uuid-stale-12", meta)
 
     assert expired is True
-    assert meta.status == "active"
-    assert meta.paused_at is None
+    assert meta.status == "paused"  # detached object stays untouched
+    assert meta.paused_at
     assert "_pause_ttl_recovery_refusal" not in meta.__dict__
     mock_persist.assert_awaited_once()
     persist_kwargs = mock_persist.call_args.kwargs
@@ -184,14 +167,15 @@ async def test_async_entry_point_reconciles_already_active_without_expiry_event(
         patch(
             "src.mcp_handlers.support.pause_ttl._emit_audit"
         ) as emit_audit,
+        patch("src.agent_metadata_persistence.fill_registry", return_value=MagicMock(status="active")),
     ):
         expired = await maybe_auto_expire_pause_async(
             "uuid-active-12", meta
         )
 
     assert expired is True
-    assert meta.status == "active"
-    assert meta.paused_at is None
+    assert meta.status == "paused"  # detached object stays untouched
+    assert meta.paused_at
     assert (meta.loop_detected_at, meta.loop_cooldown_until) == (detected, until)
     meta.add_lifecycle_event.assert_not_called()
     emit_audit.assert_not_called()
@@ -219,15 +203,16 @@ async def test_async_entry_point_reconciles_cleaned_stale_durable_token():
         patch(
             "src.mcp_handlers.support.pause_ttl._emit_audit"
         ) as emit_audit,
+        patch("src.agent_metadata_persistence.fill_registry", return_value=MagicMock(status="active")),
     ):
         expired = await maybe_auto_expire_pause_async(
             "uuid-active-12", meta
         )
 
     assert expired is True
-    assert meta.status == "active"
-    assert meta.paused_at is None
-    assert meta.loop_detected_at is meta.loop_cooldown_until is None
+    assert meta.status == "paused"  # detached object stays untouched
+    assert meta.paused_at
+    meta.add_lifecycle_event.assert_not_called()
     meta.add_lifecycle_event.assert_not_called()
     emit_audit.assert_not_called()
 
@@ -274,7 +259,7 @@ async def test_async_entry_point_preserves_concurrent_newer_pause_generation():
 
     assert expired is False
     assert meta.status == "paused"
-    assert meta.paused_at == "pause-new"
+    assert meta.paused_at != "pause-new"  # stale entry evicted, never patched
     meta.add_lifecycle_event.assert_not_called()
 
 
@@ -473,8 +458,8 @@ async def test_sync_entry_point_expires_stale_pause_under_running_loop():
         import asyncio
         await asyncio.sleep(0)
 
-    assert meta.status == "active"
-    assert meta.paused_at is None
+    assert meta.status == "paused"  # detached object stays untouched
+    assert meta.paused_at
     # Persistence was scheduled — the AsyncMock was awaited via the task
     mock_persist.assert_awaited_once()
 
@@ -528,8 +513,7 @@ async def test_ttl_refusal_targets_current_entry(monkeypatch, superseded, replac
                 "agent_status": "paused", "identity_status": "paused"}
 
     monkeypatch.setattr("src.agent_storage.expire_pause_if_token", expire)
-    with persistence._track_read("agent") as refresh:
-        assert not await _expire_pause_durably("agent", old, "first")
+    assert not await _expire_pause_durably("agent", old, "first")
     if replacement == "unchanged":
         current = old
     else:
@@ -538,7 +522,7 @@ async def test_ttl_refusal_targets_current_entry(monkeypatch, superseded, replac
     if replacement == "removed":
         assert not cache
     elif superseded:
-        assert current.paused_at == "second"
-        assert "agent" in refresh.generations
+        assert "agent" not in cache
+        assert persistence.generation("agent") > 0
     else:
         assert vars(current)["_pause_ttl_recovery_refusal"]["reason"] == reason

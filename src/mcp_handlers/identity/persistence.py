@@ -1287,8 +1287,10 @@ async def set_agent_label_resolved(
         success = await db.update_agent_fields(agent_uuid, label=label)
 
         if success:
+            from src.agent_metadata_persistence import fill_registry, mark_registry_change
+            mark_registry_change(agent_uuid)
             # Sync label to runtime cache so compute_agent_signature can find it
-            structured_id = None
+            structured_id = structured
             public_agent_id = existing_public_agent_id
             try:
                 if agent_uuid in mcp_server.agent_metadata:
@@ -1306,21 +1308,8 @@ async def set_agent_label_resolved(
                     if public_agent_id and getattr(meta, "public_agent_id", None) != public_agent_id:
                         meta.public_agent_id = public_agent_id
                     logger.info(f"Synced label '{label}' to existing cache entry for {agent_uuid[:8]}")
-                else:
-                    # Agent not in cache yet - create proper AgentMetadata entry
-                    # Import the real AgentMetadata class to avoid missing attribute errors
-                    from src.agent_state import AgentMetadata
-                    now = datetime.now(timezone.utc).isoformat()
-                    meta = AgentMetadata(
-                        agent_id=agent_uuid,
-                        status='active',
-                        created_at=now,
-                        last_update=now,
-                        public_agent_id=public_agent_id,
-                    )
-                    meta.label = label  # Set label after creation
-                    meta.agent_uuid = agent_uuid  # Set UUID attribute
-
+                elif (meta := await fill_registry(agent_uuid, cache=mcp_server.agent_metadata)) is not None:
+                    meta.label = label
                     # Generate structured_id (three-tier identity model v2.5.0+)
                     try:
                         from ..support.naming_helpers import detect_interface_context, generate_structured_id
@@ -1349,7 +1338,6 @@ async def set_agent_label_resolved(
                         public_agent_id = existing_public_agent_id or structured_id
                     if public_agent_id:
                         meta.public_agent_id = public_agent_id
-                    mcp_server.agent_metadata[agent_uuid] = meta
                     logger.info(f"Created cache entry with label '{label}' for {agent_uuid[:8]}")
 
                 # Also update session binding cache so get_or_create_session_identity returns correct label
@@ -1382,17 +1370,9 @@ async def set_agent_label_resolved(
                         api_key_hash="",
                         metadata=identity_metadata,
                     )
+                    mark_registry_change(agent_uuid)
             except Exception as e:
                 logger.debug(f"Could not sync identity metadata after label update: {e}")
-
-            # Invalidate any other cached data
-            redis = _get_redis()
-            if redis:
-                try:
-                    from src.cache import get_metadata_cache
-                    await get_metadata_cache().invalidate(agent_uuid)
-                except Exception:
-                    pass
 
         return label if success else None
 

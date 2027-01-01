@@ -15,9 +15,7 @@ from mcp.types import TextContent
 from src import agent_storage
 from src.identity.lineage_semantics import is_intentional_lineage_reason
 from src.logging_utils import get_logger
-from src.cache import get_metadata_cache
 from src.agent_metadata_model import AgentMetadata
-from src.agent_metadata_persistence import cached_lifecycle, response_cache_target, track_registry_write
 from ..utils import error_response
 
 logger = get_logger(__name__)
@@ -137,9 +135,8 @@ def _recovery_target(meta) -> tuple[str, str | None]:
     return "recover", None
 
 
-# PostgreSQL orders durable writes, but the committing coroutine can yield
-# before it publishes to the shared metadata object. Keep those two steps
-# ordered per agent on this event loop. Entries expire with the last waiter.
+# Serialize response transitions issued on this event loop. Entries expire
+# with the last waiter. Registry invalidation is owned by the storage layer.
 _response_locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
 
 
@@ -174,13 +171,11 @@ async def _resume_with_persistence(
     if reflection_logged is not None:
         error_details["reflection_logged"] = reflection_logged
     async with _response_lock(agent_uuid):
-        observed = cached_lifecycle(meta)
         try:
-            with track_registry_write(agent_uuid) as write:
-                previous = await storage_module.transition_response_state(
-                    agent_uuid, transition=transition, lifecycle_event=event_entry,
-                    expected_pause_token=pause_token,
-                )
+            previous = await storage_module.transition_response_state(
+                agent_uuid, transition=transition, lifecycle_event=event_entry,
+                expected_pause_token=pause_token,
+            )
             if not previous:
                 return None, [error_response(
                     "Cannot resume this agent. Check the current lifecycle state.",
@@ -208,20 +203,6 @@ async def _resume_with_persistence(
                 details={**error_details, "cause": str(e)},
             )]
 
-        # A newer lifecycle event can publish locally before the commit returns.
-        current = response_cache_target(
-            agent_uuid, meta, event_entry, target, observed=observed,
-        ) if await write.can_publish() else None
-        if current is not None:
-            meta = current
-            meta.status = "active"
-            if previous in ("waiting_input", "paused"):
-                meta.response_completed = False
-            meta.paused_at = None
-            clear_loop_detector_state(meta)
-            meta._loop_clear_id = event_entry["timestamp"]
-            meta.add_lifecycle_event(event_name, reason, timestamp=event_entry["timestamp"], detector_reset=True)
-    await _invalidate_agent_cache(cache_agent_id or agent_uuid)
     return previous, None
 
 
@@ -232,7 +213,7 @@ async def _archive_one_agent(
     *,
     monitors: dict | None = None,
 ) -> bool:
-    """Persist archival to Postgres, then mutate in-memory state.
+    """Persist archival to Postgres, then unload the monitor.
 
     Persist-first: if the DB write fails the in-memory state stays
     unchanged and we return False so the caller can skip the agent.
@@ -254,9 +235,6 @@ async def _archive_one_agent(
         )
         return False
 
-    meta.status = "archived"
-    meta.archived_at = archived_at
-    meta.add_lifecycle_event("archived", reason)
     if monitors is not None and agent_id in monitors:
         del monitors[agent_id]
     return True
@@ -272,13 +250,6 @@ async def archive_one_agent(
     """Public entry point for persisting archival and updating in-memory state."""
     return await _archive_one_agent(agent_id, meta, reason, monitors=monitors)
 
-
-async def _invalidate_agent_cache(agent_id: str) -> None:
-    """Invalidate Redis metadata cache for an agent. Best-effort, never raises."""
-    try:
-        await asyncio.wait_for(get_metadata_cache().invalidate(agent_id), timeout=1.0)
-    except Exception as e:
-        logger.debug(f"Cache invalidation failed: {e}")
 
 def _is_test_agent(agent_id: str, label: str | None = None) -> bool:
     """Identify test/demo agents by naming patterns.

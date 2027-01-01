@@ -13,8 +13,8 @@ from datetime import datetime, timezone
 from src import agent_storage
 from src.grounding.class_indicator import DEPRECATED_EMBODIED_ALIAS
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..utils import (
-    require_registered_agent,
     success_response,
     error_response,
 )
@@ -26,7 +26,7 @@ from ..decorators import mcp_tool
 from ..support.coerce import resolve_agent_uuid
 from src.logging_utils import get_logger
 
-from .helpers import _invalidate_agent_cache, require_owner_or_operator
+from .helpers import require_owner_or_operator
 
 logger = get_logger(__name__)
 
@@ -208,7 +208,7 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
         return [write_error]
 
     # SECURITY FIX: Require registered agent_id (prevents phantom agent_ids)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -320,6 +320,7 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
     try:
         saved = await agent_storage.update_agent(
             agent_id=agent_id,
+            **({"preferences": changes["preferences"]} if "preferences" in changes else {}),
             status=changes.get("status", getattr(meta, "status", None)),
             tags=changes.get("tags", meta.tags),
             notes=changes.get("notes", meta.notes),
@@ -337,9 +338,10 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
             error_code="METADATA_UPDATE_FAILED",
         )]
 
+    from copy import copy
+    meta = copy(meta)
     for field, value in changes.items():
         setattr(meta, field, value)
-    await _invalidate_agent_cache(agent_id)
 
     return success_response({
         "success": True,
@@ -367,7 +369,7 @@ async def handle_archive_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
         return [missing]
 
     # SECURITY FIX: Require registered agent_id (prevents phantom agent_ids)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -470,7 +472,6 @@ async def handle_archive_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
             error_code="ARCHIVE_PERSIST_FAILED",
         )]
 
-    await _invalidate_agent_cache(agent_id)
 
     # Audit trail for archive operation
     try:
@@ -562,7 +563,7 @@ async def handle_delete_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
         return [missing]
 
     # SECURITY FIX: Require registered agent_id (prevents phantom agent_ids)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -642,14 +643,10 @@ async def handle_delete_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
             error_code="DELETE_PERSIST_FAILED",
         )]
 
-    meta.status = "deleted"
-    meta.add_lifecycle_event("deleted", "Manual deletion")
-
     # Remove from monitors
     if agent_id in mcp_server.monitors:
         del mcp_server.monitors[agent_id]
 
-    await _invalidate_agent_cache(agent_id)
 
     # Audit trail for delete operation
     try:

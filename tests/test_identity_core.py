@@ -624,7 +624,6 @@ class TestUaHashFromHeader:
 # TestResolveByNameClaim removed 2026-04-17 — see test_name_cosmetic_invariant.py
 
 
-
 # ============================================================================
 # _cache_session
 # ============================================================================
@@ -680,7 +679,7 @@ class TestSetAgentLabelCacheManagement:
         with patch("src.mcp_handlers.identity.persistence.get_db", return_value=mock_db), \
              patch("src.mcp_handlers.identity.persistence._redis_cache", False), \
              patch("src.mcp_handlers.shared.get_mcp_server", return_value=mock_server), \
-             patch("src.agent_state.AgentMetadata", mock_meta_class), \
+             patch("src.agent_metadata_persistence._read_agent_metadata", return_value=mock_meta_instance), \
              patch("src.mcp_handlers.identity.handlers.detect_interface_context", return_value={"type": "test"}, create=True), \
              patch("src.mcp_handlers.identity.handlers.generate_structured_id", return_value="test_1", create=True), \
              patch("src.mcp_handlers.context.get_context_client_hint", return_value="test"):
@@ -770,52 +769,6 @@ class TestSetAgentLabelCacheManagement:
 
         assert result is True
 
-    @pytest.mark.asyncio
-    async def test_redis_metadata_invalidation_on_label_set(self):
-        """Redis metadata cache is invalidated after label set."""
-        from src.mcp_handlers.identity.handlers import set_agent_label
-
-        test_uuid = "aaaabbbb-1111-2222-3333-444455556666"
-        mock_db = AsyncMock()
-        mock_db.init = AsyncMock()
-        mock_db.get_identity.return_value = SimpleNamespace(identity_id="i1", metadata={})
-        mock_db.find_agent_by_label.return_value = None
-        mock_db.update_agent_fields.return_value = True
-
-        mock_redis = MagicMock()  # Non-None value so _get_redis() returns it
-        mock_metadata_cache = AsyncMock()
-        mock_metadata_cache.invalidate = AsyncMock()
-
-        with patch("src.mcp_handlers.identity.persistence.get_db", return_value=mock_db), \
-             patch("src.mcp_handlers.identity.persistence._get_redis", return_value=mock_redis), \
-             patch("src.mcp_handlers.shared.get_mcp_server", side_effect=Exception("no server")), \
-             patch("src.cache.get_metadata_cache", return_value=mock_metadata_cache):
-            result = await set_agent_label(test_uuid, "InvalidateTest")
-
-        assert result is True
-        mock_metadata_cache.invalidate.assert_called_once_with(test_uuid)
-
-    @pytest.mark.asyncio
-    async def test_redis_invalidation_exception_handled(self):
-        """Redis metadata invalidation failure is swallowed (lines 681-682)."""
-        from src.mcp_handlers.identity.handlers import set_agent_label
-
-        test_uuid = "aaaabbbb-1111-2222-3333-444455556666"
-        mock_db = AsyncMock()
-        mock_db.init = AsyncMock()
-        mock_db.get_identity.return_value = SimpleNamespace(identity_id="i1", metadata={})
-        mock_db.find_agent_by_label.return_value = None
-        mock_db.update_agent_fields.return_value = True
-
-        mock_redis = MagicMock()
-
-        with patch("src.mcp_handlers.identity.persistence.get_db", return_value=mock_db), \
-             patch("src.mcp_handlers.identity.persistence._get_redis", return_value=mock_redis), \
-             patch("src.mcp_handlers.shared.get_mcp_server", side_effect=Exception("no server")), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("cache error")):
-            result = await set_agent_label(test_uuid, "StillOK")
-
-        assert result is True
 
     @pytest.mark.asyncio
     async def test_overall_exception_returns_false(self):
@@ -848,7 +801,6 @@ class TestSetAgentLabelCacheManagement:
             result = await set_agent_label(test_uuid, "PersistLabel", session_key="sess-key")
 
         assert result is True
-
 
 
 # ============================================================================
@@ -886,8 +838,6 @@ class TestSetAgentLabelStructuredIdMigration:
         assert result is True
         assert meta.label == "MigrateLabel"
         assert meta.structured_id == "migrated_id_1"
-
-
 
 
 # TestIdentityAuditLogging removed 2026-04-17. It tested the

@@ -1247,7 +1247,7 @@ class TestMarkResponseComplete:
             data = _parse(result)
             assert data.get("status") == "waiting_input"
             assert data.get("response_completed") is True
-            assert meta.status == "waiting_input"
+            assert mock_storage.transition_response_state.await_args.kwargs["transition"] == "complete"
 
     @pytest.mark.asyncio
     async def test_includes_summary_in_lifecycle(self, mock_server):
@@ -1268,10 +1268,8 @@ class TestMarkResponseComplete:
             mock_storage.transition_response_state.assert_awaited_once()
             event = mock_storage.transition_response_state.await_args.kwargs["lifecycle_event"]
             assert event["reason"] == "Done with tests"
-            assert event["timestamp"] == meta.last_response_at
-            meta.add_lifecycle_event.assert_called_once_with(
-                "response_completed", "Done with tests", timestamp=event["timestamp"]
-            )
+            assert event["timestamp"]
+            meta.add_lifecycle_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_postgres_failure_returns_error_without_mutating_meta(self, mock_server):

@@ -3075,82 +3075,57 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     label = existing_identity.get("label")
                     logger.info(f"[ONBOARD] Found archived agent {agent_uuid[:8]}... — auto-unarchiving")
                     from src.db.mixins.identity import ArchivedPausePending
-                    from src.agent_metadata_persistence import (
-                        cached_lifecycle, mark_registry_change, publish_reactivation, track_registry_write,
-                    )
+                    from src.agent_metadata_persistence import evict, fill_registry
 
                     try:
                         db = get_db()
-                        observed = cached_lifecycle(get_mcp_server().agent_metadata.get(agent_uuid))
-                        with track_registry_write(agent_uuid) as write:
-                            _restored_status = await db.reactivate_archived_agent(agent_uuid)
+                        _restored_status = await db.reactivate_archived_agent(agent_uuid)
                         if not _restored_status:
                             raise RuntimeError("Could not reactivate the archived agent")
-                        stale_entry = None
+                        evict(agent_uuid)
+                        cache = get_mcp_server().agent_metadata
+                        cache.pop(agent_uuid, None)
                         try:
-                            published = await publish_reactivation(
-                                agent_uuid, observed, target=_restored_status, changed=write.changed,
-                            )
+                            _restored_meta = await fill_registry(agent_uuid, cache=cache)
                         except Exception as exc:
                             logger.warning("[ONBOARD] Reactivation cache sync failed: %s", type(exc).__name__)
-                            stale_entry = get_mcp_server().agent_metadata.get(agent_uuid)
                             _cache_sync_warning = (
                                 "Reactivation committed. Local cache sync failed. "
                                 "The next check-in will reload the identity."
                             )
                         else:
-                            # A differing row is the result of the registry reread.
-                            _restored_meta = get_mcp_server().agent_metadata.get(agent_uuid)
-                            if not published:
-                                locked_status = _restored_status
-                                _restored_status = getattr(_restored_meta, "status", "deleted")
-                                # A registry reload reads only the identity. Confirm a
-                                # release against both rows before binding the session.
-                                if _restored_status in ("active", "waiting_input"):
-                                    if _restored_meta.paused_at is not None:
+                            locked_status = _restored_status
+                            _restored_status = getattr(_restored_meta, "status", "deleted")
+                            # A registry reload reads only the identity. Confirm a
+                            # release against both rows before binding the session.
+                            if _restored_status in ("active", "waiting_input"):
+                                if _restored_meta.paused_at is not None:
+                                    _restored_status = "paused"
+                                elif locked_status == "paused":
+                                    try:
+                                        binding = await db.read_authoritative_pause_binding(agent_uuid)
+                                    except ValueError:
+                                        # The joined registry row no longer exists.
+                                        _restored_status = "deleted"
+                                    except Exception as exc:
+                                        logger.warning("[ONBOARD] Cannot confirm release: %s", type(exc).__name__)
                                         _restored_status = "paused"
-                                    elif locked_status == "paused":
-                                        try:
-                                            binding = await db.read_authoritative_pause_binding(agent_uuid)
-                                        except ValueError:
-                                            # The joined registry row no longer exists.
-                                            _restored_status = "deleted"
-                                        except Exception as exc:
-                                            logger.warning("[ONBOARD] Cannot confirm release: %s", type(exc).__name__)
-                                            _restored_status = "paused"
-                                        else:
-                                            _restored_status = binding.get("status") or "paused"
-                                        if _restored_status != _restored_meta.status:
-                                            stale_entry, _restored_meta = _restored_meta, None
-                                if _restored_status in ("archived", "deleted"):
-                                    return error_response(
-                                        "Reactivation committed and was then overtaken by a later change. "
-                                        f"The identity is now {_restored_status}.",
-                                        details={"status": _restored_status},
-                                        recovery={"reason": "reactivation_superseded"},
-                                        error_code="REACTIVATION_SUPERSEDED",
-                                        error_category="state_error",
-                                    )
-                                _reactivation_superseded = _restored_status != locked_status
-                        finally:
-                            # The transaction committed even if the follow-up read failed.
-                            try:
-                                from src.cache import get_metadata_cache
-                                await asyncio.wait_for(get_metadata_cache().invalidate(agent_uuid), timeout=1.0)
-                            except Exception:
-                                pass
-                            # Drop a contradicted snapshot after Redis invalidation,
-                            # even on a terminal return. Keep any replacement row.
-                            if stale_entry is not None or _cache_sync_warning:
-                                mark_registry_change(agent_uuid)
-                                cache = get_mcp_server().agent_metadata
-                                current = cache.get(agent_uuid)
-                                if current is stale_entry or (
-                                    _cache_sync_warning and getattr(current, "status", None) == "archived"
-                                ):
-                                    cache.pop(agent_uuid, None)
-                        # The mirror also reaches in-flight reads. Load only
-                        # on cold start instead of forcing a full registry read.
+                                    else:
+                                        _restored_status = binding.get("status") or "paused"
+                                    if _restored_status != _restored_meta.status:
+                                        if cache.get(agent_uuid) is _restored_meta:
+                                            evict(agent_uuid, deletion=_restored_status == "deleted")
+                                        _restored_meta = None
+                            if _restored_status in ("archived", "deleted"):
+                                return error_response(
+                                    "Reactivation committed and was then overtaken by a later change. "
+                                    f"The identity is now {_restored_status}.",
+                                    details={"status": _restored_status},
+                                    recovery={"reason": "reactivation_superseded"},
+                                    error_code="REACTIVATION_SUPERSEDED",
+                                    error_category="state_error",
+                                )
+                            _reactivation_superseded = _restored_status != locked_status
                         try:
                             await get_mcp_server().load_metadata_async()
                         except Exception:

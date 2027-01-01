@@ -13,7 +13,7 @@ from datetime import datetime
 from src.logging_utils import get_logger
 from src.agent_metadata_model import AgentMetadata, agent_metadata
 from src.agent_monitor_state import monitors, load_monitor_state
-from src.agent_metadata_persistence import get_or_create_metadata
+from src.agent_metadata_persistence import generation, get_or_create_metadata
 from src.governance_monitor import UNITARESMonitor
 
 logger = get_logger(__name__)
@@ -29,7 +29,7 @@ def get_or_create_monitor(agent_id: str) -> UNITARESMonitor:
     via `ensure_hydrated(monitor, agent_id)` at their entry point. Sync callers
     skip hydration and see the same seed-default behavior they always have.
     """
-    meta = get_or_create_metadata(agent_id)
+    meta = agent_metadata.get(agent_id) if generation(agent_id) else get_or_create_metadata(agent_id)
 
     if agent_id not in monitors:
         monitor = UNITARESMonitor(agent_id)

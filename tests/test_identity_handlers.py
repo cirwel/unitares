@@ -4047,8 +4047,6 @@ class TestHandleOnboardV2:
         patch_onboard_deps.agent_metadata[test_uuid] = archived
         patch_onboard_deps.load_metadata_async = AsyncMock()
         monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
-        refresh = persistence._Refresh()
-        monkeypatch.setattr(persistence, "_refresh_changes", {object(): refresh})
         from src.db.mixins.identity import ArchivedPausePending
 
         outcome = ArchivedPausePending(test_uuid) if reactivated == "held" else reactivated
@@ -4058,7 +4056,7 @@ class TestHandleOnboardV2:
         unavailable = reactivated in ("rearchived", "deleted", "unchanged_snapshot")
         split_pause = reactivated in ("agent_only_pause", "waiting_token", "waiting_agent_pause")
         held = split_pause or reactivated in ("paused", "later_pause", "split_hold")
-        raced = sync_failure or unavailable or held or reactivated in ("cold", "warm", "later_active", "waiting_input")
+        raced = reactivated is True or sync_failure or unavailable or held or reactivated in ("cold", "warm", "later_active", "waiting_input")
         if raced:
             if reactivated in ("cold", "cold_failure"):
                 patch_onboard_deps.agent_metadata.clear()
@@ -4103,18 +4101,8 @@ class TestHandleOnboardV2:
             elif reactivated in ("deleted", "unchanged_snapshot"):
                 row = None
             lookup = AsyncMock(return_value=row)
-            if unavailable or sync_failure:
-                redis_cache = AsyncMock()
-                monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis_cache)
             if sync_failure:
                 lookup.side_effect = RuntimeError("private database failure")
-
-                async def invalidate(key):
-                    # A concurrent metadata query can fill a vacant slot from
-                    # the stale Redis entry until invalidation completes.
-                    patch_onboard_deps.agent_metadata.setdefault(key, archived)
-
-                redis_cache.invalidate.side_effect = invalidate
             monkeypatch.setattr(persistence, "_read_agent_metadata", lookup)
             mock_db.reactivate_archived_agent = AsyncMock(side_effect=commit)
         else:
@@ -4141,7 +4129,6 @@ class TestHandleOnboardV2:
                 assert data["previous_status"] == "archived"
                 assert "cache" in data["cache_sync_warning"].lower()
                 assert "private database failure" not in str(data)
-                redis_cache.invalidate.assert_awaited_once_with(test_uuid)
                 assert test_uuid not in patch_onboard_deps.agent_metadata
                 # The next check-in can now fetch the committed active row.
                 from src.mcp_handlers.updates.phases import _hydrate_registered_agent
@@ -4157,7 +4144,6 @@ class TestHandleOnboardV2:
                 assert "committed" in data["error"] and "overtaken" in data["error"]
                 assert "Could not reactivate" not in data["error"]
                 assert not {"client_session_id", "continuity_token", "next_calls", "welcome"} & data.keys()
-                redis_cache.invalidate.assert_awaited_once_with(test_uuid)
                 if row is None:
                     assert test_uuid not in patch_onboard_deps.agent_metadata
                 else:
@@ -4215,7 +4201,7 @@ class TestHandleOnboardV2:
                 assert data["recovery"]["reason"] == "archived_pause_pending"
             else:
                 assert "reactivate" in data["error"]
-            assert refresh.generations == {}
+            assert persistence.generation(test_uuid) == 0
             assert (archived.status, archived.archived_at) == ("archived", "earlier")
             return
         assert data["success"] is True
@@ -4227,7 +4213,7 @@ class TestHandleOnboardV2:
         assert data.get("previous_status") == "archived"
         assert "reactivated" in data.get("welcome", "").lower()
         assert archived.paused_at is None
-        assert refresh.generations == {test_uuid: 1}
+        assert persistence.generation(test_uuid) == 1
         assert (archived.status, archived.archived_at) == ("active", None)
 
     @pytest.mark.asyncio
@@ -4256,7 +4242,6 @@ class TestHandleOnboardV2:
             mock_db.read_authoritative_pause_binding.return_value = {
                 "status": status, "pause_token": "new" if status == "paused" else None,
             }
-        monkeypatch.setattr("src.cache.get_metadata_cache", lambda: AsyncMock())
         bind = AsyncMock()
         monkeypatch.setattr(handlers, "_perform_session_bind", bind)
         data = parse_result(await handlers.handle_onboard_v2({

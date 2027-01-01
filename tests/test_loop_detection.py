@@ -391,12 +391,10 @@ class TestSafetyNetResume:
             from src.agent_loop_detection import _safety_net_resume
             await _safety_net_resume("agent-1", reason="LLM unavailable")
 
-        assert meta.status == "active"
-        assert meta.paused_at is None
-        assert meta.loop_cooldown_until is None
+        assert meta.status == "paused" and meta.paused_at == pause_token
         resume.assert_awaited_once()
         event = resume.await_args.kwargs["lifecycle_event"]
-        assert meta._lifecycle_events == [("safety_net_resumed", event["reason"], event["timestamp"])]
+        assert event["event"] == "safety_net_resumed"
         assert resume.await_args.kwargs["expected_pause_token"] == pause_token
 
     @pytest.mark.asyncio
@@ -511,7 +509,7 @@ class TestAutoInitiateDialecticRecovery:
             ),
         ):
             await ald._auto_initiate_dialectic_recovery(
-                "agent-1", "circuit breaker"
+                "agent-1", "circuit breaker", api_key=meta.api_key
             )
 
         assert meta.status == "paused"

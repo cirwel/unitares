@@ -476,11 +476,9 @@ async def test_run_process_update_workflow_real_spine_refuses_archived_agent():
     harness.meta.notes = ""
     harness.meta.total_updates = 5
 
-    metadata_cache = MagicMock(invalidate=AsyncMock())
     audit_logger = MagicMock()
 
     with _patch_real_spine_edges(harness), \
-         patch("src.cache.get_metadata_cache", return_value=metadata_cache), \
          patch("src.audit_log.audit_logger", audit_logger):
         result = await run_process_update_workflow(harness.ctx)
 
@@ -493,7 +491,6 @@ async def test_run_process_update_workflow_real_spine_refuses_archived_agent():
     # Status was NOT flipped back to active; no persistence side effects.
     assert harness.meta.status == "archived"
     harness.storage.update_agent.assert_not_called()
-    metadata_cache.invalidate.assert_not_called()
     harness.server.lock_manager.acquire_agent_lock_async.assert_not_called()
 
 
@@ -507,11 +504,9 @@ async def test_run_process_update_workflow_real_spine_blocks_explicitly_archived
     harness.meta.notes = "User requested archive after handoff"
     harness.meta.total_updates = 5
 
-    metadata_cache = MagicMock(invalidate=AsyncMock())
     audit_logger = MagicMock()
 
     with _patch_real_spine_edges(harness), \
-         patch("src.cache.get_metadata_cache", return_value=metadata_cache), \
          patch("src.audit_log.audit_logger", audit_logger):
         result = await run_process_update_workflow(harness.ctx)
 
@@ -524,4 +519,3 @@ async def test_run_process_update_workflow_real_spine_blocks_explicitly_archived
     harness.server.lock_manager.acquire_agent_lock_async.assert_not_called()
     harness.server.process_update_authenticated_async.assert_not_awaited()
     harness.storage.update_agent.assert_not_called()
-    metadata_cache.invalidate.assert_not_called()

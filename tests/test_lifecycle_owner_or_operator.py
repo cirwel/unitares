@@ -158,7 +158,8 @@ async def test_a_paused_agent_cannot_resume_itself(server):
         with bound_caller(TARGET), operator_caller():
             allowed = _body(await _resume(server))
         assert allowed.get("success") is True, allowed
-        assert meta.status == "active"
+        assert allowed["lifecycle_status"] == "active"
+        storage.transition_response_state.assert_awaited_once()
 
 
 @pytest.mark.asyncio

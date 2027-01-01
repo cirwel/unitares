@@ -433,10 +433,10 @@ class TestUpdateAgent:
         db = _mock_db()
         getattr(db, failure).return_value = False
         with patch("src.agent_storage.get_db", return_value=db), patch(
-            "src.agent_metadata_persistence.mirror_status_to_dict"
+            "src.agent_metadata_persistence.evict"
         ) as mirror:
             assert await update_agent("agent-1", status="active") is False
-        mirror.assert_not_called()
+        assert mirror.call_count == ["update_agent_fields", "update_identity_metadata", "update_identity_status"].index(failure)
         if failure != "update_identity_status":
             db.update_identity_status.assert_not_awaited()
 
@@ -1474,32 +1474,32 @@ class TestDeleteAgent:
         if raises:
             failed.side_effect = RuntimeError("database unavailable")
         with patch("src.agent_storage.get_db", return_value=db), \
-             patch("src.agent_metadata_persistence.mirror_status_to_dict") as mirror:
+             patch("src.agent_metadata_persistence.evict") as mirror:
             from src.agent_storage import delete_agent
             if raises:
                 with pytest.raises(RuntimeError, match="database unavailable"):
                     await delete_agent("agent-1")
             else:
                 assert await delete_agent("agent-1") is False
-            mirror.assert_not_called()
+            assert mirror.called == (failure_step == "update_agent_fields")
             if failure_step == "update_identity_status":
                 db.update_agent_fields.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_memory_is_published_after_both_writes(self):
+    async def test_deletion_fenced_at_first_commit(self):
         db = _mock_db()
         with patch("src.agent_metadata_persistence.agent_metadata", {"agent-1": MagicMock(_registry_version=1)}), \
              patch("src.agent_storage.get_db", return_value=db), \
-             patch("src.agent_metadata_persistence.mirror_status_to_dict") as mirror:
+             patch("src.agent_metadata_persistence.evict") as mirror:
             async def write_fields(**kwargs):
                 db.update_identity_status.assert_awaited_once()
-                mirror.assert_not_called()
+                mirror.assert_called_once_with("agent-1", deletion=True)
                 return True
             db.update_identity_status = AsyncMock(return_value=True)
             db.update_agent_fields = AsyncMock(side_effect=write_fields)
             from src.agent_storage import delete_agent
             assert await delete_agent("agent-1") is True
-            mirror.assert_called_once_with("agent-1", "deleted")
+            assert mirror.call_count == 2
 
     @pytest.mark.asyncio
     async def test_sets_deleted_status(self):
@@ -2294,7 +2294,7 @@ async def test_registry_loaders_accept_later_commit_with_earlier_timestamp(monke
             async with b.transaction():
                 await b.execute("UPDATE core.identities SET status='waiting_input' WHERE agent_id=$1", key)
             before = await db.get_identity(key)
-            cache[key] = await p.load_agent_metadata_from_postgres(key)
+            baseline = await p.load_agent_metadata_from_postgres(key)
             await a.execute("UPDATE core.identities SET status='paused' WHERE agent_id=$1", key)
             await first.commit()
             after = await db.get_identity(key)
@@ -2303,8 +2303,8 @@ async def test_registry_loaders_accept_later_commit_with_earlier_timestamp(monke
             page = await agent_storage.list_agents(status="paused", include_unparticipated=True)
             bulk = p._metadata_from_agent_record(next(row for row in page if row.agent_id == key), "now")
             assert latest.status == bulk.status == "paused"
-            assert latest._registry_version == bulk._registry_version == cache[key]._registry_version + 1
-            assert not await p._refresh_changed_rows(p._Refresh(), {key: bulk})
+            assert latest._registry_version == bulk._registry_version == baseline._registry_version + 1
+            assert cache[key] is latest
         finally:
             await _cleanup(a, key, first)
 
@@ -2321,18 +2321,18 @@ async def test_reactivation_does_not_lift_a_mirrored_rearchive(monkeypatch, meth
     live = AgentMetadata(agent_id="agent", api_key="k", status="archived", created_at=old, last_update=old, archived_at=old)
     live._registry_version = 1
     monkeypatch.setattr(p, "agent_metadata", {"agent": live})
-    observed = p.cached_lifecycle(live)
+    observed = p.generation("agent")
     if method == "update":
         await agent_storage.update_agent("agent", status="archived")
         stamp = db.update_identity_status.await_args.args[2]
     else:
         await agent_storage.archive_agent("agent", archived_at=old if method == "same_stamp" else None)
         stamp = db.archive_agent.await_args.args[1]
-    assert live.archived_at == stamp.isoformat()
-    read = AsyncMock(return_value=live)
-    monkeypatch.setattr(p, "load_agent_metadata_from_postgres", read)
-    assert not await p.publish_reactivation("agent", observed)
-    read.assert_awaited_once_with("agent")
+    assert stamp
+    assert "agent" not in p.agent_metadata
+    assert p.generation("agent") > observed
+    p._install("agent", live, observed, p.agent_metadata)
+    assert "agent" not in p.agent_metadata
     assert live.status == "archived"
 
 
@@ -2417,9 +2417,8 @@ async def test_archive_refused_keeps_live_agent_and_monitor(monkeypatch):
     monitors = {"agent": object()}
     monkeypatch.setattr(agent_storage, "get_db", lambda: db)
     monkeypatch.setattr(p, "agent_metadata", {"agent": meta})
-    with p._track_read() as read:
-        assert not await _archive_one_agent("agent", meta, "inactive", monitors=monitors)
-    assert not read.generations
+    assert not await _archive_one_agent("agent", meta, "inactive", monitors=monitors)
+    assert p.generation("agent") == 0
     assert meta.status == "active" and "agent" in monitors
     db.update_agent_fields.assert_not_awaited()
     meta.add_lifecycle_event.assert_not_called()
@@ -2478,7 +2477,7 @@ async def test_archive_rolls_back_both_rows_on_second_write_failure(monkeypatch)
     ("create", "upsert_identity"),
 ])
 @pytest.mark.parametrize("raises", [False, True])
-async def test_partial_registry_write_evicts_both_caches(monkeypatch, operation, failed, raises):
+async def test_partial_registry_write_evicts_committed_changes(monkeypatch, operation, failed, raises):
     from src import agent_metadata_persistence as p, agent_storage
 
     db = _mock_db()
@@ -2487,7 +2486,6 @@ async def test_partial_registry_write_evicts_both_caches(monkeypatch, operation,
     cache = {"agent": live}
     monkeypatch.setattr(agent_storage, "get_db", lambda: db)
     monkeypatch.setattr(p, "agent_metadata", cache)
-    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis)
     if raises:
         getattr(db, failed).side_effect = RuntimeError("write failed")
     else:
@@ -2507,8 +2505,7 @@ async def test_partial_registry_write_evicts_both_caches(monkeypatch, operation,
         db.upsert_identity.assert_not_awaited()
     if (operation, failed) in {("update", "update_agent_fields"), ("create", "upsert_agent")}:
         assert cache["agent"] is live
-        redis.invalidate.assert_not_awaited()
+        assert not p.generation("agent")
     else:
         assert "agent" not in cache
-        redis.invalidate.assert_awaited_once_with("agent")
-    assert not any(read.agent_id == "agent" for read in p._refresh_changes.values())
+        assert p.generation("agent")

@@ -9,9 +9,7 @@ from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from src.agent_metadata_persistence import (
-    mark_registry_change, publish_dialectic_release, publish_pause_release, track_registry_updates, track_registry_write,
-)
+from src.agent_metadata_persistence import fill_registry, local_hold, evict
 from src.dialectic_protocol import DialecticSession, Resolution
 from src.dialectic_reviewed_work import read_reviewed_work_authorship
 from src.logging_utils import get_logger
@@ -47,8 +45,7 @@ async def agent_pause_is_live(agent_id: str) -> bool:
     read plainly is recorded the same as a reflection. Safety must not key on
     a string that a caller writes.
     """
-    await mcp_server.load_metadata_async()
-    meta = mcp_server.agent_metadata.get(agent_id)
+    meta = await fill_registry(agent_id, cache=mcp_server.agent_metadata)
     return bool(meta is not None and getattr(meta, "status", None) == "paused")
 
 
@@ -140,16 +137,11 @@ async def execute_resolution(
     """
     agent_id = session.paused_agent_id
     
-    # Wave 2 audit: force=True dropped per PR #350 precedent. In-memory
-    # cache is kept current by process_agent_update / onboard / background
-    # load paths; force-reload here triggered 3221 sequential per-agent
-    # cache.set awaits (~16s) on every resolution call.
-    await mcp_server.load_metadata_async()
-
-    if agent_id not in mcp_server.agent_metadata and not enforce_pause_token:
-        raise ValueError(f"Agent '{agent_id}' not found")
-
     meta = mcp_server.agent_metadata.get(agent_id)
+    if not enforce_pause_token and meta is None:
+        meta = await fill_registry(agent_id, cache=mcp_server.agent_metadata)
+        if meta is None:
+            raise ValueError(f"Agent '{agent_id}' not found")
 
     # Legacy callers execute against the live cache as before. Durable callers
     # use the PostgreSQL pause-token CAS below as authority; a cache status read
@@ -268,31 +260,20 @@ async def execute_resolution(
     # Resume the agent (if paused - skip if discovery dispute)
     status_changed = False
     if enforce_pause_token:
-        with track_registry_write(agent_id) as write:
-            baseline = None
-            if meta is None:
-                # Keep the cold snapshot private until the exact-token write succeeds.
-                from src.agent_metadata_persistence import load_agent_metadata_from_postgres
+        resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
+        lifecycle_event = {
+            "event": "resumed",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "reason": resume_reason,
+        }
+        from src import agent_storage
 
-                try:
-                    baseline = await load_agent_metadata_from_postgres(agent_id)
-                except Exception as exc:
-                    # The exact-token transaction remains authoritative on a miss.
-                    logger.warning("Dialectic cache fill unavailable: %s", type(exc).__name__)
-            resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
-            lifecycle_event = {
-                "event": "resumed",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "reason": resume_reason,
-            }
-            from src import agent_storage
-
-            resume = await agent_storage.resume_agent_if_pause_token(
-                agent_id,
-                expected_pause_token=expected_pause_token or "",
-                dialectic_condition_additions=list(staged_meta.dialectic_conditions),
-                lifecycle_event=lifecycle_event,
-            )
+        resume = await agent_storage.resume_agent_if_pause_token(
+            agent_id,
+            expected_pause_token=expected_pause_token or "",
+            dialectic_condition_additions=list(staged_meta.dialectic_conditions),
+            lifecycle_event=lifecycle_event,
+        )
         if not resume.get("applied"):
             reason = resume.get("reason") or "pause_resume_cas_refused"
             if reason == "pause_generation_superseded":
@@ -320,16 +301,9 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        if await write.can_publish(cold_fill=baseline):
-            # The durable writer owns the bounded tail. Never merge it with
-            # pre-commit conditions that may have been evicted by the cap.
-            publish_dialectic_release(
-                agent_id, meta, expected_pause_token or "", lifecycle_event,
-                list(resume.get("dialectic_conditions") or []),
-            )
         status_changed = True
     elif meta.status == "paused":
-        original_pause = meta.paused_at
+        observed = local_hold(agent_id)
         resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
         lifecycle_event = {
             "event": "resumed",
@@ -338,29 +312,20 @@ async def execute_resolution(
         }
         from src import agent_storage
 
-        # The legacy two-write path owns a single cache publication. Defer
-        # both lower-level mirrors so they cannot invalidate their own guard.
-        runtime_persisted = status_persisted = False
+        status_persisted = False
         try:
-            async with track_registry_updates(agent_id) as write:
-                runtime_persisted = await agent_storage.persist_runtime_state(
-                    agent_id,
-                    paused_at=None,
-                    loop_detected_at=None,
-                    loop_cooldown_until=None,
-                    append_lifecycle_event=lifecycle_event,
-                    defer_publication=True,
-                )
-                write.partial = runtime_persisted is True
-                status_persisted = runtime_persisted is True and await agent_storage.update_agent(
-                    agent_id, status="active", defer_publication=True,
-                )
-                if status_persisted is True:
-                    write.partial = False
-        finally:
+            runtime_persisted = await agent_storage.persist_runtime_state(
+                agent_id,
+                paused_at=None,
+                loop_detected_at=None,
+                loop_cooldown_until=None,
+                append_lifecycle_event=lifecycle_event,
+            )
             if runtime_persisted is True:
-                # Even a partial commit invalidates concurrent readers.
-                mark_registry_change(agent_id)
+                status_persisted = await agent_storage.update_agent(
+                    agent_id, status="active", dialectic_conditions=getattr(meta, "dialectic_conditions", []),
+                )
+        finally:
             if status_persisted is not True:
                 # Legacy conditions were applied directly to this object.
                 meta.dialectic_conditions = original_conditions
@@ -372,10 +337,8 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        if await write.can_publish() and meta.paused_at == original_pause and meta.status in ("active", "paused"):
-            publish_pause_release(
-                agent_id, meta, original_pause, lifecycle_event, status_mirrored=True,
-            )
+        agent_storage.notify_transition(agent_id, lifecycle_event)
+        evict(agent_id, release=observed)
         status_changed = True
 
     # If linked to discovery, update discovery status based on resolution
@@ -427,7 +390,7 @@ async def execute_resolution(
     result = {
         "success": True,
         "agent_id": agent_id,
-        "new_status": getattr(meta, "status", "unknown"),
+        "new_status": getattr(meta, "status", "active" if status_changed else "unknown"),
         "applied_conditions": applied_conditions,
         "resolution_hash": resolution.hash(),
         "status_changed": status_changed,

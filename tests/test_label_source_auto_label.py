@@ -234,12 +234,17 @@ async def test_a_lazily_minted_agent_avoids_the_structured_id_it_will_get(minted
 
     # The second value stands in for a call after midnight: the entry must
     # carry the id the rename avoided, not a fresh one.
+    from copy import copy
+    stored = copy(_meta)
+    stored.structured_id = None
     with patch(
         "src.mcp_handlers.support.naming_helpers.generate_structured_id",
         side_effect=[f"{stem}_{agent_uuid[:8]}", f"mcp_client_20260928_{agent_uuid[:8]}"],
-    ):
+    ), patch("src.agent_metadata_persistence._read_agent_metadata", return_value=stored) as read:
         applied = await set_agent_label_resolved(agent_uuid, stem)
 
+    read.assert_awaited_once_with(agent_uuid)
+    assert minted.registry[agent_uuid] is stored
     assert applied == f"{stem}_{agent_uuid[:13]}"
     assert minted.registry[agent_uuid].structured_id == f"{stem}_{agent_uuid[:8]}"
 
@@ -264,8 +269,12 @@ async def test_the_persisted_record_alone_is_enough_to_avoid_the_mint_label(mint
     )
     minted.db.find_agent_by_label = _held_by_another("claude_code-opus")
 
-    applied = await set_agent_label_resolved(agent_uuid, "claude_code-opus")
+    minted.db.upsert_identity.reset_mock()
+    with patch("src.agent_metadata_persistence._read_agent_metadata", return_value=None):
+        applied = await set_agent_label_resolved(agent_uuid, "claude_code-opus")
 
+    assert agent_uuid not in minted.registry
+    assert minted.db.upsert_identity.await_args.kwargs["metadata"]["label"] == applied
     assert applied == f"claude_code-opus_{agent_uuid[:13]}"
     restored = label_source_for(
         applied,

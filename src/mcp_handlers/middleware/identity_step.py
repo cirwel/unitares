@@ -1767,6 +1767,14 @@ async def enforce_caller_proven_identity(
         transport_surface="mcp_dispatch",
     )
     if refusal is None:
+        # Synchronous registration checks consume the bound row at dispatch.
+        key = ctx.bound_agent_id
+        if key:
+            from src.agent_metadata_persistence import fill_registry
+            try:
+                await fill_registry(key)
+            except Exception as exc:
+                logger.warning("Registration lookup unavailable: %s", type(exc).__name__)
         return name, arguments, ctx
 
     logger.info(

@@ -1150,16 +1150,11 @@ class TestSafetyNetResume:
                 }),
             ) as resume:
                 await _safety_net_resume(agent_id, reason="dialectic offline")
-            assert meta.status == "active"
-            assert meta.paused_at is None
-            assert meta.loop_cooldown_until is None
-            assert meta.loop_detected_at is None
-            assert meta.recent_update_timestamps == []
-            assert meta.recent_decisions == []
-            meta.add_lifecycle_event.assert_called_once()
-            args = meta.add_lifecycle_event.call_args.args
-            assert args[0] == "safety_net_resumed"
-            assert "dialectic offline" in args[1]
+            assert meta.status == "paused" and meta.paused_at == now
+            meta.add_lifecycle_event.assert_not_called()
+            event = resume.await_args.kwargs["lifecycle_event"]
+            assert event["event"] == "safety_net_resumed"
+            assert "dialectic offline" in event["reason"]
             resume.assert_awaited_once()
             assert resume.await_args.kwargs["expected_pause_token"] == now
         finally:

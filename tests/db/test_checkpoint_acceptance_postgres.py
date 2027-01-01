@@ -234,7 +234,9 @@ async def test_recovery_checks_the_locked_status_and_pause_generation(
     if allowed:
         assert previous == durable and error is None
         assert after == ("active", "active", False, "quick_resumed")
-        assert meta.status == "active" and stored.get("paused_at") is None
+        from src.agent_metadata_persistence import agent_metadata
+        assert agent not in agent_metadata
+        assert meta.status == cached and stored.get("paused_at") is None
     else:
         assert previous is None and json.loads(error[0].text)["error_code"] == "AGENT_NOT_RESUMABLE"
         assert after == before and stored == fields

@@ -10,11 +10,11 @@ from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
 from src import agent_storage
-from src.agent_metadata_persistence import cached_lifecycle, keep_recovery_attempt, response_cache_target, track_registry_write
+from src.agent_metadata_persistence import effective_metadata, record_attempt
 from src.checkin_assessor import assessor_enabled
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..utils import (
-    require_registered_agent,
     success_response,
     error_response,
 )
@@ -30,7 +30,6 @@ from config.governance_config import GovernanceConfig
 
 from .helpers import (
     _archive_one_agent,
-    _invalidate_agent_cache,
     _is_test_agent,
     _recovery_target,
     _response_lock,
@@ -60,7 +59,7 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
     refused with ``PAUSE_SELF_RESUME_REFUSED``, because this path has no
     risk gate and would let it skip self_recovery.
     """
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -77,11 +76,12 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
     if denied:
         return denied
 
+    view = effective_metadata(agent_uuid, meta)
     # A paused agent may not lift its own pause here: that skipped
     # self_recovery's risk gate entirely. A pause ends through self_recovery,
     # dialectic, an operator or a safety net, or it expires. The agent itself
     # may still resume from waiting_input and unstick itself while active.
-    if meta.status == "paused":
+    if view.status == "paused":
         from ..identity.operator import is_operator_caller
 
         if not is_operator_caller():
@@ -94,13 +94,13 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
                 details={
                     "error_type": "pause_self_resume_refused",
                     "agent_id": agent_id,
-                    "paused_at": meta.paused_at,
+                    "paused_at": view.paused_at,
                     "status": "paused",
                 },
-                recovery=paused_refusal_recovery(meta, agent_uuid),
+                recovery=paused_refusal_recovery(view, agent_uuid),
             )]
 
-    if meta.status == "paused":
+    if view.status == "paused":
         target = _recovery_target(meta)
     elif meta.status == "active" and arguments.get("unstick", False):
         target = ("unstick", None)
@@ -153,7 +153,7 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
 async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Mark agent as having completed response, waiting for input"""
     # SECURITY FIX: Require registered agent (prevents phantom agent_ids)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -185,12 +185,10 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
     }
 
     async with _response_lock(agent_uuid):
-        observed = cached_lifecycle(meta)
         try:
-            with track_registry_write(agent_uuid) as write:
-                previous = await agent_storage.transition_response_state(
-                    agent_uuid, transition="complete", lifecycle_event=event_entry,
-                )
+            previous = await agent_storage.transition_response_state(
+                agent_uuid, transition="complete", lifecycle_event=event_entry,
+            )
             if not previous:
                 return [error_response(
                     "Cannot complete a response in the current lifecycle state.",
@@ -204,17 +202,6 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
                 error_category="system_error",
                 details={"agent_id": agent_id, "cause": str(e)},
             )]
-
-        current = response_cache_target(
-            agent_uuid, meta, event_entry, ("complete", None), observed=observed,
-        ) if await write.can_publish() else None
-        if current is not None:
-            meta = current
-            meta.status = "waiting_input"
-            meta.last_response_at = now_iso
-            meta.response_completed = True
-            meta.add_lifecycle_event("response_completed", event_details, timestamp=now_iso)
-    await _invalidate_agent_cache(agent_uuid)
 
     # MAINTENANCE PROMPT: Surface open discoveries from this session
     # Behavioral nudge: Remind agent to resolve discoveries before ending session
@@ -317,7 +304,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     """
 
     # 1. Require registered agent
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
     agent_uuid = resolve_agent_uuid(arguments, agent_id)
@@ -374,12 +361,11 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     # force-reload in the interim would clobber an in-memory-only mutation.
     from datetime import timezone as _tz
     recovery_ts = datetime.now(_tz.utc).isoformat()
+    record_attempt(agent_uuid, recovery_ts)
     try:
         await agent_storage.persist_runtime_state(agent_uuid, recovery_attempt_at=recovery_ts)
     except Exception as e:
         logger.warning(f"persist_runtime_state(recovery_attempt_at) failed: {e}")
-    keep_recovery_attempt(meta, recovery_ts)
-    keep_recovery_attempt(mcp_server.agent_metadata.get(agent_uuid, meta), recovery_ts)
 
     if no_assessor:
         # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) has no

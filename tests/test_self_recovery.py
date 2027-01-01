@@ -752,7 +752,7 @@ class TestQuickResume:
             assert transition.await_args.args == ("test-uuid",)
             kwargs = transition.await_args.kwargs
             assert kwargs["transition"] == ("resume_paused" if status == "paused" else "recover")
-            assert mock_server.agent_metadata.get("test-uuid").response_completed is False
+            assert mock_server.agent_metadata.get("test-uuid").status == status
             event = kwargs["lifecycle_event"]
             assert event["event"] == "quick_resumed"
             assert "soak passed" in event["reason"]
