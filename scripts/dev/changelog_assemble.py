@@ -85,7 +85,8 @@ SUBSECTION = re.compile(r"^### (.+?)[ \t]*$")
 TRAILING_PR = re.compile(r"\(#(\d+)\)$")
 MERGE_PR = re.compile(r"^Merge pull request #(\d+)\b")
 PR_REF = re.compile(r"#(\d+)")
-NON_PROSE_CONTINUATION = re.compile(r"^\s*(?:```|~~~|[-*+]\s|\d+\.\s)")
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+NON_PROSE_CONTINUATION = re.compile(r"^\s*(?:```|~~~|[-*+]\s|\d+\.\s|<!--)")
 
 
 @dataclass(frozen=True)
@@ -111,13 +112,8 @@ class Exemption:
                 f"<!-- {refs}: {self.why} -->"]
 
 
-def _fragment_pr(root: Path, rel: str, follow: bool = True) -> int | None:
-    """PR number from the most recent first-parent commit that added `rel`.
-
-    `follow=False` for an exemption file: many carry similar text, and
-    `--follow` pairs a new file with an older one of the same content and
-    names the older file's pull request.
-    """
+def _fragment_pr(root: Path, rel: str) -> int | None:
+    """PR number from the most recent first-parent commit that added `rel`."""
     if not (root / ".git").exists():
         return None
     proc = subprocess.run(
@@ -127,7 +123,7 @@ def _fragment_pr(root: Path, rel: str, follow: bool = True) -> int | None:
             str(root),
             "log",
             "--first-parent",
-            "--follow" if follow else "--no-renames",
+            "--follow",
             "-n",
             "1",
             "--diff-filter=A",
@@ -145,11 +141,44 @@ def _fragment_pr(root: Path, rel: str, follow: bool = True) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _origin_pr(root: Path, rel: str) -> int | None:
+    """PR that first added `rel`, following renames but never copies.
+
+    Walks the first-parent history of the fragment directory newest first.
+    Rename detection there pairs a deleted file with an added one in the same
+    commit, so a file renamed by a later PR keeps the PR that wrote it, while
+    a new file with the same text as an existing one stays its own. (`git log
+    --follow` pairs such files and names the older file's PR.)
+    """
+    if not (root / ".git").exists():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(root), "log", "--first-parent", "--find-renames",
+         "--name-status", "--format=%x00%s", "--", FRAGMENT_DIR.as_posix()],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    path = rel
+    for block in proc.stdout.split("\0")[1:]:
+        subject, _, changes = block.partition("\n")
+        for line in changes.splitlines():
+            fields = line.split("\t")
+            status = fields[0][:1] if fields else ""
+            if status == "A" and len(fields) == 2 and fields[1] == path:
+                match = MERGE_PR.match(subject) or TRAILING_PR.search(subject)
+                return int(match.group(1)) if match else None
+            if status == "R" and len(fields) == 3 and fields[2] == path:
+                path = fields[1]
+    return None
+
+
 def _attach_pr(body: str, pr: int | None) -> str:
     """Append the introducing PR number to the first bullet's prose paragraph."""
     if pr is None:
         return body
-    cited = {int(n) for n in PR_REF.findall(body)}
+    # Only prose cites: the coverage gate ignores numbers inside comments.
+    cited = {int(n) for n in PR_REF.findall(HTML_COMMENT.sub("", body))}
     if pr in cited:
         return body
     lines = body.splitlines()
@@ -205,7 +234,7 @@ def _exemption(root: Path, path: Path, rel: str, problems: list[str]) -> Exempti
         problems.append(f"{rel}: {parsed}")
         return None
     reason, supersedes, why = parsed
-    return Exemption(path, _fragment_pr(root, rel, follow=False), reason, supersedes, why)
+    return Exemption(path, _origin_pr(root, rel), reason, supersedes, why)
 
 
 def load_all(root: Path) -> tuple[list[Fragment], list[Exemption], list[str]]:

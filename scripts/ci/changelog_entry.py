@@ -209,10 +209,6 @@ def main(argv: list[str] | None = None) -> int:
             return _pass("dependabot bump the coverage gate excludes as inert — exempt")
 
     shipped = coverage.shipped_paths(paths)
-    if not shipped:
-        return _pass("only internal paths changed (tests, CI, contributor tooling, "
-                     "design and study documents) — no entry needed")
-
     number = os.environ.get("PR_NUMBER", "").strip()
     cite = re.compile(rf"#{re.escape(number)}\b") if number.isdigit() else None
     entries: list[str] = []
@@ -228,8 +224,8 @@ def main(argv: list[str] | None = None) -> int:
             continue
         section = match.group("section")
         if section == assemble.EXEMPT_SECTION:
-            if status != "A":
-                continue
+            # Every exemption the PR adds or edits is checked, on an
+            # internal-only PR too: the fold turns each into a gate line.
             parsed = assemble.parse_exemption(_show(path))
             if isinstance(parsed, str):
                 problems.append(f"{path} is not a valid exemption: {parsed}")
@@ -250,7 +246,8 @@ def main(argv: list[str] | None = None) -> int:
                         f"{path} declares #{supersedes} superseded, but its fragment "
                         f"{kept[0]} is still here; delete it in this pull request")
                     continue
-            claims.append((path, text))
+            if status == "A":
+                claims.append((path, text))
         elif section in assemble.SECTIONS:
             if status == "A":
                 entries.append(path)
@@ -261,6 +258,15 @@ def main(argv: list[str] | None = None) -> int:
     if no_effect and (entries or citing):
         problems.append("the pull request both adds an entry and declares "
                         "no-user-effect; keep the one that is true")
+
+    if not shipped:
+        if problems:
+            for problem in problems:
+                print(f"[changelog-entry] {problem}", file=sys.stderr)
+            _summary([f"- {problem}" for problem in problems])
+            return 1
+        return _pass("only internal paths changed (tests, CI, contributor tooling, "
+                     "design and study documents) — no entry needed")
 
     if not problems and (entries or citing or claims):
         detail = [f"entry: {p}" for p in entries]

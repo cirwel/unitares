@@ -464,3 +464,48 @@ def test_exemptions_fold_into_lines_the_coverage_gate_reads(tmp_path: Path):
     # after its last entry and before the separator.
     assert section.rstrip().endswith(f"<!-- #62: {WHY} -->")
     assert section.index("old-docs") < section.index("changelog-coverage-exempt")
+
+
+def test_a_renamed_exemption_keeps_the_pr_that_wrote_it(tmp_path: Path):
+    root = _checkout(tmp_path, {})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("add", "docs")
+    git("commit", "-q", "-m", "chore: seed")
+    (root / "docs" / "changelog.d" / "exempt-old-name.md").write_text(
+        f"no-user-effect: {WHY}\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "refactor: helper (#70)")
+    git("mv", "docs/changelog.d/exempt-old-name.md", "docs/changelog.d/exempt-new-name.md")
+    git("commit", "-q", "-m", "chore: rename the claim (#71)")
+
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    section = _unreleased(_changelog(root))
+    assert "<!-- changelog-coverage-exempt: #70 no-user-effect -->" in section
+    assert "#71" not in section
+
+
+def test_a_number_in_a_comment_does_not_stop_the_pr_number_being_attached(tmp_path: Path):
+    root = _checkout(tmp_path, {})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "master")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("add", "docs")
+    git("commit", "-q", "-m", "chore: seed")
+    (root / "docs" / "changelog.d" / "added-feature.md").write_text(
+        "- **feature:** adds the feature.\n<!-- tracking #30 -->\n", encoding="utf-8")
+    git("add", "docs")
+    git("commit", "-q", "-m", "feat: the feature (#30)")
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    assert "- **feature:** adds the feature (#30).\n" in _unreleased(_changelog(root))

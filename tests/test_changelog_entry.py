@@ -327,7 +327,10 @@ import changelog_coverage  # noqa: E402
 
 TRACKED = set(subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files"], capture_output=True,
                              text=True, check=True).stdout.splitlines())
-SCRIPT_REF = re.compile(r"(?<![\w/.-])(scripts/[\w.-]+(?:/[\w.-]+)*)")
+# `./scripts/x` and `scripts/x` alike; a nested `elixir/app/scripts/x` yields
+# a `scripts/x` that is not a tracked file and so is ignored.
+SCRIPT_REF = re.compile(r"(?<![\w.-])(scripts/[\w.-]+(?:/[\w.-]+)*)")
+SIBLING_IMPORT = re.compile(r"^\s*(?:from \.?\s*import|import|from)\s+\.?(\w+)", re.MULTILINE)
 
 
 def _user_facing_sources() -> list[str]:
@@ -350,12 +353,23 @@ def test_every_script_users_run_is_shipped():
     """A script a shipped workflow, the CLI, the installer or the install, manual
     and guide docs run must not be internal: a change to it would skip both gates."""
     internal = {}
+    run = set()
     for source in _user_facing_sources():
         text = (REPO_ROOT / source).read_text(encoding="utf-8", errors="replace")
         for ref in SCRIPT_REF.findall(text):
             ref = ref.rstrip(".")
-            if ref in TRACKED and changelog_coverage.is_internal(ref):
-                internal.setdefault(ref, source)
+            if ref in TRACKED:
+                run.add(ref)
+                if changelog_coverage.is_internal(ref):
+                    internal.setdefault(ref, source)
+    # A module a shipped script imports from its own directory runs with it.
+    for script in sorted(path for path in run if path.endswith(".py")):
+        text = (REPO_ROOT / script).read_text(encoding="utf-8", errors="replace")
+        folder = script.rsplit("/", 1)[0]
+        for name in SIBLING_IMPORT.findall(text):
+            sibling = f"{folder}/{name}.py"
+            if sibling in TRACKED and changelog_coverage.is_internal(sibling):
+                internal.setdefault(sibling, script)
     assert internal == {}, f"internal but run by users (path <- source): {internal}"
 
 
@@ -421,3 +435,35 @@ def test_a_revert_must_delete_the_reverted_exemption_too(repo: Repo):
     result = run(repo)
     assert result.returncode == 1
     assert "docs/changelog.d/exempt-beta.md is still here" in result.stderr
+
+
+def test_an_internal_only_pr_still_has_its_exemptions_checked(repo: Repo):
+    """A released change declared superseded on a tests-only PR still fails."""
+    repo.git("checkout", "-q", "master")
+    repo.commit("chore(release): prepare 1.1.0 (#21)", {
+        "VERSION": "1.1.0\n", "docs/changelog.d/added-alpha.md": None})
+    repo.git("checkout", "-q", "pr")
+    repo.git("merge", "-q", "--no-edit", "master")
+    repo.commit("test: drop alpha's test", {
+        "tests/test_alpha.py": "x\n",
+        EXEMPT: "superseded #20: alpha is reverted, it shipped in one point one.\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "did not merge after the last release" in result.stderr
+
+
+def test_editing_an_existing_exemption_is_checked_too(repo: Repo):
+    repo.git("checkout", "-q", "master")
+    repo.commit("refactor: beta (#22)", {
+        "src/beta.py": "beta\n", "docs/changelog.d/exempt-beta.md": f"no-user-effect: {WHY}\n"})
+    repo.git("checkout", "-q", "pr")
+    repo.git("merge", "-q", "--no-edit", "master")
+    repo.commit("docs: reword beta's claim", {"docs/changelog.d/exempt-beta.md": "no-user-effect\n"})
+    result = run(repo)
+    assert result.returncode == 1
+    assert "not a valid exemption" in result.stderr
+
+
+def test_the_script_reference_pattern_reads_both_spellings():
+    assert SCRIPT_REF.findall("run ./scripts/ci/x.py, then scripts/dev/y.sh") == [
+        "scripts/ci/x.py", "scripts/dev/y.sh"]

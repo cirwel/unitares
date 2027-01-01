@@ -201,9 +201,11 @@ SHIPPED_OVERRIDES = (
     ".github/workflows/plugin-skill-sync.",
     # The CI half of the review gate, whose records agents rely on.
     ".github/workflows/review-gate.",
-    # Scripts promote-release.yml runs to rewrite published rows and pins.
+    # Scripts promote-release.yml runs to rewrite published rows and pins,
+    # and the module one of them imports to write the install table.
     "scripts/ci/compat_published_row.py",
     "scripts/ci/compat_component_rows.py",
+    "scripts/ci/install_docs.py",
     "scripts/ci/release_promotion_freshness.sh",
     # Site input: the demo page is built from this incident.
     "tests/accountability_journey/",
