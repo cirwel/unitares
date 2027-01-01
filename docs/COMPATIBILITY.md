@@ -1,8 +1,9 @@
 # Compatibility and Naming
 
-UNITARES components use independent version series because they are separate
-artifacts. A higher number in one series does not imply a newer or stronger
-artifact in another.
+Looking for a client? [Find your agent and how to connect it](integration/MCP_CLIENTS.md#routes).
+For models that can answer `consult`, see [Ask another model](guides/CONSULT.md).
+
+UNITARES components are versioned independently. Compare versions within each component.
 
 ## Component versions and publication
 

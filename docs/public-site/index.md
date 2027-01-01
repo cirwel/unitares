@@ -5,10 +5,9 @@ open, and which files are taken.
 {: .lead }
 
 UNITARES is an open-source, self-hosted MCP server for shared agent memory,
-cross-model review, advisory file claims, and recorded outcomes. Your coding
-agents in Claude Code, Codex, Antigravity, Hermes, or any MCP client write to
-one shared record over MCP or HTTP while keeping their own models, tools, and
-loops.
+cross-model review, advisory file claims, and recorded outcomes.
+[Connect your coding agents](../integration/MCP_CLIENTS.md#routes) over MCP
+or HTTP. They share one record and keep their own models, tools, and loops.
 
 [See a recorded example](demo.html)
 [Install it](https://github.com/cirwel/unitares#install)
@@ -83,7 +82,7 @@ What each UNITARES term means, defined by the question it answers.
   `pip install unitares-sdk==0.7.3`
 - [Container](https://github.com/cirwel/unitares/pkgs/container/unitares):
   `ghcr.io/cirwel/unitares:v6.0.0`
-- [Compatibility matrix](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md)
+- [Component versions](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md)
 
 </div>
 </div>
