@@ -1,9 +1,9 @@
 # Search Ranking, Closure Caps, Appended Notes, and Change Notices
 
-Reference companion to `skills/knowledge-graph/SKILL.md`. Load when handling
-`more_results`, `archived_cold_fallback`, `imported_omitted`, `closure_class`
-edge cases, `staleness_warning`, `resolution_notes` offsets, or
-`knowledge_changes` / `gap_token`.
+Reference companion to `skills/knowledge-graph/SKILL.md` (invoke `knowledge`
+via `use_tool` on the progressive surface). Load for `more_results`,
+`archived_cold_fallback`, `imported_omitted`, `closure_class`,
+`staleness_warning`, `resolution_notes` offsets, or `knowledge_changes` / `gap_token`.
 
 ## Search Tiers, Filtering, and Newest-First Controls
 
@@ -85,12 +85,20 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   marker). `top_stale` entries bound `summary` at 240 characters, setting
   `summary_truncated: true` when cut — open `knowledge(action="details", discovery_id=...)`
   for the full entry.
-- **Superseded links on search**: on the AGE backend, `supersede` creates a
-  `SUPERSEDES` edge so search digests and `details` carry `superseded_by` (the
-  first successor ID). On the default Postgres backend, `update(status="superseded", superseded_by=...)`
-  or `store(..., supersedes=...)` emits a `supersession_warning` that no graph
-  edge was recorded. A search that hits its time budget may flag
-  `superseded: true` without `superseded_by` — read the row directly.
+- **Superseded & corrected links on search**: `store(..., supersedes=...)`,
+  `update(status="superseded", superseded_by=...)`, and `knowledge(action="supersede")`
+  persist `supersedes` edges in PostgreSQL `knowledge.discovery_edges`. Search
+  digests (`memory_suggestions` and `more_results`), `details`, and exports
+  resolve transitive supersession chains to active terminal replacements
+  (newest first), reporting `superseded_by` alongside `replacement_state`
+  (`single`, `multiple` with `active_replacements`, `contested` with
+  `contested_replacements`, `no_active_successor`, `unlinked`, or `incomplete`).
+  Open findings with active corrections carry `corrected_by` (and
+  `active_corrections` when multiple apply, `contested_corrections` when
+  disputed, and `correction_target_state="modified_since_correction"` if the
+  parent's primary claim text was edited after a correction). When annotation
+  lookup hits the search budget or fails, affected rows and `state_summary`
+  carry `annotations_incomplete: true` instead of appearing unannotated.
 
 ## Closure Contract, Limits, and Staleness Warnings
 
@@ -99,9 +107,15 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   `details` (including appended `resolution_notes`) over 96 KiB is refused.
 - **`closure_class` readback and rules**:
   - Closing without `closure_class` is accepted with `closure_class: null` and
-    a `closure_class_note` naming the call to add one; `search_shared_memory`
-    lean digests mark closed rows without a class as
-    `closure_standard: "undeclared"` (a label, not a verdict).
+    a `closure_class_note` naming the call to add one; search, details, and
+    exports mark closed rows (including resolved rows later archived or moved to
+    `cold`) without a class as `closure_standard: "undeclared"` (a label, not a
+    verdict).
+  - Editing the primary claim text (`summary` or `details`, ignoring appended
+    `Resolution notes`) of an already-`fix_verified` row without re-verifying
+    preserves the verified claim's `verified_claim_sha256` in
+    `closure_evidence`, so reads carry `verification_stale: true`
+    (`verification_state: "claim_modified_after_verification"`).
   - Sending `closure_class` without a status classifies an already-closed row
     and is refused on an open row. The class survives lifecycle archival to
     `archived` / `cold`.
@@ -150,7 +164,7 @@ edge cases, `staleness_warning`, `resolution_notes` offsets, or
   findings, `discovery_retrieval_options.recent_by_tag` explains how to repeat
   the search with a visible topic tag and newest-first ordering.
 - **Response chains**: `knowledge(action="details", include_response_chain=true)`
-  returns the typed response chain on AGE and PostgreSQL, bounded by `max_chain_depth`
+  returns the typed response chain from PostgreSQL, bounded by `max_chain_depth`
   (default 10, max 32), `response_chain_limit` (default 100, max 200), and
   `response_chain_offset` (default 0). `store_finding` confirms a linked reply
   in `state_summary.response_to`.
@@ -165,15 +179,13 @@ notice is not authority.
   `notify-agent-<UUID>` tags address a row; display names and predecessor
   identities do not. Session-proven self-edits suppress self-echoing notices
   while preserving any earlier unread cross-agent notice.
-- **Acknowledging**: acknowledge only actually processed revision IDs via
-  `knowledge(action="notices", acknowledge=["<revision UUID>"])` so they stop
-  repeating. Never acknowledge unseen revisions or mute just to reduce context.
-  Reading alone replays the pointer, and an old receipt cannot erase a newer
-  revision.
-- **Muting and gaps**: `knowledge(action="notices", muted=true|false)` controls
-  automatic display. The queue retains up to 100 row pointers for 7 days. A
-  `gap_token` means rescan relevant rows, then pass that exact token to
-  `acknowledge_gap`.
+- **Acknowledging**: acknowledge only processed revision IDs via
+  `use_tool(tool_name="knowledge", arguments={"action": "notices", "acknowledge": ["<revision UUID>"]})`.
+  Never acknowledge unseen revisions or mute to reduce context; reading alone
+  replays pointers, and an old receipt cannot erase a newer revision.
+- **Muting and gaps**: `use_tool(tool_name="knowledge", arguments={"action": "notices", "muted": true|false})`
+  toggles automatic display (queue holds up to 100 pointers for 7 days). On
+  `gap_token`, rescan relevant rows, then pass that token to `acknowledge_gap`.
 - **Non-side-effecting**: notice delivery triggers no wake, background model
   call, automatic check-in, or KG status change, and omits writer attribution.
   Requires migration 074.

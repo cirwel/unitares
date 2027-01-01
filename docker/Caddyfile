@@ -1,0 +1,7 @@
+{
+	admin off
+}
+
+{$PUBLIC_HOST} {
+	reverse_proxy governance-mcp:8767
+}

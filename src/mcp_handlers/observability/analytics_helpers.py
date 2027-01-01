@@ -246,7 +246,7 @@ async def _handle_aggregate_metrics(arguments: Dict[str, Any]) -> Sequence[TextC
     """Get fleet-level health overview.
 
     Postgres-canonical. Reads indexed core.agent_state (LATEST_MEASURED_STATE_FOR_SCOPE_JOIN) for per-agent state
-    rollups, core.agents for active membership + currently-paused, audit.events
+    rollups, core.agents for active and waiting members and a separate pause count, audit.events
     for current-epoch pause counts, and audit.r1_score_audit for verdict
     distribution. No in-memory monitor iteration — the prior implementation
     summed monitor.state across in-process monitors, which is load-once-per-
@@ -273,7 +273,7 @@ async def _handle_aggregate_metrics(arguments: Dict[str, Any]) -> Sequence[TextC
             scope_args: tuple = (scoped_ids,)
         else:
             scoped_ids = None
-            scope_clause = "WHERE a.status = 'active'"
+            scope_clause = "WHERE a.status IN ('active', 'waiting_input')"
             scope_args = ()
 
         state_sql = f"""

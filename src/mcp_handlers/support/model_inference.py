@@ -220,7 +220,7 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     ``host`` names the single host being described, and is None for the list
     read. The scalar ``tool`` stayed "call_model" for every host long after the
     adapters moved to ``delegate_inference``, so a caller that followed it was
-    sent to the one tool guaranteed to reject a Claude, Codex or Antigravity host — exactly
+    sent to the one tool guaranteed to reject a Claude, Codex, Antigravity, Hermes, Muse or Grok host — exactly
     the shape the paragraph above says this block exists to prevent, reproduced
     inside it. The scalar cannot be made host-correct and kept compatible with
     a client that requires it to equal "call_model"; those are contradictory.
@@ -494,7 +494,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
             return _endpoint_not_local_outcome(requested_endpoint, "local")
 
     if host_id:
-        host = get_inference_host(str(host_id))
+        host = await asyncio.to_thread(get_inference_host, str(host_id))
         if host is None:
             return InferenceOutcome.failed(
                 f"Inference host '{host_id}' is not registered",
@@ -518,7 +518,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                 recovery={
                     "action": (
                         "Pick a host whose accepts_host_id_from includes call_model. "
-                        "The Claude, Codex and Antigravity strong-model hosts run through "
+                        "The Claude, Codex, Antigravity, Hermes, Muse and Grok strong-model hosts run through "
                         "delegate_inference instead."
                     ),
                     "related_tools": ["list_inference_hosts", "delegate_inference"],
@@ -865,7 +865,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         else:
             routed_via = "direct"
 
-        host = host_for_routed_provider(provider)
+        host = await asyncio.to_thread(host_for_routed_provider, provider)
         finish_reason = getattr(response.choices[0], "finish_reason", None)
         if not isinstance(finish_reason, str):
             finish_reason = None
@@ -1006,7 +1006,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # provider: an unresolved one names no route.
         route_details: dict[str, Any] = {}
         if provider in ("ollama", "hf"):
-            routed_host = host_for_routed_provider(provider)
+            routed_host = await asyncio.to_thread(host_for_routed_provider, provider)
             route_details = {
                 "host_id": routed_host.get("host_id"),
                 "provider_kind": routed_host.get("provider_kind"),

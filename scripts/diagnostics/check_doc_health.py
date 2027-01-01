@@ -1306,6 +1306,10 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         re.compile(
             r"\bAGE\b(?:\s+\*?extension\*?)?\s+is\s+(?:\*\*)?required\b"
             r"|\bAGE\s*\(required\)"
+            r"|\bPostgreSQL\s*\+\s*AGE\b"
+            r"|\b(?:requires?|needs?)\s+the\s+AGE\s+backend\b"
+            r"|\bAGE\s+backend\s+only\b"
+            r"|\bwithout\s+the\s+AGE\s+extension\b"
         ),
         "corrected: Apache AGE is retired as a required extension; plain "
         "PostgreSQL (pgcrypto, pg_trgm; optional pgvector) is the sole "
@@ -1481,6 +1485,20 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         "enforce, or a pause already in force, holds writes. Name the posture "
         "on the same line, or point at STOP_PATHS.md",
     ),
+    (
+        re.compile(
+            r"uses\s+lifetime\s+fleet\s+strategic\s+bins"
+            r"|lifetime\s+fleet\s+strategic\s+error"
+            r"|the\s+agent-scoped\s+candidate\s+is\s+measurement-only"
+            r"|deployed\s+calibration\s+input\s+is\s+a\s+lifetime\s+fleet"
+            r"|currently\s+blended\s+into\s+I\s+on\s+the\s+handler\s+path\s+is\s+a\s+lifetime",
+            re.IGNORECASE,
+        ),
+        "corrected (SN1 / UNITARES_PER_AGENT_I_CALIBRATION=1): behavioral I uses "
+        "eligible per-agent tactical calibration by default (and holds unread "
+        "under HU1), not lifetime fleet strategic bins — see EISV_COMPUTATION.md "
+        "and CANONICAL_SOURCES.md",
+    ),
     # The loop-cooldown rule is in _CONTESTED_PARAGRAPH_CLAIMS below: its
     # stale sentence was found wrapped across lines.
 ]
@@ -1490,6 +1508,23 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
 # lines is still caught. Use this list only for rules that need no same-line
 # qualifier.
 _CONTESTED_PARAGRAPH_CLAIMS: list[tuple[re.Pattern, str]] = [
+    (
+        re.compile(r"only `?uvx unitares`? sets up by itself|plugin that stops two agents editing the same file"
+                   r"|their UNITARES plugin asks before each edit", re.I),
+        "Check install defaults against the promoted tag. Automatic edit checks require client hooks.",
+    ),
+    (
+        re.compile(r"Claude Code loads edit hooks with the plugin|Claude Code.s plugin includes hooks"
+                   r"|Antigravity and Hermes need the layer and a direct entry together"
+                   r"|the optional plugin can block simultaneous edits"
+                   r"|connect the governance plugin(?:\]\([^)]+\))?,? to add automatic edit leases", re.I),
+        "Direct MCP works without client hooks. Describe optional automation separately.",
+    ),
+    (
+        re.compile(r"blocks an edit to a file that another cooperating session has claimed"
+                   r"|Agents cannot claim a file or message each other through the server", re.I),
+        "MCP file claims are advisory and independent of the plugin's edit leases.",
+    ),
     # #3436 made the loop cooldown advisory under observe; it refuses
     # check-ins only under enforce. Stale forms, singular or plural: a
     # cooldown "outside this policy", "independent of" it, an "independent
@@ -1536,6 +1571,7 @@ _CONTESTED_EXTRA_SURFACES: tuple[str, ...] = (
     # Agent-facing tool descriptions, served verbatim by list_tools and
     # describe_tool; a stale pause claim here reaches every agent.
     "src/tool_descriptions.json",
+    "src/governance_glossary.py",
     "src/cache/redis_client.py",
     "scripts/dev/brand/render_social_preview.py",
 )

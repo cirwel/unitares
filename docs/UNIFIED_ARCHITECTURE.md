@@ -7,17 +7,13 @@ Status: canonical prose summary. If this file and runtime code disagree, trust [
 ## Summary
 
 **UNITARES is a self-hosted, single-operator federation kernel for agent
-identity, claims and evidence, review, outcomes, and reconstruction.** Agents
-carry findings, corrections, and review decisions across sessions and vendors;
-a successor or operator can retrieve the record and inspect its sources.
-
-“Federation” here means independent runtimes sharing one operator-controlled
-server and authority domain. Each runtime keeps its own models, tools, and
-execution loop, and communicates with peers through its own transport or A2A.
-Nothing in UNITARES replicates state across independent servers.
+identity, claims and evidence, review, outcomes, and reconstruction.**
+Independent runtimes share one operator-controlled server and authority domain,
+keep their own models, tools, and execution loops, and do not replicate state
+across independent servers.
 
 The [product definition](PRODUCT_DEFINITION.md) owns that framing and the five
-questions the record answers. This document maps them onto the system:
+questions the record answers:
 
 | Question | Layer |
 |---|---|
@@ -25,29 +21,26 @@ questions the record answers. This document maps them onto the system:
 | What supports it? | [Findings and the knowledge graph](#knowledge-graph) |
 | Who challenged it? | [Review: dialectic and recovery](#review-dialectic-and-recovery) |
 | What happened? | [Outcomes](#outcomes) |
-| What can a successor recover? | Reads across those layers ([reconstruction](CAPABILITIES_AND_DEPLOYMENT.md#start-with-the-core-workflow)) |
+| What can a successor recover? | Cross-layer reads ([reconstruction](CAPABILITIES_AND_DEPLOYMENT.md#start-with-the-core-workflow)) |
 
-EISV is one instrument inside the kernel, not its definition: each check-in
-returns a behavioral state estimate and preserves an inferred policy
-recommendation. The recommendation is observational by default; only explicit
-operator configuration gives it lifecycle authority. EISV continues to run in
-that posture, maintaining state history and contributing to assessment and
-guidance. [EISV_COMPUTATION.md](EISV_COMPUTATION.md#role-runtime-and-evidence)
-owns the instrument's role, runtime status and evidence.
+EISV is one instrument inside the kernel, not its definition. By default, each
+successful fresh check-in runs EISV synchronously and returns a behavioral
+state estimate with an inferred policy recommendation. Operators can disable
+check-in scoring at runtime via `UNITARES_CHECKIN_ASSESSOR=none` (core Compose
+profile or `check_in_scores = false` in local installs;
+`src/checkin_assessor.py`), separate from pending optional-module extraction.
+Recommendations are observational by default; explicit operator configuration
+grants lifecycle authority.
+[EISV_COMPUTATION.md](EISV_COMPUTATION.md#role-runtime-and-evidence) owns its
+role, runtime status, and evidence.
 
 ## Layered architecture
 
-The system as a set of layers, top-down. Each layer below states what it is,
-its key modules, and its **current maturity**. Where a layer has a known limit,
-it is named here.
-
-UNITARES Core does not own the agent execution loop. Agent harnesses, custom
-clients, and reference residents sit above the public interfaces and remain
-independent userlands. MCP is the primary agent-facing contract, while REST,
-the SDK, adapters, and the dashboard expose the same Core. The general-purpose
-**UNITARES Resident** belongs in that userland layer and uses those public
-contracts as a separate repository (`cirwel/unitares-resident`), not a
-deployed Core component.
+Core does not own the agent execution loop; harnesses, custom clients, and
+reference residents sit above public interfaces as independent userlands. MCP
+is the primary contract; REST, the SDK, adapters, and the dashboard expose the
+same Core. **UNITARES Resident** ships separately in userland
+(`cirwel/unitares-resident`).
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -74,330 +67,291 @@ deployed Core component.
 
 | Layer | Status | One-line status |
 |---|---|---|
-| Identity & lineage | **Mature** | Load-bearing; strict write gate live; anchors everything |
-| Findings & knowledge graph | **Live** | Provenance-tagged relational store + FTS + SQL edges/concepts + pure-NumPy MiniLM (or optional pgvector) |
-| Review (dialectic) | **Live** | Thesis/antithesis/synthesis protocol with independent orchestrated reviewer dispatch (`UNITARES_DIALECTIC_ORCHESTRATED_REVIEW`) |
-| Outcomes | **Deployed** | Outcome claims are recorded with provenance; independence depends on the producer |
-| Policy & EISV | **Deployed** | Runtime observations and controller history → smoothed indices → assessment and policy |
-| Coordination (BEAM) | **Live** | Lease plane, governed effects, and agent messaging on port 8788 |
-| Reference residents · Storage · Interfaces | **Live / Mature** | Operational; `unitares-resident` ships separately as a first-party agent runtime (`cirwel/unitares-resident`) |
+| Identity & lineage | **Mature** | Load-bearing; strict write gate live; anchors every write and verdict |
+| Findings & KG | **Live** | Provenance-tagged Postgres + FTS + SQL edges/concepts + NumPy MiniLM (optional `pgvector`) |
+| Review (dialectic) | **Live** | Thesis/antithesis/synthesis with optional orchestrated reviewer (`UNITARES_DIALECTIC_ORCHESTRATED_REVIEW`) |
+| Outcomes | **Deployed** | Typed claims recorded with provenance; independence depends on producer |
+| Policy & EISV | **Deployed** | Runtime observations + controller history → smoothed indices → assessment and policy |
+| Coordination (BEAM) | **Live** | Lease plane, governed effects, and agent messaging on port `8788` |
+| Residents · Storage · Interfaces | **Live / Mature** | Operational; `unitares-resident` ships separately (`cirwel/unitares-resident`) |
 
-Evidence for particular diagnostic or decision benefits is tracked separately
-in the [claim ledger](EVIDENCE_AND_LIMITS.md#current-claim-status).
+Evidence for diagnostic or decision claims is tracked in the
+[claim ledger](EVIDENCE_AND_LIMITS.md#current-claim-status).
 
 ## Userlands and long-lived agents
 
-UNITARES keeps the record for any agent that checks in. It does not come with a fleet, and it
-needs no resident agents to run. What the architecture provides for agents that
-live longer than one session is a set of capabilities, not a roster:
+UNITARES requires no residents or preconfigured fleet; for long-lived agents it
+provides capabilities rather than a built-in roster:
 
-- **Persistent identity.** A long-lived agent keeps a stable identity across restarts through the substrate-identity pattern (`agents/sdk/`, `_substrate.py`; see [`ontology/identity.md`](ontology/identity.md)). Ordinary sessions mint fresh identities instead.
-- **Capability tags and declared properties.** Behaviour is decided by tags such as `persistent`, `embodied` and `ephemeral`, by a `cadence.*` tag for the expected check-in interval, and by what an agent sends. An agent that publishes a physical sensor reading is judged against it rather than the behavioural sensor. Two label-keyed overlays, for check-in intervals and dashboard silence thresholds, remain as back-compat fallbacks. They are empty by default and are meant to shrink to nothing. The resident-progress manifest (`UNITARES_RESIDENT_PROGRESS_MANIFEST`) is different: it is the progress probe's own opt-in configuration, keyed by label and empty by default.
-- **An optional named roster.** `UNITARES_RESIDENTS` is **empty by default**. Naming an agent there does two things:
-  - it gives the agent its own calibration class, which is a statistical partition;
-  - it is the **only** sanctioned way an identity acquires the privileged `persistent` and `autonomous` tags, which an agent cannot grant itself. These tags exempt it from orphan archival and loop detection.
+- **Persistent identity:** Stable UUID across restarts via the
+  substrate-identity pattern (`agents/sdk/`, `_substrate.py`;
+  [`ontology/identity.md`](ontology/identity.md)); ephemeral sessions mint a
+  fresh UUID per process.
+- **Capability tags & sensors:** `persistent`, `embodied`, `ephemeral`,
+  `cadence.*`, and declared physical sensor readings govern behavior. Legacy
+  label-keyed overlays (check-in intervals, dashboard silence) are empty by
+  default; `UNITARES_RESIDENT_PROGRESS_MANIFEST` is the progress probe's opt-in
+  label config (empty by default).
+- **Optional roster (`UNITARES_RESIDENTS`):** Empty by default. Listing an
+  agent assigns a dedicated calibration class and is the **only** sanctioned
+  source of privileged `persistent` and `autonomous` tags (exempting it from
+  orphan archival and loop detection;
+  [`operations/resident-roster.md`](operations/resident-roster.md#non-obvious-consequence-privileged-tags)).
+- **Public contract:** Long-lived agents use MCP and
+  [`unitares-sdk`](../agents/sdk/); nothing in Core depends on a specific one.
 
-  A long-lived agent left off the roster onboards untagged and can be archived. See [`operations/resident-roster.md`](operations/resident-roster.md#non-obvious-consequence-privileged-tags).
-- **The public contract.** Long-lived agents use the same MCP surface and the [`unitares-sdk`](../agents/sdk/) as any external agent. Nothing in the server depends on a particular one existing.
-
-`agents/` ships **reference** long-lived agents: a janitor, a fleet monitor, a code watcher, a metrics chronicler and a local-model triage scribe. They are examples of the pattern and operational tools for the deployment that runs them. They are specialized, optional governed clients, not Core internals or a general agent framework, and are **live** in the reference deployment. They are outside the shipped server package and are not governance internals; see [`agents/README.md`](../agents/README.md). The orchestrated dialectic reviewer also lives in `agents/`, but it is part of an optional server feature and is described under [Review](#review-dialectic-and-recovery) below.
-
-The range of agents this covers runs from an ephemeral CLI session that checks in once to a persistent embodied system. One deployment's example of the latter is a Raspberry Pi agent whose physical sensors map onto EISV ([anima-mcp](https://github.com/cirwel/anima-mcp)). The same record, policy recommendations and knowledge graph apply to both, and both report EISV on the same axes. Their sensors differ, so their EISV levels are not directly comparable ([sensory class split](ontology/eisv-proprioception-contract.md#sensory-class-split--which-axis-needs-which-validation-regime-2026-08-17)).
+`agents/` provides optional reference clients (janitor, monitor, watcher,
+chronicler, triage scribe) outside the server package
+([`agents/README.md`](../agents/README.md)) plus the optional orchestrated
+dialectic reviewer. The architecture spans ephemeral CLI sessions to embodied
+systems ([anima-mcp](https://github.com/cirwel/anima-mcp)); physical and
+behavioral EISV readings share axes but are not directly comparable
+([sensory class split](ontology/eisv-proprioception-contract.md#sensory-class-split--which-axis-needs-which-validation-regime-2026-08-17)).
 
 ## Interfaces and transport surfaces
 
-Agents and humans reach Core through MCP `/mcp/`, REST `/v1/tools/call`, the
-dashboard `/dashboard`, the SDK, the governance plugin (Claude Code, Codex
-and Antigravity hooks), and host adapters. All services bind to `127.0.0.1` by default;
-LAN/tunnel exposure is opt-in via env vars (see [`integration/MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) for the full surface).
+Clients reach Core over MCP `/mcp/`, REST `/v1/tools/call`, dashboard
+`/dashboard`, the SDK, the governance plugin (Claude Code, Codex, Antigravity
+hooks), and host adapters ([`integration/MCP_CLIENTS.md`](integration/MCP_CLIENTS.md)).
 
 | Service | Port | Endpoint | Purpose |
 |---|---|---|---|
-| Governance MCP | `8767` | `/mcp/` (Streamable HTTP), `/v1/tools/call` (REST), `/dashboard` (HTML), `/ws/eisv` (WebSocket event stream) | Primary agent surface — identity, findings, review, outcomes, check-ins |
-| Gateway MCP | `8768` | `/mcp/` | Reduced surface for weak external clients |
-| Wave 3A handlers | `8770` | — | BEAM-hosted handlers (`src/wave3a_routing.py`); routing table empty by default, so tools reach it only after an explicit cutover |
-| Lease plane + governed-effect plane | `8788` | `/v1/lease/*`, `/v1/effects`, `/v1/dialectic/*`, `/v1/msg/*` (bearer-auth, fail-closed) | Elixir/OTP coordination layer for single-writer surfaces, governed effects, and agent messaging — runbook in [`operations/lease-plane-operator-runbook.md`](operations/lease-plane-operator-runbook.md) |
-| Agent orchestrator | `8789` | — | BEAM orchestrator used for dialectic reviewer dispatch (`src/mcp_handlers/dialectic/orchestrator_dispatch.py`) |
+| Governance MCP | `8767` | `/mcp/`, `/v1/tools/call`, `/dashboard`, `/ws/eisv` | Primary agent surface — identity, findings, review, outcomes, check-ins |
+| Gateway MCP | `8768` | `/mcp/` | Reduced surface for constrained clients |
+| Wave 3A handlers | `8770` | — | BEAM-hosted handlers (`src/wave3a_routing.py`); routing empty until explicit cutover |
+| Lease + effect plane | `8788` | `/v1/lease/*`, `/v1/effects`, `/v1/dialectic/*`, `/v1/msg/*` | Elixir/OTP single-writer leases, governed effects, messaging (bearer-auth, fail-closed; [runbook](operations/lease-plane-operator-runbook.md)) |
+| Agent orchestrator | `8789` | — | BEAM dialectic reviewer dispatch (`src/mcp_handlers/dialectic/orchestrator_dispatch.py`) |
 | Dialectic-live | `8790` | — | Phoenix/LiveView view of dialectic sessions |
-| PostgreSQL | `5432` | `postgresql://…/governance` | Single source of truth (PG17 on the Homebrew deployment; the Docker image is PG18; `pgcrypto` + `pg_trgm` required, `pgvector` optional, Apache AGE retired) |
-| Redis | `6379` | `redis://…/0` | De-facto primary session/identity store — not optional; most live sessions exist only here. Durable identity/session state is moving to Postgres behind default-off mirror flags; Redis stays permanently for ephemeral and cross-process coordination (cache, locks, rate limits, pin TTLs) — operator topology decision 2026-06-28 in [`proposals/archive/redis-retirement-v0.md`](proposals/archive/redis-retirement-v0.md) |
+| PostgreSQL | `5432` | `postgresql://…/governance` | Single source of truth (PG17 Homebrew, PG18 Docker; `pgcrypto` + `pg_trgm` required, `pgvector` optional, Apache AGE retired) |
+| Redis | `6379` | `redis://…/0` | De-facto primary session store (not optional in production; degraded local-only without it). Durable identity/session state migrating to Postgres behind default-off mirror flags; Redis stays for cache, locks, rate limits, TTLs ([`proposals/archive/redis-retirement-v0.md`](proposals/archive/redis-retirement-v0.md)) |
 
-The authoritative port registry is [`operations/DEFINITIVE_PORTS.md`](operations/DEFINITIVE_PORTS.md). Setting `UNITARES_UDS_SOCKET` adds an optional kernel-attested Unix-socket listener for residents (`src/uds_listener.py`). The [interface contract](INTERFACE_CONTRACT.md) defines the transport-neutral capability names.
+Port registry: [`operations/DEFINITIVE_PORTS.md`](operations/DEFINITIVE_PORTS.md).
+`UNITARES_UDS_SOCKET` enables an optional kernel-attested Unix-socket listener
+for residents (`src/uds_listener.py`). Transport-neutral capability names live
+in [`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md).
 
-**Security defaults.** The deployment defaults assume a single trusted operator network:
-
-- All services bind to `127.0.0.1` by default — public exposure is an operator decision (env-var gated)
-- The lease plane fails closed if `LEASE_PLANE_BEARER_TOKEN` is unset
-- Agent identity is bearer-token-based with intentional retention of the symmetric stack (asymmetric DPoP considered, shelved 2026-04-19 — see [`ontology/s1-continuity-token-retirement.md`](ontology/s1-continuity-token-retirement.md))
-- Dashboard browser sign-in uses passkey/WebAuthn sessions (`src/dashboard_auth.py`), which MCP auth never consults. HTTP routes also accept the trusted-network bypass or `UNITARES_HTTP_API_TOKEN` in local posture, or an MCP bearer in strict posture (`src/http_routes/access.py`)
+**Security defaults** assume one trusted operator network: services bind
+`127.0.0.1` by default (external exposure is env-var gated); the lease plane
+fails closed without `LEASE_PLANE_BEARER_TOKEN`; agent identity uses symmetric
+bearer tokens (DPoP shelved;
+[`ontology/s1-continuity-token-retirement.md`](ontology/s1-continuity-token-retirement.md));
+dashboard sign-in uses WebAuthn passkeys (`src/dashboard_auth.py`), separate
+from MCP auth, while HTTP routes accept trusted-network bypass or
+`UNITARES_HTTP_API_TOKEN` locally and MCP bearer tokens in strict posture
+(`src/http_routes/access.py`).
 
 ## Identity and lineage
 
-Every action in the system attributes to a **per-instance identity**: a registry UUID minted on a
-fresh process (`onboard(force_new=true)`), distinct from its public handle and its cosmetic label
-(the s22 identity ontology — *identity is the UUID; the name is social*). Identity carries a
-**proof tier** (`weak` → `strong`; ordinary continuation echoes the returned
-`client_session_id`, while a short-lived `continuity_token` is reserved for an explicit
-same-live-process rebind), a **lineage DAG**
-(`parent_agent_id` / `spawn_reason`, declared not inferred), and a **strict write gate** — reads may
-be anonymous, writes must be accountable.
-
-Identity is **not** auto-resumed across process boundaries. Per the v2 identity ontology, a fresh process-instance mints a fresh agent UUID; cross-process continuity is *declared* (via `parent_agent_id`) and verified, not silently inherited. The full model — performative vs descriptive vs inventive stances, layered continuity taxonomy, the substrate-earned identity pattern — is in [`ontology/identity.md`](ontology/identity.md).
+Every write attributes to a **per-instance UUID** minted via
+`onboard(force_new=true)`, distinct from its handle and cosmetic label
+(*identity is the UUID; the name is social*). Identities carry a **proof tier**
+(`weak` → `strong`; continuation echoes `client_session_id`, while short-lived
+`continuity_token` values are reserved for same-live-process rebinds), a
+declared **lineage DAG** (`parent_agent_id` / `spawn_reason`, never silently
+inherited across process boundaries), and a **strict write gate** (anonymous
+reads allowed; writes accountable). Full model:
+[`ontology/identity.md`](ontology/identity.md).
 
 - **Modules:** `src/mcp_handlers/identity/`, `src/mcp_handlers/middleware/identity_step.py`, `src/mcp_handlers/schemas/identity.py`, `core.identities`.
-- **Invariants (structural, do not re-introduce):** never auto-`force_new`; no lookup-by-label; first MCP call is the sole identity source; co-location is not lineage.
-- **Maturity: MATURE / load-bearing.** Strict identity is enforced in production. This layer **anchors the KG** (every discovery records its authoring `agent_id` in `knowledge.discoveries`) and every verdict (state attributes to a UUID).
+- **Invariants:** never auto-`force_new`; no lookup-by-label; first MCP call is sole identity source; co-location is not lineage.
+- **Maturity: Mature.** Enforced in production; anchors `knowledge.discoveries` and every verdict.
 
 ## Knowledge Graph
 
-Agents contribute discoveries to a shared store. **PostgreSQL is the sole canonical knowledge graph backend** (Apache AGE is retired; legacy `UNITARES_KNOWLEDGE_BACKEND=age` is accepted as a deprecated alias for `postgres`). The factory lives in [`src/knowledge_graph.py`](../src/knowledge_graph.py).
+**PostgreSQL is the sole canonical knowledge graph backend** (Apache AGE is
+retired; `UNITARES_KNOWLEDGE_BACKEND=age` is a deprecated alias for `postgres`;
+factory: [`src/knowledge_graph.py`](../src/knowledge_graph.py)). Discoveries
+are shared across sessions and provenance-tagged (`measured` / `derived` /
+`prior`); write discipline is search before writing and supersede over
+duplicate.
 
-- Discoveries tagged with agent state, severity, and type
-- Searchable across all agents and sessions; pure-NumPy local MiniLM (`UNITARES_EMBEDDING_RUNTIME=numpy`, [`KnowledgeGraphLocalSearch`](../src/storage/knowledge_graph_local_search.py)) runs semantic search without PyTorch or `pgvector`, while `docker-compose.full.yml` / `UNITARES_EMBEDDING_MODEL=bge-m3` adds optional `pgvector` HNSW + hybrid RRF (`UNITARES_ENABLE_HYBRID`)
-- Agents build on each other's findings — no re-discovery of known issues
+- **Relational store:** `knowledge.discoveries`, `knowledge.discovery_tags`,
+  `knowledge.discovery_edges` (`related`, `responds_to`, `supersedes`), and
+  `knowledge.concepts` + FTS; canonical lineage uses a recursive CTE over
+  `core.identities`.
+- **Semantic search:** pure-NumPy local MiniLM (`UNITARES_EMBEDDING_RUNTIME=numpy`,
+  [`KnowledgeGraphLocalSearch`](../src/storage/knowledge_graph_local_search.py))
+  populates `core.discovery_embeddings` (`real[]` or `vector(384)`) with no
+  PyTorch or `pgvector` requirement. Optional `pgvector` HNSW
+  (`docker-compose.full.yml`, `UNITARES_EMBEDDING_MODEL=bge-m3`,
+  `core.discovery_embeddings_bge_m3` `vector(1024)`) adds RRF hybrid search
+  (`UNITARES_ENABLE_HYBRID`), self-reporting low confidence on semantic-only
+  matches.
+- **AGE volume cutover:** On Compose, `scripts/unitares update` backs up,
+  backfills edges (`086`/`089`), and fails closed before swapping to PG18 until
+  the operator verifies the backup and drops `age`
+  ([procedure](../db/postgres/README.md#upgrading-an-existing-apache-age-volume-two-step-compose-cutover)).
 
-What one agent learns, the fleet keeps. Findings carry claims, corrections and
-provenance; **every value is provenance-tagged** (`measured` / `derived` /
-`prior`) so a stored memory never reads as more certain than it is. One
-Postgres database holds all discovery data:
-
-- **relational tables** `knowledge.discoveries`, `knowledge.discovery_tags`, `knowledge.discovery_edges` (`related`, `responds_to`, `supersedes`), and `knowledge.concepts` — the canonical record, links, and FTS.
-- **embeddings** `core.discovery_embeddings` (`real[]` or `vector(384)` for MiniLM) and optional `core.discovery_embeddings_bge_m3` (`vector(1024)` when `pgvector` is installed) — semantic search.
-
-Hybrid retrieval, where enabled, is RRF-fused (vector + FTS) and **honestly
-self-reports low confidence** when a query matches only semantically. Write
-discipline: search before writing; supersede over duplicate.
-
-- **Modules:** `src/knowledge_graph.py`, `src/storage/knowledge_graph_postgres.py`, `src/storage/knowledge_graph_local_search.py`, `src/mcp_handlers/knowledge/`. Semantics: [`dev/KNOWLEDGE_GRAPH_SEMANTICS.md`](dev/KNOWLEDGE_GRAPH_SEMANTICS.md).
-- **Upgrading existing AGE volumes:** On Docker Compose deployments upgrading from an AGE-bearing `postgres-age` container, `scripts/unitares update` backs up and applies pending migrations (`086` for `SUPERSEDES`, `089` for `RELATED_TO`/`RESPONDS_TO` from `governance_graph` or the sole auto-detected AGE graph schema into `knowledge.discovery_edges`; `089` creates empty `knowledge.concepts` tables without backfilling AGE `Concept`/`ABOUT`/`RELATES_TO` vertices) on the still-running container first, then fails closed before swapping to the no-AGE PG18 image until the operator verifies `knowledge.discovery_edges` and their backup, drops `age` (`DROP EXTENSION IF EXISTS age CASCADE;`), clears `session_preload_libraries`, and re-runs `unitares update` (see [`db/postgres/README.md`](../db/postgres/README.md#upgrading-an-existing-apache-age-volume-two-step-compose-cutover)).
-- **Maturity: LIVE / strong bones, one named gap.** Provenance tagging and cross-agent linking are solid and differentiated. The objective retrieval eval now drives the **live serving path** (the same handler `knowledge(action="search")` uses; [issue #1050](https://github.com/cirwel/unitares/issues/1050) closed 2026-06-26), but the committed baselines predate that fix, so no current serving-path score is on record, and the labeled corpus remains small and skewed toward distinctive-term queries. Canonical lineage uses a recursive CTE over `core.identities` (Apache AGE is retired).
+- **Modules & semantics:** `src/knowledge_graph.py`, `src/storage/knowledge_graph_postgres.py`, `src/storage/knowledge_graph_local_search.py`, `src/mcp_handlers/knowledge/`; [`dev/KNOWLEDGE_GRAPH_SEMANTICS.md`](dev/KNOWLEDGE_GRAPH_SEMANTICS.md).
+- **Maturity: Live.** Retrieval eval drives the live serving path
+  ([#1050](https://github.com/cirwel/unitares/issues/1050)), but committed
+  baselines predate that fix and the corpus remains small and skewed.
 
 ## Review: dialectic and recovery
 
-When an agent wants structured challenge, or a verdict or claim is contested,
-it can request a **dialectic review**: a separate reasoner argues the case
-(thesis / antithesis / synthesis, typed messages, resolution tracking) instead
-of a rubber stamp. The record keeps positions, objections, conditions, and
-resolution; requesting review does not complete it. The orchestrated
-independent reviewer is **de-inert and serving live reviews** in the reference
-deployment, where `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW` is on (dispute →
-fail-closed).
+Contested verdicts or claims enter **dialectic review** (`request_review`): a
+thesis / antithesis / synthesis record with typed messages, objections,
+conditions, and resolution tracking. Three reviewer paths exist:
 
-**Who reviews.** A dialectic review (`request_review`; thesis -> antithesis ->
-synthesis) is answered by one of:
+- **Orchestrated reviewer** (`agents/dialectic_reviewer/`; separate identity;
+  local, Codex, Claude, or external backends) — first choice when
+  `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW` is on (default off in code; live in
+  the reference deployment, dispute → fail-closed;
+  [`proposals/active/orchestrated-dialectic-reviewer-v0.md`](proposals/active/orchestrated-dialectic-reviewer-v0.md)).
+- **In-process synthetic reviewer** — default/fallback; binding on undisputed
+  RESUME synthesis, but non-independent (runs in-process under a synthetic ID).
+- **Peer agent** — another agent takes antithesis.
 
-- **Orchestrated reviewer** — a separate process with its own identity
-  (`agents/dialectic_reviewer/`; local, Codex, Claude or external backends).
-  When `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW` is on (default off in code) it
-  is the first choice; see
-  [`proposals/active/orchestrated-dialectic-reviewer-v0.md`](proposals/active/orchestrated-dialectic-reviewer-v0.md)
-- **In-process synthetic reviewer** — the default, and the fallback when
-  orchestration is on. Its verdict is binding (it approves only a RESUME
-  synthesis whose antithesis does not dispute), but it runs in the caller's
-  process under a synthetic reviewer id, so it is not an independent reviewer
-- **Peer agent** — another agent takes the antithesis role
+**Recovering from an applied pause.** Under explicit `enforce` posture, an
+applied pause refuses check-ins and new shared-memory entries (dialectic calls
+remain allowed) and freezes the agent's risk until resolved via:
 
-**Recovering from an applied pause.** An applied policy pause (explicit
-`enforce` posture) refuses check-ins and new shared-memory entries (not
-queued); dialectic moves still work. A paused agent's risk is
-frozen at the reading that paused it, because it cannot write the check-in that
-would lower it, so most pauses end through a dialectic review, an operator
-(`operator_resume_agent`), or re-evaluation at auto-expiry
-(`src/mcp_handlers/support/pause_ttl.py`). The paths:
+1. **Self-recovery** — `self_recovery(action="check")`: `quick` if risk ≤ 0.40
+   with no active void; `review` with reflection if risk < 0.65 (only when the
+   pausing reading already meets those gates; legacy `C(V)` is diagnostic only).
+2. **Dialectic review** (`request_review`), operator resume
+   (`operator_resume_agent`), or auto-expiry
+   (`src/mcp_handlers/support/pause_ttl.py`).
 
-1. **Self-recovery** — `self_recovery(action="check")` reports eligibility.
-   `quick` if risk ≤ 0.40 and no void is active; `review` with a reflection
-   below risk 0.65. It lifts a pause only when the reading that paused the
-   agent is already under those gates. Legacy `C(V)` is diagnostic context only
-2. **Dialectic review** — any of the reviewers above, through `request_review`.
-
-See [dev/CIRCUIT_BREAKER_DIALECTIC.md](dev/CIRCUIT_BREAKER_DIALECTIC.md) for the full protocol.
-
-- **Modules:** `src/dialectic_db.py`, `src/mcp_handlers/dialectic/`, the orchestrated-review path (launchd-hosted reviewer).
-- **Maturity: IN-FLIGHT / perpetually refined.** The core flow is live, but reviewer *quality* and dispatch strategy are open work — this is the component most continuously under revision. Root cause of earlier weakness (a non-independent, rubber-stamping reviewer) is closed; making the independent reviewer *good* is the live frontier.
+Protocol: [dev/CIRCUIT_BREAKER_DIALECTIC.md](dev/CIRCUIT_BREAKER_DIALECTIC.md).
+**Modules:** `src/dialectic_db.py`, `src/mcp_handlers/dialectic/`.
+**Maturity: In-flight** — independent dispatch is live; reviewer quality and
+dispatch strategy remain active work.
 
 ## Outcomes
 
-`record_result` (canonical `outcome_event`) records confidence and outcomes such
-as test results, command exit codes and review labels, with an evidence grade
-and, when supplied, the prediction it grades. Preserve who produced each
-outcome when assessing its independence: an outcome record is a claim with
-provenance, not independent proof. CI-, tool- or operator-authored evidence is
-a stronger anchor than an outcome authored by the monitored process, and a
-process that controls both its confidence and every outcome record can forge a
-consistent story ([threat model](SCOPE_AND_THREAT_MODEL.md)).
-
-Outcomes also feed calibration and the EISV instrument; how they enter E and I
-is in [EISV_COMPUTATION.md](EISV_COMPUTATION.md#step-1--observations-srcbehavioral_sensorpy).
+`record_result` (canonical `outcome_event`) records confidence and typed
+outcomes (test results, exit codes, review labels) with an evidence grade and
+optional `prediction_id`. An outcome is a claim with provenance, not
+independent proof: CI-, tool-, or operator-authored records are stronger
+anchors than outcomes from the monitored process
+([threat model](SCOPE_AND_THREAT_MODEL.md)). EISV/calibration ingestion is
+owned by [EISV_COMPUTATION.md](EISV_COMPUTATION.md#step-1--observations-srcbehavioral_sensorpy).
 
 - **Modules:** `src/mcp_handlers/observability/outcome_events.py`, `src/grounding/outcome_anchors.py`, `src/auto_ground_truth.py`, `src/calibration.py`, `audit.outcome_events`.
 
-Reconstruction is a client workflow over these layers — knowledge search,
-dialectic reads, history export (`src/mcp_handlers/introspection/export.py`),
-and operator-gated outcome-evidence reads — with the authorization and
-retention boundaries listed in [capabilities and deployment](CAPABILITIES_AND_DEPLOYMENT.md#start-with-the-core-workflow).
+Reconstruction reads across findings, dialectic records, history export
+(`src/mcp_handlers/introspection/export.py`), and operator-gated outcomes
+([capabilities and deployment](CAPABILITIES_AND_DEPLOYMENT.md#start-with-the-core-workflow)).
 
 ## The check-in and policy action
 
-An agent calls `process_agent_update` (advertised to agents as `sync_state`) with:
-- `response_text` — what it did; primary operational input
-- `complexity` — optional reflective self-report [0, 1]
-- `confidence` — optional reflective self-report [0, 1]
+Agents call `process_agent_update` (advertised as `sync_state`) with
+`response_text` (stored as a bounded excerpt via `src/report_excerpt.py`, not
+full text; durable claims go in findings) and optional reflective `complexity`
+and `confidence` (`[0, 1]`). Reflective inputs are cross-checked by the
+dual-log layer (`src/dual_log/`) against server-derived operational signals,
+tool usage, continuity, and exogenous evidence.
 
-At runtime, the reflective fields above (`complexity`, `confidence`) are not trusted in isolation. The dual-log layer (`src/dual_log/`) compares them against server-derived operational signals, tool usage, continuity metrics, and other exogenous evidence when available. Each check-in keeps a bounded excerpt of its report text (`src/report_excerpt.py`), not the full text; durable claims belong in a finding.
-
-The check-in returns an EISV behavioral state estimate, a raw policy
-recommendation, and an effective operational action. The decision engine
-(`src/monitor_decision.py`) computes `proceed` or `pause`; the authenticated
-runtime boundary then applies the operator-owned actuation posture:
+When scoring is enabled, `src/monitor_decision.py` computes a raw `proceed` or
+`pause` recommendation, and the authenticated boundary applies the operator's
+actuation posture:
 
 | Posture / result | Meaning | Agent action |
-|---------|---------|-------------|
-| `observe` + recommended `proceed` | Instrument found no policy edge | Continue; this is not a safety certification |
-| `observe` + recommended `pause` | `policy_evaluation.action=pause`, effective `decision.action=proceed` / `guide`, `enforcement.applied=false` | Inspect the observation if useful; no permission or recovery step is required |
-| `enforce` + recommended `pause` | Compatibility circuit breaker applied; check-ins and new shared-memory entries are refused | Stop, read the reason, `self_recovery(action="check")` for recovery eligibility |
+|---|---|---|
+| `observe` + recommended `proceed` | No policy edge triggered | Continue (not a safety certification) |
+| `observe` + recommended `pause` | `policy_evaluation.action=pause`, effective `decision.action=proceed` (`sub_action=guide`), `enforcement.applied=false` | Inspect if useful; no recovery required |
+| `enforce` + recommended `pause` | Circuit breaker applied; check-ins and new shared-memory writes refused | Stop, read reason, run `self_recovery(action="check")` |
 
-`reject` is no longer an action: it appears as a `sub_action` of a raw `pause`
-recommendation on the risk-threshold path, and is accepted as a legacy input
-alias. Responses carry a `margin` reporting proximity to the nearest decision
-threshold. `policy_evaluation` is the unmodified inference;
-`enforcement.posture`, `recommended_action`, `effective_action`, and `applied`
-say what authority, if any, crossed the runtime boundary. Authentication,
-authorization, archive state, and existing durable pauses are independent
-controls and remain enforced in both postures. Bounded loop cooldowns refuse
-check-ins only under `enforce`; under `observe` a detected loop is advice and
-sets no cooldown. [STOP_PATHS.md](STOP_PATHS.md) lists every stop path.
+The emitted `action` field is `proceed` or `pause`; `guide` and `reject` are
+`sub_action` values (`reject` is also accepted as a legacy input alias).
+Replies include `margin`, raw `policy_evaluation`, and `enforcement.*`
+(`posture`, `recommended_action`, `effective_action`, `applied`). Auth,
+archive state, and existing durable pauses apply in both postures; bounded loop
+cooldowns refuse check-ins only under `enforce` (advice under `observe`). Full
+stop-path table: [`STOP_PATHS.md`](STOP_PATHS.md).
 
-**Who owns what.** [Manual §5.3](manual/05-reading-the-signals.md#53-the-policy-action) owns agent-facing handling of each action and sub-action. [EISV_COMPUTATION.md](EISV_COMPUTATION.md) owns how the state and risk are computed: observation blends, EMA smoothing, warmup stages, the drift vector, risk components, margin levels, the ODE coupling, and the oscillation posture near a threshold, together with its evidence caveats (the frozen ablation read is a `NON_DETECTION`, no prevention is demonstrated, and the deployed heuristic blend is not the Paper v6 target formulation).
+**Ownership & maturity (Deployed).** [Manual §5.3](manual/05-reading-the-signals.md#53-the-policy-action)
+owns agent handling of each `action` and `sub_action`.
+[EISV_COMPUTATION.md](EISV_COMPUTATION.md) owns state/risk math, warmup, ODE
+coupling, threshold oscillation, and evidence caveats (frozen ablation read is
+`NON_DETECTION`; no prevention demonstrated; heuristic blend ≠ Paper v6 target;
+see [claim ledger](EVIDENCE_AND_LIMITS.md#current-claim-status)).
 
-- **Maturity: DEPLOYED.** The indices, assessment and policy paths are inspectable. Evidence for particular diagnostic or decision benefits is tracked separately in the [claim ledger](EVIDENCE_AND_LIMITS.md#current-claim-status).
+**Assessment failure is fail-open.** If the assessment pipeline errors
+(DB/Redis outage or internal bug — distinct from the BEAM proxy failing open to
+Python), check-in returns an error with **no `verdict` or `action`** rather
+than synthesizing a `pause`, preventing transient infrastructure or scheduler
+latency from mass-pausing the fleet (`src/mcp_handlers/core.py`). Normal
+`enforce`-posture pause gates are unaffected.
 
-**Assessment failure is fail-open.** If the assessment pipeline itself errors (DB/Redis outage, internal bug — distinct from the BEAM proxy, which fails open to in-process Python), the check-in handler returns an error response with **no `verdict`/`action` field** — it does not synthesize a `pause`. The agent proceeds. This is intentional for an advisory, non-guardrail system: fail-*closed* would let a transient infra blip mass-pause the whole fleet, and the anyio/asyncpg/Redis latency class (see *asyncpg, Redis and the anyio scheduler* under Database Architecture) makes that a live risk. The normal pause gates (CIRS / void / coherence / high-risk / low-basin) are unaffected; this covers only the case where no verdict could be computed at all. See the design comment at `src/mcp_handlers/core.py` (`process_agent_update` handler).
+## Coordination: the lease plane and cross-model consultation
 
-## Coordination: the lease plane
+The Elixir/OTP BEAM kernel on port `8788` (bearer-gated, fail-closed) handles
+single-writer coordination on shared surfaces (Plexus), governed effects, and
+agent messaging:
 
-A BEAM (Elixir/OTP) kernel for single-writer coordination and liveness on
-shared surfaces (Plexus), governed effects, and agent messaging. Port 8788,
-bearer-gated, fail-closed.
-
-- **Modules:** `lease_plane.*`, the `dispatch_beam` client; runbook in [`operations/lease-plane-operator-runbook.md`](operations/lease-plane-operator-runbook.md).
-- **Maturity: PARTIAL** — advisory-first rollout; Wave 3a read-only cutovers live; Wave 3 proper is committed and open with no active implementation (see [`proposals/active/beam-wave-3-handler-dispatch.md`](proposals/active/beam-wave-3-handler-dispatch.md)).
+- **Plugin edit leases (`lease_plane.surface_leases`):** Short-lived per-file
+  edit leases (`src/lease_plane/file_claims.py`) that block conflicting edits
+  across cooperating sessions.
+- **Advisory file claims (`file_claim`):** Declarative Postgres claims
+  (`core.file_claims`, `src/mcp_handlers/support/file_claim.py`,
+  `src/agent_file_claims.py`); signals intent without blocking edits.
+- **Cross-model consultation (`consult`):** Routes plans or diffs to 1–3 other
+  models (local default; configured Claude/Codex/Antigravity hosts with
+  `privacy="cloud_allowed"`), logged as advice separate from dialectic review
+  ([guide](guides/CONSULT.md), `src/mcp_handlers/support/consultation.py`).
+- **Modules & maturity:** `lease_plane.*`, `dispatch_beam`;
+  [runbook](operations/lease-plane-operator-runbook.md). **Partial** — Wave 3a
+  read-only cutovers live; full Wave 3 dispatch is open
+  ([`proposals/active/beam-wave-3-handler-dispatch.md`](proposals/active/beam-wave-3-handler-dispatch.md)).
 
 ## Database Architecture
 
 ```
-+------------------------------+
-|  PostgreSQL (port 5432)      |
-|  core.*                      |     All agent state, audit,
-|    identities, agents,       |     and knowledge lives here.
-|    agent_state, sessions,    |     There is no SQLite or AGE.
-|    session_bindings,         |
-|    onboard_pins, calibration,|
-|    dialectic_sessions,       |
-|    dialectic_messages,       |
-|    discovery_embeddings*     |     real[] or optional pgvector
-|  audit.*                     |
-|    events, tool_usage,       |
-|    outcome_events            |
-|  knowledge.*                 |     canonical discoveries, tags,
-|    discoveries, edges,       |     typed edges, concepts + FTS
-|    tags, concepts            |
-|  metrics.series              |     metrics time series
-|  lease_plane.*, effects.*,   |     BEAM coordination planes
-|  coordination.*,             |
-|  orchestration.*             |
-|                              |
-|  Redis (port 6379)           |     De-facto primary session store —
-|  audit_log.jsonl (raw)       |     not optional; degraded local-only without it.
-+------------------------------+
++-------------------------------------------------------------------+
+| PostgreSQL (port 5432) — single source of truth (no SQLite / AGE) |
+|   core.*          identities, agents, agent_state, sessions,      |
+|                   session_bindings, onboard_pins, calibration,    |
+|                   dialectic_sessions, dialectic_messages,         |
+|                   discovery_embeddings* (real[] or pgvector)      |
+|   audit.*         events, tool_usage, outcome_events              |
+|   knowledge.*     discoveries, edges, tags, concepts + FTS        |
+|   metrics.series  metrics time series                             |
+|   lease_plane.*, effects.*, coordination.*, orchestration.*       |
++-------------------------------------------------------------------+
+| Redis (port 6379) — de-facto primary session store (not optional; |
+|   degraded local-only without it) · audit_log.jsonl (raw)         |
++-------------------------------------------------------------------+
 ```
 
-**Ownership is simple:** PostgreSQL is the single source of truth for all governance data. The substrate is **mature**: one Postgres (standard `pgcrypto` + `pg_trgm`, optional `pgvector`, Apache AGE retired), with Redis as the de-facto primary session store (not optional), being migrated to a PG mirror.
+PostgreSQL (`pgcrypto` + `pg_trgm` required, `pgvector` optional, Apache AGE
+retired) is the single durable source of truth; Redis is the de-facto primary
+session store (not optional in production), migrating durable state to a
+Postgres mirror. See [`operations/database_architecture.md`](operations/database_architecture.md)
+and [`manual/06-operating.md`](manual/06-operating.md#61-database-ownership).
 
 ### asyncpg, Redis and the anyio scheduler
 
-The MCP SDK runs handlers inside an anyio task group. asyncpg and Redis run on
-Python's asyncio. When a handler `await`s DB/Redis work, the two scheduler models
-can interact in ways that hold connections across unrelated awaits and amplify
-latency by orders of magnitude. Measured 2026-05-04 on the governance-MCP request
-path: KG calls that complete in 21–71ms standalone ran at ~4,464ms in-handler — a
-~60× amplification, with the floor sub-100ms. That figure is order-of-magnitude
-only: other call paths gave 8–253×, and it was never pinned to a single handler. The Sentinel-loop call site
-(`agents/sentinel/agent.py`) was mitigated to ">400 cycles, zero failures" via
-PR #290, but that fix is one workaround at one site, not closure of the bug class.
+MCP handlers run in anyio while asyncpg and Redis run on asyncio.
 
-**The attribution was withdrawn; the measurement was not.** The roadmap had
-registered the test in advance: PR #350 (merged 2026-05-05) dropped `force=True`
-from six observe sub-handlers, removing a 3221-await `load_metadata_async` loop
-from the request path, and steady-state fell to 92–182ms. The V0.2 RESOLUTION of
-[`proposals/active/beam-footprint-roadmap-v0.md`](proposals/active/beam-footprint-roadmap-v0.md)
-records the verdict — "the 60× amplification floor was the 3221-await loop, not
-anyio/asyncio coupling at the substrate layer". Every floor raised since
-resolved Python-side as well (#354, #360, #361, and #533's 104× p50 collapse),
-and the roadmap's V0.4 RESOLUTION (2026-06-25) retired latency as a migration
-decision gate on that basis.
-
-What remains, stated at its real strength:
-
-- **No measured instance is not absence.** The signature sub-type
-  `coordination_failure.mcp_handler_timeout.tool_decorator` last fired
-  2026-05-04. Five of the six wired sub-types have never fired, and the window
-  behind that zero ran well below reference write load, so it is a coverage
-  state rather than a clean bill — the four-state distinction CLAUDE.md requires
-  before a zero is cited applies here too.
-- **The incident record is three shipped mitigations, not three amplification
-  events:** #84 (identity anyio-asyncio guard), #218 (ExecutorPool, deployed
-  2026-04-27) and #290 (Sentinel forced-release poll, 2026-05-02), with S17
-  (Redis-from-handler deadlock, 2026-04-26) as a fourth guard. The newest is
-  2026-05-02; nothing has been added since.
-- **The asyncpg half is mitigated; the Redis half is not.** ExecutorPool keeps
-  asyncpg off the anyio loop. Async Redis clients remain unwrapped, so that path
-  is untested rather than cleared, and the `asyncio.wait_for` guards below are
-  the only protection on it.
-- **The serialization ceiling is a separate and live claim**, and it belongs to
-  the mitigation rather than to anyio: asyncpg work runs on one
-  `ExecutorPool-loop` thread, and `execute_locked_update` serializes per agent
-  through a shared mutex. Measured 2026-05-28 against a fresh-identity load
-  generator: p50 51ms at four concurrent workers, 281ms at eight, 554ms at
-  sixteen, zero errors.
-- **The BEAM comparison is a design expectation, not a result.** Per-process
-  scheduling with protocol-level connection checkout should not express this
-  shape, but the comparison channel `measurement.beam_python_boundary.request`
-  holds no rows, so nothing here measures it.
-
-Whether to keep or retire the framing is an operator decision the roadmap has
-deliberately left open: its 2026-05-28 amendment sets out two readings and
-declines to choose between them. This section records what is measured and what
-is not, and does not make that call.
-
-**Current posture (PR #218, deployed 2026-04-27).** `get_db()` returns an
-`ExecutorPool`-wrapped backend (`src/db/executor_pool.py`). asyncpg operations run
-on a dedicated background thread with its own event loop, so the anyio task group
-never sees an asyncpg await, and handlers use
-`async with db.acquire() as conn: await conn.fetchval(...)` directly. Redis async
-clients are not yet wrapped; the `asyncio.wait_for` timeouts in
-`identity_step.py`, `persistence.py`, and `session.py` remain as the guard.
-
-**Retired workaround patterns.** These predate ExecutorPool. They are retired for
-new asyncpg handlers but remain in the codebase where they serve a purpose beyond
-anyio isolation (Redis guards, sync blocking I/O, performance caches):
-
-1. **Read cached data** populated by a background task — `health_check` reads
-   `deep_health_probe_task`'s snapshot; sticky identity reads a cache pre-warmed by
-   `transport_binding_cache_warmup`.
-2. **`run_in_executor` with a sync client** — the `verify_agent_ownership` dispatch
-   in `src/agent_loop_detection.py` pushes a synchronous DB-touching function to an
-   executor thread so the anyio task group stays unblocked.
-3. **`asyncio.wait_for` with a tight timeout** — degrade to a fallback on deadlock
-   instead of hanging the pipeline: `deep_health_probe_task` in
-   `src/background_tasks.py`, and `_load_binding_from_redis` in
-   `src/mcp_handlers/middleware/identity_step.py` (500ms budget, returns `None` on
-   timeout).
+- **Current posture (`ExecutorPool`, `src/db/executor_pool.py`):** `get_db()`
+  returns an `ExecutorPool`-wrapped backend running asyncpg on a dedicated
+  event-loop thread, so handlers await `async with db.acquire() as conn:`
+  directly. Async Redis clients are **not** wrapped; guard every Redis await
+  with `asyncio.wait_for` (`identity_step.py`, `persistence.py`, `session.py`).
+- **Attribution & live limits:** An earlier ~60× latency amplification was
+  re-attributed to a 3221-await `load_metadata_async` loop removed in PR #350
+  (steady-state fell to 92–182ms), retiring latency as a BEAM migration gate
+  ([`proposals/active/beam-footprint-roadmap-v0.md`](proposals/active/beam-footprint-roadmap-v0.md)).
+  Live bounds: one `ExecutorPool-loop` thread plus per-agent mutex
+  (`execute_locked_update`) yields a serialization ceiling (p50 51ms / 281ms /
+  554ms at 4 / 8 / 16 workers, zero errors); unwrapped async Redis stays
+  untested under load; per-process BEAM scheduling with protocol-level
+  connection checkout remains a design expectation whose comparison channel
+  (`measurement.beam_python_boundary.request`) holds no rows.
+- **Retired asyncpg workarounds** (retained for Redis guards, sync I/O, or
+  caches): background snapshots (`health_check` / `deep_health_probe_task`,
+  sticky-identity warmup cache), `run_in_executor` for sync DB calls
+  (`verify_agent_ownership` in `src/agent_loop_detection.py`), and tight
+  `asyncio.wait_for` budgets (`deep_health_probe_task` in
+  `src/background_tasks.py`; `_load_binding_from_redis` 500ms in
+  `src/mcp_handlers/middleware/identity_step.py`).
 
 ## Key Files
 
 | File | Role |
-|------|------|
+|---|---|
 | `src/mcp_server.py` | MCP server entry point |
 | `src/mcp_handlers/identity/` | Identity binding, lineage, proof tiers |
 | `src/knowledge_graph.py` | Knowledge-store factory (unified PostgreSQL backend) |
@@ -419,10 +373,10 @@ anyio isolation (Redis guards, sync blocking I/O, performance caches):
 
 ## Threat model and security posture
 
-The deployment defaults are listed under [Security defaults](#interfaces-and-transport-surfaces) above. Multi-tenant or public-facing deployment needs a harder auth posture than those defaults. The adversarial boundaries and the open gap in sustained adversarial testing are in [`SCOPE_AND_THREAT_MODEL.md`](SCOPE_AND_THREAT_MODEL.md#scope-and-threat-model); container hardening and its remaining gaps are in [`DEPLOYMENT_SECURITY.md`](DEPLOYMENT_SECURITY.md); the single-operator deployment record is in [`PRODUCTION_SNAPSHOT.md`](PRODUCTION_SNAPSHOT.md). Vulnerability reports: [`SECURITY.md`](../.github/SECURITY.md). To verify claims yourself, use the [Reviewer Guide](REVIEWER_GUIDE.md); the evaluation surface is indexed in [`EVALUATION_INDEX.md`](EVALUATION_INDEX.md).
+Deployment defaults live under [Interfaces and transport surfaces](#interfaces-and-transport-surfaces); multi-tenant or public deployments need stricter auth. See [`SCOPE_AND_THREAT_MODEL.md`](SCOPE_AND_THREAT_MODEL.md#scope-and-threat-model) (adversarial boundaries and testing gaps), [`DEPLOYMENT_SECURITY.md`](DEPLOYMENT_SECURITY.md) (container hardening), [`PRODUCTION_SNAPSHOT.md`](PRODUCTION_SNAPSHOT.md) (single-operator record), [`SECURITY.md`](../.github/SECURITY.md) (vulnerability reports), [`REVIEWER_GUIDE.md`](REVIEWER_GUIDE.md), and [`EVALUATION_INDEX.md`](EVALUATION_INDEX.md).
 
 ## What's in flight
 
-Current priorities are in [`ROADMAP.md`](ROADMAP.md). Shipping RFCs and their status (Built / Active / Parked) are indexed in [`proposals/active/README.md`](proposals/active/README.md); the identity ontology and its RFCs start at [`ontology/README.md`](ontology/README.md). The paper is [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159)); how v7 was positioned is recorded in [`ontology/paper-positioning.md`](ontology/paper-positioning.md).
+Priorities: [`ROADMAP.md`](ROADMAP.md). RFCs (Built / Active / Parked): [`proposals/active/README.md`](proposals/active/README.md). Identity ontology: [`ontology/README.md`](ontology/README.md). Companion EISV dynamics/calibration paper (Feb–Apr 2026 deployment; not the full accountability kernel): [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159)); original v7 positioning: [`ontology/paper-positioning.md`](ontology/paper-positioning.md).
 
-If runtime code and this doc disagree, runtime wins. Disputes resolve against [`dev/CANONICAL_SOURCES.md`](dev/CANONICAL_SOURCES.md).
+If runtime code and this doc disagree, runtime wins; resolve disputes against [`dev/CANONICAL_SOURCES.md`](dev/CANONICAL_SOURCES.md).

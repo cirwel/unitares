@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.12.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.15.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -18,20 +18,16 @@ whenever the ordered capability records change. CI compares that artifact with
 the live catalog. Each `input_schema_sha256` is taken over the catalog schema,
 and that schema is what every transport advertises byte for byte. FastMCP
 derives a schema of its own from each tool's typed wrapper, and that derivation
-drops bounds, concrete defaults and `$defs` (finding F12 of the 2026-09-12
-tool-surface audit: before 2026-09-11 a `/mcp/` client saw 106 defaults as
-`null` and no bound on `delegate_inference.timeout_s`), so the `/mcp/`
-registrar replaces it with the catalog schema after registration
-(`src/tool_registration.py`, `_advertise_catalog_schema`). Dispatch validation
-is unchanged: the wrapper's argument model still decides what the transport
-accepts, and the handler's Pydantic model enforces the advertised bounds.
+drops bounds, concrete defaults and `$defs`, so the `/mcp/` registrar replaces
+it with the catalog schema after registration (`src/tool_registration.py`,
+`_advertise_catalog_schema`). Dispatch validation is unchanged: the wrapper's
+argument model still decides what the transport accepts, and the handler's
+Pydantic model enforces the advertised bounds.
 `tests/test_mcp_schema_parity.py` diffs the mounted listing against the
 catalog per tool and per property. The generated-title policy is the one step
 still applied per listing, so that it stays reversible.
-`scripts/diagnostics/tool_surface_cost.py --surface mcp` measures the final
-local MCP listing and `--surface catalog` the source layer; the two agree, and
-a gap between them is a finding rather than an expected difference. Neither
-command is a probe of a deployed peer.
+`scripts/diagnostics/tool_surface_cost.py` measures the MCP listing and catalog;
+a gap is a finding.
 
 ## What v1 guarantees
 
@@ -1837,3 +1833,50 @@ knowledge(action='audit') takes optional exclude_types and exclude_tags, applied
   `surface_sha256` move. No other capability's digest moves.
 - **Client action:** none required. A client that pins digests refreshes the
   two above.
+
+## 3.13.0 (2026-12-29)
+
+`file_claim(action="claim")` with a nonempty `work` label now reports other
+agents using the same label even when absolute paths differ. A successful
+claim with matches includes `related_claims` (one example per other holder,
+up to three, using the proven check response shape) and `has_more_related`.
+Labels match exactly after trimming. They never grant exclusivity or let an
+override end another checkout's claim. Exact path conflicts are unchanged.
+
+The description now explains the unfiltered bound check. Older servers omit
+the advisory fields. Existing clients need no changes. Neither input schema
+digests nor the surface digest change because only tool prose and optional
+response fields changed.
+
+## 3.14.0 (2026-12-31)
+
+Adds `agent_mail`, a router with the actions `list` (the default) and `read`.
+It reads the operator's agent mailbox, the email-ingress Worker that the
+`unitares-mail` CLI reads on the mailbox's host, so an agent running elsewhere
+can check mail. It never acknowledges, replies, sends or serves attachments.
+
+- Both actions need an identity the caller proves on the call. An unproven
+  call is refused with `IDENTITY_REQUIRED`, whatever `STRICT_IDENTITY_REQUIRED`
+  says. Both are `pre_onboard`, so a call with no proof mints no identity.
+- The request must also have been admitted on a credential rather than its
+  network address alone: from the server's own machine, with a validated OAuth
+  token or the operator token, or on an MCP or REST surface the operator gated
+  with a credential for every request. Otherwise it is refused with
+  `MAIL_READ_NOT_PERMITTED`. Each read writes an `agent_mail_read` audit row
+  naming the agent, action and message id, never the mail's content. The row
+  is written before any mail is returned, and a read whose row cannot be
+  written returns nothing (`MAIL_AUDIT_UNAVAILABLE`).
+- Until the operator sets `UNITARES_AGENT_MAIL_URL` and
+  `UNITARES_AGENT_MAIL_TOKEN`, or `UNITARES_AGENT_MAIL_CONFIG`, both actions
+  answer `MAIL_NOT_CONFIGURED`.
+- `list` leaves out unverified (`EXTERNAL`) mail unless `include_external=true`.
+  `read` returns the body inside the mailbox's `<untrusted_email_...>` fence.
+
+The tool is hidden: it is not in the default progressive `tools/list`, and
+clients reach it through `list_tools`, `describe_tool` and `use_tool`. The
+surface digest moves because a tool was added. No existing tool's input schema
+or reply changes, and 3.x clients need no action.
+
+## 3.15.0 (2026-12-31)
+
+Adds `muse:host-adapter` and `grok:host-adapter` to `consult`, `delegate_inference`, and `list_inference_hosts`. `consult.thorough` may list six hosts. Named `host_id` calls stay additive. Without `consult.thorough`, extra eligible peers can make unnamed thorough `consult` return `CONSULT_HOST_SELECTION_REQUIRED` and unnamed `delegate_inference` return `INFERENCE_HOST_SELECTION_REQUIRED`. Pass `host_id` or set `consult.thorough.prefer`. `list_inference_hosts` `input_schema_sha256` and `surface_sha256` move.

@@ -14,7 +14,7 @@ import os
 import re
 import secrets
 import time
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from mcp.types import TextContent
 
