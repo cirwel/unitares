@@ -2,7 +2,7 @@
 
 Exposes what the server can route today: the synchronous local hosts (Ollama, HF
 via ``call_model``) plus the strong-heterogeneous subscription-CLI hosts (Codex,
-Claude, Antigravity, Hermes, Muse, Grok) served ASYNCHRONOUSLY via the
+Claude, Antigravity, Hermes, Muse, Grok, OpenCode) served ASYNCHRONOUSLY via the
 agent-orchestrator (``host_adapter.py``).
 It does not store credentials; availability is probed live (socket / resolved CLI /
 opt-in flag). The strong hosts are an operator extension (the agent
@@ -591,6 +591,46 @@ def _static_hosts(
                 "requires UNITARES_GROK_CLI), a saved "
                 "Grok Build login, and AGENT_ORCHESTRATOR_BEARER_TOKEN "
                 "where the orchestrator runs it."
+            ),
+        ),
+        InferenceHost(
+            host_id="opencode:host-adapter",
+            display_name="OpenCode host adapter",
+            provider_kind="opencode_host_adapter",
+            transport="host_adapter",
+            configured=host_adapter_lane_configured(),
+            extension=HOST_ADAPTER_EXTENSION,
+            available=(
+                host_adapter_available("opencode:host-adapter")
+                if _host_needed(
+                    "opencode:host-adapter",
+                    "opencode_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
+            cooldown=host_availability.cooldown("opencode:host-adapter"),
+            privacy_class="operator_authorized_external",
+            cost_class="token_or_free_tier",
+            accountability_class="tool_evidence",
+            capabilities=["reasoning", "review", "summarize"],
+            models=["deepseek"],
+            implementation_status="active",
+            accepts_host_id_from=["delegate_inference", "consult"],
+            notes=(
+                "Agent-callable through consult or delegate_inference. Read-only "
+                "OpenCode (`opencode --standalone run`, default "
+                "`opencode/deepseek-v4.1-flash-free`, deepseek family; the "
+                "operator model is fixed and a caller model must match it) runs in "
+                "an empty temporary workspace with deny-all permissions, no MCP "
+                "servers, and no project instructions, via the "
+                "agent-orchestrator (or, under the `unitares` command, by this "
+                "server itself). Requires UNITARES_HOST_ADAPTER_ENABLED=1, an "
+                "authenticated opencode CLI (PATH, ~/.local/bin/opencode, or "
+                "UNITARES_OPENCODE_CLI), and AGENT_ORCHESTRATOR_BEARER_TOKEN "
+                "where the orchestrator runs it. Exact provider-reported model "
+                "IDs are returned as evidence when session export emits them."
             ),
         ),
     ]

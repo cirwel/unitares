@@ -63,7 +63,7 @@ as it exits. Otherwise UNITARES may still see it as active and reject the parent
 
 ## Coordinate the change
 
-1. If two agents work in parallel and [`file_claim` is available](../INTERFACE_CONTRACT.md#390-2026-12-26),
+1. If two agents work in parallel and [`file_claim` is available](../INTERFACE_CHANGELOG.md#390-2026-12-26),
    ask each to call [`file_claim(action="check")`](../dev/TOOL_REFERENCE.md#file_claim)
    with its own `client_session_id`. Omit `paths` to see claims across checkouts.
    One agent can claim the upload module and the other its tests. Use absolute

@@ -31,6 +31,7 @@ _DOC_HEALTH = REPO_ROOT / "scripts" / "diagnostics" / "check_doc_health.py"
 _PUBLISHED = "PUBLISHED_VERSION"
 _CONTRACT_SOURCE = "src/interface_contract.py"
 _CONTRACT_DOC = "docs/INTERFACE_CONTRACT.md"
+_CONTRACT_HISTORY = "docs/INTERFACE_CHANGELOG.md"
 _LIFECYCLE_SKILL = "skills/governance-lifecycle/SKILL.md"
 _RELEASES_DIR = "docs/releases"
 
@@ -234,8 +235,24 @@ def contract_version_failures(rel: str, text: str, current: str) -> list[str]:
             f"line (scripts/dev/prepare_interface_release.py rewrites it), found "
             f"{len(headers)} at lines {headers}"
         )
+    for lineno, line in enumerate(lines, 1):
+        if _CONTRACT_ENTRY.match(line):
+            failures.append(
+                f"{rel}:{lineno}: release entry {line.strip()!r} belongs in "
+                f"{_CONTRACT_HISTORY}, not the contract guide "
+                f"(prepare_interface_release.py appends it there)"
+            )
+    return failures
+
+
+def contract_history_failures(rel: str, text: str, current: str) -> list[str]:
+    """The version history's dated entries ascend and end at the source version."""
+    lines = _without_fences(text).split("\n")
+    failures = []
     entries = [(n, m.group(1)) for n, l in enumerate(lines, 1) if (m := _CONTRACT_ENTRY.match(l))]
-    if entries and entries[-1][1] != current:
+    if not entries:
+        return [f"{rel}: no dated '## X.Y.Z (YYYY-MM-DD)' release entries"]
+    if entries[-1][1] != current:
         lineno, version = entries[-1]
         failures.append(
             f"{rel}:{lineno}: newest release entry is '## {version}', but "
@@ -314,6 +331,9 @@ def test_doc_release_and_contract_versions_current(living_docs):
         failures += candidate_heading_failures(rel, text, published, tagged)
     failures += contract_version_failures(
         _CONTRACT_DOC, (REPO_ROOT / _CONTRACT_DOC).read_text(), current
+    )
+    failures += contract_history_failures(
+        _CONTRACT_HISTORY, (REPO_ROOT / _CONTRACT_HISTORY).read_text(), current
     )
     failures += skill_contract_version_failures(
         _LIFECYCLE_SKILL, (REPO_ROOT / _LIFECYCLE_SKILL).read_text(), current
@@ -421,11 +441,22 @@ Since version 1.47.0 nothing.
 
 
 def test_flags_stale_contract_version_in_prose():
-    failures = contract_version_failures("docs/INTERFACE_CONTRACT.md", _CONTRACT_STALE, "1.49.0")
+    guide = _CONTRACT_STALE.split("\n## 1.48.0")[0] + "\n"
+    failures = contract_version_failures("docs/INTERFACE_CONTRACT.md", guide, "1.49.0")
     assert failures == [
         "docs/INTERFACE_CONTRACT.md:3: states contract version 1.27.0 ('version: 1.27.0'), "
         "but src/interface_contract.py INTERFACE_CONTRACT_VERSION is 1.49.0"
     ]
+
+
+def test_history_entries_must_ascend_and_end_at_the_source_version():
+    history = "# History\n\n## 1.48.0 (2026-10-17)\n\nx\n\n## 1.49.0 (2026-10-17)\n\ny\n"
+    assert contract_history_failures("h.md", history, "1.49.0") == []
+    behind = contract_history_failures("h.md", history, "1.50.0")
+    assert any("newest release entry is '## 1.49.0'" in f for f in behind)
+    swapped = history.replace("1.48.0", "1.50.0")
+    assert any("entries must ascend" in f for f in contract_history_failures("h.md", swapped, "1.49.0"))
+    assert contract_history_failures("h.md", "# History\n", "1.49.0")
 
 
 def test_allows_non_contract_versions_in_contract_prose():
@@ -433,14 +464,14 @@ def test_allows_non_contract_versions_in_contract_prose():
         "- `version: 1.27.0` is",
         "Clients built against server version 3.3.0 receive this contract.\n"
         "The Python SDK package version 1.2.0 negotiates it.\n- `version: 1.49.0` is",
-    )
+    ).split("\n## 1.48.0")[0] + "\n"
     assert contract_version_failures("docs/INTERFACE_CONTRACT.md", text, "1.49.0") == []
 
 
-def test_flags_contract_header_and_entries_behind_source():
+def test_flags_contract_header_behind_source_and_entries_in_the_guide():
     failures = contract_version_failures("docs/INTERFACE_CONTRACT.md", _CONTRACT_STALE, "1.50.0")
     assert any(":1: states contract version 1.49.0" in f for f in failures)
-    assert any("newest release entry is '## 1.49.0'" in f for f in failures)
+    assert any("'## 1.49.0 (2026-10-17)' belongs in docs/INTERFACE_CHANGELOG.md" in f for f in failures)
     missing = contract_version_failures("d.md", "no header here\n", "1.49.0")
     assert any("expected exactly one '**Current contract:**" in f for f in missing)
 

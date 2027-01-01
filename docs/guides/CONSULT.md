@@ -101,13 +101,14 @@ response or check `list_inference_hosts`.
 Other servers, and which addresses count as local, are in
 [Choose a model](../manual/02-install.md#choose-a-model-optional).
 
-### Claude, Codex, Antigravity, Hermes, Muse and Grok
+### Claude, Codex, Antigravity, Hermes, Muse, Grok and OpenCode
 
 This uses the command-line tools you are already signed in to, on your existing
 plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
 family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
 Muse uses the `muse` CLI. Grok uses the SDK in the `host.grok` interpreter;
-profile mode requires `UNITARES_GROK_CLI`. See [inference hosts](../operations/inference-hosts-reference.md).
+profile mode requires `UNITARES_GROK_CLI`.
+See [inference hosts](../operations/inference-hosts-reference.md).
 
 **With the one-command install (`uvx unitares`)**, check `list_inference_hosts`
 and sign in to the corresponding CLI. Hermes, Muse and Grok can use MCP
@@ -182,7 +183,7 @@ consult(brief="...", purpose="critique", host_id="codex:host-adapter",
 - **Not under `/tmp` or `/var/tmp`.** Hosts are never given those.
 - **No git history.** Paste the diff if the question is about a change. A project
   that contains a bare repository or a separate git directory is refused.
-- **Antigravity, Hermes, Muse and Grok cannot read a project.** Asked alongside
+- **Other thorough hosts cannot read a project.** Asked alongside
   the others in `host_ids`, they answer from the brief.
 
 Each consultation's audit record says whether the host had the `brief` or a
