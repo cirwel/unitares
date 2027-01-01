@@ -209,6 +209,13 @@ def test_raw_spawn_forwards_grok_default_model(monkeypatch):
     assert spec["env"]["CURSOR_API_KEY"] == ""
 
 
+def test_whitespace_ha_model_falls_back_to_default_model():
+    assert gc.resolve_model({
+        "HA_MODEL": "   ",
+        "HA_DEFAULT_MODEL": "grok-custom",
+    }) == "grok-custom"
+
+
 def test_grok_client_refuses_missing_sdk(monkeypatch):
     monkeypatch.delitem(sys.modules, "cursor_sdk", raising=False)
     monkeypatch.setattr(gc, "_load_sdk", lambda: (_ for _ in ()).throw(
@@ -273,6 +280,8 @@ def test_grok_host_family_schema_and_profile():
     assert co._family_of("vertex-ai/mistral-large") is None
     assert co._family_of("xai") == "xai"
     assert co._family_of("x-ai") == "xai"
+    assert co._family_of("grok4") == "xai"
+    assert co._family_of("x_ai/beta") == "xai"
     params = ConsultParams(brief="Review this", host_id="grok:host-adapter", privacy="cloud_allowed")
     assert params.effort == "thorough"
     hosts = {h["host_id"]: h for h in reg.list_inference_hosts(include_unconfigured=True)}

@@ -86,7 +86,9 @@ def muse_env(environ: dict[str, str]) -> dict[str, str]:
 
 
 def resolve_model(environ: dict[str, str]) -> str:
-    raw = (environ.get("HA_MODEL") or environ.get("HA_DEFAULT_MODEL") or "").strip()
+    raw = (environ.get("HA_MODEL") or "").strip() or (
+        environ.get("HA_DEFAULT_MODEL") or ""
+    ).strip()
     model = raw or DEFAULT_MODEL
     if not MODEL_PATTERN.fullmatch(model):
         raise Refusal("HA_MODEL is not a valid model name")

@@ -141,17 +141,12 @@ class LoadResult:
     path: str | None = None
 
 
-def _model_tokens(value: str) -> set[str]:
-    """Split a model or provider name on non-alphanumeric boundaries."""
-    return {tok for tok in re.split(r"[^a-z0-9]+", value) if tok}
-
-
 def _infer_family_from_model(value: str) -> str:
     """Infer a known model family from a configured model or provider name."""
-    lowered = value.strip().lower()
+    lowered = value.strip().lower().replace("_", "-")
     if not lowered:
         return "unknown"
-    tokens = _model_tokens(lowered)
+    alpha_tokens = {tok for tok in re.split(r"[^a-z]+", lowered) if tok}
     if any(tok in lowered for tok in ("anthropic", "claude")):
         return "anthropic"
     if any(tok in lowered for tok in ("openai", "gpt", "codex")) or re.search(
@@ -164,13 +159,11 @@ def _infer_family_from_model(value: str) -> str:
         return "meta"
     if any(tok in lowered for tok in ("zhipu", "glm", "z-ai", "zai", "chatglm")):
         return "zhipu"
-    if "grok" in tokens or "xai" in tokens or re.search(
+    if "grok" in alpha_tokens or "xai" in alpha_tokens or re.search(
         r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])", lowered
     ):
         return "xai"
-    if "muse" in tokens or any(
-        marker in lowered for marker in ("muse-wonder", "muse-ember", "muse-spark")
-    ):
+    if "muse" in alpha_tokens:
         return "meta"
     return "unknown"
 

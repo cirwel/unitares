@@ -127,6 +127,9 @@ def test_family_inference_uses_token_boundaries_for_xai_and_muse():
     assert ic._infer_family_from_model("muse-wonder-1.0") == "meta"
     assert ic._infer_family_from_model("amuse") == "unknown"
     assert ic._infer_family_from_model("museum") == "unknown"
+    assert ic._infer_family_from_model("amuse-wonder") == "unknown"
+    assert ic._infer_family_from_model("grok4") == "xai"
+    assert ic._infer_family_from_model("x_ai/beta") == "xai"
 
 
 def test_grok_and_muse_default_family_follow_env_override_unless_declared(tmp_path):
