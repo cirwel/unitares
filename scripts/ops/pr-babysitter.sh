@@ -663,18 +663,19 @@ q() { local expr="${!#}"; jq "${@:1:$#-1}" "$JQ_DEFS $expr"; }
 # line. A PR whose failures all appear here is waiting on the base, not on its
 # owner: it spends no retry and is not reported stuck (a fixture date that
 # expired on 2027-01-01 turned master red and parked every PR the queue
-# updated onto it). The base lists several runs of a name across check
-# suites, so only the newest non-skipped run of each name counts; one still
-# running counts as not failing. Unreadable means empty, the old behaviour.
+# updated onto it). A commit carries several runs of a name (check suites,
+# re-runs), so every run is read and the newest finished, non-skipped run of
+# each name decides: a re-run still going leaves the last finished answer
+# standing. Unreadable means empty, the old behaviour.
 base_failed_names=""
 if [ -n "$tick_base_sha" ]; then
-  if base_runs=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/check-runs?per_page=100" 2>/dev/null) \
+  if base_runs=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/check-runs?filter=all&per_page=100" 2>/dev/null) \
      && base_failed_names=$(jq -rs '
-          [.[].check_runs[]?] | map(select((.conclusion // "") != "skipped"))
+          [.[].check_runs[]?]
+          | map(select(.status == "completed" and (.conclusion // "") != "skipped"))
           | group_by(.name)[]
           | max_by([(.started_at // .completed_at // ""), (.completed_at // "")])
-          | select(.status == "completed"
-                   and ((.conclusion // "") | test("^(failure|timed_out|startup_failure)$")))
+          | select((.conclusion // "") | test("^(failure|timed_out|startup_failure)$"))
           | .name' <<<"$base_runs" | sort -u); then
     [ -z "$base_failed_names" ] \
       || log "$BASE at ${tick_base_sha:0:8} is failing $(paste -sd '|' - <<<"$base_failed_names" | sed 's/|/, /g'); PRs failing only those wait for $BASE"
@@ -697,6 +698,26 @@ base_explains_failures() {
 }
 base_failure_names() {  # <pr-json> [jq prefix] -> its failing check names, comma-joined
   q -r "${2:-.} | failed | map(.name // .context) | unique | join(\", \")" <<<"$1"
+}
+# A retry is handed back at most once per approval: a base that keeps
+# flaking red on a check the PR really fails would otherwise hand it back and
+# update the PR on every red-green swing, the churn #3468 stopped.
+BASE_RED_HANDBACKS_FILE="$STATE_FILE.base-red-handbacks"
+base_red_handed_back() {  # <pr> <approval-time> -> succeeds when already handed back
+  [ -f "$BASE_RED_HANDBACKS_FILE" ] && awk -v n="$1" -v t="$2" '$1 == n && $2 == t { f = 1 } END { exit !f }' "$BASE_RED_HANDBACKS_FILE"
+}
+forget_base_red_handback() {  # <pr>
+  local tmp
+  [ -f "$BASE_RED_HANDBACKS_FILE" ] || return 0
+  tmp="$BASE_RED_HANDBACKS_FILE.tmp.$$"
+  awk -v n="$1" '$1 != n' "$BASE_RED_HANDBACKS_FILE" >"$tmp" && mv "$tmp" "$BASE_RED_HANDBACKS_FILE"
+}
+record_base_red_handback() {  # <pr> <approval-time>
+  local tmp
+  mkdir -p "$(dirname "$BASE_RED_HANDBACKS_FILE")" || return 1
+  tmp="$BASE_RED_HANDBACKS_FILE.tmp.$$"
+  { [ ! -f "$BASE_RED_HANDBACKS_FILE" ] || awk -v n="$1" '$1 != n' "$BASE_RED_HANDBACKS_FILE"; echo "$1 $2"; } >"$tmp" \
+    && mv "$tmp" "$BASE_RED_HANDBACKS_FILE"
 }
 
 # <head-sha> -> {"check_runs": [every `review` run on that head]}; fails when
@@ -1834,7 +1855,7 @@ while read -r pr; do
     if base_explains_failures "$pr" "$others"; then
       failed_names=$(base_failure_names "$pr" "$others")
       log "#$n declared ready; $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE"
-      notify "$n" declared-base-red "$head" "not promoted yet: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so this head cannot be judged until \`$BASE\` is fixed. Nothing to do here unless this PR is that fix; a failure of its own in those checks shows once \`$BASE\` is green."
+      notify "$n" declared-base-red "$head" "not promoted yet: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. Once \`$BASE\` is green, update the branch; a failure of its own shows then."
       record_observation "$pr" declared automation_broken base-red "waiting: $failed_names also failing on $BASE" "$declared_last_act"
       continue
     fi
@@ -2636,14 +2657,19 @@ while read -r labelled_at n head last_act; do
     mark_evaluated "$n"
     log "#$n: $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE (no retry spent)"
     if [ "$has_retried" -eq 1 ]; then
-      if act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+      if base_red_handed_back "$n" "${labelled_at:--}"; then
+        log "#$n: $RETRIED_LABEL was already handed back once for this approval; left on"
+      elif ! record_base_red_handback "$n" "${labelled_at:--}"; then
+        log "#$n: could not record the hand-back ($BASE_RED_HANDBACKS_FILE); $RETRIED_LABEL left on"
+      elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
         clear_retried_head "$n" || true
-        log "#$n: $RETRIED_LABEL handed back; its failures are $BASE's"
+        log "#$n: $RETRIED_LABEL handed back; $BASE fails the same checks"
       else
+        forget_base_red_handback "$n" || true
         log "#$n: could not remove $RETRIED_LABEL; retried next tick"
       fi
     fi
-    notify "$n" base-red "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`. The queue spends no retry on them and updates this PR once \`$BASE\` is green. Nothing to do here unless this PR is that fix; a failure of its own in those checks shows once \`$BASE\` is green."
+    notify "$n" base-red "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. It spends no retry on them and updates this PR once \`$BASE\` is green, when a failure of its own shows."
     record_observation "$pr" queued automation_broken base-red "waiting: $failed_names also failing on $BASE" "$last_act"
     continue
   fi

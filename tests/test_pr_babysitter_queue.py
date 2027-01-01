@@ -2457,17 +2457,55 @@ def test_the_pr_that_fixes_the_base_still_arms(tmp_path: Path) -> None:
 
 
 def test_only_the_newest_finished_base_run_of_a_name_counts(tmp_path: Path) -> None:
+    # The base read asks for every run (filter=all), so these reach the script
+    # as GitHub sends them and the script itself picks the run that decides.
     older_failure = _base_run("test", started="2027-01-01T00:10:00Z")
-    for newer in (_base_run("test", "success", started="2027-01-01T00:20:00Z"),
-                  _base_run("test", None, status="in_progress", started="2027-01-01T00:20:00Z")):
+    later = "2027-01-01T00:20:00Z"
+    cases = [
+        (_base_run("test", "success", started=later), False),
+        # A skipped or still-running later run leaves the finished failure standing.
+        (_base_run("test", "skipped", started=later), True),
+        (_base_run("test", None, status="in_progress", started=later), True),
+    ]
+    for newer, red in cases:
+        (tmp_path / "state").mkdir(exist_ok=True)
+        for stale in (tmp_path / "state").glob("approvals.*"):
+            stale.unlink()
         calls, out = _run(
             tmp_path,
             [_pr(9, state="BLOCKED", checks=[_check("test", "FAILURE", run=77)])],
-            base_checks=[older_failure, newer],
+            base_checks=[newer, older_failure],
         )
-        assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"], newer
-        assert "also failing on master" not in out
-        (tmp_path / "state" / "approvals.retried").unlink(missing_ok=True)
+        if red:
+            assert calls == [], newer
+            assert "#9: test also failing on master" in out, newer
+        else:
+            assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"], newer
+            assert "also failing on master" not in out, newer
+
+
+def test_a_retry_is_handed_back_once_per_approval(tmp_path: Path) -> None:
+    # A base flaking red on a check the PR really fails must not hand the
+    # retry back on every red-green swing (the churn #3468 stopped).
+    timelines = {9: _timeline(12)}
+    retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
+    calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+    calls, out = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
+    assert calls == []
+    assert "already handed back once for this approval" in out
+    # A renewed approval is a new lineage and may be handed back again.
+    calls, _ = _run(tmp_path, [retried], timelines={9: _timeline(3)}, base_checks=RED_BASE)
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
+
+
+def test_a_failed_hand_back_is_not_counted(tmp_path: Path) -> None:
+    timelines = {9: _timeline(12)}
+    retried = _pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)])
+    _, out = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE, fail=("--remove-label",))
+    assert "could not remove merge-retried" in out
+    calls, _ = _run(tmp_path, [retried], timelines=timelines, base_checks=RED_BASE)
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}"]
 
 
 def test_an_unreadable_base_falls_back_to_the_old_rule(tmp_path: Path) -> None:
