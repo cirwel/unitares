@@ -1,6 +1,7 @@
 """Regression tests for scripts/dev/stranded_work_audit.py."""
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,14 @@ from scripts.dev import stranded_work_audit as audit
 @pytest.fixture(autouse=True)
 def offline_associations(monkeypatch):
     monkeypatch.setattr(audit, "_associated_prs", lambda repo, sha: [])
+
+
+def test_weekly_audit_includes_preexisting_client_branches(monkeypatch):
+    registry = Path(audit.__file__).with_name("agent_branch_prefixes.txt")
+    branches = [prefix + "/old-topic" for prefix in registry.read_text().splitlines()]
+    refs = "\n".join("origin/" + branch for branch in [*branches, "archive/topic"])
+    monkeypatch.setattr(audit, "run", lambda *cmd: refs)
+    assert audit.remote_branches() == branches
 
 
 def test_unmerged_patch_commits_returns_only_positive_patch_ids(monkeypatch):
