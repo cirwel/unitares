@@ -820,6 +820,23 @@ def test_a_new_server_ends_the_http_process_a_killed_one_left(short_home, monkey
         left.wait()
 
 
+def test_a_new_server_does_not_start_beside_one_that_cannot_be_ended(short_home, monkeypatch):
+    import psutil
+
+    left = _leftover_server(short_home, "import time; time.sleep(600)")
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(short_home))
+    monkeypatch.setattr(psutil.Process, "send_signal", lambda self, sig: None)
+    monkeypatch.setattr(local_install, "_PATIENCE_AT_START", (0.1, 0.1))
+    monkeypatch.setattr(local_install, "_database_package", lambda home: pytest.fail("took over the database"))
+    monkeypatch.setattr(local_install.signal, "signal", lambda *_: None)
+    try:
+        with pytest.raises(local_install.LocalInstallError, match=f"still running: process {left.pid}"):
+            local_install.serve()
+    finally:
+        left.kill()
+        left.wait()
+
+
 def test_a_second_stop_waits_for_the_first_to_finish_after_a_crash(short_home):
     left = _leftover_server(short_home, (
         "import signal, sys, time\n"

@@ -752,7 +752,7 @@ def serve() -> int:
             del os.environ[name]
         # A killed server's HTTP process that no longer answers, or nobody would
         # be starting. Its database is taken over, but this would be left for good.
-        _end_processes(_left_http(home), signal.SIGTERM, _PATIENCE_AT_START)
+        _refuse_survivors(_end_processes(_left_http(home), signal.SIGTERM, _PATIENCE_AT_START))
         pixeltable_pgserver = _database_package(home)
         home.chmod(0o700)
         # Check/prepare the socket root before read_settings or install_program
@@ -1051,6 +1051,13 @@ def _end_processes(alive: list[Any], polite: signal.Signals, limits: tuple[float
     return [process.pid for process in alive]
 
 
+def _refuse_survivors(pids: list[int]) -> None:
+    if pids:
+        raise LocalInstallError(
+            "UNITARES had crashed, and this is still running: process " + ", ".join(map(str, pids))
+        )
+
+
 def _end_leftovers(home: Path) -> bool:
     """End what this home's killed server left running; whether there was any."""
     if not home.is_dir():
@@ -1065,10 +1072,7 @@ def _end_leftovers(home: Path) -> bool:
             http, database = _left_http(home), _left_database(home)
             survivors = (_end_processes(http, signal.SIGTERM, _PATIENCE)
                          + _end_processes(database, signal.SIGINT, _PATIENCE))
-            if survivors:
-                raise LocalInstallError(
-                    "UNITARES had crashed, and this is still running: process " + ", ".join(map(str, survivors))
-                )
+            _refuse_survivors(survivors)
             return bool(http or database)
     finally:
         signal.signal(signal.SIGTERM, before)
