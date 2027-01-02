@@ -22,7 +22,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
     def call(conn, _opts) do
       {:ok, body, conn} = read_body(conn)
       test = :persistent_term.get({__MODULE__, :test})
-      send(test, {:request, conn.request_path, get_req_header(conn, "authorization"), body})
+
+      send(
+        test,
+        {:request, conn.request_path, get_req_header(conn, "authorization"), body,
+         %{
+           intake: get_req_header(conn, "x-unitares-checkin-intake"),
+           intake_bearer: get_req_header(conn, "x-unitares-intake-bearer"),
+           received_at: get_req_header(conn, "x-unitares-checkin-received-at")
+         }}
+      )
 
       case :persistent_term.get({__MODULE__, :reply}) do
         {:sleep, ms, status, reply} ->
@@ -102,8 +111,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
     do: :persistent_term.put({Stub, :reply}, {status, Jason.encode!(body)})
 
   defp request do
-    assert_receive {:request, path, auth, body}, 5_000
+    assert_receive {:request, path, auth, body, _intake_headers}, 5_000
     {path, auth, Jason.decode!(body)}
+  end
+
+  defp request_with_headers do
+    assert_receive {:request, path, auth, body, intake_headers}, 5_000
+    {path, auth, Jason.decode!(body), intake_headers}
   end
 
   describe "deliver/2" do
@@ -167,7 +181,60 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
 
     test "an item without stored arguments is refused before any request", %{opts: opts} do
       assert {:error, :malformed_item} = PythonClient.deliver(%{key: "k", payload: "x"}, opts)
-      refute_receive {:request, _, _, _}, 100
+      refute_receive {:request, _, _, _, _}, 100
+    end
+
+    test "forwards opaque delivery_grant and internal intake headers on deliver and lookup",
+         %{opts: opts} do
+      reply(%{"result" => %{"checkpoint" => %{"status" => "accepted", "checkpoint_id" => "c1"}}})
+      received = ~U[2027-01-02 14:00:00Z]
+
+      grant_item = %{
+        id: "i-grant",
+        key: "key-grant",
+        queue_key: "agent-1",
+        received_at: received,
+        payload: %{
+          "arguments" => %{"response_text" => "hello", "client_session_id" => "s1"},
+          "delivery_grant" => "cdg.v1.opaque-payload.opaque-sig"
+        }
+      }
+
+      opts_with_intake = Keyword.put(opts, :intake_token, "intake-secret-123")
+      assert {:ok, 200, _} = PythonClient.deliver(grant_item, opts_with_intake)
+
+      assert {"/v1/tools/call", ["Bearer stub-token"], sent, hdrs} = request_with_headers()
+      assert sent["arguments"]["delivery_grant"] == "cdg.v1.opaque-payload.opaque-sig"
+      assert sent["arguments"]["idempotency_key"] == "key-grant"
+      assert hdrs.intake == ["1"]
+      assert hdrs.intake_bearer == ["intake-secret-123"]
+      assert hdrs.received_at == ["2027-01-02T14:00:00Z"]
+
+      reply(%{
+        "result" => %{
+          "receipt_only" => true,
+          "success" => false,
+          "error_code" => "CHECKPOINT_NOT_FOUND"
+        }
+      })
+
+      assert :not_found = PythonClient.lookup(grant_item, opts_with_intake)
+      assert {"/v1/tools/call", ["Bearer stub-token"], lookup_sent, lookup_hdrs} = request_with_headers()
+      assert lookup_sent["arguments"]["delivery_grant"] == "cdg.v1.opaque-payload.opaque-sig"
+      assert lookup_sent["arguments"]["receipt_only"] == true
+      assert lookup_hdrs.intake == ["1"]
+      assert lookup_hdrs.intake_bearer == ["intake-secret-123"]
+
+      # Stage 0 items without delivery_grant MUST NOT send intake headers even when
+      # intake_token is configured, preserving Stage 0 and flag-off compatibility.
+      stage0_item = item(%{"response_text" => "stage0 plain"})
+      reply(%{"result" => %{"ok" => true}})
+      assert {:ok, 200, _} = PythonClient.deliver(stage0_item, opts_with_intake)
+      assert {"/v1/tools/call", ["Bearer stub-token"], s0_sent, s0_hdrs} = request_with_headers()
+      refute Map.has_key?(s0_sent["arguments"], "delivery_grant")
+      assert s0_hdrs.intake == []
+      assert s0_hdrs.intake_bearer == []
+      assert s0_hdrs.received_at == []
     end
 
     test "slow deliveries do not queue behind each other", %{opts: opts} do
@@ -222,14 +289,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
       assert PythonClient.receipt_lookup_state() == "not_checked"
       assert :not_found = PythonClient.lookup(item(%{}), opts)
       assert_receive {:listing, "/v1/tools", "mode=full"}
-      assert_receive {:request, _, _, _}
+      assert_receive {:request, _, _, _, _}
       assert PythonClient.receipt_lookup_state() == "supported"
 
       # The server is replaced by one that does not know the parameter.
       tools(["idempotency_key"])
       assert {:error, :lookup_unsupported} = PythonClient.lookup(item(%{}), opts)
       assert_receive {:listing, _, _}
-      refute_receive {:request, _, _, _}, 100
+      refute_receive {:request, _, _, _, _}, 100
       assert PythonClient.receipt_lookup_state() == "not_supported"
     end
 
@@ -240,13 +307,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
                PythonClient.lookup(item(%{"response_text" => "x"}), opts)
 
       assert_receive {:listing, _, _}
-      refute_receive {:request, _, _, _}, 100
+      refute_receive {:request, _, _, _, _}, 100
       assert PythonClient.receipt_lookup_state() == "not_supported"
 
       # Within the recheck window the answer is remembered: no listing, no request.
       assert {:error, :lookup_unsupported} = PythonClient.lookup(item(%{}), opts)
       refute_receive {:listing, _, _}, 100
-      refute_receive {:request, _, _, _}, 50
+      refute_receive {:request, _, _, _, _}, 50
     end
 
     test "a no is asked again once the window has passed, so an updated server is found", %{

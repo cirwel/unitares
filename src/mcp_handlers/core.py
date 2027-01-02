@@ -762,10 +762,45 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
     """
     from .validators import apply_param_aliases
     from .updates.context import UpdateContext
+    from src.services.checkin_delivery_grant import (
+        contains_delivery_grant,
+        strip_delivery_grant,
+    )
+    from src.services.checkin_intake_handoff import make_grant_error_reply
     import src.mcp_handlers.updates.enrichments  # noqa: F401 — triggers registration
+
+    if contains_delivery_grant(arguments):
+        strip_delivery_grant(arguments)
+        return make_grant_error_reply(
+            "delivery_grant is restricted to authenticated internal check-in intake deliveries",
+            error_code="DELIVERY_GRANT_FORBIDDEN",
+            reason="delivery_grant_forbidden",
+        )
 
     # MAGNET PATTERN: Accept fuzzy inputs (text, message, work -> response_text)
     arguments = dict(apply_param_aliases("process_agent_update", arguments))
+
+    # Restore Python-signed sync_state alias default on authenticated intake
+    # deliveries without overriding caller response_mode, agent verbosity
+    # preference, or UNITARES_PROCESS_UPDATE_RESPONSE_MODE.
+    from src.services.checkin_intake_handoff import get_active_intake_delivery
+
+    active_delivery = get_active_intake_delivery()
+    if active_delivery is not None and active_delivery.claims is not None:
+        from src.mcp_handlers.support.param_normalization import (
+            ALIAS_RESPONSE_MODE_KEY,
+            SYNC_STATE_ALIAS_KEY,
+        )
+
+        if active_delivery.claims.alias_response_mode:
+            arguments.setdefault(
+                ALIAS_RESPONSE_MODE_KEY, active_delivery.claims.alias_response_mode
+            )
+        if (
+            active_delivery.claims.sync_state_alias
+            or active_delivery.claims.alias_response_mode == "receipt"
+        ):
+            arguments.setdefault(SYNC_STATE_ALIAS_KEY, True)
 
     # Repair LLM-facing MCP payloads that placed S22 provenance metadata inside
     # recent_tool_results. The middleware path performs the same recovery before
@@ -806,6 +841,14 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
         # has exited.
         if arguments.get("receipt_only") is None or arguments["receipt_only"] is False:
             _schedule_agent_presence_heartbeat(ctx)
+        elif arguments.get("receipt_only") is True:
+            from src.services.checkin_intake_handoff import enrich_receipt_only_reply
+
+            result = enrich_receipt_only_reply(
+                result,
+                agent_uuid=getattr(ctx, "agent_uuid", None) or getattr(ctx, "agent_id", None),
+                idempotency_key=arguments.get("idempotency_key"),
+            )
         return result
     except PermissionError as e:
         return [error_response(

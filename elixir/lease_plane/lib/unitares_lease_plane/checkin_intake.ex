@@ -40,10 +40,12 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   ## Observing
 
   `UNITARES_CHECKIN_INTAKE=observe` starts a different, smaller tree: a
-  journal and an `Observer`, which records notices about check-ins that the
-  Python server handles itself. No forwarder runs and `submit/1` stays off,
-  so nothing can be delivered. Its files are in the `observe` directory
-  under the intake's own, so a later switch to `1` never finds them.
+  journal, an `Observer`, and a `Compactor`, which record notices about
+  check-ins that the Python server handles itself and compact settled
+  entries periodically at the 25% threshold. No forwarder runs and
+  `submit/1` stays off, so nothing can be delivered. Its files are in the
+  `observe` directory under the intake's own, so a later switch to `1`
+  never finds them.
 
   ## Before real check-ins are sent here
 
@@ -81,6 +83,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   @max_key_bytes 200
   @default_max_arguments_bytes 262_144
+  @max_delivery_grant_bytes 8_192
   @default_parked_escalation_seconds 7 * 86_400
   @status_timeout_ms 1_000
   @default_drain_timeout_ms 15_000
@@ -98,7 +101,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   # report sent again after a rebind is the same report.
   @not_content ~w(
     client_session_id continuity_token api_key require_strong_identity
-    response_mode lite include_memory_suggestions
+    response_mode lite include_memory_suggestions delivery_grant
   )
 
   # Restarts allowed before the intake stops for good. A journal that
@@ -421,17 +424,36 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   `:fenced`, `:not_running` and `:unavailable`.
   """
   @spec submit(map()) :: {:ok, map()} | {:error, term()}
-  def submit(params) when is_map(params) do
+  def submit(params) do
+    case submit_with_queue_status(params) do
+      {:error, {reason, _queue_has_pending}} when reason in [:draining, :full, :fenced, :too_large] ->
+        {:error, reason}
+
+      other ->
+        other
+    end
+  end
+
+  @doc """
+  Same as `submit/1`, except `:draining`, `:full`, `:fenced`, and `:too_large` refusals return
+  `{:error, {:draining | :full | :fenced | :too_large, queue_has_pending}}` so Stage 2 callers know
+  whether the queue partition still holds pending items before deciding
+  whether direct fallback would violate §4.4 per-identity FIFO order.
+  """
+  @spec submit_with_queue_status(map()) :: {:ok, map()} | {:error, term()}
+  def submit_with_queue_status(params) when is_map(params) do
     if is_nil(Process.whereis(@journal)) do
       {:error, :not_running}
     else
       with {:ok, queue_key} <- queue_key(params),
            {:ok, arguments} <- arguments(params),
+           {:ok, delivery_grant} <- optional_delivery_grant(params),
+           {:ok, received_at} <- optional_received_at(params),
            :ok <- check_proof(arguments),
            {:ok, key, origin} <- effective_key(arguments),
-           :ok <- check_draining_for_origin(origin),
+           :ok <- check_draining_for_origin(origin, queue_key),
            {:ok, canonical} <- canonical(arguments),
-           :ok <- check_size(canonical),
+           :ok <- check_size_for_queue(canonical, queue_key),
            {:ok, content} <- canonical(Map.drop(arguments, @not_content)) do
         id =
           case origin do
@@ -442,12 +464,20 @@ defmodule UnitaresLeasePlane.CheckinIntake do
               "g-" <> hex(:crypto.strong_rand_bytes(24))
           end
 
+        payload =
+          if is_binary(delivery_grant),
+            do: %{"arguments" => arguments, "delivery_grant" => delivery_grant},
+            else: %{"arguments" => arguments}
+
+        effective_received_at = received_at || DateTime.utc_now()
+
         attrs = %{
           id: id,
           key: key,
           queue_key: queue_key,
+          received_at: effective_received_at,
           digest: hex(:crypto.hash(:sha256, content)),
-          payload: %{"arguments" => arguments}
+          payload: payload
         }
 
         append(attrs, origin)
@@ -455,33 +485,75 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     end
   end
 
-  def submit(_params), do: {:error, {:invalid, "body must be an object"}}
+  def submit_with_queue_status(_params), do: {:error, {:invalid, "body must be an object"}}
 
   # During drain, unkeyed submissions can never match an already-stored report,
   # so refuse them immediately. Caller-keyed submissions proceed to the journal
   # lookup so an idempotent retry of an already-stored report still receives its
   # duplicate receipt while any new write or parked resubmission is refused.
-  defp check_draining_for_origin(:generated) do
-    if draining?(), do: {:error, :draining}, else: :ok
+  defp check_draining_for_origin(:generated, queue_key) do
+    if draining?() do
+      has_pending =
+        try do
+          Journal.queue_has_pending?(@journal, queue_key)
+        catch
+          :exit, _ -> true
+        end
+
+      {:error, {:draining, has_pending}}
+    else
+      :ok
+    end
   end
 
-  defp check_draining_for_origin(:caller), do: :ok
+  defp check_draining_for_origin(:caller, _queue_key), do: :ok
+
+  defp check_size_for_queue(canonical, queue_key) do
+    case check_size(canonical) do
+      :ok ->
+        :ok
+
+      {:error, :too_large} ->
+        has_pending =
+          try do
+            Journal.queue_has_pending?(@journal, queue_key)
+          catch
+            :exit, _ -> true
+          end
+
+        {:error, {:too_large, has_pending}}
+    end
+  end
 
   defp append(attrs, origin, retry? \\ true) do
-    case Journal.append(@journal, attrs) do
+    case Journal.submit_append(@journal, attrs) do
       {:ok, ordinal} ->
-        {:ok, receipt(attrs, origin, ordinal, :new)}
+        {:ok, receipt(attrs, origin, ordinal, :new, false, attrs.received_at)}
 
-      {:ok, known, ordinal} when known in [:duplicate, :resubmitted] ->
-        {:ok, receipt(attrs, origin, ordinal, known)}
+      {:ok, :duplicate, ordinal, meta} ->
+        {:ok,
+         receipt(
+           attrs,
+           origin,
+           ordinal,
+           :duplicate,
+           Map.get(meta, :already_settled, false),
+           Map.get(meta, :received_at) || attrs.received_at
+         )}
+
+      {:ok, :resubmitted, ordinal} ->
+        {:ok, receipt(attrs, origin, ordinal, :resubmitted, false, attrs.received_at)}
+
+      {:error, {:draining, has_pending}} ->
+        {:error, {:draining, has_pending}}
 
       {:error, :draining} ->
-        {:error, :draining}
+        {:error, {:draining, true}}
 
       {:error, :id_conflict} ->
         {:error, :key_conflict}
 
-      {:error, :full} ->
+      {:error, {:full, has_pending}} ->
         # Full may mean full of history. Take that out and try once more
         # before refusing a report there is room for. With no history a
         # rewrite frees nothing and only holds the journal up, so none is
@@ -489,10 +561,18 @@ defmodule UnitaresLeasePlane.CheckinIntake do
         # that another caller's rewrite has just made the room.
         if retry? and make_room() == :ok,
           do: append(attrs, origin, false),
-          else: {:error, :full}
+          else: {:error, {:full, has_pending}}
+
+      {:error, :full} ->
+        if retry? and make_room() == :ok,
+          do: append(attrs, origin, false),
+          else: {:error, {:full, true}}
+
+      {:error, {:integrity, has_pending}} ->
+        {:error, {:fenced, has_pending}}
 
       {:error, :integrity} ->
-        {:error, :fenced}
+        {:error, {:fenced, true}}
 
       {:error, _reason} ->
         {:error, :unavailable}
@@ -509,18 +589,51 @@ defmodule UnitaresLeasePlane.CheckinIntake do
       else: :ok
   end
 
-  defp receipt(attrs, origin, ordinal, arrival) do
+  defp receipt(attrs, origin, ordinal, arrival, already_settled, received_at) do
     %{
       intake_id: attrs.id,
       idempotency_key: attrs.key,
       key_origin: origin,
       ordinal: ordinal,
+      received_at: DateTime.to_iso8601(received_at),
       duplicate: arrival != :new,
       resubmitted: arrival == :resubmitted,
+      already_settled: already_settled,
       stored: true,
       accepted_by_server: "not_yet_known"
     }
   end
+
+  defp optional_delivery_grant(%{"delivery_grant" => nil}), do: {:ok, nil}
+
+  defp optional_delivery_grant(%{"delivery_grant" => grant})
+       when is_binary(grant) and byte_size(grant) <= @max_delivery_grant_bytes do
+    if text?(grant),
+      do: {:ok, grant},
+      else: {:error, {:invalid, "delivery_grant must not be blank"}}
+  end
+
+  defp optional_delivery_grant(%{"delivery_grant" => _other}),
+    do:
+      {:error,
+       {:invalid,
+        "delivery_grant must be a non-blank string of at most #{@max_delivery_grant_bytes} bytes"}}
+
+  defp optional_delivery_grant(_params), do: {:ok, nil}
+
+  defp optional_received_at(%{"received_at" => nil}), do: {:ok, nil}
+
+  defp optional_received_at(%{"received_at" => raw}) when is_binary(raw) and byte_size(raw) <= 64 do
+    case DateTime.from_iso8601(String.trim(raw)) do
+      {:ok, dt, _offset} -> {:ok, dt}
+      {:error, _reason} -> {:error, {:invalid, "received_at must be an ISO-8601 timestamp"}}
+    end
+  end
+
+  defp optional_received_at(%{"received_at" => _other}),
+    do: {:error, {:invalid, "received_at must be an ISO-8601 timestamp"}}
+
+  defp optional_received_at(_params), do: {:ok, nil}
 
   defp queue_key(%{"queue_key" => key})
        when is_binary(key) and key != "" and byte_size(key) <= @max_key_bytes,

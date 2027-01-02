@@ -723,18 +723,32 @@ defmodule UnitaresLeasePlane.HTTPRouter do
     alias UnitaresLeasePlane.CheckinIntake
 
     if CheckinIntake.enabled?() do
-      case CheckinIntake.submit(conn.body_params) do
+      case CheckinIntake.submit_with_queue_status(conn.body_params) do
         {:ok, receipt} ->
           json(conn, 202, Map.put(receipt, :ok, true))
 
         {:error, {:invalid, detail}} ->
           json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
 
+        {:error, {:too_large, queue_has_pending}} ->
+          json(conn, 413, %{
+            ok: false,
+            error: "arguments_too_large",
+            queue_has_pending: queue_has_pending
+          })
+
         {:error, :too_large} ->
           json(conn, 413, %{ok: false, error: "arguments_too_large"})
 
         {:error, :key_conflict} ->
           json(conn, 409, %{ok: false, error: "key_conflict"})
+
+        {:error, {reason, queue_has_pending}} when reason in [:draining, :full, :fenced] ->
+          json(conn, 503, %{
+            ok: false,
+            error: "intake_" <> Atom.to_string(reason),
+            queue_has_pending: queue_has_pending
+          })
 
         {:error, reason} when reason in [:draining, :full, :fenced, :not_running, :unavailable] ->
           json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})

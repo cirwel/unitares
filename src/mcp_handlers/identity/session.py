@@ -685,6 +685,9 @@ def _normalize_pin_model_type(
     return normalized
 
 
+normalize_pin_model_type = _normalize_pin_model_type
+
+
 def _build_pin_fingerprint_candidates(
     base_fingerprint: str,
     *,

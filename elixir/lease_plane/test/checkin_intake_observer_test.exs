@@ -243,6 +243,71 @@ defmodule UnitaresLeasePlane.CheckinIntakeObserverTest do
       assert %{arrival: 20, outcome: 20, journal_full: 0, not_stored: 0} = counts()
     end
 
+    test "periodic 25% threshold compaction shrinks the observe journal file on disk before max_bytes",
+         %{parent: parent, dir: dir} do
+      # max_bytes = 200_000 -> default 25% compaction threshold = 50_000 bytes.
+      # Suspend the Compactor during writes so peak disk size (>50 KB, <200 KB)
+      # is measured deterministically without racing the 25 ms tick, then resume
+      # and verify the default 25% Compactor physically shrinks the file on disk.
+      observe(
+        parent,
+        dir,
+        journal_opts: [max_bytes: 200_000, reserve_bytes: 10_000],
+        compactor_opts: [interval_ms: 25]
+      )
+
+      compactor = Process.whereis(CheckinIntake.compactor())
+      assert is_pid(compactor)
+      :sys.suspend(compactor)
+
+      log_path = Path.join([dir, "observe", "checkin-intake.journal"])
+
+      try do
+        for i <- 1..8 do
+          send!([
+            arrival("c#{i}", 2 * i - 1, %{"bytes" => 10_000}),
+            accepted("c#{i}", 2 * i, i)
+          ])
+        end
+
+        peak_disk_bytes = File.stat!(log_path).size
+        assert peak_disk_bytes > 50_000
+        assert peak_disk_bytes < 200_000
+        :sys.resume(compactor)
+
+        # Wait for the periodic Compactor tick in observe mode to compact settled history.
+        deadline = System.monotonic_time(:millisecond) + 3_000
+
+        compacted =
+          Stream.repeatedly(fn ->
+            stats = CheckinIntake.status().journal
+            disk_size = File.stat!(log_path).size
+
+            if stats.settled_held == 0 and disk_size < 10_000 do
+              {:ok, stats, disk_size}
+            else
+              if System.monotonic_time(:millisecond) > deadline do
+                {:timeout, stats, disk_size}
+              else
+                Process.sleep(20)
+                :retry
+              end
+            end
+          end)
+          |> Enum.find(&(&1 != :retry))
+
+        assert {:ok, stats, shrunk_disk_bytes} = compacted
+        assert stats.pending == 0
+        assert stats.settled_held == 0
+        assert stats.bytes < 10_000
+        assert shrunk_disk_bytes < peak_disk_bytes
+        assert shrunk_disk_bytes < 10_000
+        assert %{arrival: 8, outcome: 8, journal_full: 0, not_stored: 0} = counts()
+      after
+        if Process.alive?(compactor), do: :sys.resume(compactor)
+      end
+    end
+
     test "a journal full of unfinished arrivals refuses, and says so",
          %{parent: parent, dir: dir} do
       observe(parent, dir, journal_opts: [max_bytes: 30_000, reserve_bytes: 5_000])
