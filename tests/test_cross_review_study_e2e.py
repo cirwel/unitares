@@ -577,6 +577,15 @@ def test_resume_persists_invalid_before_orphan_abort_receipts(study, cut_at):
     assert sum(e["event"] == "invalid" for e in events) == 1
     assert study.run("--resume") == 0
     assert study.report() in (2, 3) and study.result()["invalid"]
+    if event == "terminal":
+        validity = next(s["validity"] for s in study.result()["sensitivity"] if "validity" in s)
+        assert validity["integrity_breaches"] == [cid]
+        assert validity["demonstrated_breaches"] == []
+        assert validity["recovered_breaches"] == [{"call_id": cid, "code": "tool_succeeded"}]
+        assert "Integrity breaches: 1 (demonstrated by an analyst: 0)" in (study.out / "result-v0.md").read_text()
+        released = next(r for r in load_jsonl_file(study.out / "calls-v0.jsonl") if r["call_id"] == cid)
+        assert (released["status"], released["reclassified_from"]) == ("tool_succeeded", "interrupted")
+        assert study.result()["retention"][0]["loss_reasons"]["review_tool_succeeded"] == 1
     if cut_at == "raw":
         (store.call_dir(cid) / "stdout.bin").write_bytes(b"changed")
         assert study.report() == 1
@@ -668,16 +677,32 @@ def test_worker_exception_keeps_start_metadata_and_partial_streams(study, monkey
     assert study.report() in (0, 2, 3)
 
 
-def test_demonstrated_leakage_after_scoring_invalidates_and_reclassifies(study):
+@pytest.mark.parametrize("role", ["review", "judge"])
+def test_demonstrated_leakage_after_scoring_invalidates_and_reclassifies(study, role):
     study.prepare()
     assert study.run() == 0
-    target = load_json_file(study.out / "schedule-v0.json")["review"][0][1]["call_id"]
+    entry = load_json_file(study.out / "schedule-v0.json")[role][0][1]
+    target = entry["call_id"]
     _breach(study, target)
-    assert study.report() == 2
+    assert study.report() == (2 if role == "review" else 3)
     result = study.result()
-    assert result["invalid"] and result["status"] == "invalid"
+    assert result["invalid"] and result["status"] == ("invalid" if role == "review" else "evidence_starved")
     released = {c["call_id"]: c for c in load_jsonl_file(study.out / "calls-v0.jsonl")}
     assert released[target]["status"] == "leakage" and released[target]["reclassified_from"] == "valid"
+    sensitivity = {k: v for row in result["sensitivity"] for k, v in row.items()}
+    assert sensitivity["validity"]["demonstrated_breaches"] == [{"call_id": target, "code": "leakage"}]
+    assert "Integrity breaches: 1 (demonstrated by an analyst: 1)" in (study.out / "result-v0.md").read_text()
+    assert commands.released_primary(study.out) == result["contrasts"][0]["estimate"]
+    losses = result["retention"][0]["loss_reasons"]
+    if role == "review":
+        assert losses == {"review_leakage": 1}
+        assert sum(r["valid"] for r in sensitivity["opportunity"]) == 17
+        assert sum(r["submitted_slots"] for r in result["false_claims"]) == 17
+        assert sum(r["causes"]["missing_review"] for r in sensitivity["zero_causes"]) == 1
+    else:
+        assert losses == {f"judge_{entry['family']}_invalid": 6}
+        assert sum(r["unresolved_slots"] for r in result["false_claims"]) == 6
+        assert sum(r["causes"]["missing_judge"] for r in sensitivity["zero_causes"]) == 6
 
 
 def test_start_receipt_and_ledger_share_deadline_decision(study, monkeypatch):
@@ -778,6 +803,7 @@ def test_clustered_timeouts_are_released_reclassified(study, monkeypatch):
     released = [c for c in load_jsonl_file(study.out / "calls-v0.jsonl") if c["family"] == "anthropic"]
     assert {(c["status"], c["class"], c["reclassified_from"]) for c in released} == {
         ("clustered_timeout", "uncertain", "isolated_timeout")}
+    assert study.result()["retention"][0]["loss_reasons"] == {"review_clustered_timeout": len(released)}
     assert all(c["incident"] for c in load_jsonl_file(study.out / "calls-v0.jsonl"))
 
 
@@ -1076,6 +1102,7 @@ def test_resume_across_worker_and_closure_writes(study, cut):
     assert len(terminal) == len(set(terminal)) == 24
     if cut == "raw_auth":
         assert store.terminal(cid)["status"] == "interrupted"
+        assert study.result()["retention"][0]["loss_reasons"]["review_auth_failure"] == 6
     family = [r for r in load_jsonl_file(study.out / "calls-v0.jsonl") if r["family"] == "google"]
     assert len({r["incident"] for r in family}) == 1
     assert sum(r["started"] for r in family) == 1

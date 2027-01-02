@@ -221,13 +221,20 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
     # a successful capture supplies bytes for answer validation and final.bin.
     extracted = lanes.extract(lane, raw) if raw.started else None
     validation = final = None
-    if extracted is not None and raw.runner_error is None and raw.capture_error is None:
+    if extracted is not None and raw.runner_error is None and raw.stdin_error is None and raw.capture_error is None:
         final = extracted.final
         validation = spec.validate(final)
     if final is not None:
         atomic_write_bytes(call_dir / "final.bin", final)
+    obs = lanes.observe(lane, raw, extracted, validation, integrity=integrity)
+    if spec.sentinel_seen(raw, extracted.final if extracted else None) and "tool_succeeded" not in obs.integrity:
+        obs.integrity.append("tool_succeeded")
+    status, klass = lanes.classify(obs)
+    if status == "runner_error" and raw.runner_error is None:
+        raw.runner_error = raw.stdin_error
     capture = {
         "sandbox_listing": raw.sandbox_listing, "runner_error": raw.runner_error,
+        "stdin_error": raw.stdin_error,
         "capture_error": raw.capture_error, "timed_out": raw.timed_out, "deadline": raw.deadline,
         "aborted": raw.aborted, "auth_abort": raw.auth_abort, "monotonic": raw.monotonic,
         "codex_probe": raw.codex_probe,
@@ -240,12 +247,8 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
         "validation": None if validation is None else {"status": validation.status,
                                                         "detail": validation.detail},
     }
-    obs = lanes.observe(lane, raw, extracted, validation, integrity=integrity)
-    if spec.sentinel_seen(raw, extracted.final if extracted else None) and "tool_succeeded" not in obs.integrity:
-        obs.integrity.append("tool_succeeded")
     capture["nonstring_models"] = [] if extracted is None else extracted.nonstring_models
     capture = _diagnostic_copy(capture)
-    status, klass = lanes.classify(obs)
     write_json_file(call_dir / "capture.json", {**capture, "integrity": list(obs.integrity),
                                                 "classification": {"status": status, "class": klass}})
     value = validation.value if validation is not None and validation.valid else None

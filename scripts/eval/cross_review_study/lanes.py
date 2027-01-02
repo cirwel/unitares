@@ -248,6 +248,7 @@ class RawResult:
     aborted: bool = False
     auth_abort: bool = False
     runner_error: str | None = None
+    stdin_error: str | None = None
     capture_error: str | None = None
     stdout: bytes = b""
     stderr: bytes = b""
@@ -374,6 +375,7 @@ class Observation:
     aborted: bool = False
     diagnostics: list[str] = field(default_factory=list)
     runner_error: bool = False
+    stdin_error: bool = False
     capture_error: bool = False
     interrupted: bool = False
     deadline: bool = False
@@ -407,6 +409,10 @@ def classify(obs: Observation) -> tuple[str, str]:
         return "model_refusal", "itt"
     if obs.exit_code != 0 or obs.signal is not None or obs.terminal_error:
         return "execution_unknown", "uncertain"
+    # Early termination can itself break the pipe. Only an otherwise normal
+    # completion makes incomplete input a runner failure, even with a final.
+    if obs.stdin_error:
+        return "runner_error", "infrastructure"
     if obs.validation is None:
         return "execution_unknown", "uncertain"
     if obs.validation.status in ("empty_final", "oversize_output", "schema_invalid"):
@@ -429,6 +435,7 @@ def observe(lane: Lane, raw: RawResult, extracted: Extracted | None,
             validation: Validation | None, *, integrity: Sequence[str] = ()) -> Observation:
     obs = Observation(integrity=list(integrity), aborted=raw.aborted,
                       runner_error=raw.runner_error is not None,
+                      stdin_error=raw.stdin_error is not None,
                       capture_error=raw.capture_error is not None, deadline=raw.deadline,
                       timed_out=raw.timed_out, exit_code=raw.exit_code, signal=raw.signal,
                       validation=validation)
@@ -796,7 +803,7 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
             clock.sleep(0.05)
         if writer is not None:
             writer.join(timeout=CLEANUP_SECONDS)
-            raw.runner_error = stdin_error
+            raw.stdin_error = stdin_error
         code = proc.returncode
         if code is not None and code < 0:
             raw.signal = -code

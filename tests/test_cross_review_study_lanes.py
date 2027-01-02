@@ -139,6 +139,35 @@ def test_incomplete_stdin_rejects_valid_looking_reply(env, monkeypatch, family, 
     assert not (env["store"].call_dir(f"{family}-call") / "final.bin").exists()
 
 
+@pytest.mark.parametrize("status, klass", [
+    ("isolated_timeout", "itt"), ("deadline", "infrastructure"),
+    ("aborted_after_invalid", "administrative"), ("execution_unknown", "uncertain"),
+    ("model_refusal", "itt"), ("auth_failure", "infrastructure"),
+    ("quota_exhausted", "infrastructure"), ("provider_outage", "infrastructure"),
+])
+def test_child_stops_before_reading_stdin(env, monkeypatch, status, klass):
+    # A payload larger than the pipe makes termination break the writer even on a fast spawn.
+    control = lanes.CallControl(deadline_utc=env["clock"].now() + timedelta(seconds=1))
+    if status in lanes.DIAGNOSTIC_CODES:
+        event = json.dumps({"type": "result", "subtype": status})
+        script = f"print({event!r})"
+    elif status == "execution_unknown":
+        script = "raise SystemExit(3)"
+    else:
+        script = "import time; time.sleep(30)"
+        if status == "deadline":
+            monkeypatch.setattr(env["clock"], "sleep", lambda _: setattr(env["clock"], "current", control.deadline_utc))
+        elif status == "aborted_after_invalid":
+            monkeypatch.setattr(env["clock"], "sleep", lambda _: control.abort.set())
+    stub = env["stub"]
+    stub.write_text(stub.read_text().splitlines()[0] + "\n" + script + "\n")
+    rules = [{"code": code, "source": "event", "match": [[["type"], "result"]],
+              "path": ["subtype"], "equals": code} for code in lanes.DIAGNOSTIC_CODES]
+    outcome = call(env, "anthropic", "x" * (2**20), control=control, timeout=1, diagnostic_map=rules)
+    assert outcome.receipt["started"] and outcome.raw.stdin_error and outcome.raw.runner_error is None
+    assert (outcome.receipt["status"], outcome.receipt["class"]) == (status, klass)
+
+
 def test_codex_admin_configuration_refuses(env, monkeypatch):
     monkeypatch.setattr(lanes.adapter("codex"), "admin_config_conflict",
                         lambda paths=None: "/etc/codex/config.toml")

@@ -2117,6 +2117,8 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
     receipts = [closures.get(row["call_id"], row) for row in receipts]
     stops = replay_stops(info["entries"], {r["call_id"]: r for r in receipts}, enrollment["limits"]["m"],
                          breaches, private / "score" / "ledger.jsonl")
+    released = released_receipts(receipts, order, breaches)
+    by_id = {r["call_id"]: r for r in released}
     matcher = Matcher(load_json_file(private / "inputs/matcher-v0.json"))
     artifacts = []
     reviews: dict[tuple[str, str, int], an.ReviewRecord] = {}
@@ -2129,18 +2131,19 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
         artifacts.append(an.Artifact(aid, candidate["author"], card["target"]["severity"],
                                      candidate["size_bucket"], candidate["detector_family"],
                                      candidate["sizes"]))
+        # Reproduce the batch the judges saw before applying later exclusions to scores.
         recomputed = blind_artifact(store, aid, matcher)
         stored_path = private / "blinding" / f"{aid}.json"
         if stored_path.exists():
             if load_json_file(stored_path) != recomputed:
                 raise StudyError("blinding does not reproduce from immutable inputs", path=stored_path)
-        elif any(store.terminal(judge_id(aid, f))["started"] for f in JUDGE_FAMILIES):
+        elif any(by_id[judge_id(aid, f)]["started"] for f in JUDGE_FAMILIES):
             raise StudyError("judges started without a stored blinding record", path=stored_path)
         anchors = set(candidate["anchors"])
         votes = {}
         for family in JUDGE_FAMILIES:
             jid = judge_id(aid, family)
-            receipt = store.terminal(jid)
+            receipt = by_id[jid]
             final = store.call_dir(jid) / "final.bin"
             reply = None
             if receipt["status"] == "valid" and final.exists():
@@ -2154,9 +2157,12 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
         for family in FAMILIES:
             for repeat in (1, 2):
                 rid = review_id(aid, family, repeat)
-                receipt = store.terminal(rid)
+                receipt = by_id[rid]
                 record = an.ReviewRecord(rid, aid, family, repeat, receipt["status"], receipt["class"],
                                          receipt["status"] == "valid", receipt["recognized"])
+                reviews[(aid, family, repeat)] = record
+                if not record.valid:
+                    continue
                 for rank in (1, 2):
                     sid = slot_id(rid, rank)
                     row = slot_rows.get(sid)
@@ -2173,7 +2179,6 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
                         "failure": None if row["withheld"] else row["failure"],
                         "redaction_count": row["redaction_count"], "withheld": row["withheld"],
                         "presented_id": pid, "google": g, "openai": o, "combined": combined})
-                reviews[(aid, family, repeat)] = record
     # Scores below use the locked vote decisions in ``judgment_rows`` and ``reviews``; the
     # released copy replaces only the evidence text (Section 11).
     released_votes, vote_redactions = release_votes(judgment_rows, matcher)
@@ -2200,7 +2205,6 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
     else:
         usage["off_runner_through_reporting"] = None
         deviations.append("cumulative off-runner usage through reporting not supplied")
-    released = released_receipts(receipts, order, breaches)
     result = reporting.compute_result(data, released, order, routing=routing, usage=usage,
                                       deviations=deviations, breaches=breaches, stops=stops,
                                       limitations=enrollment.get("limitations", []))
