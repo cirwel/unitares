@@ -612,6 +612,7 @@ def test_run_sweep_parallel_stops_surviving_child_group_on_exception(monkeypatch
     procs = [FakeProc(1001, fail_wait=True), FakeProc(1002, fail_wait=False)]
     it = iter(procs)
     monkeypatch.setattr(rg.subprocess, "Popen", lambda *a, **kw: next(it))
+    monkeypatch.setattr(rg, "_group_alive", lambda pgid: False)
     monkeypatch.setattr(rg, "_stop_child_group", lambda p: stopped.append(p.pid) or setattr(p, "_alive", False))
 
     with pytest.raises(KeyboardInterrupt):
@@ -687,17 +688,25 @@ def test_parallel_peer_boundaries_in_cmd_review(tmp_path, monkeypatch, capsys):
 
 
 def test_sigterm_to_driver_forwards_cancellation_to_detached_reviewer_group(tmp_path):
-    """Real subprocess test: SIGTERM sent to a review driver must kill and reap its
-    start_new_session=True reviewer CLI process group (Codex #3902 P2)."""
+    """Real subprocess test: SIGTERM sent to a review driver must kill and reap BOTH its
+    start_new_session=True reviewer CLI leader AND any SIGTERM-ignoring descendant in that
+    process group after the leader exits (Codex #3902 P2 rounds 1 & 3)."""
     import os
     import time
 
     pid_file = tmp_path / "reviewer.pid"
+    desc_pid_file = tmp_path / "descendant.pid"
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
     fake_cli = stub_bin / "claude"
+    # Spawn a descendant in the same process group that IGNORES SIGTERM while the
+    # leader exits immediately on SIGTERM, proving SIGKILL still targets the group.
     fake_cli.write_text(
-        f"#!/bin/sh\necho $$ > {pid_file}\nsleep 60 &\nwait\n",
+        f"#!/bin/sh\n"
+        f"echo $$ > {pid_file}\n"
+        f"sh -c 'trap \"\" TERM; echo $$ > {desc_pid_file}; sleep 60' &\n"
+        f"trap 'exit 0' TERM\n"
+        f"while true; do sleep 1; done\n",
         encoding="utf-8",
     )
     fake_cli.chmod(0o755)
@@ -724,36 +733,43 @@ def test_sigterm_to_driver_forwards_cancellation_to_detached_reviewer_group(tmp_
         stderr=subprocess.PIPE,
         text=True,
     )
-    grandchild_pid: int | None = None
+    leader_pid: int | None = None
+    desc_pid: int | None = None
     try:
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            if pid_file.exists() and pid_file.read_text().strip().isdigit():
-                grandchild_pid = int(pid_file.read_text().strip())
+            if (pid_file.exists() and pid_file.read_text().strip().isdigit()
+                    and desc_pid_file.exists() and desc_pid_file.read_text().strip().isdigit()):
+                leader_pid = int(pid_file.read_text().strip())
+                desc_pid = int(desc_pid_file.read_text().strip())
                 break
             assert driver.poll() is None, f"driver exited early: {driver.stderr.read()}"
             time.sleep(0.05)
-        assert grandchild_pid is not None, "detached reviewer process did not start"
-        # Confirm detached reviewer is alive in its own session/process group.
-        os.kill(grandchild_pid, 0)
-        assert os.getpgid(grandchild_pid) == grandchild_pid
-        assert grandchild_pid != driver.pid
+        assert leader_pid is not None and desc_pid is not None, "detached reviewer + descendant did not start"
+        # Confirm detached reviewer leader & SIGTERM-ignoring descendant share the detached pgid.
+        os.kill(leader_pid, 0)
+        os.kill(desc_pid, 0)
+        assert os.getpgid(leader_pid) == leader_pid
+        assert os.getpgid(desc_pid) == leader_pid
+        assert leader_pid != driver.pid
 
         # Cancel the driver exactly as _run_sweep_parallel does.
-        rg._stop_child_group(driver)
-        rc = driver.wait(timeout=10)
-        assert rc != 0
+        rg._terminate_and_reap_groups([driver], grace_s=10.0)
+        assert driver.poll() is not None
 
-        # The detached reviewer process group must now be dead and reaped.
+        # BOTH the reviewer leader AND the SIGTERM-ignoring descendant must now be dead.
         with pytest.raises(ProcessLookupError):
-            os.kill(grandchild_pid, 0)
+            os.kill(leader_pid, 0)
+        with pytest.raises(ProcessLookupError):
+            os.kill(desc_pid, 0)
+        assert not rg._group_alive(leader_pid)
     finally:
         if driver.poll() is None:
             rg._kill_child_group(driver)
             driver.wait(timeout=5)
-        if grandchild_pid is not None:
+        if leader_pid is not None:
             try:
-                os.killpg(grandchild_pid, 9)
+                os.killpg(leader_pid, 9)
             except OSError:
                 pass
 

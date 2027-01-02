@@ -4502,6 +4502,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         out = _private_output(last) if separate else fh
         lock_fd: int | None = None
         proc = None
+        finished = False
         prev_term = None
         try:
             prev_term = signal.signal(
@@ -4592,14 +4593,18 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                 if auth_failed:
                     fh.write(f"\n[review_gate] {AGY_SILENT_AUTH_FAILED_ERROR}\n")
                     fh.flush()
+                    finished = True
                     return None, AGY_SILENT_AUTH_FAILED_ERROR
             total_waited_s = lock_waited_s + poll_waited_s
             wait_timeout = max(0.0, timeout - total_waited_s) if total_waited_s > 0.0 else timeout
             try:
-                return proc.wait(timeout=wait_timeout), None
+                rc_val = proc.wait(timeout=wait_timeout)
+                finished = True
+                return rc_val, None
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+                finished = True
                 return None, f"killed at the {budget_s}s budget"
         finally:
             if prev_term is not None:
@@ -4607,18 +4612,8 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                     signal.signal(signal.SIGTERM, prev_term)
                 except (OSError, ValueError):
                     pass
-            if proc is not None:
-                poll_fn = getattr(proc, "poll", None)
-                if callable(poll_fn) and poll_fn() is None:
-                    _stop_child_group(proc)
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:  # noqa: BLE001 - best-effort reap on cancel
-                        _kill_child_group(proc)
-                        try:
-                            proc.wait(timeout=5)
-                        except Exception:  # noqa: BLE001
-                            pass
+            if proc is not None and not finished:
+                _terminate_and_reap_groups([proc], grace_s=5.0)
             fd, lock_fd = lock_fd, None
             _release_agy_auth_lock(fd)
             if out is not fh:
@@ -7295,34 +7290,87 @@ def _sweep_second_family(choices: list[str], branch: str, covered: set[str],
     return None, None
 
 
+def _group_alive(pgid: int) -> bool:
+    """Return True if any process still belongs to process group `pgid`."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
 def _stop_child_group(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
+    """Send SIGTERM to `proc`'s entire process group regardless of leader exit status."""
     try:
         os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
     except (OSError, AttributeError):
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn) and poll_fn() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
 
 def _kill_child_group(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
+    """Send SIGKILL to `proc`'s entire process group regardless of leader exit status."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
     except (OSError, AttributeError):
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn) and poll_fn() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def _terminate_and_reap_groups(procs: Sequence[subprocess.Popen], *, grace_s: float = 5.0) -> None:
+    """SIGTERM every process group, reap leaders, wait for surviving descendants,
+    and SIGKILL any group still alive past `grace_s`."""
+    if not procs:
+        return
+    for proc in procs:
+        _stop_child_group(proc)
+    deadline = time.monotonic() + grace_s
+    for proc in procs:
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn) and poll_fn() is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except Exception:  # noqa: BLE001 - fall through to SIGKILL
+                pass
+    while time.monotonic() < deadline and any(_group_alive(p.pid) for p in procs):
+        time.sleep(0.05)
+    for proc in procs:
+        poll_fn = getattr(proc, "poll", None)
+        leader_alive = callable(poll_fn) and poll_fn() is None
+        if leader_alive or _group_alive(proc.pid):
+            _kill_child_group(proc)
+            if leader_alive:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline and any(_group_alive(p.pid) for p in procs):
+        time.sleep(0.05)
 
 
 def _run_sweep_parallel(n: int, wt: Path, plan: list[tuple[str, str | None]],
                         args, *, prefetched_base: str = "") -> list[tuple[str, int]]:
     """Run two distinct-family sweep children concurrently against read-only `wt`."""
     procs: list[tuple[str, subprocess.Popen]] = []
+    completed = False
     prev_term = None
     try:
         prev_term = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
@@ -7343,24 +7391,19 @@ def _run_sweep_parallel(n: int, wt: Path, plan: list[tuple[str, str | None]],
                 child_env["UNITARES_SWEEP_PREFETCHED"] = prefetched_base
             procs.append((label, subprocess.Popen(
                 cmd, cwd=wt, env=child_env, start_new_session=True)))
-        return [(label, proc.wait()) for label, proc in procs]
+        results = [(label, proc.wait()) for label, proc in procs]
+        completed = True
+        return results
     finally:
         if prev_term is not None:
             try:
                 signal.signal(signal.SIGTERM, prev_term)
             except (OSError, ValueError):
                 pass
-        for _, proc in procs:
-            _stop_child_group(proc)
-        for _, proc in procs:
-            if proc.poll() is None:
-                try:
-                    # Allow each driver time to forward SIGTERM -> SIGKILL to its
-                    # start_new_session=True reviewer CLI process group and reap it.
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    _kill_child_group(proc)
-                    proc.wait()
+        if not completed:
+            # Allow each driver time to forward SIGTERM -> SIGKILL to its
+            # start_new_session=True reviewer CLI process group and reap it.
+            _terminate_and_reap_groups([p for _, p in procs], grace_s=10.0)
 
 
 @_with_agy_model
