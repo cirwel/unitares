@@ -339,8 +339,9 @@ opens PRs nor presses merge, these are agent acts.
   `ready-when-validated`, and `operator-armed` (must be earned on the new PR).
 - The relay adds a filter label (`agent/claude`, `agent/gpt`, `agent/gemini`,
   `agent/grok`, or `agent/glm`) from the last `Model:` line — a GitHub filter,
-  not verified provenance (queue telemetry classifies `anthropic`, `openai`,
-  `google`; `agent/grok` and `agent/glm` log `unclassified`).
+  not verified provenance. Queue telemetry classifies every counted author
+  family from the Model signature, then from the matching agent label.
+  `grok/` names no family.
 - The relayed body notes the operator-login origin; keep pushing to the same
   branch and do follow-ups on the new PR number. `relay-hold` keeps a PR in
   place; a failed relay reopens the original with `relay-hold`.
@@ -485,12 +486,18 @@ off**, exhaustive review and credit overage off.
 
 Full-cycle count is **advisory** — no count blocks a review
 (`ROUND_CAP_ENABLED` in `scripts/dev/review_gate.py` restores the legacy
-3-cycle cap). `review` displays the cycle count and adds a convergence warning
-at **10 total cycles** prompting scope reassessment. Keep reviewing while
-rounds find and fix real issues; stop when they stop (rebutted/repeated points
-are disposed, not re-reviewed). Provider cooldown/retry limits, open
-P0/P1/security findings, mandatory family coverage, and CI remain authoritative;
-cycle counts never turn an unreviewed diff into a pass.
+3-cycle cap). After **3 full cycles**, the delivery owner checks whether
+recurring findings point to a design problem. At **5**, record the decision
+to simplify, split, or continue and why in the PR summary. Replace stale
+progress notes and link review records for history. At **10**, the convergence
+warning repeats the scope check. These reminders need no operator approval.
+
+Batch fixes for regressions and violations of the intended behavior. For
+unrelated pre-existing minor defects, verify the same failure on the base,
+track it separately and cite that evidence in a reasoned disposition. A
+change that exposes or worsens a defect still needs attention here. Rebut
+invalid or repeated findings with evidence. Open P0/P1 or security findings,
+provider limits, required family coverage and CI remain authoritative.
 
 - **Cycle accounting:** Starts on the first completed full review and includes
   up to one other distinct model family on the same revision. Repeating a
@@ -514,6 +521,13 @@ cycle counts never turn an unreviewed diff into a pass.
     back to the unseparated delta. Upstream file count is not expanded PR scope,
     and an empty author delta does not prove prior reasoning holds; reviewers
     may decline uncertain scope.
+  - **Severity evidence:** Each declared finding needs a title starting with
+    `[P2]` or `[P3]` or the matching badge for a bounded follow-up. Each
+    native inline comment needs its own title. Missing, extra or conflicting
+    titles require full review. Labels in prose cannot supply a missing title.
+    The gate recognizes two literal examples in explanations, the full
+    `[P0]/[P1]/[P2]/[P3]` scale and negative observations such as “no line
+    starts with a `[P0]` label”. Other P0/P1 mentions require full review.
   - **Scope & receipts:** Bounded follow-ups must preserve original design and
     security assumptions (reviewer confirms scope and inspects every changed
     line). Material behavior/trust-boundary changes, invalidated reasoning,
@@ -983,6 +997,11 @@ update-branch loop (`unitares-governance-plugin` uses manual
   without withdrawing `approved-to-merge`. `merge after #N` (or `owner/repo#N`)
   holds until `#N` merges/closes (unreadable dependencies hold). Only PRs
   targeting `master` are queued.
+- **Waiting for required checks.** An unarmed PR keeps its turn for five
+  observations of missing or pending required checks. On the sixth, the
+  queue records `required-wait` and considers later PRs. The original PR
+  keeps its priority and still needs every required check. A new head,
+  renewed approval or a completed evaluation resets the wait.
 - **Failed checks & infra retries:**
   - Up-to-date head failures re-run failed Actions jobs once with
     `merge-retried` (applied before re-run, removed if nothing started), then
@@ -990,6 +1009,19 @@ update-branch loop (`unitares-governance-plugin` uses manual
     checks pass or head advances past the retried head. `BEHIND` failures
     without an active retry on that head update onto `master` and re-run;
     still-failing `merge-retried` PRs stay skipped across base moves.
+  - **Failures `master` shares:** when every failing check on a PR is also
+    failing on the `master` commit the tick judges against (the newest
+    finished, non-skipped run of each name, read with `filter=all`; a
+    failing status context is matched against the base's commit statuses), the PR
+    waits for `master` (first for its other checks to finish, and ahead of
+    the macOS infra lane): no re-run, no update, no `merge-retried`. One it
+    already carries comes off, at most once per approval, so a flaky `master`
+    cannot cycle it. It is recorded `automation_broken`/`base-red`, never
+    adoptable, with one notice per head; `ready-when-validated` drafts get the
+    same. A PR whose own checks pass (such as the fix) still arms. Matching is
+    by check name, so a PR's own failure inside a check `master` also fails
+    shows only once `master` is green. An unreadable `master` falls back to
+    the rule above.
   - **Unassigned macOS runner starvation** (`macos platform tests` cancelled
     with no runner, no steps, `"was not acquired by Runner"` annotation, all
     other jobs passed/skipped; verified by
@@ -1162,7 +1194,7 @@ Three server-side workflows detect silent loss and file/update a deduped
 | Readiness-only authority | Mark unlabeled draft ready, leave unlabeled; await separate verified queue-entry grant + revalidation |
 | Post-label push, >15m late retarget, conflict resolution, or `second_family_paths` 3-way overlap | Revalidate, then `gh pr edit <n> --remove-label approved-to-merge` and `gh pr edit <n> --add-label approved-to-merge` (clean base merges on already-pinned `master` PRs carry automatically) |
 | Tempted to stack a 3rd PR | Fold into the one below |
-| 10th+ total review cycle | Reassess scope and recurring findings (advisory, non-blocking) |
+| 3rd, 5th and 10th+ full review cycles | Follow the [scope reminders](#round-cap) for reassessment and the PR decision (advisory, non-blocking) |
 | Docs/tests-only, skipping PR | `./scripts/dev/ship.sh --direct "msg"` |
 
 ## Per-entrypoint mapping

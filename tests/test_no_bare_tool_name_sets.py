@@ -118,6 +118,10 @@ EXCEPTIONS: dict[str, str] = {
         "parameter synonyms keyed by the handler that applies them; the knowledge "
         "handlers pass their pre-consolidation names explicitly"
     ),
+    "src/mcp_handlers/introspection/tool_catalog.py::DEPRECATION_REGISTRY": (
+        "canonical-tool deprecation metadata keyed by canonical tool name; "
+        "tests/test_call_model_deprecation.py verifies every entry"
+    ),
     "src/mcp_handlers/introspection/tool_catalog.py::LITE_PARAMETER_PRIORITIES": (
         "describe_tool parameter ordering, looked up by requested then canonical name"
     ),

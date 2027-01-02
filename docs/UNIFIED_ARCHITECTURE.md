@@ -85,7 +85,7 @@ provides capabilities rather than a built-in roster:
 
 - **Persistent identity:** Stable UUID across restarts via the
   substrate-identity pattern (`agents/sdk/`, `_substrate.py`;
-  [`ontology/identity.md`](ontology/identity.md)); ephemeral sessions mint a
+  [`ontology/identity.md`](ontology/identity.md#operational-contract)); ephemeral sessions mint a
   fresh UUID per process.
 - **Capability tags & sensors:** `persistent`, `embodied`, `ephemeral`,
   `cadence.*`, and declared physical sensor readings govern behavior. Legacy
@@ -128,7 +128,7 @@ hooks), and host adapters ([`integration/MCP_CLIENTS.md`](integration/MCP_CLIENT
 Port registry: [`operations/DEFINITIVE_PORTS.md`](operations/DEFINITIVE_PORTS.md).
 `UNITARES_UDS_SOCKET` enables an optional kernel-attested Unix-socket listener
 for residents (`src/uds_listener.py`). Transport-neutral capability names live
-in [`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md).
+in [`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md#what-v1-guarantees).
 
 **Security defaults** assume one trusted operator network: services bind
 `127.0.0.1` by default (external exposure is env-var gated); the lease plane
@@ -150,7 +150,7 @@ Every write attributes to a **per-instance UUID** minted via
 declared **lineage DAG** (`parent_agent_id` / `spawn_reason`, never silently
 inherited across process boundaries), and a **strict write gate** (anonymous
 reads allowed; writes accountable). Full model:
-[`ontology/identity.md`](ontology/identity.md).
+[`ontology/identity.md`](ontology/identity.md#operational-contract).
 
 - **Modules:** `src/mcp_handlers/identity/`, `src/mcp_handlers/middleware/identity_step.py`, `src/mcp_handlers/schemas/identity.py`, `core.identities`.
 - **Invariants:** never auto-`force_new`; no lookup-by-label; first MCP call is sole identity source; co-location is not lineage.

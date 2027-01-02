@@ -6,10 +6,14 @@ someone recorded outside the thread.
 
 ## Connect once
 
-In [T3 Code’s **Settings → Tools**](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md),
-choose the environment where the agents run, or select a single project.
-Check **Found in your agents** and any [plugin connections](MCP_CLIENTS.md#layers-that-add-the-lifecycle)
-first. If an agent already has UNITARES, a second connection can duplicate its tools.
+[T3 Code shares MCP servers with supported agents](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md#mcp-servers),
+including Grok Build. OpenCode 1.x receives them only when T3 starts the
+OpenCode server. For Muse Code, [connect directly](MCP_CLIENTS.md#routes).
+
+In **Settings → Tools**, choose the environment where the agents run and
+**All projects**. For a [single project](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md#per-project),
+ask the agent to add the server there. Check **Found in your agents** and
+[plugin connections](MCP_CLIENTS.md#plugins-and-skills) first to avoid duplicate tools.
 
 If you need a connection, add an MCP server named `unitares` using one option below.
 
@@ -59,7 +63,7 @@ as it exits. Otherwise UNITARES may still see it as active and reject the parent
 
 ## Coordinate the change
 
-1. If two agents work in parallel and [`file_claim` is available](../INTERFACE_CONTRACT.md#390-2026-12-26),
+1. If two agents work in parallel and [`file_claim` is available](../INTERFACE_CHANGELOG.md#390-2026-12-26),
    ask each to call [`file_claim(action="check")`](../dev/TOOL_REFERENCE.md#file_claim)
    with its own `client_session_id`. Omit `paths` to see claims across checkouts.
    One agent can claim the upload module and the other its tests. Use absolute

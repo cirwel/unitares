@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "dc6aa3fc5b1fe9e30d94f141f21dfb7df4193bb53bc3ce5ae8f1e7d800aba3a6",
+  "surface_sha256": "f9dda338b7947460c2258795358c63771259156b01867161b334d5711bdcd726",
   "capabilities": [
     {
       "name": "start_session",
@@ -59,7 +59,7 @@
       "name": "search_shared_memory",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "97994532ebc0a56ae74b4477331cffb440350afb28c0ade181ed45441303162c",
+      "input_schema_sha256": "17c6805b9aa6db66604adb4492b000d142e7c6654e2533b7958235c0363bee8f",
       "transport_names": {
         "mcp_streamable_http": "search_shared_memory",
         "rest_v1_tools": "search_shared_memory",
@@ -301,7 +301,7 @@
       "name": "list_inference_hosts",
       "implementation": "list_inference_hosts",
       "kind": "canonical_tool",
-      "input_schema_sha256": "0a0a5ddcb63f1d48163e213f0a51a2ff42b02634672ddb5131d87702a974f431",
+      "input_schema_sha256": "f55c80ab2f18a5704d256f751fed819f1934f29f63447d3dbb1169991feb6cc2",
       "transport_names": {
         "mcp_streamable_http": "list_inference_hosts",
         "rest_v1_tools": "list_inference_hosts",
@@ -323,7 +323,7 @@
       "name": "consult",
       "implementation": "consult",
       "kind": "canonical_tool",
-      "input_schema_sha256": "70823cbf7256eb321b2c1fc3c33bbc2cfefed0a07b89e2890a90dd712c5b1136",
+      "input_schema_sha256": "b9ea781a554da21047888a32d2e8489740db80cf4f32cf8820fffe717326ff73",
       "transport_names": {
         "mcp_streamable_http": "consult",
         "rest_v1_tools": "consult",
@@ -488,7 +488,7 @@
       "name": "dialectic",
       "implementation": "dialectic",
       "kind": "canonical_tool",
-      "input_schema_sha256": "62ad6c454e6efbe7eaed05b6049712fd2de21a8a4cd93fa09e8e7feb61fc6b9e",
+      "input_schema_sha256": "1648515eeaa2491a340ba818892769d70702dbbbe1f223d23d28ac31947b1699",
       "transport_names": {
         "mcp_streamable_http": "dialectic",
         "rest_v1_tools": "dialectic",

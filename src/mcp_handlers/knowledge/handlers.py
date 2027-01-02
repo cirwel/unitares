@@ -1192,7 +1192,69 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
 async def handle_search_knowledge_graph(
     arguments: Dict[str, Any],
 ) -> Sequence[TextContent]:
-    """Search the KG through the explicit retrieval and response pipeline."""
+    """Search the KG through the explicit retrieval and response pipeline.
+
+    When ``discovery_id`` is passed without a search query, delegates directly
+    to ``handle_get_discovery_details`` so progressive callers can open full
+    finding details via ``search_shared_memory(discovery_id=...)`` in one call.
+    """
+    if "discovery_id" in arguments and arguments["discovery_id"] is not None:
+        raw_id = arguments["discovery_id"]
+        cleaned_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not cleaned_id:
+            return [error_response(
+                "discovery_id must be a non-empty string.",
+                error_code="INVALID_PARAM",
+            )]
+        conflicting = []
+        for filter_key in (
+            "query", "search_query", "tags", "discovery_type",
+            "status", "severity", "agent_id_filter",
+            "created_after", "created_before",
+        ):
+            val = arguments.get(filter_key)
+            if isinstance(val, str):
+                if val.strip():
+                    conflicting.append(filter_key)
+            elif val:
+                conflicting.append(filter_key)
+        if conflicting:
+            return [error_response(
+                "Pass either discovery_id (to open one finding's full details) "
+                f"or search filters ({', '.join(conflicting)}), not both.",
+                error_code="INVALID_PARAM",
+            )]
+        # Forward discovery_id plus identity/mode plumbing only so
+        # search_shared_memory's dropped pagination fields are never read here
+        # while caller binding and agent_signature remain intact.
+        detail_args: Dict[str, Any] = {"discovery_id": cleaned_id}
+        for passthrough_key in (
+            "agent_id",
+            "client_session_id",
+            "continuity_token",
+            "response_mode",
+        ):
+            if arguments.get(passthrough_key) is not None:
+                detail_args[passthrough_key] = arguments[passthrough_key]
+        details_result = await handle_get_discovery_details(detail_args)
+        # Canonical `knowledge(action="search", discovery_id=...)` skips the
+        # alias envelope, so rewrite truncated pagination hints here to point at
+        # `knowledge(action="details", ...)` rather than implying offset/length
+        # work on action="search".
+        if details_result and hasattr(details_result[0], "text"):
+            try:
+                parsed = json.loads(details_result[0].text)
+            except (TypeError, ValueError):
+                parsed = None
+            pagination = parsed.get("pagination") if isinstance(parsed, dict) else None
+            if isinstance(pagination, dict) and pagination.get("has_more"):
+                next_offset = pagination.get("next_offset")
+                pagination["hint"] = (
+                    f"Continue with knowledge(action='details', discovery_id='{cleaned_id}', "
+                    f"offset={next_offset}) or pass a larger length there."
+                )
+                return [TextContent(type="text", text=json.dumps(parsed, ensure_ascii=False))]
+        return details_result
     # The decorator's timeout started a moment earlier; the second pass's
     # response reserve covers the difference.
     deadline = time.monotonic() + KNOWLEDGE_SEARCH_TIMEOUT_S

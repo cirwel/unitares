@@ -1,8 +1,6 @@
 # Connecting a client
 
-There is one server. MCP clients reach it at `/mcp/` (port `8767`); scripts and
-hooks reach it at `/v1/tools/call`. Both reach the same tools and the same
-record.
+MCP and HTTP share governance tools and records.
 
 **Start with one direct connection.** No hooks, plugin or polling service
 are needed for tool calls. Each fresh, unbound agent calls
@@ -11,24 +9,28 @@ are needed for tool calls. Each fresh, unbound agent calls
 meaningful milestone. Tool calls alone don't forward client events.
 
 A plugin can supply skills and a connection. Optional hooks or a host adapter
-can forward events. A tunnel or reverse proxy only gives the server a public
-address. The optional gateway exposes a smaller set of tools.
+can forward events.
 
 ## Routes
 
+Choose one connection per client. For [`consult`](../guides/CONSULT.md),
+run `list_inference_hosts` and check each configured provider’s `available` flag.
+
 ### Ways to reach the server
 
-On each of these the agent calls the tools itself, `start_session` included.
-Nothing binds an identity or checks in for it.
+For local stdio, use command `uvx` and argument `unitares`. The first client
+starts the shared server. Add [local workspace tools](../../agents/sdk/WORKSPACE.md#one-connection-for-governance-and-a-workspace)
+per project. For unlisted clients, match their MCP settings.
 
-| Route | Use it for | Set up |
+| Route | Examples | How to connect |
 |---|---|---|
-| One-command install (stdio) | Local MCP clients, including Claude Code, Codex, Gemini CLI, Antigravity, OpenCode and Hermes Agent | Set command `uvx` and argument `unitares` ([CLI commands](../../README.md#install)). The first agent starts the server and later clients share it. |
-| Direct MCP | Any Streamable HTTP MCP client, with a server already running | [Config below](#direct-mcp-configuration) |
-| T3 Code | Agents in the same T3 environment or project | [Choose a command or URL, verify the connection and try a handoff](T3_CODE.md) |
+| Setup prompt | Antigravity, Claude Code, Codex, OpenCode | Select your client when [installing](../../README.md#install) or use its manual command. Skip clients already connected through a [plugin](#plugins-and-skills). |
+| Manual stdio | Cursor desktop, Gemini CLI, Hermes Agent, Muse Code | Enter the command and argument above or, in Muse Code, run `muse mcp add unitares -- uvx unitares`. |
+| Shared environment or project | T3 Code, including Grok Build threads | [Check Settings → Tools](T3_CODE.md#connect-once) for existing connections. Configure Muse Code directly. |
+| Streamable HTTP | Cursor desktop or any HTTP MCP client | For a running local server, use [`http://localhost:8767/mcp/`](#direct-mcp-configuration). |
 | Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
 | REST | Scripts, CLIs, non-MCP clients | `POST /v1/tools/call` ([call shape](../manual/03-running-the-server.md#33-transports--three-ways-to-call-it)) |
-| Hosted connector | Claude.ai, ChatGPT, Perplexity, Cursor's hosted agents over public HTTPS | [Remote and hosted connectors](REMOTE_CONNECTORS.md): tunnel or proxy, Host allowlist, Bearer or OAuth |
+| Hosted connector | ChatGPT, Claude.ai, Cursor hosted agents, Grok Web, Perplexity | Use a [public HTTPS endpoint with authentication](REMOTE_CONNECTORS.md). |
 | Gateway (`:8768`) | Weak external clients that need a reduced tool surface | Optional; not started by Compose. It forwards to `:8767` and exposes six tools: `status`, `checkin`, `search`, `note`, `query`, `help`. It cannot start a session: for a write that needs an identity, pass a `client_session_id` from `start_session` on `:8767` |
 
 ### Plugins and skills
@@ -43,20 +45,19 @@ Older versions may also load hooks. Check the installed version before
 upgrading if you rely on automatic leases or session tracking.
 
 For ChatGPT, the [portable skill package](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md)
-uses an existing app or hosted connector. Antigravity and Hermes can use
-direct MCP alone. In Hermes, `hermes mcp add unitares --command uvx --args unitares`
+uses an existing app or hosted connector. In Hermes, `hermes mcp add unitares --command uvx --args unitares`
 registers the tools without installing the lifecycle adapter.
 
 Use just one connection per client. If you switch to the bundled local
 connection, remove only the entry created by the setup prompt with
 `claude mcp remove unitares -s user` or `codex mcp remove unitares`.
-Keep your own entry and disable the bundle if you need authentication
+Keep your own entry and disable the bundle for authentication
 or a custom endpoint.
 
 With both in Claude Code, the result depends on where your entry points
 ([Claude Code: scope precedence](https://code.claude.com/docs/en/mcp#scope-hierarchy-and-precedence)).
 An entry with the same URL as the plugin's connection replaces it: Claude Code
-connects once and tools keep your entry's name. An entry spelled differently
+connects once. An entry spelled differently
 (`127.0.0.1` for `localhost`) or the `uvx unitares` command connects alongside
 it, and every tool appears twice.
 
@@ -96,7 +97,7 @@ On every route:
   direct database, scoring, or private dispatcher path is part of it.
 
 The transport-neutral capability seam is the versioned
-[public interface contract](../INTERFACE_CONTRACT.md).
+[public interface contract](../INTERFACE_CONTRACT.md#what-v1-guarantees).
 
 ## Direct MCP configuration
 
@@ -181,6 +182,6 @@ authentication and what to check when nothing can connect.
 [Integrating agents](../manual/04-integrating-agents.md) owns what a client does
 next: the default workflow (§4.1), the identity rule (§4.2), the primary tools
 and their response shapes (§4.3), and handling a policy response (§4.4). The
-identity model is in [`identity.md`](../ontology/identity.md).
+identity model is in [`identity.md`](../ontology/identity.md#operational-contract).
 
 See also: [User Manual](../manual/README.md), [Operator Runbook](../operations/OPERATOR_RUNBOOK.md), [Troubleshooting](../guides/TROUBLESHOOTING.md).
