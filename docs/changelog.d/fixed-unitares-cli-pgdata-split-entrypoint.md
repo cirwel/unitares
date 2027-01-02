@@ -1,0 +1,1 @@
+- **cli (`scripts/unitares`):** unify Docker Compose and live-container `PGDATA` resolution on one standalone parser prelude and honor split `entrypoint` + `command` shell wrappers (`entrypoint: ["/bin/sh", "-c"]`) during fail-closed PostgreSQL upgrade checks.
