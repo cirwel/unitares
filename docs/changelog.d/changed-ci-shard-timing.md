@@ -1,1 +1,0 @@
-- **CI:** Record per-file pytest durations on both Python versions and move the merge queue simulation to the lighter s-z shard. The same eight jobs and combined coverage floor remain required.

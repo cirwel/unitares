@@ -276,3 +276,24 @@ def test_a_legacy_alias_operation_is_only_declared_where_it_narrows_its_router()
         assert info.operation != TOOL_OPERATIONS[info.new_name], (
             f"{name}: declares the same class as its router; drop the override"
         )
+
+
+def test_every_public_tool_has_a_documented_need(roster):
+    """A mention in a recipe or audit alone cannot orient a new caller."""
+    import re
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "docs/integration/INTENT_MAP.md"
+    table = path.read_text(encoding="utf-8").split("## By need\n", 1)[1].split("\n## ", 1)[0]
+    documented = set()
+    for row in table.splitlines():
+        if not row.startswith("|"):
+            continue
+        need, preferred, alternatives = row.strip("|").split("|", 2)
+        if need.strip() and preferred.strip() and alternatives.strip():
+            documented.update(re.findall(r"`([a-z][a-z0-9_]*)(?=[(`])", preferred + alternatives))
+    assert not documented - roster, f"Unknown tool names in {path.name}: {sorted(documented - roster)}"
+    assert not roster - documented, (
+        f"Give each new tool a need and explain when to choose it in {path.name}: "
+        f"{sorted(roster - documented)}"
+    )

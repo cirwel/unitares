@@ -198,8 +198,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "sync_state": ToolAlias(
         old_name="sync_state", new_name="process_agent_update", reason="intuitive_alias",
         migration_note=(
-            "Record a milestone check-in, save a checkpoint, and return a "
-            "receipt; to read without writing use check_working_state.\n"
+            "Record a milestone check-in (a handoff, a revised belief), save a "
+            "checkpoint, and return a receipt; to read use check_working_state.\n"
             "UNITARES_CHECKIN_ASSESSOR=none returns a checkpoint receipt with "
             "no action. Pass confidence only for forecasts graded via "
             "record_result; to preview without advancing state, call the "

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 
 import subprocess
 import sys
@@ -30,6 +31,9 @@ def _run(repo: Path, script: Path, *args: str, env: dict[str, str] | None = None
     target = repo / "scripts" / "ci" / script.name
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+    if script.name == "published_claims.py":
+        helper = script.with_name("install_docs.py")
+        (target.parent / helper.name).write_bytes(helper.read_bytes())
     # The drift script compares plugin bundles with the one fingerprint definition.
     manifest_tool = repo / "scripts" / "dev" / SKILLS_MANIFEST.name
     manifest_tool.parent.mkdir(parents=True, exist_ok=True)
@@ -271,6 +275,85 @@ def _release(repo: Repo, cited: str = "- **things:** alpha (#10)") -> None:
     })
 
 
+def test_a_change_to_internal_paths_only_is_excluded_but_counted(repo: Repo):
+    """Tests, CI and design documents move nothing a release user can observe."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("test: cover alpha (#12)", {"tests/test_alpha.py": "def test(): pass\n"})
+    repo.commit("ci: lint (#13)", {".github/workflows/lint.yml": "on: push\n",
+                                    "docs/proposals/active/idea.md": "# idea\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "1 of 1 cited" in result.stdout
+    assert "2 internal-only change(s) excluded" in result.stdout
+
+
+def test_a_release_workflow_is_a_shipped_path(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("ci: publish differently (#12)",
+                {".github/workflows/publish-sdk.yml": "on: push\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 1
+    assert "#12" in result.stdout
+
+
+def test_claims_on_shipped_paths_are_listed_for_the_release_review(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("refactor: beta (#12)", {"src/beta.py": "beta\n"})
+    repo.commit("revert: gamma (#13)", {"src/gamma.py": "gamma\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: beta only renames a private helper inside the module. -->\n"
+                          "<!-- changelog-coverage-exempt: #13 superseded -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "exemptions by reason: no-user-effect 1, superseded 1" in result.stdout
+    assert "2 exemption(s) on shipped paths for the release review" in result.stdout
+    assert ("claimed: #12 no-user-effect  refactor: beta (#12)  "
+            "[1 shipped path(s), first src/beta.py]") in result.stdout
+    assert "why: beta only renames a private helper inside the module." in result.stdout
+    assert "claimed: #13 superseded" in result.stdout
+    # prepare_release.py reads any line starting `#N` as an uncited PR.
+    assert not [line for line in result.stdout.splitlines()
+                if re.match(r"^#\d+\s+", line.strip())]
+
+
+def test_internal_only_changes_are_listed_by_number(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("test: cover alpha (#12)", {"tests/test_alpha.py": "def test(): pass\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "internal: #12  test: cover alpha (#12)" in result.stdout
+    assert not [line for line in result.stdout.splitlines()
+                if re.match(r"^#\d+\s+", line.strip())]
+
+
+def test_a_number_inside_an_html_comment_is_not_a_citation(repo: Repo):
+    """An exemption's sentence may mention another PR without citing it."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("feat: beta (#11)", {"src/beta.py": "beta\n"})
+    repo.commit("refactor: gamma (#12)", {"src/gamma.py": "gamma\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: gamma renames the helper that #11 added. -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 1
+    assert "#11  feat: beta (#11)" in result.stdout
+
+
+def test_a_held_bump_to_internal_paths_only_is_not_also_counted_as_held(repo: Repo):
+    repo.commit("feat: alpha (#10)")
+    repo.commit("build(deps): bump pytest from 7.4.0 to 8.0.0 (#15)",
+                {"tests/requirements.txt": "pytest==8.0.0\n"})
+    _release(repo)
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "1 internal-only change(s) excluded" in result.stdout
+    assert "0 dependency bump(s) held" in result.stdout
+
+
 def test_an_inert_dependency_bump_is_excluded_but_counted(repo: Repo):
     """An action pin, a digest and a dev-tooling manifest move nothing a reader
     of the entry can observe; the merge proves it and no line is required."""
@@ -426,7 +509,7 @@ FRAGMENT_README = "docs/changelog.d/README.md"
 def test_a_release_tree_still_holding_a_fragment_fails(repo: Repo):
     """Assembly was skipped: the entry cites everything but ships without #11's."""
     repo.commit("feat: alpha (#10)")
-    repo.commit("feat: beta (#11)", {FRAGMENT: "- **beta:** new (#11).\n"})
+    repo.commit("feat: beta (#11)", {FRAGMENT: "- **beta:** new (#11).\n", "src/beta.py": "beta\n"})
     _release(repo, cited="- **things:** alpha and beta (#10, #11)")
     result = _run(repo.path, COVERAGE)
     assert result.returncode == 1
@@ -481,7 +564,7 @@ def test_list_mode_reports_a_leftover_fragment_without_failing(repo: Repo):
 def test_post_release_commits_before_tagging_stay_out_of_coverage_and_fragments(repo: Repo):
     """After the release commit lands on master, an ordinary PR that merges
     before the operator pushes v1.1.0 must not turn coverage or fragment gates red."""
-    repo.commit("feat: alpha (#10)", {FRAGMENT: "- **alpha:** new (#10).\n"})
+    repo.commit("feat: alpha (#10)", {FRAGMENT: "- **alpha:** new (#10).\n", "src/alpha.py": "alpha\n"})
     repo._git("rm", "-q", FRAGMENT)
     _release(repo, cited="- **things:** alpha (#10)")
     # Post-release PR lands on master before v1.1.0 is tagged:
@@ -945,7 +1028,115 @@ COMPAT = "| `unitares-sdk` | `{v}` | Install with `pip install unitares-sdk=={v}
 SITE = "Python SDK {v}\n\n```bash\npython -m pip install unitares-sdk=={v}\n```\n"
 
 
+def _install_release(repo: Repo) -> None:
+    from scripts.ci import install_docs
+
+    repo.commit("promote", {
+        "VERSION": "2.0.0\n",
+        "PUBLISHED_VERSION": "2.0.0\n",
+        "src/local_install.py": (
+            '_SWITCHES = {"file_claims": _Switch(True)}\n'
+            'parser.add_argument("command", choices=("stop", "status"))\n'
+        ),
+        "src/tool_modes.py": 'PROGRESSIVE_MODE_TOOLS: set[str] = {"start_session"}\n',
+        "docker-compose.yml": '  UNITARES_KNOWLEDGE_BACKEND: ${UNITARES_KNOWLEDGE_BACKEND:-age}\n',
+        "README.md": "`uvx unitares status`\n",
+        "unitares/README.md": "`uvx unitares stop`\n",
+        "docs/install/CHOOSING_INSTALLATION.md": "`uvx unitares`\n",
+        "docs/guides/CONSULT.md": "uvx unitares starts a server. Try `force_new=true`.\n",
+        "docs/integration/MCP_CLIENTS.md": "`start_session(force_new=true)`\n",
+        install_docs.MANUAL: f"keep this\n{install_docs.BEGIN}\n{install_docs.END}\nand this\n",
+    })
+    repo.tag("v2.0.0")
+    repo.write("src/local_install.py", (
+        '_SWITCHES = {"file_claims": _Switch(True), "search_by_meaning": _Switch(True)}\n'
+        'parser.add_argument("command", choices=("stop", "status", "connect"))\n'
+    ))
+    repo.write("src/tool_modes.py", 'PROGRESSIVE_MODE_TOOLS = {"start_session", "file_claim"}\n')
+    repo.write("docker-compose.yml", (
+        '  UNITARES_KNOWLEDGE_BACKEND: ${UNITARES_KNOWLEDGE_BACKEND:-postgres}\n'
+        '  UNITARES_EMBEDDING_RUNTIME: ${UNITARES_EMBEDDING_RUNTIME:-numpy}\n'
+    ))
+    install_docs.sync(repo.path, write=True)
+
+
+def test_install_table_advances_only_on_promotion(repo: Repo, monkeypatch):
+    from scripts.ci import compat_component_rows, install_docs
+
+    _claims_repo(repo, "0.2.0", ["sdk-v0.2.0"])
+    manual = repo.path / install_docs.MANUAL
+    old = manual.read_text()
+    assert "| No | Yes |" in old and "| `unset` | `numpy` |" in old
+    assert "| Use manual commands | `uvx --from . unitares connect` |" in old
+    assert "| Unavailable | On by default." in old
+    repo.commit("prepare", {"VERSION": "3.0.0\n"})
+    repo.tag("v3.0.0")
+    install_docs.sync(repo.path)
+    assert manual.read_text() == old
+    repo.write("PUBLISHED_VERSION", "3.0.0\n")
+    failed = _run(repo.path, CLAIMS)
+    assert failed.returncode == 1 and "stale install table" in failed.stderr
+
+    # Exercise promotion without the independent SDK and plugin network requests.
+    monkeypatch.setattr(compat_component_rows, "regenerate", lambda *args: [])
+    assert compat_component_rows.main(["--root", str(repo.path), "--version", "3.0.0",
+                                       "--release-tag", "v3.0.0"]) == 0
+    updated = manual.read_text()
+    assert "| Yes | Yes |" in updated and "| `numpy` | `numpy` |" in updated
+    assert updated.startswith("keep this\n") and updated.endswith("\nand this\n")
+    install_docs.sync(repo.path, write=True)
+    assert manual.read_text() == updated
+    assert _run(repo.path, CLAIMS).returncode == 0
+
+
+@pytest.mark.parametrize(("path", "example", "error"), [
+    ("README.md", "`uvx  unitares connect`", "unsupported uvx unitares command"),
+    ("docs/install/CHOOSING_INSTALLATION.md", "`search_by_meaning = false`", "unsupported local setting"),
+    ("docs/integration/MCP_CLIENTS.md", "```bash\nuvx unitares future\n```", "unsupported uvx"),
+    ("docs/guides/CONSULT.md", "`other_models = false`", "unsupported local setting"),
+    ("unitares/README.md", "`file_claim = true`", "unsupported local setting"),
+    ("PUBLISHED_VERSION", "3.0.0", "Fetch the release tags"),
+    ("docs/manual/02-install.md", "gone", "expected one marked"),
+    ("src/local_install.py", "_SWITCHES = load_settings()", "expected a literal"),
+])
+def test_install_claims_fail_closed(repo: Repo, path: str, example: str, error: str):
+    _claims_repo(repo, "0.2.0", ["sdk-v0.2.0"])
+    repo.write(path, example)
+    result = _run(repo.path, CLAIMS)
+    assert result.returncode == 1 and error in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("example", [
+    "`uvx unitares stop && uvx unitares connect`\n",
+    "```bash\nuvx unitares status; uvx unitares future\n```\n",
+])
+def test_chained_command_error_names_real_line_below_table(repo: Repo, example: str):
+    from scripts.ci import install_docs
+
+    _claims_repo(repo, "0.2.0", ["sdk-v0.2.0"])
+    manual = repo.path / install_docs.MANUAL
+    previous = manual.read_text()
+    manual.write_text(previous + example)
+    line = len(previous.splitlines()) + (2 if example.startswith("```") else 1)
+    result = _run(repo.path, CLAIMS)
+    assert result.returncode == 1
+    assert f"{install_docs.MANUAL}:{line}: unsupported uvx" in result.stderr
+
+
+@pytest.mark.parametrize("pin", ["1.0.0", "3.0.0"])
+def test_invalid_pin_stops_before_registry_queries_or_edits(repo: Repo, monkeypatch, pin: str):
+    from scripts.ci import compat_component_rows
+
+    _install_release(repo)
+    repo.write("PUBLISHED_VERSION", pin + "\n")
+    monkeypatch.setattr(compat_component_rows, "regenerate",
+                        lambda *args: pytest.fail("started updating pins before validation"))
+    assert compat_component_rows.main(["--root", str(repo.path), "--version", "3.0.0",
+                                       "--release-tag", "v3.0.0"]) == 1
+
+
 def _claims_repo(repo: Repo, advertised: str, tags: list[str], site: str | None = None) -> None:
+    _install_release(repo)
     repo.write("docs/COMPATIBILITY.md", COMPAT.format(v=advertised))
     repo.write("docs/public-site/index.md", SITE.format(v=site or advertised))
     repo.commit("docs: advertise the SDK", {})
@@ -1000,3 +1191,18 @@ def test_a_plugin_mirroring_a_later_change_does_not_clear_the_release(repo: Repo
     result = _run(repo.path, DRIFT, env=served)
     assert result.returncode == 1
     assert "ships a different skills bundle" in result.stdout
+
+
+def test_a_reason_and_its_sentence_come_from_the_same_declaration(repo: Repo):
+    """Two declarations for one PR: the last reason and the last sentence win together."""
+    repo.commit("feat: alpha (#10)")
+    repo.commit("refactor: beta (#12)", {"src/beta.py": "beta\n"})
+    _release(repo, cited=("- **things:** alpha (#10)\n\n"
+                          "<!-- changelog-coverage-exempt: #12 no-user-effect -->\n"
+                          "<!-- #12: beta only renames a private helper inside the module. -->\n"
+                          "<!-- changelog-coverage-exempt: #12 superseded -->\n"
+                          "<!-- #12: beta is reverted before any release shipped it. -->"))
+    result = _run(repo.path, COVERAGE)
+    assert result.returncode == 0, result.stdout
+    assert "claimed: #12 superseded" in result.stdout
+    assert "why: beta is reverted before any release shipped it." in result.stdout

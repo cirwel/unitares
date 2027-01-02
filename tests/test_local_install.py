@@ -368,6 +368,7 @@ def test_the_settings_file_explains_itself_and_starts_with_the_defaults(tmp_path
     }
     text = local_install.settings_file(tmp_path).read_text(encoding="utf-8")
     assert "unitares stop" in text
+    assert "edit leases" in text and "file_claim tool works independently" in text
     # Everything in it is a comment or one of the switches, each explained just above.
     lines = text.splitlines()
     switches = [number for number, line in enumerate(lines) if line and not line.startswith("#")]
@@ -786,6 +787,29 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
                 assert saved["success"] is True
                 found = await call(second, "search_shared_memory", {"query": "login test port"})
                 assert "shares a port" in json.dumps(found)
+                # Plain MCP, two checkouts, no plugin or edit lease. An unlabelled
+                # claim is discoverable even before the second agent knows a path.
+                tools = {t.name: t for t in (await second.list_tools()).tools}
+                assert "without paths" in tools["file_claim"].description
+                second_id = (await call(second, "start_session", {"force_new": True}))["client_session_id"]
+                assert second_id != session_id
+                a = {"client_session_id": session_id, "action": "claim",
+                     "paths": ["/one/login.py"], "reason": "fix port collision"}
+                assert (await call(first, "file_claim", a))["claimed"]
+                listing = await call(second, "file_claim", {"client_session_id": second_id})
+                assert listing["claims"][0]["reason"] == a["reason"]
+                assert listing["claims"][0]["yours"] is False
+                work = "demo/shop//login.py"
+                assert (await call(first, "file_claim", {**a, "work": work}))["claimed"]
+                other = await call(second, "file_claim", {
+                    **a, "client_session_id": second_id, "paths": ["/two/login.py"], "work": work,
+                })
+                assert other["claimed"] and other["related_claims"][0]["path"] == "/one/login.py"
+                for client, sid in ((first, session_id), (second, second_id)):
+                    released = await call(client, "file_claim", {
+                        "action": "release", "all": True, "client_session_id": sid,
+                    })
+                    assert len(released["released"]) == 1
                 claims = env["UNITARES_LEASE_PLANE_HTTP_PORT"]
                 assert [await asyncio.to_thread(_claim, claims, holder) for holder in (1, 2, 1)] == [200, 409, 200]
         leaving = subprocess.Popen(
@@ -1188,7 +1212,7 @@ def _added(calls: Path) -> list[str]:
     return [call for call in _calls(calls) if " add " in call]
 
 
-def _answers(monkeypatch, answer: bool) -> list[str]:
+def _answers(monkeypatch, answer: str | None) -> list[str]:
     asked: list[str] = []
     monkeypatch.setattr(local_install, "_ask", lambda question: asked.append(question) or answer)
     return asked
@@ -1203,12 +1227,12 @@ def test_a_first_terminal_start_sets_up_the_agents_it_finds_and_says_what_to_try
         "claude": "No MCP servers configured. Use `claude mcp add` to add a server.\n",
         "agy": "No MCP servers configured.\n",
     })
-    asked = _answers(monkeypatch, True)
+    asked = _answers(monkeypatch, "all")
 
     local_install._welcome(_home(tmp_path), 7)
 
     uvx = str(tmp_path / "bin" / "uvx")
-    assert asked == ["Set up Claude Code and Antigravity now?"]
+    assert len(asked) == 1 and "1) Claude Code  2) Antigravity" in asked[0]
     # Claude Code: for every folder, and the name before -e, which takes values up to the next option.
     assert _added(calls) == [
         f"claude mcp add unitares --scope user -- {uvx} unitares",
@@ -1217,25 +1241,27 @@ def test_a_first_terminal_start_sets_up_the_agents_it_finds_and_says_what_to_try
     out = capsys.readouterr().out
     assert "Claude Code  not set up" in out and "Antigravity  not set up" in out
     assert "  Codex " not in out  # Not installed here, so not offered.
-    assert (
-        "for every folder. To take it out again:\n"
-        "  claude mcp remove unitares -s user; agy mcp remove unitares\n"
-    ) in out
+    assert "for every folder" in out
+    assert "To undo: claude mcp remove unitares -s user" in out and "To undo: agy mcp remove unitares" in out
     assert "Claude Code: set up." in out and "Antigravity: set up." in out
     assert "Checked: `uvx unitares` reaches this server, as an agent starts it.\n" in out
     assert "were not checked here" not in out  # Both were set up just now.
     assert '"What notes are in unitares?"' in out
+    assert "UNITARES file_claim" in out and "across checkouts" in out
     assert "under Discoveries: http://127.0.0.1:7/dashboard" in out
     assert local_install._PLUGIN_URL in out
-    # Antigravity's plugin brings hooks only, so its entry stays; the plugin starts no server.
-    plugin_note = out.split("add the plugin:", 1)[1]
-    assert "Antigravity keeps its entry." in plugin_note and "agy mcp remove" not in plugin_note
+    assert "MCP tools work without hooks" in out
+    assert "on their own" not in out
+    plugin_note = out.split("governance plugin:", 1)[1]
+    assert "agy mcp remove" not in plugin_note and "opencode mcp remove" not in plugin_note
+    assert "claude mcp remove unitares -s user" in plugin_note
+    assert "codex mcp remove unitares" in plugin_note
     assert "`uvx unitares` after each restart" in out
 
 
 def test_later_terminal_starts_show_only_what_still_needs_doing(tmp_path, monkeypatch, capsys):
-    calls = _fake_tools(tmp_path, monkeypatch, {"claude": "", "codex": json.dumps([{"name": "unitares"}])})
-    _answers(monkeypatch, False)
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": "No MCP servers configured.", "codex": json.dumps([{"name": "unitares"}])})
+    _answers(monkeypatch, "n")
     local_install._welcome(_home(tmp_path), 7)
     capsys.readouterr()
 
@@ -1246,7 +1272,7 @@ def test_later_terminal_starts_show_only_what_still_needs_doing(tmp_path, monkey
     out = capsys.readouterr().out
     assert "Claude Code  not set up" in out and "Codex        set up" in out
     assert f"To set up by hand:\n  claude mcp add unitares --scope user -- {tmp_path / 'bin' / 'uvx'} unitares\n" in out
-    for said_once in ("Checked:", "Try it", local_install._PLUGIN_URL):
+    for said_once in ("Checked:", "Try it", "UNITARES file_claim", local_install._PLUGIN_URL):
         assert said_once not in out
 
     # A check that fails is said every time.
@@ -1272,7 +1298,7 @@ def test_set_up_agents_and_the_plugin_are_left_alone(tmp_path, monkeypatch, caps
 
 def test_declining_shows_the_commands_to_type_instead(tmp_path, monkeypatch, capsys):
     calls = _fake_tools(tmp_path, monkeypatch, {"codex": "[]"})
-    _answers(monkeypatch, False)
+    _answers(monkeypatch, "n")
 
     local_install._welcome(_home(tmp_path), 7)
 
@@ -1282,7 +1308,7 @@ def test_declining_shows_the_commands_to_type_instead(tmp_path, monkeypatch, cap
 
 
 def test_a_tool_that_cannot_list_its_servers_is_not_changed(tmp_path, monkeypatch, capsys):
-    calls = _fake_tools(tmp_path, monkeypatch, {"claude": ""})
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": "No MCP servers configured."})
     (tmp_path / "bin" / "claude").write_text(f'#!/bin/sh\necho "claude $*" >> "{calls}"\nexit 3\n')
     _never_asked(monkeypatch)
 
@@ -1291,20 +1317,20 @@ def test_a_tool_that_cannot_list_its_servers_is_not_changed(tmp_path, monkeypatc
     assert _calls(calls) == ["claude mcp list"]
     out = capsys.readouterr().out
     assert "Claude Code  could not check" in out
-    assert "claude mcp add unitares --scope user --" in out
+    assert "claude mcp add" not in out and "check" in out
 
 
 def test_each_agent_is_told_the_port_and_home_this_server_uses(tmp_path, monkeypatch):
-    calls = _fake_tools(tmp_path, monkeypatch, {"claude": "", "codex": "[]", "agy": ""})
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": "No MCP servers configured.", "codex": "[]", "agy": "No MCP servers configured."})
     monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
     elsewhere = tmp_path / "data" / "unitares" / "server"
     elsewhere.mkdir(parents=True)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    asked = _answers(monkeypatch, True)
+    asked = _answers(monkeypatch, "all")
 
     local_install._welcome(elsewhere, 18767)
 
-    assert asked == ["Set up Claude Code, Codex and Antigravity now?"]
+    assert len(asked) == 1 and "1) Claude Code  2) Codex  3) Antigravity" in asked[0]
     uvx = str(tmp_path / "bin" / "uvx")
     port, home = "UNITARES_LOCAL_PORT=18767", f"UNITARES_LOCAL_HOME={elsewhere}"
     assert _added(calls) == [
@@ -1315,7 +1341,7 @@ def test_each_agent_is_told_the_port_and_home_this_server_uses(tmp_path, monkeyp
 
 
 def test_without_uv_nothing_is_offered_but_the_way_to_get_it(tmp_path, monkeypatch, capsys):
-    _fake_tools(tmp_path, monkeypatch, {"claude": ""})
+    _fake_tools(tmp_path, monkeypatch, {"claude": "No MCP servers configured."})
     (tmp_path / "bin" / "uvx").unlink()
     _never_asked(monkeypatch)
 
@@ -1337,12 +1363,12 @@ def test_only_a_server_named_for_unitares_counts_and_one_turned_off_is_said(tmp_
         "codex": json.dumps([{"name": "unitares", "enabled": False, "transport": {"type": "stdio"}}]),
         "agy": "NAME      TYPE   STATUS    COMMAND/URL\nUNITARES  stdio  disabled  uvx unitares\n",
     })
-    asked = _answers(monkeypatch, False)
+    asked = _answers(monkeypatch, "n")
 
     local_install._welcome(_home(tmp_path), 7)
 
     out = capsys.readouterr().out
-    assert asked == ["Set up Claude Code now?"]
+    assert asked == ["Set up Claude Code now? [Y/n]"]
     assert "Codex        set up, but turned off in its settings" in out
     assert "Antigravity  set up, but turned off in its settings" in out
     # Each hint names the entry that is turned off.
@@ -1353,8 +1379,8 @@ def test_only_a_server_named_for_unitares_counts_and_one_turned_off_is_said(tmp_
 
 def test_a_server_installed_another_way_still_gets_its_agents_set_up(tmp_path, monkeypatch, capsys):
     # Joining Docker's server leaves this install's own folder unmade.
-    calls = _fake_tools(tmp_path, monkeypatch, {"claude": ""})
-    _answers(monkeypatch, True)
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": "No MCP servers configured."})
+    _answers(monkeypatch, "y")
     home = tmp_path / "not-made-yet"
 
     local_install._welcome(home, 8767)
@@ -1376,11 +1402,11 @@ def test_another_mcp_client_is_told_the_settings_too(tmp_path, monkeypatch, caps
 
 
 @pytest.mark.parametrize(
-    ("typed", "says"),
-    [("\n", True), ("y\n", True), ("YES\n", True), ("n\n", False), ("", False), (None, False),
-     ("y", False), ("y<eof>", False)],
+    ("typed", "answer"),
+    [("\n", ""), ("y\n", "y"), ("YES\n", "yes"), ("1,2\n", "1,2"), ("n\n", "n"),
+     ("", None), (None, None), ("y", None), ("y<eof>", None)],
 )
-def test_the_question_is_yes_by_default_and_no_without_an_answer(monkeypatch, capsys, typed, says):
+def test_setup_reads_one_complete_line_or_times_out(monkeypatch, capsys, typed, answer):
     # "y" alone: typed but never ended, so the time limit still holds. "<eof>": the
     # terminal went away (Ctrl-D) before a whole line.
     read, write = os.pipe()
@@ -1390,7 +1416,7 @@ def test_the_question_is_yes_by_default_and_no_without_an_answer(monkeypatch, ca
         os.close(write)
     with os.fdopen(read) as stdin:
         monkeypatch.setattr(local_install.sys, "stdin", stdin)
-        assert local_install._ask("Set up Codex now?", wait=0.2) is says
+        assert local_install._ask("Set up Codex now? [Y/n]", wait=0.2) == answer
     out = capsys.readouterr().out
     assert out.startswith("Set up Codex now? [Y/n] ")
     if typed in (None, "y"):  # Nobody finished an answer, as with an agent's own terminal.
@@ -1436,10 +1462,10 @@ def test_the_check_starts_the_agents_command_and_asks_it_to_begin_a_session(tmp_
     assert local_install._entry_answers(answers, {}) is None
 
     fails = _agent_command(tmp_path, "print('unitares: the server did not start', file=sys.stderr)\nsys.exit(1)\n")
-    assert local_install._entry_answers(fails, {}) == "unitares: the server did not start"
+    assert local_install._entry_answers(fails, {}) == "no MCP initialization reply"
 
     wrong = _agent_command(tmp_path, "sys.stdin.readline()\nprint('{\"jsonrpc\": \"2.0\", \"id\": 1, \"error\": {}}')\n")
-    assert local_install._entry_answers(wrong, {}) == "it did not answer"
+    assert local_install._entry_answers(wrong, {}) == "no MCP initialization reply"
 
 
 def test_the_check_uses_what_the_entries_carry_and_leaves_nothing_running(tmp_path, monkeypatch):
@@ -1464,7 +1490,7 @@ def test_the_check_uses_what_the_entries_carry_and_leaves_nothing_running(tmp_pa
         "sys.stdin.read()\n"
     ))
 
-    assert local_install._entry_answers(agent, {"UNITARES_LOCAL_PORT": "1"}) == "a setting came from the terminal"
+    assert local_install._entry_answers(agent, {"UNITARES_LOCAL_PORT": "1"}) == "no MCP initialization reply"
     child.unlink(missing_ok=True)
     assert local_install._entry_answers(agent, {}) is None
 
@@ -1499,7 +1525,7 @@ def test_only_a_terminal_start_that_found_a_server_goes_on_to_set_up_agents(monk
 
 def test_a_name_that_only_starts_like_the_plugin_is_not_the_plugin(tmp_path, monkeypatch, capsys):
     _fake_tools(tmp_path, monkeypatch, {"codex": json.dumps([{"name": "unitares-governance-dev"}])})
-    _answers(monkeypatch, False)
+    _answers(monkeypatch, "n")
 
     local_install._welcome(_home(tmp_path), 7)
 
@@ -1507,18 +1533,20 @@ def test_a_name_that_only_starts_like_the_plugin_is_not_the_plugin(tmp_path, mon
     assert "  Codex  not set up" in out and local_install._PLUGIN_URL in out
 
 
-def test_a_failed_setup_says_why_from_whichever_stream_has_it(tmp_path, monkeypatch, capsys):
+def test_failed_setup_does_not_echo_private_client_output(tmp_path, monkeypatch, capsys):
     calls = _fake_tools(tmp_path, monkeypatch, {"codex": "[]"})
     (tmp_path / "bin" / "codex").write_text(
         f'#!/bin/sh\necho "codex $*" >> "{calls}"\n'
         'if [ "$2" = list ]; then echo "[]"; exit 0; fi\n'
-        'echo "config.toml is read-only"; echo >&2; exit 1\n'
+        'echo "secret in config.toml"; echo "private key" >&2; exit 1\n'
     )
-    _answers(monkeypatch, True)
+    _answers(monkeypatch, "y")
 
     local_install._welcome(_home(tmp_path), 7)
 
-    assert "Codex: not set up (config.toml is read-only). By hand: codex mcp add" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Codex: setup failed (exit 1)" in out and "Check its MCP settings" in out
+    assert "secret" not in out and "private key" not in out
 
 
 def test_without_uv_the_welcome_is_still_done_once_if_nothing_waits_on_it(tmp_path, monkeypatch, capsys):
@@ -1556,12 +1584,12 @@ def test_opencode_is_detected_and_added_on_first_terminal_start(tmp_path, monkey
         ]),
     })
     monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
-    asked = _answers(monkeypatch, True)
+    asked = _answers(monkeypatch, "y")
 
     local_install._welcome(_home(tmp_path), 18767)
 
     uvx = str(tmp_path / "bin" / "uvx")
-    assert asked == ["Set up OpenCode now?"]
+    assert asked == ["Set up OpenCode now? [Y/n]"]
     assert _calls(calls)[0] == "opencode debug config --standalone"
     assert _added(calls) == [
         f"opencode mcp add --global --env UNITARES_LOCAL_PORT=18767 unitares -- {uvx} unitares",
@@ -1660,7 +1688,7 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
         assert "OpenCode  set up, but turned off in its settings" in out2
         assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out2
 
-    # Non-server dict under `unitares` (no type/command/url) is ignored -> not set up.
+    # Even a partial config at the reserved name must not be overwritten.
     meta_dir = tmp_path / "meta"
     meta_dir.mkdir()
     _fake_tools(meta_dir, monkeypatch, {
@@ -1670,9 +1698,9 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
             }},
         ]),
     })
-    _answers(monkeypatch, False)
+    _never_asked(monkeypatch)
     local_install._welcome(_home(meta_dir), 8767)
-    assert "OpenCode  not set up" in capsys.readouterr().out
+    assert "OpenCode  could not check" in capsys.readouterr().out
 
     # Interactive/no-op opencode `add` that exits 0 without writing config is caught
     # without repeating the failing command.
@@ -1684,10 +1712,10 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
         'if [ "$2" = config ]; then echo "[]"; fi\nexit 0\n'
     )
     (noop_dir / "bin" / "opencode").chmod(0o755)
-    _answers(monkeypatch, True)
+    _answers(monkeypatch, "y")
     local_install._welcome(_home(noop_dir), 8767)
     noop_out = capsys.readouterr().out
-    assert "OpenCode: not set up (entry did not appear in opencode config; add unitares in opencode.json)." in noop_out
+    assert "OpenCode: could not confirm the unitares launch command. Check opencode.json." in noop_out
     assert "By hand:" not in noop_out
 
 
@@ -1698,7 +1726,7 @@ def test_connect_subcommand_offers_newly_installed_agent_after_welcome(tmp_path,
         "codex": json.dumps([{"name": "unitares"}]),
         "opencode": json.dumps([]),
     })
-    asked = _answers(monkeypatch, True)
+    asked = _answers(monkeypatch, "y")
     monkeypatch.setattr(local_install, "server_home", lambda: home)
     monkeypatch.setattr(local_install, "ensure_running", lambda announce=False: 7)
     monkeypatch.setattr(local_install, "_show_status", lambda h: 0)
@@ -1707,7 +1735,7 @@ def test_connect_subcommand_offers_newly_installed_agent_after_welcome(tmp_path,
     assert local_install.cli_main(["connect"]) == 0
 
     uvx = str(tmp_path / "bin" / "uvx")
-    assert asked == ["Set up OpenCode now?"]
+    assert asked == ["Set up OpenCode now? [Y/n]"]
     assert _added(calls) == [f"opencode mcp add --global unitares -- {uvx} unitares"]
     out = capsys.readouterr().out
     assert "Codex     set up" in out and "OpenCode  not set up" in out
@@ -1737,3 +1765,191 @@ def test_connect_non_tty_and_unhealthy_status_never_consume_first_welcome(tmp_pa
     out = capsys.readouterr().out
     assert "To set up by hand:" in out
     assert "opencode mcp add --global unitares --" in out
+
+
+def test_choose_only_one_missing_client_and_rescan(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "claude": "No MCP servers configured.",
+        "codex": '[{"name":"unitares","enabled":false}]',
+        "opencode": "[]",
+    })
+    home = _home(tmp_path)
+    asked = _answers(monkeypatch, "2")
+    local_install._welcome(home, 8767)
+    assert len(asked) == 1 and "1) Claude Code  2) OpenCode" in asked[0]
+    assert "Codex" not in asked[0]
+    assert _added(calls) == [f"opencode mcp add --global unitares -- {tmp_path / 'bin' / 'uvx'} unitares"]
+    assert "uvx unitares connect" in capsys.readouterr().out
+
+    # The fake OpenCode CLI persisted the registration. A later run must leave it alone.
+    asked = _answers(monkeypatch, "n")
+    local_install._welcome(home, 8767, offer_missing=True)
+    assert asked == ["Set up Claude Code now? [Y/n]"]
+    assert len(_added(calls)) == 1
+    assert "OpenCode     set up" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("choice", "expected"), [
+    ("3, 1, 3", ["claude", "agy"]), ("2", ["codex"]), ("all", ["claude", "codex", "agy"]),
+    ("", []), ("n", []), (None, []), ("1,x", []), ("1,4", []), ("0", []), ("1,", []),
+])
+def test_select_before_writing_any_client(tmp_path, monkeypatch, choice, expected):
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "claude": "No MCP servers configured.", "codex": "[]", "agy": "No MCP servers configured.",
+    })
+    _answers(monkeypatch, choice)
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True)
+    assert [line.split()[0] for line in _added(calls)] == expected
+
+
+def test_existing_aliases_are_recognized_without_echoing_settings(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "claude": "work: /opt/bin/uvx unitares - ✔ Connected\n",
+        "codex": json.dumps([{"name": "local", "transport": {
+            "type": "streamable_http", "url": "http://127.0.0.1:18767/mcp/",
+            "http_headers": {"Authorization": "secret"}}}]),
+        "agy": "NAME TYPE STATUS COMMAND/URL\nmemory http enabled http://localhost:18767/mcp\n",
+        "opencode": json.dumps({"mcp": {"servers": {"notes": {
+            "type": "local", "command": ["/opt/bin/unitares"], "environment": {"TOKEN": "secret"}}}}}),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 18767, offer_missing=True)
+    out = capsys.readouterr().out
+    assert not _added(calls) and "not set up" not in out
+    assert "secret" not in out and "/opt/bin" not in out
+    assert "needs a running server" in out and "starts or joins" in out
+
+
+def test_two_named_servers_keep_distinct_targets_and_status(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {"codex": json.dumps([
+        {"name": "unitares", "transport": {"url": "http://localhost:8767/mcp/"}},
+        {"name": "unitares-governance", "enabled": False,
+         "transport": {"url": "http://localhost:9767/mcp/?key=secret"}},
+    ])})
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True)
+    out = capsys.readouterr().out
+    assert "8767" in out and "9767" in out and "turned off" in out
+    assert "secret" not in out and "duplicate" not in out and not _added(calls)
+
+
+@pytest.mark.parametrize(("program", "output"), [
+    ("claude", "Checking MCP server health..."), ("claude", ""), ("agy", "unable to read settings"),
+    ("codex", "[{}]"), ("codex", '[{"name":"work","transport":{}}]'),
+    ("opencode", '{"mcp":{"servers":{"unitares":false}}}'),
+])
+def test_unreadable_list_never_suggests_adding(tmp_path, monkeypatch, capsys, program, output):
+    calls = _fake_tools(tmp_path, monkeypatch, {program: output})
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True, record_welcome=False)
+    out = capsys.readouterr().out
+    assert "could not check" in out and "mcp add" not in out and not _added(calls)
+
+
+def test_recheck_after_prompt_preserves_a_new_registration(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {"codex": "[]"})
+
+    def answer(question):
+        (tmp_path / "codex.list").write_text('[{"name":"unitares","enabled":false}]')
+        return ""
+
+    monkeypatch.setattr(local_install, "_ask", answer)
+    local_install._welcome(_home(tmp_path), 8767)
+    assert not _added(calls)
+    assert "skipped" in capsys.readouterr().out
+
+
+def _installed_launcher(tmp_path, name):
+    executable = tmp_path / "my tools" / name
+    executable.parent.mkdir(exist_ok=True)
+    executable.write_text("#!/bin/sh\nexit 1\n")
+    executable.chmod(0o755)
+    return executable
+
+
+def test_disabled_and_failed_aliases_are_explained_but_never_changed(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "claude": f"Checking MCP server health...\nwork: {_installed_launcher(tmp_path, 'uvx')} unitares - ✗ Failed - timeout\n",
+        "codex": json.dumps([{"name": "work.notes", "enabled": False, "transport": {
+            "command": "/opt/bin/uvx", "args": ["unitares"],
+            "env": {"UNITARES_LOCAL_PORT": "18767", "UNITARES_LOCAL_HOME": "/private/notes"}}}]),
+        "agy": "NAME TYPE STATUS COMMAND/URL\n---- ---- ------ -----------\nnotes http Needs Auth http://localhost:8767/mcp/\n",
+        "opencode": '{"mcp":{"unitares":{"enabled":false}}}',
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True, record_welcome=False)
+    out = capsys.readouterr().out
+    assert not _added(calls)
+    assert "claude mcp get work" in out and "needs authentication" in out
+    assert '[mcp_servers."work.notes"]' in out
+    assert "port 18767, custom data folder" in out and "/private/notes" not in out
+    assert "OpenCode     set up, but turned off" in out
+
+
+def test_match_actual_command_or_active_local_mcp_endpoint_only(tmp_path, monkeypatch, capsys):
+    _fake_tools(tmp_path, monkeypatch, {
+        "claude": "Checking MCP server health...\nNo MCP servers configured.\n",
+        "codex": json.dumps([{"name": "other", "transport": {"url": "http://localhost:9767/mcp/"}}]),
+        "agy": "NAME TYPE STATUS COMMAND/URL\nother http enabled http://localhost:8767/another/\n",
+        "opencode": '{"mcp":{"servers":{"other":{"command":"uvx","args":["unitares-trial"]}}}}',
+    })
+    asked = _answers(monkeypatch, "n")
+    local_install._welcome(_home(tmp_path), 8767)
+    assert len(asked) == 1 and "1) Claude Code  2) Codex  3) Antigravity  4) OpenCode" in asked[0]
+
+
+@pytest.mark.parametrize("program", ["claude", "agy"])
+@pytest.mark.parametrize(("command", "matches"), [
+    ("/Users/O'Brien/bin/tool", False),
+    ("/Users/O'Brien/.local/bin/uvx unitares", True),
+    ("node -e \"console.log('a - b')\"", False),
+    ("/opt/my tools/unitares", True),
+    ('uvx "unitares"', True),
+    ("/opt/my tools/uvx unitares", True),
+    ('"/opt/my tools/uvx" unitares', True),
+    ("/usr/bin/ssh devbox /opt/bin/uvx unitares", False),
+    ("/usr/bin/docker exec c /opt/bin/uvx unitares", False),
+    ("/usr/bin/ssh devbox /opt/bin/unitares", False),
+    ("/usr/local/bin/docker run cirwel/unitares", False),
+    ("/usr/bin/ssh devbox bin/uvx unitares", False),
+    ("/usr/bin/env FOO=1 bin/unitares", False),
+    ("/usr/bin/npx org/unitares", False),
+])
+def test_text_client_displays_are_not_shell_commands(tmp_path, program, command, matches):
+    if command.startswith("/opt/my tools/"):
+        executable = "uvx" if command.endswith("uvx unitares") else "unitares"
+        command = command.replace("/opt/my tools/" + executable, str(_installed_launcher(tmp_path, executable)))
+    tool = next(tool for tool in local_install._TOOLS if tool.program == program)
+    output = (f"work: {command} - ✔ Connected" if program == "claude" else
+              f"NAME TYPE STATUS COMMAND/URL\nwork stdio enabled {command}")
+    entries = local_install._servers(tool, output, 8767)
+    assert [entry.name for entry in entries] == (["work"] if matches else [])
+
+
+@pytest.mark.parametrize(("name", "target", "detail"), [
+    ("work", "/opt/bin/uvx unitares", "failed to connect"),
+    ("work", "http://localhost:8767/mcp/ (HTTP)", "needs auth"),
+    ("unitares", "/opt/bin/uvx unitares", "disabled by policy"),
+])
+def test_claude_error_details_cannot_replace_the_target_or_status(tmp_path, monkeypatch, capsys, name, target, detail):
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": f"{name}: {target} - ✗ Failed - {detail}"})
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True, record_welcome=False)
+    out = capsys.readouterr().out
+    assert not _added(calls)
+    assert "did not connect" in out and f"claude mcp get {name}" in out
+    assert ("local HTTP" if target.startswith("http") else "stdio, starts or joins") in out
+
+
+@pytest.mark.parametrize("name", ["work", "unitares"])
+@pytest.mark.parametrize("status", ["Needs authentication", "Needs Auth", "! Needs authentication"])
+def test_claude_auth_status_before_private_error_detail(tmp_path, monkeypatch, capsys, name, status):
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "claude": f"{name}: http://localhost:8767/mcp/ (HTTP) - {status} - token expired",
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True, record_welcome=False)
+    out = capsys.readouterr().out
+    assert not _added(calls)
+    assert "needs authentication" in out and f"{name} — local HTTP on port 8767" in out
+    assert "token expired" not in out and "mcp add" not in out

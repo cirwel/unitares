@@ -56,7 +56,8 @@ jobs:
 ```
 
 **Built-in hosts** are `ollama:local`, `hf:router`, `claude:host-adapter`,
-`codex:host-adapter`, `antigravity:host-adapter` and `hermes:host-adapter`. The file can set a built-in's
+`codex:host-adapter`, `antigravity:host-adapter`, `hermes:host-adapter`,
+`muse:host-adapter`, `grok:host-adapter` and `opencode:host-adapter`. The file can set a built-in's
 `enabled` and `family`, and list it in jobs. It cannot change how one runs.
 
 - `enabled: false` stops `consult`, `delegate_inference`, `call_model` and the
@@ -69,13 +70,40 @@ jobs:
 
 | Job | Read by | Most hosts |
 |---|---|---|
-| `consult.thorough` | `consult`, which walks the list; `delegate_inference`, which takes the first enabled entry, does not skip the caller's family and never tries another host | 4 |
+| `consult.thorough` | Both tools skip `explicit_only` entries for automatic calls. `consult` walks the remaining list. `delegate_inference` takes the first enabled, supported entry regardless of family and never tries another host. | 7 |
 | `dialectic_reviewer` | the orchestrated dialectic reviewer | 3 |
 | `pr_review` | nothing yet; the review gate has its own settings | 4 |
 
 Without a `consult.thorough` job, the server picks a host only when exactly one
 is eligible. With several, the agent must name one. The routing details are in
 [Model calls](../integration/INTENT_MAP.md#model-calls).
+
+To keep a host available by name while excluding it from automatic selection,
+list it under both `prefer` and `explicit_only` in the `consult.thorough` job.
+
+```yaml
+version: 1
+jobs:
+  consult.thorough:
+    prefer: [claude:host-adapter, codex:host-adapter, antigravity:host-adapter]
+    explicit_only: [claude:host-adapter]
+```
+
+Only this job accepts `explicit_only`. It defaults to an empty list and must
+contain distinct entries from `prefer`. Automatic consultations, including
+failover, and unpinned delegations use the remaining order. If none remain,
+no host is selected automatically. Explicit `host_id` and council `host_ids`
+requests still follow the existing access rules. A client that supplies a
+default host ID makes an explicit request.
+
+Upgrade the server and orchestrator profile reader before adding the field.
+Older readers reject the file. Before rolling back either reader, remove the
+field. To keep the host out of automatic routing, also remove it from `prefer`
+in the same update. Older versions will then refuse a named consultation with it.
+If every preferred host requires a named request, keep the nonempty `prefer`
+list and set `enabled: false` on those hosts before downgrading. This also
+disables named calls and affects other jobs using those hosts. Postpone the
+downgrade if those calls must remain available.
 
 **Projects** (`projects:`) lists the git checkouts a `consult` host may read, by
 absolute path. None is listed by default. The rules are in
@@ -85,7 +113,7 @@ absolute path. None is listed by default. The rules are in
 parsed and validated, but nothing can call one yet. A job that lists one skips it.
 Their `egress_class` and `may_approve` fields have no effect until then.
 
-**Families** are `anthropic`, `openai`, `google`, `meta`, `zhipu`, `other:<slug>`
+**Families** are `anthropic`, `openai`, `google`, `meta`, `zhipu`, `xai`, `other:<slug>`
 and `unknown`. A family belongs to the model served, not to the host. When
 `consult` picks the host itself, it skips hosts of the caller's own family; when
 that family is not known, none is skipped. Naming a host (`host_id` or `host_ids`)

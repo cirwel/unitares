@@ -46,6 +46,69 @@ class _StubApp:
         self.middleware.append(cls)
 
 
+@pytest.mark.asyncio
+async def test_canonical_mcp_challenges_and_initializes_without_redirect(monkeypatch):
+    from mcp.server.auth.provider import AccessToken
+    from mcp.server.auth.settings import AuthSettings
+
+    from src.mcp_compat import FastMCP, mcp_httpx
+    from src.oauth_provider import GovernanceOAuthProvider
+
+    origin = "https://server.example"
+    monkeypatch.setenv("UNITARES_MCP_ALLOWED_HOSTS", "server.example")
+    monkeypatch.delenv("UNITARES_MCP_BEARER_TOKENS", raising=False)
+    monkeypatch.setattr("src.background_tasks.start_all_background_tasks", lambda **kw: None)
+    resource = origin + "/mcp"
+    provider = GovernanceOAuthProvider(resource_url=resource)
+    settings = AuthSettings(
+        issuer_url=origin, resource_server_url=resource, required_scopes=["mcp:tools"],
+        **({"validate_token_resource": True} if "validate_token_resource" in AuthSettings.model_fields else {}),
+    )
+    runtime = build_transport_runtime(
+        FastMCP(name="test", auth_server_provider=provider, auth=settings),
+        auth_config=McpAuthConfig(oauth_provider=provider, auth_settings=settings),
+        host="127.0.0.1", port=8767, reload=False, server_ready_fn=lambda: True,
+        set_server_ready=lambda: None, server_start_time=0, server_version="test",
+        server_build_sha="test",
+    )
+    httpx = mcp_httpx()
+    async with runtime.session_manager.run(), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=runtime.app), base_url=origin, follow_redirects=False,
+    ) as client:
+        metadata = origin + "/.well-known/oauth-protected-resource/mcp"
+        for path in ("/mcp", "/mcp/", "/mcp/full", "/mcp/progressive/"):
+            response = await client.post(path, json={})
+            assert response.status_code == 401
+            assert response.headers["www-authenticate"] == f'Bearer resource_metadata="{metadata}"'
+        assert (await client.get(metadata)).json()["resource"] == origin + "/mcp"
+
+        # This runtime has no managed connector registry. Static and DCR
+        # clients still need every resource checked before the SDK flattens
+        # parameters or authenticates a token request.
+        denied = await client.get("/authorize", params={"resource": [resource + "/", resource]})
+        assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+        for grant_type in ("authorization_code", "refresh_token"):
+            denied = await client.post("/token", data={"grant_type": grant_type, "resource": resource + "/"})
+            assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+
+        for name, audience in [("missing", None), ("other", resource + "/"), ("valid", resource)]:
+            provider._cache_access(AccessToken(
+                token=name, client_id="client", scopes=["mcp:tools"], resource=audience,
+            ))
+        for token in ("missing", "other"):
+            response = await client.post("/mcp", headers={"Authorization": f"Bearer {token}"}, json={})
+            assert response.status_code == 401
+        response = await client.post(
+            "/mcp", headers={"Authorization": "Bearer valid",
+                             "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                             "clientInfo": {"name": "test", "version": "1"}}},
+        )
+        assert response.status_code == 200
+        assert '"protocolVersion"' in response.text
+
+
 def test_transport_runtime_uses_supported_sansio_websocket_backend(monkeypatch):
     app = _StubApp()
     session_manager = object()
@@ -95,10 +158,10 @@ def test_transport_runtime_uses_supported_sansio_websocket_backend(monkeypatch):
     assert runtime.public_server is None
 
 
-def test_transport_runtime_adds_a_loopback_public_listener(monkeypatch):
-    """The public OAuth listener binds loopback only and trusts forwarded
-    headers exactly as the main listener does, so REST gates behind it keep
-    seeing the caller's address."""
+@pytest.mark.parametrize("proxy_ip", ["", "172.30.254.2"])
+def test_transport_runtime_adds_a_loopback_public_listener(monkeypatch, proxy_ip):
+    """Only the main listener accepts the explicitly configured bridge proxy."""
+    monkeypatch.setenv("UNITARES_MCP_PROXY_IP", proxy_ip)
     monkeypatch.setattr(
         "src.background_tasks.start_all_background_tasks", lambda **_kwargs: None
     )
@@ -136,14 +199,39 @@ def test_transport_runtime_adds_a_loopback_public_listener(monkeypatch):
         assert cfg.host == "127.0.0.1"
         assert cfg.port == runtime.public_socket.getsockname()[1] != 0
         assert cfg.proxy_headers is True
-        assert cfg.forwarded_allow_ips == runtime.server.config.forwarded_allow_ips
         # Both listeners apply X-Forwarded-For from every loopback form the REST
         # trusted-network check trusts (tests/test_trusted_networks.py).
         from src.services.mcp_transport_service import FORWARDED_ALLOW_IPS
 
-        assert runtime.server.config.forwarded_allow_ips == FORWARDED_ALLOW_IPS
+        assert cfg.forwarded_allow_ips == FORWARDED_ALLOW_IPS
+        extra = f",{proxy_ip},::ffff:{proxy_ip}/128" if proxy_ip else ""
+        assert runtime.server.config.forwarded_allow_ips == FORWARDED_ALLOW_IPS + extra
     finally:
         runtime.public_socket.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer, trusted", [
+    ("172.30.254.2", True),
+    ("::ffff:172.30.254.2", True),
+    ("::ffff:ac1e:fe02", True),
+    ("172.30.254.4", False),
+    ("::ffff:172.30.254.4", False),
+])
+async def test_main_proxy_headers_follow_only_the_configured_peer(monkeypatch, peer, trusted):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    from src.services.mcp_transport_service import _main_forwarded_allow_ips
+
+    monkeypatch.setenv("UNITARES_MCP_PROXY_IP", "172.30.254.2")
+    app = AsyncMock()
+    middleware = ProxyHeadersMiddleware(app, trusted_hosts=_main_forwarded_allow_ips())
+    scope = _scope((b"x-forwarded-for", b"192.0.2.1"), (b"x-forwarded-proto", b"https"))
+    scope.update(client=(peer, 12345), scheme="http")
+    await middleware(scope, None, None)
+    received = app.await_args.args[0]
+    assert received["client"][0] == ("192.0.2.1" if trusted else peer)
+    assert received["scheme"] == ("https" if trusted else "http")
 
 
 def test_an_unbound_public_listener_falls_back_to_gating_every_request(monkeypatch):
