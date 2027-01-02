@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 
 from src.mcp_handlers.identity.handlers import (
     handle_identity_adapter,
-    handle_onboard_v2,
 )
 from src.mcp_handlers.core import (
     handle_process_agent_update,

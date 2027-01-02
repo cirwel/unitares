@@ -36,24 +36,24 @@ def is_strict_identity_required() -> bool:
 
 
 _DEFAULT_REFUSAL_HINT = (
-    "This tool works once you have a governance identity — call onboard() to "
+    "This tool works once you have a governance identity — call start_session() to "
     "mint one and it's yours to use. If you're continuing work handed off from "
     "an exited session, pass parent_agent_id to declare lineage; otherwise "
     "pass force_new=true for a fresh identity."
 )
 _DEFAULT_REFUSAL_NEXT_STEP = (
-    "Call onboard(force_new=true) to mint a fresh process identity, or pass "
+    "Call start_session(force_new=true) to mint a fresh process identity, or pass "
     "parent_agent_id only for a real handoff from an exited predecessor."
 )
 _DEFAULT_REFUSAL_SAFE_OPTIONS = (
     {
         "action": "start_fresh",
-        "call": "onboard(force_new=true)",
+        "call": "start_session(force_new=true)",
         "when": "This is a new process-instance with no causal predecessor.",
     },
     {
         "action": "declare_lineage",
-        "call": "onboard(force_new=true, parent_agent_id=<prior UUID>, spawn_reason='explicit')",
+        "call": "start_session(force_new=true, parent_agent_id=<prior UUID>, spawn_reason='explicit')",
         "when": "A finished predecessor explicitly handed this work to you.",
     },
     {

@@ -835,6 +835,53 @@ class TestOnboard:
         assert client.agent_uuid == "u-new"
         assert client.continuity_token == "v1.tok.sig"
 
+    def test_onboard_tool_class_attribute_is_start_session(self):
+        assert GovernanceClient.ONBOARD_TOOL == "start_session"
+
+    @pytest.mark.asyncio
+    async def test_onboard_unwraps_minimal_and_full_start_session_envelopes(self):
+        # Minimal start_session envelope (no raw_governance; lifted agent_uuid + rebind).
+        minimal_session = AsyncMock()
+        minimal_session.call_tool = AsyncMock(return_value=make_mcp_result({
+            "success": True,
+            "tool": "start_session",
+            "agent_uuid": "u-minimal",
+            "client_session_id": "sid-minimal",
+            "rebind": {"continuity_token": "v1.min.sig"},
+        }))
+        client = make_client_with_session(minimal_session)
+        minimal_res = await client.onboard("MinimalAgent", force_new=True)
+        assert minimal_session.call_tool.call_args.args[0] == "start_session"
+        assert minimal_res.uuid == "u-minimal"
+        assert minimal_res.client_session_id == "sid-minimal"
+        assert minimal_res.continuity_token == "v1.min.sig"
+        assert client.agent_uuid == "u-minimal"
+        assert client.client_session_id == "sid-minimal"
+        assert client.continuity_token == "v1.min.sig"
+
+        # Full start_session envelope (raw_governance + lifted top-level keys).
+        full_session = AsyncMock()
+        full_session.call_tool = AsyncMock(return_value=make_mcp_result({
+            "success": True,
+            "tool": "start_session",
+            "agent_uuid": "u-full",
+            "client_session_id": "sid-full",
+            "rebind": {"continuity_token": "v1.full.sig"},
+            "raw_governance": {
+                "success": True,
+                "is_new": True,
+                "welcome": "Ready",
+            },
+        }))
+        full_client = make_client_with_session(full_session)
+        full_res = await full_client.onboard("FullAgent", force_new=True)
+        assert full_res.uuid == "u-full"
+        assert full_res.client_session_id == "sid-full"
+        assert full_res.continuity_token == "v1.full.sig"
+        assert full_res.is_new is True
+        assert full_client.agent_uuid == "u-full"
+        assert full_client.continuity_token == "v1.full.sig"
+
 
 # --- Checkin verdict handling ---
 

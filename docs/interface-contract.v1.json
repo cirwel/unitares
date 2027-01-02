@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "b0f24d7542f5e15324cacc1e126f493ec332839a1c7ab3ad9e6fd6c6379e233c",
+  "surface_sha256": "2e2a44abc1fc796a958a67c3ca3be448c39222ea3fb65897b12d92747e6d9272",
   "capabilities": [
     {
       "name": "sync_state",
@@ -334,7 +334,7 @@
       "name": "start_session",
       "implementation": "start_session",
       "kind": "canonical_tool",
-      "input_schema_sha256": "b4ae9b740fb6e01c64f3cecee6a880b41b9650b4be92d9a0e7ee35959362cd4c",
+      "input_schema_sha256": "af9b96fddd47cce5dd31fd62cc65c133767d72e8f480110593c512deb203c099",
       "transport_names": {
         "mcp_streamable_http": "start_session",
         "rest_v1_tools": "start_session",

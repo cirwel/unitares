@@ -116,14 +116,14 @@ def test_wrappers_echo_session_id_on_writes():
     def rec(name):
         def _f(**kwargs):
             calls[name] = kwargs
-            # onboard hands back the proof signal the session should capture.
-            if name == "onboard":
+            # start_session hands back the proof signal the session should capture.
+            if name == "start_session":
                 return '{"agent_uuid": "u-9", "client_session_id": "csid-9"}'
             return "{}"
         return _f
 
     mcp_tools = {n: rec(n) for n in (
-        "health_check", "onboard", "identity", "sync_state",
+        "health_check", "start_session", "identity", "sync_state",
         "check_working_state", "knowledge", "leave_note", "agent",
         "describe_tool",
     )}

@@ -609,7 +609,7 @@ async def test_onboard_rejects_token_resume_s1c():
     data = parse_result(result)
     assert data["success"] is False
     assert data["status"] == "continuity_token_resume_rejected"
-    assert data["tool"] == "onboard"
+    assert data["tool"] == "start_session"
 
 
 @pytest.mark.asyncio

@@ -258,7 +258,7 @@ class TestBehavioralWorkToolStatsDb:
         assert {
             "get_governance_metrics",
             "process_agent_update",
-            "onboard",
+            "start_session",
             "identity",
             "list_tools",
             "describe_tool",

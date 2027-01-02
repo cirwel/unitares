@@ -85,11 +85,10 @@ _EISV_CLIENT_TOOLS = frozenset({
 
 _IDENTITY_DESCRIPTION_OVERRIDES = {
     "start_session": (
-        "Mint a fresh process-instance governance identity and return "
-        "client_session_id.\n"
-        "Pass force_new=true for a fresh process; declare parent_agent_id only "
-        "for an exited predecessor or dispatched child/compaction. Use "
-        "bind_session to attach to an existing identity.\n\n"
+        "Mint a fresh process-instance governance identity; pass "
+        "force_new=true and keep client_session_id for later calls.\n"
+        "Declare parent_agent_id only for an exited predecessor or dispatched "
+        "child/compaction; use bind_session to attach to an existing identity.\n\n"
         "A fresh process is a fresh agent: pass force_new=true; a "
         "continuity_token without it is refused, since a token is not a "
         "cross-process resume credential. Declare parent_agent_id only for a "

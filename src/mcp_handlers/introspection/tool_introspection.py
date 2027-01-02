@@ -596,8 +596,8 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         else:
             # Default workflow order
             order = [
-                *AGENT_WORKFLOW_ALIASES, "consult",
-                "start_session", "identity", "process_agent_update",
+                "start_session", *AGENT_WORKFLOW_ALIASES, "consult",
+                "identity", "process_agent_update",
                 "get_governance_metrics", "list_tools", "describe_tool",
                 "agent", "knowledge", "dialectic", "health_check",
                 "leave_note",
@@ -1216,10 +1216,13 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                         context={"tool_name": requested_tool_name, "replacement": replacement},
                     )]
                 from ..decorators import get_tool_definition
+                from src.tool_schemas import get_tool_definitions
 
-                if get_tool_definition(tool_name) is None:
+                if get_tool_definition(tool_name) is None and not any(
+                    c.name == tool_name for c in get_tool_definitions()
+                ):
                     # Neither registered nor alias nor router action nor a
-                    # decorator definition: pruned names keep schema models
+                    # live Tool definition: pruned names keep schema models
                     # internally, but describe must not teach a call that
                     # dispatch refuses.
                     return [error_response(

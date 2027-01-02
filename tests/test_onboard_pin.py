@@ -617,7 +617,7 @@ class TestSkillMdResource:
 
         # Key concepts that must be present
         assert "EISV" in content, "SKILL.md should explain the EISV model"
-        assert "onboard()" in content, "SKILL.md should reference onboard tool"
+        assert "start_session()" in content, "SKILL.md should reference start_session tool"
         assert "process_agent_update()" in content, "SKILL.md should reference check-in tool"
         assert "client_session_id" in content, "SKILL.md should explain session continuity"
         assert "knowledge graph" in content.lower(), "SKILL.md should mention knowledge graph"

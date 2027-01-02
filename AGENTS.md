@@ -7,8 +7,8 @@ Machine-facing Codex bootstrap (`docs/guides/CODEX_START.md` is the human quicks
 Call `sync_state` sparsely — only at a meaningful milestone with a judgment the substrate cannot infer. Stop-hook `substrate_interpretation` rows, lazy-onboard bootstrap rows, PostToolUse receipts, and hook-parent heartbeats are audit evidence, never agent check-ins, progress, or EISV.
 
 - **Slash commands (`commands/*.md`):** `/governance-start` (onboard/resume; refreshes `.unitares/session.json`), `/checkin` (milestone judgment), `/diagnose`, `/dialectic`, `/closeout` (hygiene, delivery, repo processes).
-- **Raw flow:** `start_session(force_new=true)` (add `parent_agent_id=<prior_uuid>, spawn_reason="explicit"` **only** for a finished predecessor handoff) → save `agent_uuid` + `client_session_id` → `sync_state(response_text, complexity, client_session_id=...)` at milestones → `check_working_state()` → `health_check(client_session_id=<your client_session_id>)` if suspect (`onboard`, `process_agent_update`, `get_governance_metrics` underneath).
-- **Local continuity (`.unitares/session.json`, `scripts/client/session_cache.py`):** Holds `uuid`, `client_session_id`, `session_resolution_source`, and short-lived proof. Mint fresh (`onboard(force_new=true)`) on new sessions/restarts; if `session_resolution_source` degrades to weak, rerun `/governance-start` or diagnose — never bare-UUID resume.
+- **Raw flow:** `start_session(force_new=true)` (add `parent_agent_id=<prior_uuid>, spawn_reason="explicit"` **only** for a finished predecessor handoff) → save `agent_uuid` + `client_session_id` → `sync_state(response_text, complexity, client_session_id=...)` at milestones → `check_working_state()` → `health_check(client_session_id=<your client_session_id>)` if suspect (`process_agent_update`, `get_governance_metrics` underneath).
+- **Local continuity (`.unitares/session.json`, `scripts/client/session_cache.py`):** Holds `uuid`, `client_session_id`, `session_resolution_source`, and short-lived proof. Mint fresh (`start_session(force_new=true)`) on new sessions/restarts; if `session_resolution_source` degrades to weak, rerun `/governance-start` or diagnose — never bare-UUID resume.
 - **Ignore Claude-only state:** `.claude/CLAUDE.md` and `~/.claude/projects/.../memory/MEMORY.md`.
 - **Closeout delivery state:** Run `/closeout` or `python3 scripts/dev/workspace_closeout.py` before final replies after edits and report `local_changes` (uncommitted), `unpushed_commits` (local-only), `pushed_branch` (PR/merge unproven locally), or `synced_default` (clean at default upstream) plus any GitHub check; never imply local edits are merged.
 
@@ -97,6 +97,6 @@ Reads work unbound; writes require accountable identity (`docs/ontology/identity
 3. **Subagents:** usually skip onboarding; if writing, pass `spawn_reason="subagent"` + `parent_agent_id=<driver_uuid>`.
 4. **Persistent/substrate agents** use their dedicated identity; ordinary sessions never copy it.
 
-- **Do not** guess identity with bare `onboard()`/`identity()`, pass `continuity_token` routinely, treat display names as identity, set `parent_agent_id` from a shared workspace, or write KG notes before searching.
+- **Do not** guess identity with bare `start_session()`/`identity()`, pass `continuity_token` routinely, treat display names as identity, set `parent_agent_id` from a shared workspace, or write KG notes before searching.
 
 <!-- END SHARED CONTRACT -->

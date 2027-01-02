@@ -147,9 +147,9 @@ Standard agent workflow:
 5. `check_working_state()` for read-only state
 6. `identity(client_session_id=...)` to confirm current binding — with no proof argument the call is gated to a fresh mint and confirms nothing
 
-Canonical/raw equivalents are `onboard(...)`, `process_agent_update(...)`, and
-`get_governance_metrics(...)`. Use them for older clients or when inspecting
-the unwrapped handler payload directly.
+Canonical/raw equivalents for check-ins and metrics are `process_agent_update(...)`
+and `get_governance_metrics(...)` (`start_session(...)` is itself the canonical
+onboarding tool; pass `response_mode="full"` for the raw payload under `raw_governance`).
 
 `continuity_token` is now a short-lived ownership proof for PATH 0 anti-hijack, not indefinite cross-process continuity. `client_session_id` remains in-session transport continuity metadata. For fresh process instances, prefer lineage declaration over silent UUID resume.
 
@@ -295,7 +295,7 @@ Symptom:
 
 Fix:
 
-- rerun `start_session(force_new=true)` (raw implementation: `onboard(...)`)
+- rerun `start_session(force_new=true)`
 - if the process is taking over from a predecessor that has exited, include `parent_agent_id=<prior uuid>` and `spawn_reason="explicit"`; co-location with a live agent is not lineage and is rejected
 - avoid bare `identity(agent_uuid=..., resume=true)`; use a matching `continuity_token` only for same-owner rebinding
 

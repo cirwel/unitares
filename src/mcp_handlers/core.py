@@ -648,7 +648,7 @@ async def handle_simulate_update(arguments: ToolArgumentsDict) -> Sequence[TextC
     if agent_state_source == "fresh":
         response["note"] = (
             "Simulated with fresh default state (E=0.5, I=0.5, S=0.5, V=0). "
-            "No agent was registered. Call onboard() or process_agent_update() to create one."
+            "No agent was registered. Call start_session() or process_agent_update() to create one."
         )
 
     # Add dialectic warnings if applicable

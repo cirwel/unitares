@@ -387,7 +387,7 @@ class TestRestPrebindIntegration:
             new_callable=AsyncMock,
             return_value={"resume_failed": True, "error": "session_resolve_miss"},
         ):
-            result = await _resolve_http_bound_agent("archive_agent", {}, signals)
+            result = await _resolve_http_bound_agent("process_agent_update", {}, signals)
         assert result is None
 
     @pytest.mark.asyncio
@@ -433,7 +433,7 @@ class TestStrictGateEndToEnd:
         from src.services.http_tool_service import _strict_identity_refusal_or_none
 
         update_context_agent_id(None)
-        refusal = _strict_identity_refusal_or_none("archive_agent", {})
+        refusal = _strict_identity_refusal_or_none("process_agent_update", {})
         assert refusal is not None
         assert refusal["status"] == "identity_required"
 
@@ -451,10 +451,10 @@ class TestStrictGateEndToEnd:
             return_value=_resumed(),
         ):
             bound = await _resolve_http_bound_agent(
-                "archive_agent", arguments, signals
+                "process_agent_update", arguments, signals
             )
         assert bound == "uuid-operator-1"
-        assert _strict_identity_refusal_or_none("archive_agent", arguments) is None
+        assert _strict_identity_refusal_or_none("process_agent_update", arguments) is None
 
 
 class TestAssuranceTier:

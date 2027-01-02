@@ -157,9 +157,9 @@ async def resolve_dialectic_agent_id(
     unresolvable_recovery = {
         "error_type": "agent_ref_unresolvable",
         "action": (
-            "Pass your agent UUID (the `uuid` from onboard()/identity()), or omit "
+            "Pass your agent UUID (the `uuid` from start_session()/identity()), or omit "
             "agent_id entirely to use your bound session identity. Do NOT call "
-            "onboard() — that mints a NEW identity and will not help."
+            "start_session() — that mints a NEW identity and will not help."
         ),
         "note": (
             "agent_id accepts a UUID or a server-issued public handle; labels are "

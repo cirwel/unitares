@@ -4098,7 +4098,7 @@ class TestHandleOnboardV2:
         data = parse_result(result)
         assert data.get("success") is False
         assert data["status"] == "continuity_token_resume_rejected"
-        assert data["tool"] == "onboard"
+        assert data["tool"] == "start_session"
         recovery = data.get("recovery") or {}
         assert recovery.get("reason") == "continuity_token_resume_retired"
         resolve_spy.assert_not_awaited()

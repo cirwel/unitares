@@ -223,20 +223,6 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
             "brief": "Optional per-token log-probabilities from the generating model.",
         },
     },
-    "start_session": {
-        "$defs": {
-            "BootstrapStateParams": {
-                "context": {
-                    "description": "Optional bootstrap context or provenance metadata.",
-                    "brief": "Optional bootstrap context or provenance metadata.",
-                },
-                "ethical_drift": {
-                    "description": "Optional legacy 3-float drift signal [0..1]; omit on normal sessions.",
-                    "brief": "Optional legacy 3-float drift signal [0..1].",
-                },
-            },
-        },
-    },
     "check_working_state": {
         "verbosity": {
             "description": (

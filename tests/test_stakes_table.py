@@ -109,7 +109,7 @@ def test_process_agent_update_is_baseline():
 
 
 def test_identity_lifecycle_is_baseline():
-    for tool in ("onboard", "identity", "bind_session", "self_recovery",
+    for tool in ("start_session", "identity", "bind_session", "self_recovery",
                  "verify_trajectory_identity"):
         assert get_action_stakes(tool, None) == "baseline", tool
 

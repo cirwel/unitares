@@ -167,3 +167,66 @@ async def test_use_tool_and_dispatch_refuse_retired_names(retired_name):
     disp_res = await dispatch_tool(retired_name, {})
     disp_payload = json.loads(disp_res[0].text)
     assert disp_payload.get("success") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired_name", RETIRED)
+async def test_rest_http_call_tool_returns_tool_not_found_for_retired_names(
+    retired_name, monkeypatch
+):
+    """REST POST /v1/tools/call must return TOOL_NOT_FOUND for pruned names
+    under strict identity, never identity_required advising callers to retry
+    a nonexistent tool."""
+    from unittest.mock import AsyncMock, patch
+    from starlette.requests import Request
+    from src.http_routes import tools
+
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+    monkeypatch.delenv("UNITARES_HTTP_API_TOKEN", raising=False)
+    body = json.dumps({"name": retired_name, "arguments": {"force_new": True}}).encode()
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/tools/call",
+        "raw_path": b"/v1/tools/call",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"",
+        "client": ("127.0.0.1", 12345),
+        "scheme": "http",
+        "server": ("127.0.0.1", 8767),
+    }
+
+    req = Request(scope, receive=receive)
+    req.state._http_api_mcp_server_name = "governance-mcp-v1"
+    with patch.object(
+        tools, "_inject_http_client_session", new_callable=AsyncMock
+    ) as inject_spy:
+        response = await tools.http_call_tool(req)
+
+    assert response.status_code == 200
+    payload = json.loads(response.body)
+    assert payload["name"] == retired_name
+    inner = payload["result"]
+    assert inner["success"] is False
+    assert inner["error_code"] == "TOOL_NOT_FOUND"
+    assert inner.get("status") != "identity_required"
+    inject_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_list_tools_lite_leads_with_start_session():
+    """Promoting start_session to canonical keeps it #1 in list_tools(lite=True)."""
+    from src.mcp_handlers.introspection.tool_introspection import handle_list_tools
+
+    result = await handle_list_tools({"lite": True})
+    payload = json.loads(result[0].text)
+    assert payload["tools"][0]["name"] == "start_session"

@@ -47,6 +47,7 @@ defmodule UnitaresSdk.IdentityTest do
 
     test "non-map input is not an identity" do
       assert :error = Identity.from_onboard(nil)
+
       assert {:ok, %{agent_id: "u2"}} =
                Identity.from_onboard(%{"uuid" => "", "agent_uuid" => "u2"})
     end

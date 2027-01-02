@@ -2062,7 +2062,7 @@ async def resolve_session_identity(
             "token_agent_uuid": token_agent_uuid,
             "message": (
                 f"Continuity token references agent {token_agent_uuid[:8]}... "
-                f"which is not active. Use force_new=true or onboard() to create a new identity."
+                f"which is not active. Use force_new=true or start_session() to create a new identity."
             ),
         }
 

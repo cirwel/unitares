@@ -472,7 +472,7 @@ _BOOTSTRAP_CONTEXT_RESERVED_KEYS = frozenset({
 
 class BootstrapStateParams(BaseModel):
     """Subset of process_agent_update fields accepted as a bootstrap check-in
-    via onboard.initial_state. All behavioral fields are optional; the server
+    via start_session.initial_state. All behavioral fields are optional; the server
     fills defaults when absent.
 
     Agent/client context is allowed, but quarantined under ``context`` so it
@@ -488,7 +488,13 @@ class BootstrapStateParams(BaseModel):
     confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     task_type: Optional[TaskType] = Field(default=None)
     ethical_drift: Optional[List[float]] = Field(
-        default=None, min_length=3, max_length=3
+        default=None,
+        min_length=3,
+        max_length=3,
+        description="Optional legacy 3-float drift signal [0..1]; omit on normal sessions.",
+        json_schema_extra={
+            "brief": "Optional legacy 3-float drift signal [0..1]."
+        },
     )
     context: Optional[Dict[str, Any]] = Field(
         default=None,
@@ -497,6 +503,9 @@ class BootstrapStateParams(BaseModel):
             "initial_state keys are moved here and persisted only as metadata; "
             "they do not affect EISV, calibration, or policy decisions."
         ),
+        json_schema_extra={
+            "brief": "Optional bootstrap context or provenance metadata."
+        },
     )
 
     @model_validator(mode="before")

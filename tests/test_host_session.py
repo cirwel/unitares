@@ -95,7 +95,7 @@ async def test_schema_validation_never_refuses_a_malformed_declaration(declared)
     from src.mcp_handlers.middleware.params_step import validate_params
 
     result = await validate_params(
-        "onboard", {"force_new": True, "host_session": declared}, SimpleNamespace(),
+        "start_session", {"force_new": True, "host_session": declared}, SimpleNamespace(),
     )
     assert isinstance(result, tuple), result
     _name, arguments, _ctx = result

@@ -77,8 +77,8 @@ Get started - create your identity and set up your session
 - **Timeout:** 15s
 - **Related:** `identity`
 
-Mint a fresh process-instance governance identity and return client_session_id.
-Pass force_new=true for a fresh process; declare parent_agent_id only for an exited predecessor or dispatched child/compaction. Use bind_session to attach to an existing identity.
+Mint a fresh process-instance governance identity; pass force_new=true and keep client_session_id for later calls.
+Declare parent_agent_id only for an exited predecessor or dispatched child/compaction; use bind_session to attach to an existing identity.
 
 A fresh process is a fresh agent: pass force_new=true; a continuity_token without it is refused, since a token is not a cross-process resume credential. Declare parent_agent_id only for a real causal event: if the named parent is still live the call succeeds but the declaration is silently cleared, unless the child is a dispatched subagent or a compaction continuation. To attach this session to an identity minted elsewhere use bind_session.
 
