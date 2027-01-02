@@ -106,6 +106,22 @@ def test_visible_client_stops_at_first_launcher(executable, expected):
     assert visible_client(7, {7: (7, "bash")}) is None
 
 
+@pytest.mark.parametrize("comm,expected", [
+    ("/home/example/.grok/runtime/abc123/node/bin/node", "grok"),
+    ("/usr/bin/node", None), ("/usr/bin/agent-host", None),
+    ("/Applications/Cursor.app/Contents/MacOS/Cursor", "cursor"),
+    ("cursor-agent", "cursor"), ("Antigravity", "antigravity"),
+    ("T3 Code", "t3"), ("T3 Code (Nightly)", "t3"),
+])
+def test_client_executable_names(monkeypatch, comm, expected):
+    from scripts.dev import _ship_branch as ship
+
+    rows = f"7 6 /bin/zsh\n6 5 {comm}\n5 4 /bin/sh\n4 1 grok\n"
+    monkeypatch.setattr(ship.subprocess, "run",
+                        lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=rows))
+    assert ship.visible_client(7, ship.processes()) == expected
+
+
 def test_inherited_override_cannot_contradict_visible_client():
     from scripts.dev._ship_branch import branch_prefix
 
@@ -116,6 +132,8 @@ def test_inherited_override_cannot_contradict_visible_client():
     assert branch_prefix(None, "muse") == "muse"
     assert branch_prefix("agy", "gemini") == "gemini"
     assert branch_prefix("cursor", "grok") == "grok"
+    assert branch_prefix("t3", "muse") == "muse"
+    assert branch_prefix("t3", None) == "t3"
 
 
 @pytest.mark.parametrize("shell", ["-zsh", "-bash", "-sh", "-dash", "-fish"])
@@ -204,10 +222,13 @@ def test_stage_all_plan_matches_actual_index_for_moves_and_readds(ship_repo: Pat
     (ship_repo / "README.md").write_text("only a preview\n")
     index = ship_repo / ".git/index"
     before = index.read_bytes()
-    objects = set((ship_repo / ".git/objects").rglob("*"))
+    # Git can create and remove maintenance.lock asynchronously after commit.
+    # Compare actual object IDs, including unreachable blobs, instead of files.
+    list_objects = ["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]
+    objects = run(list_objects, ship_repo).stdout
     plan = ship_plan(ship_repo, "--stage-all")
     assert index.read_bytes() == before
-    assert set((ship_repo / ".git/objects").rglob("*")) == objects
+    assert run(list_objects, ship_repo).stdout == objects
     assert plan["kind"] == expected
     assert plan["force_auto_branch"] == ("1" if move else "0")
     run(["git", "add", "-A"], ship_repo)

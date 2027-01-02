@@ -7,6 +7,19 @@ from pathlib import Path
 
 
 PREFIXES = Path(__file__).with_name("agent_branch_prefixes.txt").read_text().splitlines()
+CLIENT_NAMES = {
+    "Cursor": "cursor", "cursor-agent": "cursor", "Antigravity": "antigravity",
+    "T3 Code": "t3", "T3 Code (Nightly)": "t3",
+}
+
+
+def executable_name(comm: str) -> str:
+    path = Path(comm)
+    # Grok uses a bundled Node runtime. An arbitrary Node process may itself
+    # be a different client and must still stop the ancestor walk.
+    if path.match(".grok/runtime/*/node/bin/node"):
+        return "grok"
+    return CLIENT_NAMES.get(path.name, path.name)
 
 
 def visible_client(pid: int, processes: dict[int, tuple[int, str]], wrapper_pid: str = "") -> str | None:
@@ -42,7 +55,7 @@ def processes() -> dict[int, tuple[int, str]]:
     for row in rows:
         fields = row.split(None, 2)
         if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
-            table[int(fields[0])] = int(fields[1]), Path(fields[2]).name
+            table[int(fields[0])] = int(fields[1]), executable_name(fields[2])
     return table
 
 
@@ -53,7 +66,8 @@ def branch_prefix(client: str | None, override: str | None) -> str:
                          "to the writing client's prefix (" + ", ".join(PREFIXES) + ").")
     # Some launchers support more than one branch convention.
     aliases = {"agy": {"antigravity", "gemini"}, "antigravity": {"agy", "gemini"}, "cursor": {"grok"}}
-    if client and prefix != client and prefix not in aliases.get(client, ()):
+    # T3 can launch any registered writer. Prefer a nearer client when seen.
+    if client and client != "t3" and prefix != client and prefix not in aliases.get(client, ()):
         raise ValueError(f"UNITARES_SHIP_AGENT conflicts with the visible client {client}. "
                          "Unset it or correct the prefix before shipping.")
     return prefix

@@ -30,17 +30,19 @@ delivery artifact (draft PR; opt-outs `--direct` for docs/tests-only and
 
 For a new automatic branch, `ship.sh` uses
 `<client>/auto/<timestamp>-<slug>`. It recognizes the client through
-intervening shells and the autopilot closeout wrapper. If the launcher is
-hidden or unknown, name the writing
+intervening shells and the autopilot closeout wrapper. The bundled Grok
+runtime is recognizable even when generic Node launchers are opaque. A
+visible T3 host accepts an explicit registered writer when no nearer client
+is visible. If the launcher is hidden or unknown, name the writing
 client explicitly, for example `UNITARES_SHIP_AGENT=muse`. A conflicting
 override stops delivery. Inherited session variables such as `CLAUDECODE`
 cannot select a client. Keep an existing PR's branch intact.
 
 The [client prefixes](../../scripts/dev/agent_branch_prefixes.txt) also
-select branches for the PR owner audit, orphan-push guard and operator-login
-workflows. When adding a client, update all three workflows' static filters
-in the same change. Tests check that they match. Model attribution and
-review eligibility have separate rules.
+select branches for the PR owner audit. When adding a client, update the
+static filters in `orphan-push-guard.yml`, `operator-login-agent-pr.yml` and
+`agent-pr-relay.yml` in the same change. Tests check that they match.
+Model attribution and review eligibility have separate rules.
 Never push to `main` or `master` — create a feature branch first.
 
 ### 2. Delivery — draft PR for everything
@@ -1190,7 +1192,7 @@ Three server-side workflows detect silent loss and file/update a deduped
 
 | Situation | Do this |
 | --- | --- |
-| Ship any change (Codex / Claude CLI) | `./scripts/dev/ship.sh "msg"` (draft PR default) |
+| Ship any change | `./scripts/dev/ship.sh "msg"` (draft PR default) |
 | Ship whole dirty worktree | `./scripts/dev/ship.sh --stage-all "msg"` |
 | Operator asks to ship/finish/deliver/open PR | Branch, commit, push, open draft PR without extra confirmation |
 | Preview route | `./scripts/dev/ship.sh --plan "msg"` |
