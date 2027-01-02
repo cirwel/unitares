@@ -523,19 +523,22 @@ cluster or container:
    FTS-only deployment, backfill missing vectors once with:
    `docker compose exec governance-mcp python scripts/migration/reembed_corpus.py --only-missing`.
 
-### Redis 7 to 8 rollout
+### Redis 7 to 8 rollout (optional `--profile redis`)
 
-Redis Open Source supports upgrading a standalone Redis 7.x instance to Redis
-8. This stack persists session and identity state in the `redis-data` volume,
-so upgrade that service during a maintenance window rather than treating it as
-a disposable cache:
+Redis is optional: PostgreSQL now holds durable session bindings, onboard
+pins, identity anchors, OAuth state, and provider cooldowns. If a deployment
+opts into the optional `redis` cache (`--profile redis` + `REDIS_URL`), or
+runs in legacy `UNITARES_SESSION_MIRROR_APPLY=0` rollback mode where
+`redis-data` holds authoritative live bindings, upgrade Redis 7.x to Redis 8
+during a maintenance window:
 
 1. Run `./scripts/ops/backup_compose.sh` and the restore drill above while the
    service is still on Redis 7.
-2. Pull the new image and recreate only Redis: `docker compose pull redis &&
-   docker compose up -d redis`.
-3. Wait for `docker compose exec -T redis redis-cli PING` to return `PONG`,
-   then verify that an existing MCP client can resolve its session identity.
+2. Pull the new image and recreate only Redis with the `redis` profile:
+   `docker compose --profile redis pull redis && docker compose --profile redis up -d redis`.
+3. Wait for `docker compose --profile redis exec -T redis redis-cli PING` to
+   return `PONG`, then verify that an existing MCP client can resolve its
+   session identity.
 4. Keep the copied RDB/AOF artifacts until the deployment has completed a
    normal session-TTL cycle without Redis errors.
 

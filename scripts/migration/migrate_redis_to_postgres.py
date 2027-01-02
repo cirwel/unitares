@@ -186,6 +186,7 @@ class MigrationReport:
         default_factory=lambda: {
             "session_bindings": [],
             "onboard_pins": [],
+            "identity_anchors": [],
         }
     )
     reconciled_marker_written: bool = False
@@ -1166,6 +1167,7 @@ async def _migrate_identity_anchors(
     processed_keys: list[str],
     written_keys: list[str],
     overwritten_keys: list[str],
+    pruned_pg_only_keys: list[str],
     conflicts: list[dict[str, Any]],
     *,
     dry_run: bool,
@@ -1174,6 +1176,7 @@ async def _migrate_identity_anchors(
     prefer_postgres: bool = False,
     scan_count: int,
 ) -> None:
+    seen_anchor_fingerprints: set[str] = set()
     for full_key in await _scan_keys(
         redis_client, f"{IDENTITY_ANCHOR_PREFIX}*", scan_count=scan_count
     ):
@@ -1186,6 +1189,10 @@ async def _migrate_identity_anchors(
         if val is None or pttl == -2 or (pttl != -1 and pttl <= 0):
             stats.skipped_expired += 1
             continue
+        # Record every non-expired Redis anchor key BEFORE TTL-less/malformed
+        # continues so a live PG anchor is not falsely flagged as pg_only_shadow
+        # or pruned under --prefer-redis when Redis holds an unusable payload.
+        seen_anchor_fingerprints.add(fingerprint)
         if pttl == -1:
             stats.skipped_no_ttl += 1
             await _record_and_maybe_delete_redis_key(
@@ -1364,6 +1371,52 @@ async def _migrate_identity_anchors(
             dry_run=dry_run,
             delete_migrated=delete_migrated,
         )
+
+    # Detect (strict default -> conflict/exit 4) or prune (--prefer-redis) live
+    # PostgreSQL-only identity_anchors shadow rows absent from authoritative
+    # Redis. Skipped under --prefer-postgres because live PG-only anchors are
+    # authoritative.
+    if not prefer_postgres and await pg_conn.fetchval("SELECT to_regclass('core.identity_anchors')"):
+        unmatched_anchors = await pg_conn.fetch(
+            "SELECT fingerprint, agent_uuid, session_key, client_session_id "
+            "FROM core.identity_anchors "
+            "WHERE expires_at > clock_timestamp() "
+            "AND NOT (fingerprint = ANY($1::text[]))",
+            sorted(seen_anchor_fingerprints),
+        )
+        if unmatched_anchors:
+            if not prefer_redis:
+                for row in unmatched_anchors:
+                    fp_str = str(row["fingerprint"])
+                    conflicts.append({
+                        "family": "identity_anchors",
+                        "conflict_kind": "pg_only_shadow",
+                        "key": fp_str,
+                        "redis_key": f"{IDENTITY_ANCHOR_PREFIX}{fp_str}",
+                        "pg_owner": {"agent_uuid": str(row["agent_uuid"])},
+                        "redis_owner": None,
+                    })
+            else:
+                unmatched_fps = [str(row["fingerprint"]) for row in unmatched_anchors]
+                for row in unmatched_anchors:
+                    print(
+                        f"notice: --prefer-redis pruning unmatched live PostgreSQL-only shadow row in "
+                        f"identity_anchors for key={str(row['fingerprint'])!r} "
+                        f"(pg_owner={{'agent_uuid': {str(row['agent_uuid'])!r}}}, redis_owner=None)",
+                        file=sys.stderr,
+                    )
+                if dry_run:
+                    stats.pruned_pg_only_shadow += len(unmatched_fps)
+                else:
+                    deleted_rows = await pg_conn.fetch(
+                        "DELETE FROM core.identity_anchors "
+                        "WHERE fingerprint = ANY($1::text[]) "
+                        "AND expires_at > clock_timestamp() "
+                        "RETURNING fingerprint",
+                        unmatched_fps,
+                    )
+                    stats.pruned_pg_only_shadow += len(deleted_rows)
+                    pruned_pg_only_keys.extend(str(r["fingerprint"]) for r in deleted_rows)
 
 
 async def _migrate_provider_cooldowns(
@@ -1581,6 +1634,7 @@ async def migrate_redis_to_postgres(
             report.processed_redis_keys,
             report.written_pg_keys["identity_anchors"],
             report.overwritten_pg_keys["identity_anchors"],
+            report.pruned_pg_only_keys["identity_anchors"],
             report.conflicts,
             dry_run=dry_run,
             delete_migrated=False,

@@ -1995,14 +1995,29 @@ async def set_onboard_pin(
     # child writes into an empty PG slot and PG-first reads take precedence.
     redis_preblocked: set[str] = set()
     if if_absent and _session_redis_enabled():
+        from .persistence import _nx_fail_closed_enabled
+
         try:
             redis_preblocked = await asyncio.wait_for(
                 _find_existing_redis_onboard_pins(candidates),
                 timeout=_PIN_REDIS_TIMEOUT,
             )
         except asyncio.TimeoutError:
+            if _nx_fail_closed_enabled():
+                logger.warning(
+                    "[ONBOARD_PIN] pre-PG Redis pin check timed out; failing closed "
+                    "(UNITARES_NX_FAIL_CLOSED=1)"
+                )
+                return False
             logger.debug("[ONBOARD_PIN] pre-PG Redis pin check timed out — proceeding")
         except Exception as e:
+            if _nx_fail_closed_enabled():
+                logger.warning(
+                    "[ONBOARD_PIN] pre-PG Redis pin check failed; failing closed "
+                    "(UNITARES_NX_FAIL_CLOSED=1): %s",
+                    e,
+                )
+                return False
             logger.debug(f"[ONBOARD_PIN] pre-PG Redis pin check skipped: {e}")
 
     pg_candidates = (

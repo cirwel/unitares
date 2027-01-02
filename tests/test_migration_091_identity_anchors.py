@@ -4581,3 +4581,42 @@ async def test_session_cache_redis_methods_guard_hung_redis_with_timeout(monkeyp
             assert await sc.unbind("sk-cmd-hang") is True
     finally:
         _fallback_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_set_onboard_pin_if_absent_honors_nx_fail_closed_on_redis_precheck_failure(monkeypatch):
+    """Grok [P1] #2 (c758f2609): when UNITARES_NX_FAIL_CLOSED=1 and optional Redis
+    is enabled, a timeout or error in _find_existing_redis_onboard_pins() during
+    set_onboard_pin(..., if_absent=True) fails closed (returns False, zero PG writes)
+    so a dispatched child cannot displace a live Redis-only driver pin."""
+    import asyncio
+    from src.mcp_handlers.identity import session as id_session
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_NX_FAIL_CLOSED", "1")
+    monkeypatch.setattr(id_session, "_PIN_REDIS_TIMEOUT", 0.05)
+
+    pg_write_spy = AsyncMock(return_value=(True, set()))
+
+    async def _hang(_cands):
+        await asyncio.sleep(5.0)
+        return set()
+
+    with patch.object(id_session, "_find_existing_redis_onboard_pins", side_effect=_hang), \
+         patch.object(id_session, "_set_onboard_pins_pg", pg_write_spy):
+        ok_timeout = await id_session.set_onboard_pin(
+            "fp-child-nx", str(uuid.uuid4()), "csid-child", if_absent=True,
+        )
+    assert ok_timeout is False
+    pg_write_spy.assert_not_awaited()
+
+    with patch.object(
+        id_session, "_find_existing_redis_onboard_pins", AsyncMock(side_effect=ConnectionError("redis down"))
+    ), patch.object(id_session, "_set_onboard_pins_pg", pg_write_spy):
+        ok_err = await id_session.set_onboard_pin(
+            "fp-child-nx", str(uuid.uuid4()), "csid-child", if_absent=True,
+        )
+    assert ok_err is False
+    pg_write_spy.assert_not_awaited()
