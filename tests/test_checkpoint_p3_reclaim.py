@@ -182,8 +182,7 @@ class _P3InMemoryDB:
         )
         lease_exp = row["lease_expires_at"]
         lease_expired = row["status"] == "started" and (
-            (lease_exp is not None and lease_exp < self.now)
-            or (lease_exp is None and row["started_at"] is not None and row["started_at"] < self.now - timedelta(seconds=lease_seconds))
+            lease_exp is not None and lease_exp < self.now
         )
         can_pending = row["status"] == "pending"
         can_reclaim = bool(allow_reclaim) and row["status"] == "started" and lease_expired
@@ -1299,6 +1298,8 @@ async def test_codex_round3_cancelled_commit_and_failed_startup_sync_fail_closed
 
         # 3. Pre-upgrade saturated history-window snapshot (no _last_committed_state_id) where
         # count_agent_states fails MUST fail closed instead of treating snapshot as fresh!
+        from config.governance_config import config as _gov_cfg
+        monkeypatch.setattr(_gov_cfg, "HISTORY_WINDOW", 100)
         db2 = _P3InMemoryDB()
         for idx in range(100):
             db2.all_states.append(AgentStateRecord(
@@ -1671,6 +1672,109 @@ async def test_codex_round6_history_window_100_instrument_track_and_zero_count_h
         assert zero_mon._needs_db_reconcile is True
     finally:
         clear_agent_needs_db_reconcile(agent_zero)
+
+
+@pytest.mark.asyncio
+async def test_codex_grok_round7_reconcile_prev_axes_velocity_aligned_histories_and_full_window(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Codex + Grok Round-7 P1 + P2s:
+    1. Commit N, commit N+1 without publish, reconcile -> _prev_E/I/S/V, _last_state_velocity,
+       current_rho, timestamp_history, lambda1_history, risk_history, and check-in N+2's
+       computed rho/velocity match an uninterrupted trajectory!
+    2. Pre-upgrade snapshot without _last_committed_state_id rebuilds full HISTORY_WINDOW (400 rows,
+       not truncated to 100).
+    """
+    from src.agent_monitor_state import reconcile_monitor_from_db
+
+    # Part 1: Uninterrupted vs post-crash reconciled trajectory parity on N -> N+1 -> N+2.
+    db_reconcile = _P3InMemoryDB()
+    agent_a = f"agent-r7-rec-{uuid4().hex[:6]}"
+    h_rec = _build_real_monitor_harness(monkeypatch, db_reconcile, agent_id=agent_a)
+
+    r1 = await _submit(h_rec, key="k-r7-1", text="Step one steady baseline.", complexity=0.35)
+    assert r1["success"] is True
+    # Snapshot agent_a's pre-step-2 live monitor (representing N before N+1 published):
+    pre_step2_mon = h_rec.monitors[agent_a].clone_for_staged_update()
+    pre_step2_mon._staged_update = False
+    pre_step2_mon._reattach_staged_redis_handles()
+
+    r2 = await _submit(h_rec, key="k-r7-2", text="Step two distinct shift.", complexity=0.85)
+    assert r2["success"] is True
+    # Capture an exact clone of the uninterrupted published monitor right after step 2:
+    ok_mon_after_2 = h_rec.monitors[agent_a].clone_for_staged_update()
+    ok_mon_after_2._staged_update = False
+    ok_mon_after_2._reattach_staged_redis_handles()
+
+    # Roll agent_a back to pre-step-2 monitor (simulating crash after DB commit of step 2, before publish):
+    h_rec.monitors[agent_a] = pre_step2_mon
+    monkeypatch.setattr("src.db.get_db", lambda: db_reconcile)
+    monkeypatch.setattr("src.agent_monitor_state.save_monitor_state_async", AsyncMock())
+    reconciled_ok = await reconcile_monitor_from_db(agent_a, monitors_dict=h_rec.monitors)
+    assert reconciled_ok is True
+
+    rec_mon_after_2 = h_rec.monitors[agent_a]
+    assert rec_mon_after_2._prev_E == pytest.approx(ok_mon_after_2._prev_E, abs=1e-6)
+    assert rec_mon_after_2._prev_I == pytest.approx(ok_mon_after_2._prev_I, abs=1e-6)
+    assert rec_mon_after_2._prev_S == pytest.approx(ok_mon_after_2._prev_S, abs=1e-6)
+    assert rec_mon_after_2._prev_V == pytest.approx(ok_mon_after_2._prev_V, abs=1e-6)
+    assert rec_mon_after_2._last_state_velocity == pytest.approx(ok_mon_after_2._last_state_velocity, abs=1e-6)
+    assert rec_mon_after_2.state.current_rho == pytest.approx(ok_mon_after_2.state.current_rho, abs=1e-6)
+    # Aligned histories (timestamp, lambda1, risk, rho) all advanced to length 2:
+    assert len(rec_mon_after_2.state.E_history) == 2
+    assert len(rec_mon_after_2.state.timestamp_history) == 2
+    assert len(rec_mon_after_2.state.lambda1_history) == 2
+    assert len(rec_mon_after_2.state.risk_history) == 2
+    assert len(rec_mon_after_2.state.rho_history) == 2
+
+    # Run step 3 on BOTH monitors with identical input -> next step's rho and velocity match!
+    step3_input = {"response_text": "Step three parity check.", "complexity": 0.45, "ethical_drift": [0.0, 0.0, 0.0]}
+    rec_mon_after_2.last_update = ok_mon_after_2.last_update
+    rec_mon_after_2.process_update(dict(step3_input), confidence=0.8)
+    ok_mon_after_2.process_update(dict(step3_input), confidence=0.8)
+    assert rec_mon_after_2.state.current_rho == pytest.approx(ok_mon_after_2.state.current_rho, abs=1e-5)
+    assert rec_mon_after_2._last_state_velocity == pytest.approx(ok_mon_after_2._last_state_velocity, abs=1e-5)
+
+    # Part 2: Pre-upgrade snapshot (no _last_committed_state_id) with 400 DB rows recovers all 400!
+    db_400 = _P3InMemoryDB()
+    agent_400 = f"agent-r7-400-{uuid4().hex[:6]}"
+    base_ts = datetime(2027, 1, 2, 8, 0, tzinfo=timezone.utc)
+    for i in range(400):
+        db_400.all_states.append(AgentStateRecord(
+            state_id=2000 + i,
+            identity_id=db_400.identity_id,
+            agent_id=agent_400,
+            recorded_at=base_ts + timedelta(seconds=i),
+            energy=0.7,
+            integrity=0.8,
+            entropy=0.2,
+            void=0.05 if i < 200 else 0.0,
+            regime="EXPLORATION",
+            coherence=0.5,
+            epistemic_class="agent_report",
+            state_json={
+                "E": 0.7,
+                "verdict": "safe",
+                "action": "proceed",
+                "risk_score": 0.15,
+                "eisv_telemetry": {
+                    "measurement": {
+                        "ode": {"source": "ode_diagnostic", "values": {"E": 0.7, "I": 0.8, "S": 0.2, "V": 0.05 if i < 200 else 0.0}},
+                    },
+                },
+            },
+        ))
+    stale_400 = UNITARESMonitor(agent_id=agent_400, load_state=False)
+    stale_400.state.update_count = 399
+    stale_400._last_committed_state_id = None
+    monitors_400 = {agent_400: stale_400}
+    monkeypatch.setattr("src.db.get_db", lambda: db_400)
+    assert await reconcile_monitor_from_db(agent_400, monitors_dict=monitors_400, only_if_stale=True) is True
+    assert len(monitors_400[agent_400].state.V_history) == 400
+    assert len(monitors_400[agent_400].state.timestamp_history) == 400
+    assert len(monitors_400[agent_400].state.lambda1_history) == 400
+    assert len(monitors_400[agent_400].state.risk_history) == 400
+
 
 
 
