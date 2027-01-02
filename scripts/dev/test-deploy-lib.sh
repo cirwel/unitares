@@ -900,7 +900,8 @@ SH
   for name in deploy-gateway.sh deploy-sentinel.sh deploy-wave3a.sh \
               deploy-orchestrator.sh deploy-dialectic-live.sh deploy-portal.sh; do
     script="$ops_dir/$name"
-    ! grep -E '^[[:space:]]*((if|elif|then|else|do|while|until)[[:space:]]+)*(!?[[:space:]]*)?((&&|\|\||;)[[:space:]]*)?launchctl[[:space:]]+(kickstart|load|bootstrap|bootout)\b' "$script" \
+    ! grep -vE '^[[:space:]]*(#|echo[[:space:]]|printf[[:space:]]|\[\$TAG\])' "$script" \
+      | grep -E '(^[[:space:]]*|(&&|\|\||;|!)[[:space:]]*)launchctl[[:space:]]+(kickstart|load|unload|bootstrap|bootout|submit|remove)\b' \
       || { echo "raw launchctl restart in $name" >&2; exit 2; }
   done
 ) && ok "[guard] all per-service deploy scripts use deploy_lib_restart_service" \
