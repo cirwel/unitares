@@ -401,6 +401,7 @@
         ],
         "set": {
           "HA_CLI": "/usr/bin/python3",
+          "HA_GROK_TRANSPORT": "sdk",
           "USER": "operator"
         }
       },

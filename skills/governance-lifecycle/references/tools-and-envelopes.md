@@ -5,7 +5,7 @@ discovering omitted capabilities via `list_tools`/`describe_tool`/`use_tool`,
 checking unauthenticated diagnostic behavior, choosing between `consult` and
 `dialectic`, or handling `knowledge_changes` pointers.
 
-## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.16.0)
+## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.17.0)
 
 Interface contract 1.13.0 and later separates the complete negotiated catalog
 from the initial transport advertisement. MCP, REST, and stdio start with a
@@ -83,8 +83,11 @@ replies omit session keys.
   verdict and never satisfies implementation review; once a diff exists, get a
   recorded review of that diff, which `request_review` is not). Requires a
   configured inference host (`use_tool(tool_name="list_inference_hosts", arguments={})`):
-  `effort="standard"` queries a local host, while `effort="thorough"` or
-  `host_ids=[...]` (2–3 hosts in parallel) requires `privacy="cloud_allowed"`
+  `effort="standard"` queries a local host (`model=...` picks a served local
+  model), while `effort="thorough"`, `host_id="..."` + optional `model="..."`,
+  or `host_ids=[...]` + optional `models={host_id: model}` (2–3 hosts in
+  parallel, within each host's own family; `opencode:host-adapter` stays pinned
+  to its operator DeepSeek model) requires `privacy="cloud_allowed"`
   and the opt-in CLI host-adapter extension. Cap at one consult per design
   decision. A host is given only the brief: paste the diff, text and source
   excerpts in. With `project_dir` the Claude and Codex hosts can also read one
@@ -154,6 +157,10 @@ replies omit session keys.
   than 2026-12-02; `temperature` and `max_tokens` go with it (`consult` omits
   them by design). Choose a local model via `consult(model=...)` from
   `list_inference_hosts` for `ollama:local`.
+- `delegate_inference()` — deprecated since 2027-01-01: use
+  `consult(host_id=..., privacy="cloud_allowed")` (with `model=...`,
+  `host_ids=[...]` + `models={...}`, and optional `timeout_s` 5–420s). Still
+  callable for legacy SDK callers.
 
 ## Advanced-Tier Tools (invoke via `use_tool`)
 
@@ -161,9 +168,8 @@ replies omit session keys.
 - `config()` — read or change runtime thresholds; writes are privileged.
 - `operator_resume_agent(target_agent_id=..., reason=...)` — privileged operator
   override for paused agents.
-- `admin()` / `detect_stuck_agents()` / `simulate_update()` /
-  `delegate_inference()` — operator diagnostics, dry-run simulation, and
-  strong advisory delegation.
+- `admin()` / `detect_stuck_agents()` / `simulate_update()` — operator
+  diagnostics and dry-run simulation.
 
 ## Row-Change Pointers (`knowledge_changes`) During Active Work
 

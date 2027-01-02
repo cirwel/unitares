@@ -148,33 +148,49 @@ class LoadResult:
     path: str | None = None
 
 
-def _infer_family_from_model(value: str) -> str:
-    """Infer a known model family from a configured model or provider name."""
-    lowered = value.strip().lower().replace("_", "-")
+_MODEL_BRACKET_SUFFIX_RE = re.compile(r"\[[^\]]+\]$")
+_ANTHROPIC_ALIAS_TOKENS = frozenset({"opus", "sonnet", "haiku", "fable"})
+
+
+def infer_family_from_model(value: str) -> str:
+    """Infer a known model family from a configured model or provider name.
+
+    Fails closed to ``"unknown"`` when zero or more than one known family
+    matches (for example an ambiguous cross-family identifier such as
+    ``claude-gpt-5`` or ``antigravity/claude-opus``).
+    """
+    lowered = _MODEL_BRACKET_SUFFIX_RE.sub("", value.strip().lower()).replace("_", "-")
     if not lowered:
         return "unknown"
     alpha_tokens = {tok for tok in re.split(r"[^a-z]+", lowered) if tok}
-    if any(tok in lowered for tok in ("anthropic", "claude")):
-        return "anthropic"
+    matches: list[str] = []
+    if any(tok in lowered for tok in ("anthropic", "claude")) or (
+        alpha_tokens & _ANTHROPIC_ALIAS_TOKENS
+    ):
+        matches.append("anthropic")
     if any(tok in lowered for tok in ("openai", "gpt", "codex")) or re.search(
         r"(?:^|[/:\-_])o[134](?:$|[/:\-_.\d])", lowered
     ):
-        return "openai"
-    if any(tok in lowered for tok in ("google", "gemini", "gemma")):
-        return "google"
-    if any(tok in lowered for tok in ("meta", "llama")):
-        return "meta"
+        matches.append("openai")
+    if any(tok in lowered for tok in ("google", "gemini", "gemma", "antigravity")):
+        matches.append("google")
+    if "llama" in lowered or (alpha_tokens & {"meta", "muse"}):
+        matches.append("meta")
     if any(tok in lowered for tok in ("zhipu", "glm", "z-ai", "zai", "chatglm")):
-        return "zhipu"
+        matches.append("zhipu")
     if "grok" in alpha_tokens or "xai" in alpha_tokens or re.search(
         r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])", lowered
     ):
-        return "xai"
-    if "muse" in alpha_tokens:
-        return "meta"
+        matches.append("xai")
     if "deepseek" in alpha_tokens:
-        return "deepseek"
+        matches.append("deepseek")
+    if len(matches) == 1:
+        return matches[0]
     return "unknown"
+
+
+# Backwards-compatible private alias kept for internal callers/tests.
+_infer_family_from_model = infer_family_from_model
 
 
 _BUILTIN_MODEL_ENV: Mapping[str, str] = {
