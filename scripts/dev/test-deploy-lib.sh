@@ -981,6 +981,113 @@ SH
 ) && ok "deploy-wave3a.sh enforces loaded state pre-ff and pre-restart" \
   || bad "deploy-wave3a.sh loaded enforcement"
 
+# ── DEPLOY_LIB_REFUSE_UNLOADED=1 prevents unloaded bootstrap in real deploy_lib_restart_service ──
+(
+  set -euo pipefail
+  . "$LIB"
+  RU="$SB/refuse-unloaded"
+  mkdir -p "$RU/state"
+  export UNITARES_DEPLOY_STATE_DIR="$RU/state"
+  PLIST="$RU/wave3a.plist"
+  printf '<plist version="1.0"><dict><key>Label</key><string>com.unitares.wave3a-handlers</string></dict></plist>\n' > "$PLIST"
+  TRACE="$RU/trace"
+  export RU_TRACE="$TRACE" RU_PRINT_COUNT_FILE="$RU/print-count"
+  sleep() { :; }
+
+  # Case A: unloaded before deploy_lib_restart_service -> refuses without bootstrap,
+  # and consumes DEPLOY_LIB_REFUSE_UNLOADED in the caller shell so subsequent calls do not inherit it.
+  : > "$TRACE"
+  launchctl() {
+    echo "launchctl:$*" >> "$RU_TRACE"
+    return 113
+  }
+  export -f launchctl sleep
+  set +e
+  DEPLOY_LIB_REFUSE_UNLOADED=1
+  deploy_lib_restart_service t gui/501 com.unitares.wave3a-handlers "$PLIST" >"$RU/case-a.out" 2>&1
+  rc=$?
+  set -e
+  out="$(cat "$RU/case-a.out")"
+  [[ "$rc" -ne 0 ]] || exit 1
+  [[ "$out" == *"refusing to bootstrap an operator-gated service"* ]] || exit 2
+  [[ -z "${DEPLOY_LIB_REFUSE_UNLOADED:-}" ]] || exit 3
+  ! grep -q '^launchctl:bootstrap ' "$TRACE" || exit 4
+
+  # Case B: plist changed, job is loaded at launchctl print, then unloads before bootout ->
+  # bootout fails and print confirms absent -> refuses without bootstrap.
+  printf 'stale-hash\n' > "$RU/state/com.unitares.wave3a-handlers.plist.sha256"
+  : > "$TRACE"
+  echo 0 > "$RU_PRINT_COUNT_FILE"
+  launchctl() {
+    echo "launchctl:$*" >> "$RU_TRACE"
+    case "$1" in
+      print)
+        local n
+        n="$(cat "$RU_PRINT_COUNT_FILE")"
+        n=$((n + 1))
+        echo "$n" > "$RU_PRINT_COUNT_FILE"
+        [ "$n" -eq 1 ] && return 0 || return 113
+        ;;
+      bootout) return 3 ;;
+      *) return 0 ;;
+    esac
+  }
+  export -f launchctl
+  set +e
+  DEPLOY_LIB_REFUSE_UNLOADED=1
+  deploy_lib_restart_service t gui/501 com.unitares.wave3a-handlers "$PLIST" >"$RU/case-b.out" 2>&1
+  rc=$?
+  set -e
+  out="$(cat "$RU/case-b.out")"
+  [[ "$rc" -ne 0 ]] || exit 5
+  [[ "$out" == *"unloaded before reload"* ]] || exit 6
+  ! grep -q '^launchctl:bootstrap ' "$TRACE" || exit 7
+
+  # Case C: real deploy-wave3a.sh + real deploy-lib.sh — job unloads AFTER
+  # require_wave3a_loaded's second print and BEFORE deploy_lib_restart_service's print ->
+  # refuses without ever calling launchctl bootstrap.
+  W3R="$RU/real-wave3a"
+  mkdir -p "$W3R/ops" "$W3R/repo"
+  cp "$(dirname "$LIB")/deploy-wave3a.sh" "$LIB" "$W3R/ops/"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$W3R/ops/nudge-lease-plane.sh"
+  chmod +x "$W3R/ops/nudge-lease-plane.sh"
+  printf '<plist version="1.0"><dict><key>WorkingDirectory</key><string>%s</string></dict></plist>\n' "$W3R/deploy" > "$W3R/wave3a.plist"
+  git init -q -b master "$W3R/repo"
+  ( cd "$W3R/repo" && mkdir -p elixir/wave3a_handlers && echo x > elixir/wave3a_handlers/mix.exs && git add . && git -c commit.gpgsign=false commit -qm init )
+  git -C "$W3R/repo" remote add origin "$W3R/repo"
+  git -C "$W3R/repo" fetch -q origin master
+  git -C "$W3R/repo" worktree add -q --detach "$W3R/deploy" origin/master
+  : > "$TRACE"
+  echo 0 > "$RU_PRINT_COUNT_FILE"
+  launchctl() {
+    echo "launchctl:$*" >> "$RU_TRACE"
+    if [ "$1" = print ]; then
+      local n
+      n="$(cat "$RU_PRINT_COUNT_FILE")"
+      n=$((n + 1))
+      echo "$n" > "$RU_PRINT_COUNT_FILE"
+      # Calls 1 (pre-ff require_wave3a_loaded) and 2 (pre-restart require_wave3a_loaded)
+      # see the job loaded; call 3 (inside real deploy_lib_restart_service) sees it unloaded.
+      [ "$n" -le 2 ] && return 0 || return 113
+    fi
+    return 0
+  }
+  mix() { return 0; }
+  curl() { return 0; }
+  export -f launchctl mix curl
+  set +e
+  out="$(UNITARES_REPO="$W3R/repo" UNITARES_DEPLOY="$W3R/deploy" \
+    UNITARES_WAVE3A_PLIST="$W3R/wave3a.plist" UNITARES_DEPLOY_LOCK="$W3R/lock" \
+    UNITARES_DEPLOY_TREE_LOCK=none UNITARES_DEPLOY_STATE_DIR="$W3R/state" \
+    bash "$W3R/ops/deploy-wave3a.sh" 2>&1)"
+  rc=$?
+  set -e
+  [[ "$rc" -ne 0 ]] || exit 8
+  [[ "$out" == *"refusing to bootstrap an operator-gated service"* ]] || exit 9
+  ! grep -q '^launchctl:bootstrap ' "$TRACE" || exit 10
+) && ok "DEPLOY_LIB_REFUSE_UNLOADED refuses unloaded bootstrap (including mid-restart interleaving)" \
+  || bad "DEPLOY_LIB_REFUSE_UNLOADED guard"
+
 # ── deploy-apply.sh summary aligns every value at the same column ──
 (
   set -euo pipefail

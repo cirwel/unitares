@@ -65,9 +65,11 @@ echo "[deploy] compiling wave3a_handlers (MIX_ENV=prod; surfaces compile errors 
 ( cd "$DEPLOY/elixir/wave3a_handlers" && mix deps.get && MIX_ENV=prod mix compile )
 
 echo "[deploy] restarting $LABEL"
-# Re-verify immediately before restart so an operator unload during compile
-# cannot be undone by deploy_lib_restart_service's unloaded-bootstrap branch.
+# Re-verify immediately before restart AND enforce refusal inside the restart
+# helper so an operator unload during compile or right before restart cannot
+# enter deploy_lib_restart_service's unloaded-bootstrap branch.
 require_wave3a_loaded
+DEPLOY_LIB_REFUSE_UNLOADED=1
 if ! deploy_lib_restart_service "$TAG" "gui/$UID_NUM" "$LABEL" "$PLIST"; then
   echo "[deploy] FAILED — wave3a-handlers restart did not complete (see above)." >&2
   exit 1
