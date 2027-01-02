@@ -493,6 +493,55 @@ def test_in_place_edit_of_same_named_attestation_dropping_digest_blocks(pair):
     assert "only record of elsewhere/bot.py" in reason
 
 
+def test_in_place_edit_of_newest_or_metadata_attestation_still_blocks(pair):
+    src, dst = pair
+    _skill(src, "a", date="2026-09-01", body="v2")
+    _skill(dst, "a", date="2026-09-01", body="v1")
+    dst_att = dst / ".attestations" / "a" / "20260924T000000000000Z-aaaaaaaa.json"
+    src_att = src / ".attestations" / "a" / "20260924T000000000000Z-aaaaaaaa.json"
+    dst_att.parent.mkdir(parents=True)
+    src_att.parent.mkdir(parents=True)
+    dst_att.write_text('{"verified_date": "2026-09-24", "source_digests": {"unitares/x.py": "1111"}}\n')
+    src_att.write_text('{"verified_date": "2026-09-20", "source_digests": {"unitares/x.py": "2222"}}\n')
+    reasons = [r for r in regressions(src, dst) if "20260924T000000000000Z-aaaaaaaa.json" in r]
+    assert len(reasons) == 1
+    assert "modified in place" in reasons[0]
+
+
+def test_malformed_json_and_json_directory_in_canonical_do_not_hide_newer_mirror_record(pair):
+    src, dst = pair
+    _skill(src, "a", date="2026-09-01", body="same")
+    _skill(dst, "a", date="2026-09-01", body="same")
+    src_dir = src / ".attestations" / "a"
+    src_dir.mkdir(parents=True)
+    # Neither a directory nor malformed JSON may inflate src_newest.
+    (src_dir / "20990101T000000000000Z-dir.json").mkdir()
+    (src_dir / "20990101T000000000000Z-bad.json").write_text("{not json\n")
+    _attest(dst, "a", "20260924T101010123456Z-bbbbbbbb.json")
+    [reason] = regressions(src, dst)
+    assert "20260924T101010123456Z-bbbbbbbb.json" in reason
+    assert "newer than any canonical record" in reason
+
+
+def test_unreadable_mirror_attestation_fails_closed(pair):
+    import os
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 000")
+    src, dst = pair
+    _skill(src, "a", date="2026-09-01", body="same")
+    _skill(dst, "a", date="2026-09-01", body="same")
+    _attest(src, "a", "20260924T000000000000Z-cccccccc.json")
+    _attest(dst, "a", "20260920T000000000000Z-aaaaaaaa.json")
+    bad = dst / ".attestations" / "a" / "20260920T000000000000Z-aaaaaaaa.json"
+    bad.chmod(0)
+    try:
+        [reason] = regressions(src, dst)
+        assert "20260920T000000000000Z-aaaaaaaa.json" in reason
+        assert "unreadable" in reason
+    finally:
+        bad.chmod(0o644)
+
+
 def _ref(root: Path, skill: str, name: str, body: str) -> Path:
     rdir = root / skill / "references"
     rdir.mkdir(parents=True, exist_ok=True)

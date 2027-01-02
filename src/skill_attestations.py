@@ -52,7 +52,7 @@ def load_attestations(skills_root: Path, name: str) -> list[dict]:
     if not adir.is_dir():
         return []
     records: list[dict] = []
-    for path in sorted(adir.glob("*.json"), reverse=True):
+    for path in sorted((p for p in adir.glob("*.json") if p.is_file()), reverse=True):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -108,15 +108,19 @@ def find_attestation_regressions(
     cannot merge an attestation deletion or in-place edit that plugin sync
     would later refuse.
 
-    A record in ``dst`` blocks when it is missing from ``src`` (or differs in
-    bytes from ``src``'s same-named file) and either holds:
+    A record in ``dst`` blocks when any of the following holds:
 
+      * ``src`` holds a same-named file with differing bytes (attestations are
+        immutable append-only records; in-place edits are refused, naming any
+        dropped current-text source digests when applicable);
       * it is missing from ``src`` and lexically NEWER than ``src``'s newest
-        record for that skill (names lead with a microsecond UTC timestamp, so
-        name order is time order);
-      * it certified ``src``'s CURRENT skill text (its ``skill_digest`` matches
-        ``src``'s ``SKILL.md``) and records a ``(source, digest)`` pair that no
-        record in ``src`` for that text records.
+        valid attestation record for that skill (names lead with a microsecond
+        UTC timestamp, so name order is time order);
+      * it is missing from ``src``, certified ``src``'s CURRENT skill text (its
+        ``skill_digest`` matches ``src``'s ``SKILL.md``), and records a
+        ``(source, digest)`` pair that no record in ``src`` for that text
+        records;
+      * either side's ``SKILL.md`` or attestation file cannot be read.
 
     Older records in ``dst`` that no longer carry uncovered current-text
     evidence are safe to remove (the exact set ``--prune`` deletes). A skill
@@ -131,24 +135,51 @@ def find_attestation_regressions(
         src_md = src / adir.name / "SKILL.md"
         if not src_md.exists():
             continue
-        src_dir = src / ATTESTATIONS_DIR / adir.name
-        src_files = {p.name: p for p in src_dir.glob("*.json")} if src_dir.is_dir() else {}
-        src_newest = max(src_files, default="")
         try:
             current = skill_text_digest(src_md) if src_md.is_file() else None
         except OSError:
-            current = None
+            blocked.append((
+                adir.name,
+                "SKILL.md",
+                f"{adir.name}: {src_label} SKILL.md is unreadable, cannot compare",
+            ))
+            continue
+        src_dir = src / ATTESTATIONS_DIR / adir.name
+        src_files = (
+            {p.name: p for p in src_dir.glob("*.json") if p.is_file()}
+            if src_dir.is_dir() else {}
+        )
+        valid_src_records: list[dict] = []
+        valid_src_names: list[str] = []
+        for name, path in sorted(src_files.items(), reverse=True):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and isinstance(data.get("source_digests"), dict):
+                valid_src_records.append(data)
+                valid_src_names.append(name)
+        src_newest = max(valid_src_names, default="")
         covered: set[tuple[str, str]] = set()
-        for record in certified_attestations(load_attestations(src, adir.name), current):
+        for record in certified_attestations(valid_src_records, current):
             covered |= _attestation_pairs(record)
-        for dst_file in sorted(adir.glob("*.json")):
+        for dst_file in sorted(p for p in adir.glob("*.json") if p.is_file()):
             src_match = src_files.get(dst_file.name)
+            modified_in_place = False
             if src_match is not None:
                 try:
-                    if src_match.read_bytes() == dst_file.read_bytes():
-                        continue
+                    dst_bytes = dst_file.read_bytes()
+                    src_bytes = src_match.read_bytes()
                 except OSError:
-                    pass
+                    blocked.append((
+                        adir.name,
+                        dst_file.name,
+                        f"{adir.name}: {dst_label} attestation {dst_file.name} is unreadable, cannot compare",
+                    ))
+                    continue
+                if src_bytes == dst_bytes:
+                    continue
+                modified_in_place = True
             elif dst_file.name > src_newest:
                 blocked.append((
                     adir.name,
@@ -157,21 +188,39 @@ def find_attestation_regressions(
                     f"{src_label} record",
                 ))
                 continue
-            if current is None:
+            if not modified_in_place and current is None:
                 continue
             try:
                 record = json.loads(dst_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(record, dict) or record.get("skill_digest") != current:
-                continue
-            lost = sorted(src_name for src_name, _ in _attestation_pairs(record) - covered)
-            if lost:
+            except OSError:
                 blocked.append((
                     adir.name,
                     dst_file.name,
-                    f"{adir.name}: {dst_label} attestation {dst_file.name} certifies the current "
-                    f"skill text and is the only record of {', '.join(lost)}",
+                    f"{adir.name}: {dst_label} attestation {dst_file.name} is unreadable, cannot compare",
+                ))
+                continue
+            except ValueError:
+                record = None
+            if (
+                current is not None
+                and isinstance(record, dict)
+                and record.get("skill_digest") == current
+            ):
+                lost = sorted(src_name for src_name, _ in _attestation_pairs(record) - covered)
+                if lost:
+                    blocked.append((
+                        adir.name,
+                        dst_file.name,
+                        f"{adir.name}: {dst_label} attestation {dst_file.name} certifies the current "
+                        f"skill text and is the only record of {', '.join(lost)}",
+                    ))
+                    continue
+            if modified_in_place:
+                blocked.append((
+                    adir.name,
+                    dst_file.name,
+                    f"{adir.name}: {dst_label} attestation {dst_file.name} was modified in place "
+                    "(attestations are append-only)",
                 ))
     return blocked
 

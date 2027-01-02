@@ -494,3 +494,24 @@ def test_checker_fails_closed_under_sabotage(checker, tmp_path, monkeypatch, cap
 
     assert checker.main() == 1
     assert "❌" in capsys.readouterr().out
+
+
+def test_smoke_job_pins_depth2_and_fail_closed_merged_skill_freshness():
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    smoke = workflow["jobs"]["smoke"]
+    checkout = next(s for s in smoke["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout.get("with", {}).get("fetch-depth") == 2
+
+    freshness = next(
+        s for s in smoke["steps"] if "check-skill-freshness.sh" in str(s.get("run", ""))
+    )
+    run_text = freshness["run"]
+    assert "check-skill-freshness.sh --merged-with HEAD^1" in run_text
+    assert "else" not in run_text
+
+    # Shard legs do not run skill freshness and should not pay for depth-2 checkouts.
+    shard = workflow["jobs"]["test_shard"]
+    shard_checkout = next(
+        s for s in shard["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert "fetch-depth" not in shard_checkout.get("with", {})

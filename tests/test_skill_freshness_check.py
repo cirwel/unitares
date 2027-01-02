@@ -1457,3 +1457,24 @@ def test_merged_with_head_parent_works_in_shallow_depth2_merge_checkout(tmp_path
     assert res.returncode == 1
     assert "Attestation regression against HEAD^1" in res.stdout
     assert base_att.name in res.stdout
+    # CI HEAD^1 hint points developers to origin/master rather than local HEAD^1.
+    assert f"git checkout origin/master -- skills/.attestations/demo/{base_att.name}" in res.stdout
+
+
+def test_merged_with_allows_removing_an_entire_skill(tmp_path: Path):
+    repo, skill_dir, _ = _init_attestation_repo(tmp_path)
+    git = lambda *args: subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    )
+    git("checkout", "-b", "remove-skill")
+    import shutil
+    shutil.rmtree(skill_dir)
+    shutil.rmtree(repo / "skills" / ".attestations" / "demo")
+    git("add", "-A")
+    git("commit", "-m", "remove demo skill")
+
+    merged = subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--merged-with", "master"],
+        capture_output=True, text=True,
+    )
+    assert merged.returncode == 0, merged.stdout + merged.stderr
