@@ -2148,7 +2148,7 @@ class TestListTools:
                  "list_tools": None,
                  "consult": None,
                  "request_review": None,
-                 "call_model": None,
+                 "delegate_inference": None,
              }), \
              patch("src.tool_modes.TOOL_TIERS", {
                  "essential": {
@@ -2158,7 +2158,7 @@ class TestListTools:
                      "consult",
                      "request_review",
                  },
-                 "common": {"health_check", "call_model"},
+                 "common": {"health_check", "delegate_inference"},
                  "advanced": set(),
              }), \
              patch("src.tool_modes.TOOL_OPERATIONS", {
@@ -2168,11 +2168,11 @@ class TestListTools:
                  "list_tools": "read",
                  "consult": "read",
                  "request_review": "write",
-                 "call_model": "read",
+                 "delegate_inference": "read",
              }), \
              patch("src.tool_modes.LITE_MODE_TOOLS", {
                  "onboard", "process_agent_update", "list_tools", "health_check",
-                 "consult", "request_review", "call_model",
+                 "consult", "request_review", "delegate_inference",
              }), \
              patch("src.mcp_handlers.tool_stability.list_all_aliases", return_value={}), \
              patch("src.mcp_handlers.decorators.get_tool_timeout", return_value=10.0), \
@@ -2188,7 +2188,7 @@ class TestListTools:
             assert data["shown"] > 0
             assert all(set(tool) == {"name"} for tool in data["tools"])
             names = [tool["name"] for tool in data["tools"]]
-            assert names.index("consult") < names.index("call_model")
+            assert names.index("consult") < names.index("delegate_inference")
             assert "workflows" not in data
             assert "signatures" not in data
             assert "getting_started_path" not in data

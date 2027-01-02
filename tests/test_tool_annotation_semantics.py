@@ -450,12 +450,13 @@ def test_the_audit_writing_read_set_still_contains_both_searches():
     """Guards the guard: the reachability derivation must still find the searches.
 
     ``search_shared_memory`` reaches the writer as the workflow alias for
-    ``knowledge(action='search')``; ``search_knowledge_graph`` is the raw tool
-    behind the same handler. If either drops out of the derived set, the test
+    ``knowledge(action='search')``, and ``knowledge`` is the router behind
+    the same handler (the pruned ``search_knowledge_graph`` name delegated
+    to it too). If either drops out of the derived set, the test
     above passes while guarding less than it did.
     """
     reached = audit_writing_read_tools()
-    for name in ("search_shared_memory", "search_knowledge_graph"):
+    for name in ("search_shared_memory", "knowledge"):
         assert name in reached, (
             f"{name} no longer resolves to a handler that reaches "
             f"_broadcast_knowledge_read; derived set was {sorted(reached)}"

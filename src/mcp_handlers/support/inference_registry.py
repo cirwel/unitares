@@ -25,8 +25,8 @@ implementation status in the same change.
 about traffic. This registry does not see all inference: ``llm_delegation.py``
 opens the Ollama endpoint directly for the dialectic, knowledge-synthesis, and
 check-in-coaching paths, none of which take a ``host_id`` or consult this
-module. So ``ollama:local`` carries ``["call_model", "consult"]`` — the tools that will
-accept it as an argument — and that is not a claim that ``call_model`` is the
+module. So ``ollama:local`` carries ``["consult"]`` — the tool that will
+accept it as an argument — and that is not a claim that ``consult`` is the
 only code reaching Ollama. Do not "fix" it to enumerate those callers; that
 would answer a question no caller of this registry is asking.
 """
@@ -308,7 +308,7 @@ def _static_hosts(
             # host_id="ollama:local" forces privacy='local', so an endpoint
             # that classifies external cannot be selected by host id; the
             # record says so instead of advertising a call that is refused.
-            accepts_host_id_from=["call_model", "consult"] if local_route_is_local else [],
+            accepts_host_id_from=["consult"] if local_route_is_local else [],
             # Each problem the record has is named: an operator who fixes
             # one must not find the host still unusable without a reason.
             notes=(
@@ -326,8 +326,8 @@ def _static_hosts(
                 if local_route_is_local
                 else "The configured model endpoint classifies external, so "
                 "host_id='ollama:local' (which requests local privacy) is refused. "
-                "Reach it with consult(privacy='cloud_allowed') or the deprecated "
-                "call_model(provider='ollama', privacy='auto' or 'cloud'), or reclassify it "
+                "Reach it with consult(privacy='cloud_allowed') without a host_id, "
+                "or reclassify it "
                 "with UNITARES_MODEL_LOCAL_HOSTS or UNITARES_TRUSTED_NETWORKS."
                 + (
                     ""
@@ -350,7 +350,7 @@ def _static_hosts(
             capabilities=["reasoning", "generation", "analysis"],
             models=["deepseek-ai/DeepSeek-R1:fastest", "Qwen/Qwen2.5-72B-Instruct:fastest"],
             implementation_status="active",
-            accepts_host_id_from=["call_model", "consult"],
+            accepts_host_id_from=["consult"],
             cooldown=hf_cooldown,
             notes=(
                 "Requires HF_TOKEN or HUGGINGFACE_TOKEN in the server environment. "
@@ -387,7 +387,7 @@ def _static_hosts(
                 "Agent-callable through consult or delegate_inference. Subscription-backed "
                 "Codex served ASYNC via the agent-orchestrator (or, under the `unitares` "
                 "command, by this server itself), not the sync "
-                "call_model path. Requires "
+                "consult path. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, a codex CLI (PATH, "
                 "~/.local/bin/codex, or UNITARES_CODEX_CLI) authenticated "
                 "against the operator's ChatGPT subscription, and "
@@ -432,7 +432,7 @@ def _static_hosts(
                 "Claude (`claude -p`) runs with safe mode, no tools, and no "
                 "session persistence via the agent-orchestrator (or, under the "
                 "`unitares` command, by this server itself); it is not on "
-                "the synchronous call_model path. Requires "
+                "the synchronous consult path. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, an authenticated Claude CLI "
                 "(PATH, ~/.local/bin/claude, or UNITARES_CLAUDE_CLI), and "
                 "AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it. Exact provider-reported model "
@@ -718,8 +718,8 @@ def host_for_routed_provider(provider: str) -> dict[str, Any]:
         privacy_class="unknown",
         cost_class="unknown",
         implementation_status="unregistered",
-        # This branch only runs on a provider call_model already routed, so it is
+        # This branch only runs on a provider consult already routed, so it is
         # reachable by construction even though the catalog does not list it.
-        accepts_host_id_from=["call_model"],
+        accepts_host_id_from=["consult"],
         notes="Provider was routed but is not registered in the inference host catalog.",
     ).to_dict()

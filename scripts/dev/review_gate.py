@@ -1970,10 +1970,13 @@ KNOWN_PROVIDERS = {"codex", "claude", "antigravity"}
 # Compatibility inventory for callers importing the old name. Alphabetical
 # display order only: no execution path uses its first entry as a default.
 PROVIDER_ORDER = tuple(sorted(KNOWN_PROVIDERS))
-# Reviewers that need an extra operator-installed CLI count only when it is on
-# PATH; codex and claude keep their behaviour (a missing CLI is an UNREVIEWED
-# launch failure with a cooldown, not a silent skip).
-OPTIONAL_CLI = {"antigravity": "agy"}
+# Every local CLI reviewer counts as an automatic candidate only while its
+# binary is on PATH, so uninstalling or installing a harness adapts without
+# editing review_providers.json. An explicit --reviewer <provider> still runs
+# and reports an UNREVIEWED launch failure with a cooldown if missing; a
+# host with native_enabled() can still dispatch first-pass native Codex in
+# cmd_sweep without a local codex binary.
+OPTIONAL_CLI = {"antigravity": "agy", "claude": "claude", "codex": "codex"}
 # Antigravity reviews from a temporary workspace holding the diff and the
 # changed files, read with its file tool (no grant needed inside its own
 # workspace). The material used to ride inline in ONE argv element, which Linux
@@ -7091,18 +7094,22 @@ def cmd_sweep(args) -> int:
                 print(f"[sweep] PR #{n}: skipping Antigravity pin {agy_model_name()!r}. "
                       "Antigravity requires an eligible model pin.")
                 usable = [provider for provider in usable if provider != "antigravity"]
-            # A cooled local CLI can still request native Codex once on a
-            # first pass. Follow-ups run locally and cannot use that route.
+            # A cooled or absent local Codex CLI can still request native Codex
+            # once on a first pass while Codex is not disabled. Follow-ups run
+            # locally and cannot use that route.
             request_marker = f"<!-- {NATIVE_REQUEST} head={head} key={key} -->"
+            native_codex_ready = (
+                "codex" not in disabled_providers()
+                and native_enabled()
+                and not snapshot.unavailable_reason and not snapshot.completed
+                and not native_request_state(comments, request_marker)[1]
+                and not followup_candidate(f"origin/{base}", head, key,
+                                           comments, snapshot.records)
+            )
             reviewer = next((provider for provider in choices
-                             if provider in usable
-                             and not _skips_author_family(provider, authored_by)
-                             and (not provider_cooldown(provider)
-                                  or (provider == "codex" and native_enabled()
-                                      and not snapshot.unavailable_reason and not snapshot.completed
-                                      and not native_request_state(comments, request_marker)[1]
-                                      and not followup_candidate(f"origin/{base}", head, key,
-                                                                 comments, snapshot.records)))
+                             if not _skips_author_family(provider, authored_by)
+                             and ((provider in usable and not provider_cooldown(provider))
+                                  or (provider == "codex" and native_codex_ready))
                              and failed_runs(comments, key, provider) < SWEEP_MAX_FAILED), None)
         if reviewer is None:
             outside = " outside the author's family" if authored_by else ""
@@ -7110,7 +7117,7 @@ def cmd_sweep(args) -> int:
             continue
         via = f"{reviewer} ({lane_model})" if lane_model else reviewer
         reason = f"needs required family via {via}" if required_family else f"needs review via {via}"
-        print(f"[sweep] PR #{n} ({p['headRefName']}) {reason} for {key[:12]}")
+        print(f"[sweep] PR #{n} ({p['headRefName']}) {reason} for {key[:12]}", flush=True)
         candidates += 1
         if args.dry_run:
             continue

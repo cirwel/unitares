@@ -2277,10 +2277,13 @@ async def _apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, 
         payload = json.loads(result[0].text)
         if not isinstance(payload, dict):
             return result
-        # A receipt_only answer is already small, and its assessment status is
-        # what was asked for. The envelope would drop that status, and would
-        # tell a caller whose check-in was not found to keep its receipt.
-        if name == "process_agent_update" and payload.get("receipt_only") is True:
+        # A receipt_only or reconciled answer is already small, and its
+        # assessment status/result is what was asked for. The envelope would
+        # drop that status, and would tell a caller whose check-in was not
+        # found to keep its receipt.
+        if name == "process_agent_update" and (
+            payload.get("receipt_only") is True or payload.get("reconciled") is True
+        ):
             return _refusal_with_friendly_tool(payload, invoked, result)
         checkpoint_error = (
             name == "process_agent_update"

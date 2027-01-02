@@ -636,6 +636,169 @@ async def list_agents(
     return agents
 
 
+def _prepare_agent_state_row_payload(
+    agent_id: str,
+    *,
+    E: float,
+    regime: str,
+    health_status: str = "unknown",
+    risk_score: Optional[float] = None,
+    phi: Optional[float] = None,
+    verdict: Optional[str] = None,
+    action: Optional[str] = None,
+    provenance_context: Optional[Mapping[str, Any]] = None,
+    epistemic_class: Optional[str] = "agent_report",
+    behavioral_eisv: Optional[Mapping[str, Any]] = None,
+    sensor_eisv_source: Optional[str] = None,
+    eisv_telemetry: Optional[Mapping[str, Any]] = None,
+    coherence_form: Optional[str] = None,
+    eisv_instrument: Optional[Mapping[str, Any]] = None,
+    report_excerpt: Optional[str] = None,
+    stated_confidence: Optional[Mapping[str, Any]] = None,
+    ode_controller: Optional[Mapping[str, Any]] = None,
+) -> tuple[str, Dict[str, Any]]:
+    """Coerce regime and construct the canonical state_json payload for core.agent_state."""
+    allowed_regimes = {
+        'nominal', 'warning', 'critical', 'recovery',
+        'EXPLORATION', 'CONVERGENCE', 'DIVERGENCE', 'STABLE',
+        'TRANSITION', 'unknown'
+    }
+    db_regime = regime if regime in allowed_regimes else 'unknown'
+    regime_was_coerced = db_regime != regime
+    if regime_was_coerced and regime not in _WARNED_REGIMES:
+        if len(_WARNED_REGIMES) < _WARNED_REGIMES_MAX:
+            _WARNED_REGIMES.add(regime)
+        logger.warning(
+            "regime %r not in allowed set (schema CHECK), coerced to %r; "
+            "raw value preserved at state_json.regime_raw. "
+            "Further occurrences of this value are not logged. "
+            "First seen for agent %s.",
+            regime,
+            db_regime,
+            agent_id[:8],
+        )
+
+    state_json: Dict[str, Any] = {
+        "E": E,
+        "health_status": health_status,
+    }
+    if regime_was_coerced:
+        state_json["regime_raw"] = regime
+    if risk_score is not None:
+        state_json["risk_score"] = risk_score
+        state_json["risk_score_source"] = "resolved"
+    if phi is not None:
+        state_json["phi"] = phi
+    if verdict is not None:
+        state_json["verdict"] = verdict
+    if action is not None:
+        state_json["action"] = action
+    if provenance_context:
+        state_json["provenance_context"] = dict(provenance_context)
+    if epistemic_class is not None:
+        state_json["epistemic_class"] = epistemic_class
+    if behavioral_eisv:
+        state_json["behavioral_eisv"] = dict(behavioral_eisv)
+    if stated_confidence:
+        state_json["stated_confidence"] = dict(stated_confidence)
+    if sensor_eisv_source is not None:
+        state_json["sensor_eisv_source"] = sensor_eisv_source
+    if coherence_form is not None:
+        state_json["coherence_form"] = coherence_form
+    if eisv_telemetry:
+        state_json["eisv_telemetry"] = dict(eisv_telemetry)
+    if eisv_instrument:
+        state_json["eisv_instrument"] = dict(eisv_instrument)
+    if report_excerpt:
+        state_json["report_excerpt"] = report_excerpt
+    if ode_controller:
+        state_json["ode_controller"] = dict(ode_controller)
+    return db_regime, state_json
+
+
+async def commit_checkpoint_assessment(
+    agent_id: str,
+    *,
+    checkpoint_id: str,
+    assessor: str,
+    claim_token: str,
+    expected_generation: int,
+    E: float,
+    I: float,
+    S: float,
+    V: float,
+    regime: str,
+    coherence: float,
+    health_status: str = "unknown",
+    risk_score: Optional[float] = None,
+    phi: Optional[float] = None,
+    verdict: Optional[str] = None,
+    action: Optional[str] = None,
+    provenance_context: Optional[Mapping[str, Any]] = None,
+    epistemic_class: Optional[str] = "agent_report",
+    behavioral_eisv: Optional[Mapping[str, Any]] = None,
+    sensor_eisv_source: Optional[str] = None,
+    eisv_telemetry: Optional[Mapping[str, Any]] = None,
+    coherence_form: Optional[str] = None,
+    eisv_instrument: Optional[Mapping[str, Any]] = None,
+    report_excerpt: Optional[str] = None,
+    stated_confidence: Optional[Mapping[str, Any]] = None,
+    ode_controller: Optional[Mapping[str, Any]] = None,
+    prediction: Optional[Mapping[str, Any]] = None,
+    pause_effect: Optional[Mapping[str, Any]] = None,
+    update_count_effect: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Atomically commit state row, optional advertised prediction, pause/update-count accounting, and fenced delivery completion."""
+    await _ensure_db_ready()
+    db = get_db()
+    identity = await db.get_identity(agent_id)
+    if not identity:
+        raise ValueError(f"Agent '{agent_id}' not found")
+    db_regime, state_json = _prepare_agent_state_row_payload(
+        agent_id,
+        E=E,
+        regime=regime,
+        health_status=health_status,
+        risk_score=risk_score,
+        phi=phi,
+        verdict=verdict,
+        action=action,
+        provenance_context=provenance_context,
+        epistemic_class=epistemic_class,
+        behavioral_eisv=behavioral_eisv,
+        sensor_eisv_source=sensor_eisv_source,
+        eisv_telemetry=eisv_telemetry,
+        coherence_form=coherence_form,
+        eisv_instrument=eisv_instrument,
+        report_excerpt=report_excerpt,
+        stated_confidence=stated_confidence,
+        ode_controller=ode_controller,
+    )
+    commit_kwargs: Dict[str, Any] = {
+        "checkpoint_id": checkpoint_id,
+        "assessor": assessor,
+        "claim_token": claim_token,
+        "expected_generation": expected_generation,
+        "state_row": {
+            "identity_id": identity.identity_id,
+            "entropy": S,
+            "integrity": I,
+            "void": V,
+            "regime": db_regime,
+            "coherence": coherence,
+            "state_json": state_json,
+            "risk_score": risk_score,
+            "epistemic_class": epistemic_class,
+        },
+        "prediction": dict(prediction) if prediction is not None else None,
+    }
+    if pause_effect is not None:
+        commit_kwargs["pause_effect"] = dict(pause_effect)
+    if update_count_effect is not None:
+        commit_kwargs["update_count_effect"] = dict(update_count_effect)
+    return await db.commit_checkpoint_assessment(**commit_kwargs)
+
+
 async def record_agent_state(
     agent_id: str,
     *,
@@ -659,6 +822,8 @@ async def record_agent_state(
     eisv_instrument: Optional[Mapping[str, Any]] = None,
     report_excerpt: Optional[str] = None,
     stated_confidence: Optional[Mapping[str, Any]] = None,
+    ode_controller: Optional[Mapping[str, Any]] = None,
+    checkpoint_id: Optional[str] = None,
 ) -> int:
     """
     Record agent EISV state to PostgreSQL.
@@ -680,135 +845,41 @@ async def record_agent_state(
     if not identity:
         raise ValueError(f"Agent '{agent_id}' not found")
 
-    # Map regime to allowed DB values.
-    #
-    # This set mirrors the CHECK constraint on core.agent_state.regime
-    # (schema.sql / migration 063) — the coercion below exists because an
-    # out-of-set value would otherwise fail the INSERT and take the check-in
-    # down with it. Widening this set therefore REQUIRES the matching migration
-    # to be applied first; see 063's ORDERING note.
-    #
-    # As of 063 the set includes all five basins the live detector
-    # (src/monitor_regime.py) can emit — TRANSITION ("S falling while I
-    # rising", i.e. recovering) was silently collapsed into 'nominal' for the
-    # entire pre-063 history of the table — plus 'unknown', the explicit
-    # coercion sink. 'nominal' was the old sink, and since it is also a
-    # legitimate bootstrap value, coerced rows were unrecognizable; 'unknown'
-    # has no other producer, so a row carrying it is a coercion event by
-    # construction. Pre-063 casualties remain identifiable as
-    # regime='nominal' AND synthetic IS NOT TRUE.
-    #
-    # The health-vocabulary fossils (warning/critical/recovery — zero rows
-    # ever) stay in the set until their retirement gets its own migration.
-    #
-    # Coercion is logged ONCE PER DISTINCT VALUE per process, not per
-    # check-in, and the raw value is preserved in state_json.regime_raw.
-    allowed_regimes = {
-        'nominal', 'warning', 'critical', 'recovery',
-        'EXPLORATION', 'CONVERGENCE', 'DIVERGENCE', 'STABLE',
-        'TRANSITION', 'unknown'
-    }
-    db_regime = regime if regime in allowed_regimes else 'unknown'
-    regime_was_coerced = db_regime != regime
-    if regime_was_coerced and regime not in _WARNED_REGIMES:
-        # Bounded so a pathological caller emitting unique strings cannot grow
-        # this without limit; past the cap we simply stop warning.
-        if len(_WARNED_REGIMES) < _WARNED_REGIMES_MAX:
-            _WARNED_REGIMES.add(regime)
-        logger.warning(
-            "regime %r not in allowed set (schema CHECK), coerced to %r; "
-            "raw value preserved at state_json.regime_raw. "
-            "Further occurrences of this value are not logged. "
-            "First seen for agent %s.",
-            regime,
-            db_regime,
-            agent_id[:8],
-        )
-
-    # Build state_json
-    state_json = {
-        "E": E,
-        "health_status": health_status,
-    }
-    if regime_was_coerced:
-        # Keep the original so a coerced row stays distinguishable from a row
-        # whose regime genuinely was 'nominal'.
-        state_json["regime_raw"] = regime
-    if risk_score is not None:
-        state_json["risk_score"] = risk_score
-        # This is the final risk paired with the persisted verdict/action, not
-        # the Φ-derived rolling telemetry kept in monitor.risk_history.
-        state_json["risk_score_source"] = "resolved"
-    if phi is not None:
-        state_json["phi"] = phi
-    if verdict is not None:
-        state_json["verdict"] = verdict
-    if action is not None:
-        state_json["action"] = action
-    if provenance_context:
-        state_json["provenance_context"] = dict(provenance_context)
-    if epistemic_class is not None:
-        state_json["epistemic_class"] = epistemic_class
-    # Persist the behavioral baseline alongside the ODE state so a JSON-snapshot
-    # loss + DB-hydrate restart restores baseline maturity instead of resetting
-    # it to update_count=0. Symmetric with the JSON path (PR #545); closes the
-    # hydrate gap that left the fleet permanently is_baselined=false (2026-06-03).
-    if behavioral_eisv:
-        state_json["behavioral_eisv"] = dict(behavioral_eisv)
-    # The agent's own stated-confidence history (src/stated_confidence.py), so
-    # the trace survives a restart. Display only: nothing computed reads it.
-    if stated_confidence:
-        state_json["stated_confidence"] = dict(stated_confidence)
-    # Which instrument produced this row's EISV: "physical" (caller published
-    # sensor_data["eisv"], e.g. Lumen's Pi) or "behavioral" (computed here from
-    # governance observables). phases.py gates the behavioral sensor on the
-    # absence of a caller-published reading, so the two are mutually exclusive
-    # per row — but the tag was set in-request and never persisted, leaving the
-    # branch unrecoverable from stored data. That made mixed-instrument cohorts
-    # indistinguishable from single-instrument ones in downstream analysis.
-    # Provenance only: nothing computed here reads this field.
-    if sensor_eisv_source is not None:
-        state_json["sensor_eisv_source"] = sensor_eisv_source
-    # Which coherence FORM produced the `coherence` column on this row:
-    # "legacy_tanh_v" (C(V)=0.5(1+tanh(C1*V)), the deployed default) or the
-    # grounded source ("manifold") when UNITARES_GROUNDING_APPLY is on. The two
-    # occupy different ranges — legacy is pinned near 0.49 by V's damping, the
-    # manifold form spans [0, ~0.91] — so an untagged history cannot tell them
-    # apart, and any threshold derived from mixed rows is derived from two
-    # different instruments. Provenance only: nothing computed here reads it.
-    # Absent on rows written before this shipped or on malformed paths where no
-    # coherence metric reached the grounding stage. Both grounding flags being
-    # off now correctly records "legacy_tanh_v" rather than omitting provenance.
-    if coherence_form is not None:
-        state_json["coherence_form"] = coherence_form
-    # Versioned measurement -> derivation -> policy -> enforcement provenance.
-    # Stored in append-only JSONB so rollout needs no migration and old rows
-    # remain explicitly identifiable by the key's absence.
-    if eisv_telemetry:
-        state_json["eisv_telemetry"] = dict(eisv_telemetry)
-    # Which instrument produced this row and how many of the monitor's
-    # check-ins have run under it (src/eisv_instrument.py). Analyses partition
-    # on it instead of on deploy times; absent on rows written before it shipped.
-    if eisv_instrument:
-        state_json["eisv_instrument"] = dict(eisv_instrument)
-    # A bounded, credential-scrubbed excerpt of the check-in's report text
-    # (src/report_excerpt.py), so the row keeps what the agent said beside the
-    # state it was given. The agent's own words, not a verified
-    # claim. Absent when retention is off or the check-in carried no text.
-    if report_excerpt:
-        state_json["report_excerpt"] = report_excerpt
-
-    state_id = await db.record_agent_state(
-        identity_id=identity.identity_id,
-        entropy=S,
-        integrity=I,
-        void=V,
-        regime=db_regime,
-        coherence=coherence,
-        state_json=state_json,
+    db_regime, state_json = _prepare_agent_state_row_payload(
+        agent_id,
+        E=E,
+        regime=regime,
+        health_status=health_status,
         risk_score=risk_score,
+        phi=phi,
+        verdict=verdict,
+        action=action,
+        provenance_context=provenance_context,
         epistemic_class=epistemic_class,
+        behavioral_eisv=behavioral_eisv,
+        sensor_eisv_source=sensor_eisv_source,
+        eisv_telemetry=eisv_telemetry,
+        coherence_form=coherence_form,
+        eisv_instrument=eisv_instrument,
+        report_excerpt=report_excerpt,
+        stated_confidence=stated_confidence,
+        ode_controller=ode_controller,
     )
+
+    record_kwargs: Dict[str, Any] = {
+        "identity_id": identity.identity_id,
+        "entropy": S,
+        "integrity": I,
+        "void": V,
+        "regime": db_regime,
+        "coherence": coherence,
+        "state_json": state_json,
+        "risk_score": risk_score,
+        "epistemic_class": epistemic_class,
+    }
+    if checkpoint_id is not None:
+        record_kwargs["checkpoint_id"] = str(checkpoint_id)
+    state_id = await db.record_agent_state(**record_kwargs)
 
     return state_id
 

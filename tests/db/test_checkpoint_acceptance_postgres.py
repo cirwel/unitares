@@ -62,8 +62,11 @@ class ConnectionProxy:
     async def fetchrow(self, sql, *args):
         if self.backend.timestamp and "INSERT INTO core.checkpoints " in sql:
             # Inject a database-recorded instant, not the authoritative order.
-            sql = sql.replace("report_excerpt, provenance)", "report_excerpt, provenance, recorded_at)")
-            sql = sql.replace("$8, $9::jsonb)", "$8, $9::jsonb, $10)")
+            sql = sql.replace(
+                "report_excerpt, provenance, retry_safe)",
+                "report_excerpt, provenance, retry_safe, recorded_at)",
+            )
+            sql = sql.replace("$8, $9::jsonb, $10)", "$8, $9::jsonb, $10, $11)")
             args = (*args, self.backend.timestamp)
         return await self.conn.fetchrow(sql, *args)
 
@@ -111,6 +114,7 @@ async def identities():
             "(SELECT checkpoint_id FROM core.checkpoints WHERE identity_id = ANY($1::bigint[]))", ids,
         )
         await conn.execute("DELETE FROM core.tactical_predictions WHERE agent_id = ANY($1::text[])", agents)
+        await conn.execute("DELETE FROM core.agent_state WHERE identity_id = ANY($1::bigint[])", ids)
         await conn.execute("DELETE FROM core.checkpoint_outbox WHERE identity_id = ANY($1::bigint[])", ids)
         await conn.execute(
             "UPDATE core.checkpoint_streams SET last_seq = 0, last_checkpoint_id = NULL WHERE identity_id = ANY($1::bigint[])", ids,
