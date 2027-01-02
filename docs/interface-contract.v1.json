@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.19.0",
+  "version": "4.1.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "8b46309f10c684dfe5c27d75f89f147269ee434c3b0f6c6da7fe36dbaf929ec3",
+  "surface_sha256": "971de34456dae81e443e1590480f391df09cabb329f686926355a92e9c2db761",
   "capabilities": [
     {
       "name": "start_session",
@@ -287,17 +287,6 @@
       }
     },
     {
-      "name": "search_knowledge_graph",
-      "implementation": "search_knowledge_graph",
-      "kind": "canonical_tool",
-      "input_schema_sha256": "0d7e4c110bcc44d3d17bfdb46c8e8fb59c190f04d25567d0e630bde7a4d757cd",
-      "transport_names": {
-        "mcp_streamable_http": "search_knowledge_graph",
-        "rest_v1_tools": "search_knowledge_graph",
-        "stdio": "search_knowledge_graph"
-      }
-    },
-    {
       "name": "leave_note",
       "implementation": "leave_note",
       "kind": "canonical_tool",
@@ -339,17 +328,6 @@
         "mcp_streamable_http": "consult",
         "rest_v1_tools": "consult",
         "stdio": "consult"
-      }
-    },
-    {
-      "name": "call_model",
-      "implementation": "call_model",
-      "kind": "canonical_tool",
-      "input_schema_sha256": "b900d9d4ccb2b6122d12ba16489b589c15bbfe96bb54d174167caf2e2bd2c699",
-      "transport_names": {
-        "mcp_streamable_http": "call_model",
-        "rest_v1_tools": "call_model",
-        "stdio": "call_model"
       }
     },
     {

@@ -184,9 +184,29 @@ def _is_check_in(name: str) -> bool:
 def _error_code(reply: Any) -> Optional[str]:
     try:
         payload = reply if isinstance(reply, dict) else json.loads(reply[0].text)
-        for name in ("error_code", "error_type", "status"):
-            if isinstance(payload.get(name), str):
-                return payload[name]
+        if not isinstance(payload, dict):
+            return None
+        for name in ("error_code", "error_type"):
+            value = payload.get(name)
+            if isinstance(value, str) and value:
+                return value
+        # Top-level `status` carries an assessment health label (e.g. "healthy")
+        # on normal success replies; only treat it as an error code when the
+        # reply is an explicit refusal/failure (such as strict-identity refusal).
+        status = payload.get("status")
+        if isinstance(status, str) and status and (
+            status == "identity_required"
+            or payload.get("refused") is True
+            or payload.get("success") is False
+        ):
+            return status
+        checkpoint = payload.get("checkpoint")
+        if isinstance(checkpoint, dict):
+            if checkpoint.get("status") == "unconfirmed":
+                return "unconfirmed"
+            assessment = checkpoint.get("assessment")
+            if isinstance(assessment, dict) and assessment.get("status") == "unconfirmed":
+                return "unconfirmed"
     except Exception:
         pass
     return None
@@ -198,7 +218,8 @@ def _outcome(ctx: Any, reply: Any, raised: Optional[BaseException]) -> Dict[str,
     if ctx is not None and ctx.arguments.get("receipt_only") is True:
         return {"result": "lookup"}
     receipt = getattr(ctx, "checkpoint_receipt", None)
-    assessed = getattr(ctx, "checkpoint_assessment_status", None) == "completed"
+    assessment_status = getattr(ctx, "checkpoint_assessment_status", None)
+    assessed = assessment_status == "completed"
     if raised is not None:
         code: Optional[str] = type(raised).__name__
     elif receipt is not None and (assessed or receipt.replayed):
@@ -206,6 +227,8 @@ def _outcome(ctx: Any, reply: Any, raised: Optional[BaseException]) -> Dict[str,
         code = None
     else:
         code = _error_code(reply)
+        if code is None and receipt is not None and assessment_status == "unconfirmed":
+            code = "unconfirmed"
     if receipt is not None:
         # Accepted says the ledger has it. A caller that was told of an error
         # shows as not assessed, with the error's code.
