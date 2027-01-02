@@ -1471,26 +1471,40 @@ def _strip_and_validate_simple_shell_script(script: str):
         words = shlex.split(trimmed)
     except ValueError:
         return None
-    if not words:
+    idx = _advance_wrapper_prefix(words)
+    if idx is None:
         return None
-    if words[0] == "exec":
-        words = words[1:]
-        while words and words[0].startswith("-") and words[0] != "--":
-            if words[0] == "-a":
-                words = words[2:]
-            else:
-                words = words[1:]
-        if words and words[0] == "--":
-            words = words[1:]
-    if not words:
-        return None
-    cmd0 = words[0]
-    if "=" in cmd0:
-        return None
-    base0 = os.path.basename(cmd0)
-    if base0 in SHELL_MUTATORS or base0 in SHELL_NAMES:
+    cmd0 = words[idx]
+    if "=" in cmd0 or os.path.basename(cmd0) in SHELL_MUTATORS:
         return None
     return trimmed
+
+def _advance_wrapper_prefix(words):
+    idx = 0
+    n = len(words)
+    progressed = True
+    while progressed and idx < n:
+        progressed = False
+        if words[idx] == "exec":
+            idx += 1
+            while idx < n and words[idx].startswith("-") and words[idx] != "--":
+                if words[idx] == "-a":
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < n and words[idx] == "--":
+                idx += 1
+            progressed = True
+        elif (
+            os.path.basename(words[idx]) == "docker-entrypoint.sh"
+            and idx + 1 < n
+            and not words[idx + 1].startswith("-")
+        ):
+            idx += 1
+            progressed = True
+    if idx >= n:
+        return None
+    return idx
 
 def _lookup_safe_var(name: str, env_map: dict, in_double: bool):
     val = env_map.get(name)
@@ -1506,8 +1520,7 @@ def expand_shell_script(script: str, env_map) -> str:
     clean = _strip_and_validate_simple_shell_script(script)
     if clean is None:
         sys.exit(2)
-    if env_map is None:
-        return clean
+    eff_env = env_map if env_map is not None else {}
     out = []
     n = len(clean)
     i = 0
@@ -1541,11 +1554,10 @@ def expand_shell_script(script: str, env_map) -> str:
                     j += 1
                 name = clean[i + 1:j]
                 end_idx = j
-            rep = _lookup_safe_var(name, env_map, in_double)
-            if rep is not None:
-                out.append(rep)
-            else:
-                out.append(clean[i:end_idx])
+            rep = _lookup_safe_var(name, eff_env, in_double)
+            if rep is None:
+                sys.exit(2)
+            out.append(rep)
             i = end_idx
             continue
         out.append(ch)
@@ -1559,7 +1571,7 @@ def tokenize_cmd(raw_cmd):
         try:
             return shlex.split(raw_cmd)
         except ValueError:
-            return raw_cmd.split()
+            sys.exit(2)
     if isinstance(raw_cmd, list):
         return [str(x) for x in raw_cmd]
     return []
@@ -1567,28 +1579,15 @@ def tokenize_cmd(raw_cmd):
 def combined_cmd_tokens(entrypoint, cmd):
     return tokenize_cmd(entrypoint) + tokenize_cmd(cmd)
 
-def unwrap_shell_tokens(raw_cmd, env_map=None):
+def unwrap_shell_tokens(raw_cmd, env_map=None, depth: int = 0):
+    if depth > 4:
+        sys.exit(2)
     tokens = tokenize_cmd(raw_cmd)
     if not tokens:
         return []
-    idx = 0
-    if tokens[0] == "exec":
-        idx = 1
-        while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "--":
-            if tokens[idx] == "-a":
-                idx += 2
-            else:
-                idx += 1
-        if idx < len(tokens) and tokens[idx] == "--":
-            idx += 1
-    if idx >= len(tokens):
+    idx = _advance_wrapper_prefix(tokens)
+    if idx is None:
         sys.exit(2)
-    if (
-        os.path.basename(tokens[idx]) == "docker-entrypoint.sh"
-        and idx + 1 < len(tokens)
-        and not tokens[idx + 1].startswith("-")
-    ):
-        idx += 1
     cmd0 = tokens[idx]
     if "=" in cmd0:
         sys.exit(2)
@@ -1617,7 +1616,7 @@ def unwrap_shell_tokens(raw_cmd, env_map=None):
                 if "o" in t[1:] or j + 1 >= len(tokens):
                     sys.exit(2)
                 expanded = expand_shell_script(tokens[j + 1], env_map)
-                return tokenize_cmd(expanded)
+                return unwrap_shell_tokens(tokenize_cmd(expanded), env_map, depth + 1)
             j += 1
             continue
         sys.exit(2)

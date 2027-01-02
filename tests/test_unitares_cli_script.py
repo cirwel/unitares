@@ -4836,6 +4836,19 @@ def test_harness_isolates_ambient_state_and_session_vars_and_fails_fast_on_sourc
             "/pgdata/sh",
             "/pgdata/sh",
         ),
+        # Nested entrypoint wrapper: sh -c "exec docker-entrypoint.sh sh -c 'exec postgres -D ...'"
+        (
+            [],
+            [
+                "sh",
+                "-c",
+                'exec docker-entrypoint.sh sh -c "exec postgres -D /pgdata/nested -c shared_preload_libraries=pg_stat_statements"',
+            ],
+            {"PGDATA": "/pgdata/old"},
+            ["PGDATA=/pgdata/old"],
+            "/pgdata/nested",
+            "/pgdata/nested",
+        ),
     ],
 )
 def test_shell_wrapper_expands_pgdata_env_refs_and_fails_closed_on_unknown(
@@ -4944,6 +4957,18 @@ def test_shell_wrapper_expands_pgdata_env_refs_and_fails_closed_on_unknown(
         (
             ["PGDATA=/pgdata/new", "postgres"],
             ["/usr/bin/env"],
+            {"PGDATA": "/pgdata/old"},
+        ),
+        # Unquoted multi-word $OPTS expansion could supply options and must fail closed (rc=2)
+        (
+            ["exec postgres $OPTS"],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/old", "OPTS": "-D /pgdata/new -c shared_preload_libraries=age"},
+        ),
+        # Unset non-flag $OPTS token in shell command must also fail closed (rc=2)
+        (
+            ["exec postgres $UNSET_OPTS"],
+            ["/bin/sh", "-c"],
             {"PGDATA": "/pgdata/old"},
         ),
         # Inline simple-command assignment prefix PGDATA=/new postgres -D "$PGDATA" -> fail closed
