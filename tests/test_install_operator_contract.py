@@ -358,7 +358,7 @@ def test_operator_surfaces_reflect_postgres_primary_optional_redis() -> None:
             assert phrase not in content, f"{relative} contains stale phrase {phrase!r}"
     for doc in (
         "docs/manual/06-operating.md",
-        "docs/dev/DRIFT_LEDGER.md",
+        "docs/UNIFIED_ARCHITECTURE.md",
         "docs/operations/database_architecture.md",
     ):
         assert "optional" in _read(doc).lower(), f"{doc} must describe Redis as optional"

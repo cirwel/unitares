@@ -698,30 +698,49 @@ class SessionMixin:
         session_key: str,
         *,
         ttl_seconds: Optional[int] = None,
+        expected_agent_uuid: Optional[str] = None,
     ) -> bool:
         """Slide expires_at forward on a live, non-permanent session binding.
 
         Permanent rows (expires_at IS NULL), expired rows (expires_at <= now()),
-        and unbind tombstones are intentionally untouched. Returns True iff a row
-        was updated.
+        and unbind tombstones are intentionally untouched. When
+        ``expected_agent_uuid`` is provided, only refreshes if that exact agent
+        still owns the binding (fencing deferred renewals against concurrent
+        rebind or unbind). Returns True iff a row was updated.
         """
         if ttl_seconds is None:
             from config.governance_config import GovernanceConfig
 
             ttl_seconds = int(GovernanceConfig.SESSION_TTL_SECONDS)
         async with self.acquire() as conn:
-            result = await conn.execute(
-                f"""
-                UPDATE core.session_bindings
-                SET expires_at = now() + ($2 * interval '1 second')
-                WHERE session_key = $1
-                  AND agent_uuid <> '{SESSION_UNBOUND_TOMBSTONE_UUID}'
-                  AND expires_at IS NOT NULL
-                  AND expires_at > now()
-                """,
-                session_key,
-                int(ttl_seconds),
-            )
+            if expected_agent_uuid is not None:
+                result = await conn.execute(
+                    f"""
+                    UPDATE core.session_bindings
+                    SET expires_at = now() + ($2 * interval '1 second')
+                    WHERE session_key = $1
+                      AND agent_uuid = $3
+                      AND agent_uuid <> '{SESSION_UNBOUND_TOMBSTONE_UUID}'
+                      AND expires_at IS NOT NULL
+                      AND expires_at > now()
+                    """,
+                    session_key,
+                    int(ttl_seconds),
+                    str(expected_agent_uuid),
+                )
+            else:
+                result = await conn.execute(
+                    f"""
+                    UPDATE core.session_bindings
+                    SET expires_at = now() + ($2 * interval '1 second')
+                    WHERE session_key = $1
+                      AND agent_uuid <> '{SESSION_UNBOUND_TOMBSTONE_UUID}'
+                      AND expires_at IS NOT NULL
+                      AND expires_at > now()
+                    """,
+                    session_key,
+                    int(ttl_seconds),
+                )
             return result == "UPDATE 1"
 
     # ------------------------------------------------------------------

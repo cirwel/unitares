@@ -8,6 +8,7 @@ cosmetic label, not an identity key.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 import asyncio
@@ -40,6 +41,14 @@ from config.governance_config import GovernanceConfig
 logger = get_logger(__name__)
 
 _PG_READ_TIMEOUT = 2.0
+
+# Request-scoped deferred session-renewal descriptor captured when
+# resolve_session_identity(..., refresh_activity=False) suppresses live writes
+# ahead of the centralized caller-proof exemption gate, then consumed by
+# refresh_resolved_session_activity(...) only if the call is admitted.
+_deferred_session_renewal_ctx: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "deferred_session_renewal", default=None
+)
 
 
 def _pg_session_primary_enabled() -> bool:
@@ -1201,39 +1210,66 @@ def _stamp_verified_token_proof(token_agent_uuid: str) -> None:
         pass
 
 
-async def _refresh_session_ttl(session_key: str) -> None:
+async def _refresh_session_ttl(
+    session_key: str,
+    *,
+    expected_agent_uuid: Optional[str] = None,
+) -> bool:
     """SLIDING TTL: refresh PostgreSQL binding expiry (and optional Redis expiry)
     on every session hit.
+
+    When ``expected_agent_uuid`` is provided under PostgreSQL-primary mode, the
+    PostgreSQL TTL refresh is fenced to rows still owned by that UUID so a
+    deferred renewal after a concurrent rebind or unbind cannot prolong or
+    resurrect a superseded binding, and optional Redis expiry is skipped when
+    PostgreSQL reports the binding no longer belongs to that owner.
 
     Best-effort side effect. Swallows errors so a transient refresh failure
     never turns a successful resume into a failure. Zero Redis calls when
     Redis is disabled.
     """
-    if _pg_session_primary_enabled():
+    pg_primary = _pg_session_primary_enabled()
+    pg_refreshed: Optional[bool] = None
+    if pg_primary:
         try:
+            from src.cache.session_cache import fn_accepts_kwarg
+
             db = get_db()
             refresh_pg = getattr(db, "refresh_session_binding_ttl", None)
             if callable(refresh_pg):
-                ref_res = refresh_pg(session_key)
-                if inspect.isawaitable(ref_res):
-                    await asyncio.wait_for(
-                        ref_res,
-                        timeout=_PG_READ_TIMEOUT,
+                if expected_agent_uuid is not None and fn_accepts_kwarg(
+                    refresh_pg, "expected_agent_uuid"
+                ):
+                    ref_res = refresh_pg(
+                        session_key, expected_agent_uuid=expected_agent_uuid
                     )
+                else:
+                    ref_res = refresh_pg(session_key)
+                if inspect.isawaitable(ref_res):
+                    pg_refreshed = bool(
+                        await asyncio.wait_for(
+                            ref_res,
+                            timeout=_PG_READ_TIMEOUT,
+                        )
+                    )
+                elif isinstance(ref_res, bool):
+                    pg_refreshed = ref_res
         except Exception:
-            pass
+            pg_refreshed = None
     if _redis_enabled():
-        try:
-            from src.cache.redis_client import get_redis
+        if not (pg_primary and expected_agent_uuid is not None and pg_refreshed is False):
+            try:
+                from src.cache.redis_client import get_redis
 
-            raw_redis = await asyncio.wait_for(get_redis(), timeout=1.0)
-            if raw_redis:
-                await asyncio.wait_for(
-                    raw_redis.expire(f"session:{session_key}", GovernanceConfig.SESSION_TTL_SECONDS),
-                    timeout=1.0,
-                )
-        except Exception:
-            pass
+                raw_redis = await asyncio.wait_for(get_redis(), timeout=1.0)
+                if raw_redis:
+                    await asyncio.wait_for(
+                        raw_redis.expire(f"session:{session_key}", GovernanceConfig.SESSION_TTL_SECONDS),
+                        timeout=1.0,
+                    )
+            except Exception:
+                pass
+    return bool(pg_refreshed)
 
 
 async def refresh_resolved_session_activity(
@@ -1248,32 +1284,221 @@ async def refresh_resolved_session_activity(
 
     Used when ``resolve_session_identity(..., refresh_activity=False)`` ran
     ahead of the resident-exemption check so refused calls never prolong
-    inferred sessions while admitted exempt residents keep full sliding TTLs.
+    inferred sessions while admitted exempt residents keep full sliding TTLs
+    and guarded fallback promotions without overwriting a newer authoritative
+    binding or resurrecting an unbound/tombstoned session.
     """
     from .session import oauth_bare_key_disallowed
 
+    candidate = _deferred_session_renewal_ctx.get()
+    _deferred_session_renewal_ctx.set(None)
+
     if oauth_bare_key_disallowed(session_key):
         return
-    try:
-        if from_postgres:
-            await _cache_session(
-                session_key,
-                agent_uuid,
-                display_agent_id=display_agent_id,
-                trajectory_required=trajectory_required,
-            )
-        else:
-            await _refresh_session_ttl(session_key)
-    except Exception:
-        pass
-    if from_postgres:
+
+    if (
+        not isinstance(candidate, dict)
+        or candidate.get("session_key") != session_key
+        or candidate.get("agent_uuid") != agent_uuid
+    ):
+        candidate = None
+
+    mode = candidate.get("mode") if candidate is not None else None
+
+    if mode == "noop":
+        return
+
+    if mode == "ttl_only":
         try:
-            db = get_db()
-            if hasattr(db, "init"):
-                await db.init()
-            await db.update_session_activity(session_key)
+            await _refresh_session_ttl(session_key, expected_agent_uuid=agent_uuid)
         except Exception:
             pass
+        return
+
+    if mode == "promote_memory_fallback" or (mode is None and not from_postgres):
+        live_fb: Optional[Dict[str, Any]] = None
+        try:
+            from src.cache.session_cache import (
+                clear_in_memory_fallback,
+                clear_observed_pg_binding,
+                get_in_memory_fallback,
+            )
+
+            live_fb = get_in_memory_fallback(session_key)
+        except Exception:
+            live_fb = None
+
+        matched_fb = False
+        if live_fb and live_fb.get("agent_id"):
+            try:
+                fb_uuid, _ = await _decode_stored_identity(
+                    live_fb["agent_id"], live_fb.get("display_agent_id")
+                )
+                matched_fb = fb_uuid == agent_uuid
+            except Exception:
+                matched_fb = False
+
+        if mode == "promote_memory_fallback":
+            if not matched_fb or live_fb is None:
+                return
+            try:
+                promoted_mem = await asyncio.wait_for(
+                    _shadow_mirror_session_binding(
+                        session_key,
+                        agent_uuid,
+                        display_agent_id=(
+                            (candidate.get("display_agent_id") if candidate else None)
+                            or live_fb.get("display_agent_id")
+                            or display_agent_id
+                        ),
+                        spawn_reason=(
+                            (candidate.get("spawn_reason") if candidate else None)
+                            or live_fb.get("spawn_reason")
+                        ),
+                        bind_ip_ua=(
+                            (candidate.get("bind_ip_ua") if candidate else None)
+                            or live_fb.get("bind_ip_ua")
+                        ),
+                        trajectory_required=bool(
+                            (candidate.get("trajectory_required") if candidate else False)
+                            or live_fb.get("trajectory_required", False)
+                            or trajectory_required
+                        ),
+                        mint_guard=True,
+                        respect_tombstone=True,
+                        agent_label=(
+                            (candidate.get("agent_label") if candidate else None)
+                            or live_fb.get("label")
+                            or live_fb.get("agent_label")
+                        ),
+                    ),
+                    timeout=_PG_READ_TIMEOUT,
+                )
+                if promoted_mem in ("inserted", "updated"):
+                    clear_in_memory_fallback(session_key)
+                elif promoted_mem == "blocked":
+                    if not live_fb.get("pg_write_failed"):
+                        clear_in_memory_fallback(session_key)
+                    clear_observed_pg_binding(session_key)
+            except Exception:
+                pass
+            return
+
+        if matched_fb and live_fb is not None and not live_fb.get("pg_write_failed"):
+            try:
+                promoted_mem = await asyncio.wait_for(
+                    _shadow_mirror_session_binding(
+                        session_key,
+                        agent_uuid,
+                        display_agent_id=live_fb.get("display_agent_id") or display_agent_id,
+                        spawn_reason=live_fb.get("spawn_reason"),
+                        bind_ip_ua=live_fb.get("bind_ip_ua"),
+                        trajectory_required=bool(
+                            live_fb.get("trajectory_required", False) or trajectory_required
+                        ),
+                        mint_guard=True,
+                        respect_tombstone=True,
+                        agent_label=live_fb.get("label") or live_fb.get("agent_label"),
+                    ),
+                    timeout=_PG_READ_TIMEOUT,
+                )
+                if promoted_mem in ("inserted", "updated"):
+                    clear_in_memory_fallback(session_key)
+                elif promoted_mem == "blocked":
+                    clear_in_memory_fallback(session_key)
+                    clear_observed_pg_binding(session_key)
+            except Exception:
+                pass
+            return
+
+        try:
+            await _refresh_session_ttl(session_key, expected_agent_uuid=agent_uuid)
+        except Exception:
+            pass
+        return
+
+    if mode == "promote_redis":
+        try:
+            from src.cache.session_cache import (
+                clear_in_memory_fallback,
+                clear_observed_pg_binding,
+                get_in_memory_fallback,
+            )
+
+            promoted_redis = await asyncio.wait_for(
+                _shadow_mirror_session_binding(
+                    session_key,
+                    agent_uuid,
+                    display_agent_id=(
+                        (candidate.get("display_agent_id") if candidate else None)
+                        or display_agent_id
+                    ),
+                    spawn_reason=candidate.get("spawn_reason") if candidate else None,
+                    bind_ip_ua=candidate.get("bind_ip_ua") if candidate else None,
+                    trajectory_required=bool(
+                        (candidate.get("trajectory_required") if candidate else False)
+                        or trajectory_required
+                    ),
+                    mint_guard=True,
+                    respect_tombstone=True,
+                    agent_label=candidate.get("agent_label") if candidate else None,
+                ),
+                timeout=_PG_READ_TIMEOUT,
+            )
+            if promoted_redis == "blocked":
+                cur_fb = get_in_memory_fallback(session_key)
+                if not (isinstance(cur_fb, dict) and cur_fb.get("pg_write_failed")):
+                    clear_in_memory_fallback(session_key)
+                clear_observed_pg_binding(session_key)
+                return
+            if promoted_redis in ("inserted", "updated"):
+                clear_in_memory_fallback(session_key)
+            await _refresh_session_ttl(session_key, expected_agent_uuid=agent_uuid)
+        except Exception:
+            pass
+        return
+
+    # mode == "promote_core_sessions" or direct fallback with from_postgres=True:
+    # preserve guarded promotion semantics so deferred renewal can never
+    # overwrite a newer authoritative owner or resurrect an unbind tombstone.
+    cache_outcome: Optional[str] = None
+    try:
+        cache_kwargs: Dict[str, Any] = {
+            "display_agent_id": (
+                (candidate.get("display_agent_id") if candidate else None)
+                or display_agent_id
+            ),
+            "trajectory_required": bool(
+                (candidate.get("trajectory_required") if candidate else False)
+                or trajectory_required
+            ),
+            "mint_guard": True,
+            "respect_tombstone": True,
+        }
+        cand_label = candidate.get("label") if candidate else None
+        if cand_label is not None:
+            cache_kwargs["label"] = cand_label
+        cache_outcome = await _cache_session(
+            session_key,
+            agent_uuid,
+            **cache_kwargs,
+        )
+    except Exception:
+        pass
+    if cache_outcome == "blocked":
+        return
+    try:
+        db = get_db()
+        if hasattr(db, "init"):
+            init_res = db.init()
+            if inspect.isawaitable(init_res):
+                await asyncio.wait_for(init_res, timeout=_PG_READ_TIMEOUT)
+        await asyncio.wait_for(
+            db.update_session_activity(session_key),
+            timeout=_PG_READ_TIMEOUT,
+        )
+    except Exception:
+        pass
 
 
 async def _decode_stored_identity(
@@ -1598,6 +1823,7 @@ async def resolve_session_identity(
 
     # SECURITY (Feb 2026): Validate and sanitize session_key to prevent injection attacks
     session_key = _validate_session_key(session_key)
+    _deferred_session_renewal_ctx.set(None)
 
     # S19 defense-in-depth: a substrate resident's copied continuity token
     # must not resume over non-UDS transport even when the token's embedded
@@ -1786,7 +2012,13 @@ async def resolve_session_identity(
             if token_agent_uuid and token_agent_uuid == _keyed_uuid:
                 _stamp_verified_token_proof(token_agent_uuid)
             if refresh_activity:
-                await _refresh_session_ttl(session_key)
+                await _refresh_session_ttl(session_key, expected_agent_uuid=_keyed_uuid)
+            else:
+                _deferred_session_renewal_ctx.set({
+                    "mode": "ttl_only",
+                    "session_key": session_key,
+                    "agent_uuid": _keyed_uuid,
+                })
             _keyed_status = await _get_agent_status(_keyed_uuid)
             return _resumed_identity_result(
                 agent_id=await _get_agent_id_from_metadata(_keyed_uuid) or _keyed_uuid,
@@ -2024,8 +2256,21 @@ async def resolve_session_identity(
                     )
                     if token_agent_uuid and token_agent_uuid == agent_uuid:
                         _stamp_verified_token_proof(token_agent_uuid)
-                    if pg_source == "postgres" and refresh_activity:
-                        await _refresh_session_ttl(session_key)
+                    if pg_source == "postgres":
+                        if refresh_activity:
+                            await _refresh_session_ttl(session_key, expected_agent_uuid=agent_uuid)
+                        else:
+                            _deferred_session_renewal_ctx.set({
+                                "mode": "ttl_only",
+                                "session_key": session_key,
+                                "agent_uuid": agent_uuid,
+                            })
+                    elif not refresh_activity:
+                        _deferred_session_renewal_ctx.set({
+                            "mode": "noop",
+                            "session_key": session_key,
+                            "agent_uuid": agent_uuid,
+                        })
                     return _resumed_identity_result(
                         agent_id=agent_id,
                         agent_uuid=agent_uuid,
@@ -2166,7 +2411,18 @@ async def resolve_session_identity(
                                             )
                                         if _promoted in ("inserted", "updated"):
                                             clear_in_memory_fallback(session_key)
-                                        await _refresh_session_ttl(session_key)
+                                        await _refresh_session_ttl(session_key, expected_agent_uuid=agent_uuid)
+                                    else:
+                                        _deferred_session_renewal_ctx.set({
+                                            "mode": "promote_redis",
+                                            "session_key": session_key,
+                                            "agent_uuid": agent_uuid,
+                                            "display_agent_id": cached.get("display_agent_id"),
+                                            "spawn_reason": cached.get("spawn_reason"),
+                                            "bind_ip_ua": cached.get("bind_ip_ua"),
+                                            "trajectory_required": bool(cached.get("trajectory_required", False)),
+                                            "agent_label": label or cached.get("label") or cached.get("agent_label"),
+                                        })
                                     return _resumed_identity_result(
                                         agent_id=agent_id,
                                         agent_uuid=agent_uuid,
@@ -2323,6 +2579,15 @@ async def resolve_session_identity(
                                 )
                             except Exception:
                                 pass
+                        else:
+                            _deferred_session_renewal_ctx.set({
+                                "mode": "promote_core_sessions",
+                                "session_key": session_key,
+                                "agent_uuid": agent_uuid,
+                                "display_agent_id": agent_id,
+                                "label": label,
+                                "trajectory_required": bool(traj_result.get("checked", False)),
+                            })
                         return _resumed_identity_result(
                             agent_id=agent_id,
                             agent_uuid=agent_uuid,
@@ -2470,6 +2735,17 @@ async def resolve_session_identity(
                                         clear_in_memory_fallback(session_key)
                                     except Exception:
                                         pass
+                            else:
+                                _deferred_session_renewal_ctx.set({
+                                    "mode": "promote_memory_fallback",
+                                    "session_key": session_key,
+                                    "agent_uuid": agent_uuid,
+                                    "display_agent_id": mem_cached.get("display_agent_id"),
+                                    "spawn_reason": mem_cached.get("spawn_reason"),
+                                    "bind_ip_ua": mem_cached.get("bind_ip_ua"),
+                                    "trajectory_required": bool(mem_cached.get("trajectory_required", False)),
+                                    "agent_label": label or mem_cached.get("label") or mem_cached.get("agent_label"),
+                                })
                             return _resumed_identity_result(
                                 agent_id=agent_id,
                                 agent_uuid=agent_uuid,
@@ -2584,7 +2860,13 @@ async def resolve_session_identity(
                                 if token_agent_uuid and token_agent_uuid == agent_uuid:
                                     _stamp_verified_token_proof(token_agent_uuid)
                                 if refresh_activity:
-                                    await _refresh_session_ttl(session_key)
+                                    await _refresh_session_ttl(session_key, expected_agent_uuid=agent_uuid)
+                                else:
+                                    _deferred_session_renewal_ctx.set({
+                                        "mode": "ttl_only",
+                                        "session_key": session_key,
+                                        "agent_uuid": agent_uuid,
+                                    })
                                 return _resumed_identity_result(
                                     agent_id=agent_id,
                                     agent_uuid=agent_uuid,
@@ -2723,6 +3005,15 @@ async def resolve_session_identity(
                                 )
                             except Exception:
                                 pass
+                        else:
+                            _deferred_session_renewal_ctx.set({
+                                "mode": "promote_core_sessions",
+                                "session_key": session_key,
+                                "agent_uuid": agent_uuid,
+                                "display_agent_id": agent_id,
+                                "label": label,
+                                "trajectory_required": bool(traj_result.get("checked", False)),
+                            })
                         return _resumed_identity_result(
                             agent_id=agent_id,
                             agent_uuid=agent_uuid,

@@ -3822,3 +3822,475 @@ async def test_memory_fallback_recovers_when_optional_redis_configured_but_unava
     finally:
         _fallback_cache.clear()
         _observed_pg_rows.clear()
+
+
+@pytest.mark.asyncio
+async def test_live_pg_deferred_renewal_path15_fenced_against_concurrent_rebind_and_unbind(monkeypatch):
+    """Codex [P1] (ee47c7bca, live PostgreSQL):
+    When resolve_session_identity(..., refresh_activity=False) resolves owner A
+    from core.session_bindings (PATH 1.5), deferred refresh_resolved_session_activity:
+      1. slides expires_at forward when A still owns the binding;
+      2. does NOT overwrite owner B or extend B's TTL if another worker rebound;
+      3. does NOT resurrect A over an unbind tombstone (Redis ON);
+      4. does NOT resurrect A over a hard-deleted binding (Redis OFF)."""
+    from datetime import datetime, timedelta, timezone
+    from src.cache.session_cache import _fallback_cache, _observed_pg_rows
+    from src.db.mixins.session import SESSION_UNBOUND_TOMBSTONE_UUID
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    sk = f"mcp-def-p15-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    short_exp = datetime.now(timezone.utc) + timedelta(minutes=5)
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            async def _resolve_deferred():
+                with patch.object(resolution, "get_db", return_value=backend), \
+                     patch.object(persistence, "get_db", return_value=backend), \
+                     patch("src.db.get_db", return_value=backend), \
+                     patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                     patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                     patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                     patch.object(shared, "_session_identities", {}):
+                    return await resolution.resolve_session_identity(
+                        sk, resume=True, persist=False, refresh_activity=False,
+                    )
+
+            # 1. Normal deferred renewal when A still owns the row -> slides TTL forward
+            assert await backend.upsert_session_binding(
+                sk, au_a, display_agent_id="OwnerA", expires_at=short_exp,
+            ) == "inserted"
+            before_row = await backend.get_session_binding(sk)
+            res = await _resolve_deferred()
+            assert res["agent_uuid"] == au_a and res["source"] == "postgres"
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch.object(persistence, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="OwnerA", from_postgres=True,
+                )
+            after_row = await backend.get_session_binding(sk)
+            assert after_row is not None and after_row["agent_uuid"] == au_a
+            assert after_row["expires_at"] > before_row["expires_at"]
+
+            # 2. Concurrent rebind to B before admission -> B stays intact & TTL untouched
+            await backend.upsert_session_binding(
+                sk, au_a, display_agent_id="OwnerA", expires_at=short_exp,
+            )
+            res = await _resolve_deferred()
+            assert res["agent_uuid"] == au_a
+            b_exp = datetime.now(timezone.utc) + timedelta(minutes=10)
+            await backend.upsert_session_binding(
+                sk, au_b, display_agent_id="OwnerB", expires_at=b_exp,
+            )
+            b_before = await backend.get_session_binding(sk)
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch.object(persistence, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="OwnerA", from_postgres=True,
+                )
+            b_after = await backend.get_session_binding(sk)
+            assert b_after is not None and b_after["agent_uuid"] == au_b
+            assert b_after["expires_at"] == b_before["expires_at"]
+
+            # 3. Concurrent tombstone unbind before admission -> tombstone stays intact
+            await backend.upsert_session_binding(
+                sk, au_a, display_agent_id="OwnerA", expires_at=short_exp,
+            )
+            res = await _resolve_deferred()
+            assert res["agent_uuid"] == au_a
+            assert await backend.delete_session_binding(sk, tombstone_ttl_seconds=3600) is True
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch.object(persistence, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="OwnerA", from_postgres=True,
+                )
+            tomb = await backend.get_session_binding(sk, include_tombstone=True)
+            assert tomb is not None and tomb["agent_uuid"] == SESSION_UNBOUND_TOMBSTONE_UUID
+            assert await backend.get_session_binding(sk) is None
+
+            # 4. Concurrent hard-delete unbind (Redis OFF) -> row stays deleted, never resurrected
+            await backend.upsert_session_binding(
+                sk, au_a, display_agent_id="OwnerA", expires_at=short_exp,
+            )
+            res = await _resolve_deferred()
+            assert res["agent_uuid"] == au_a
+            assert await backend.delete_session_binding(sk) is True
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch.object(persistence, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="OwnerA", from_postgres=True,
+                )
+            assert await backend.get_session_binding(sk, include_tombstone=True) is None
+        finally:
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_live_pg_deferred_renewal_path2_core_sessions_preserves_guarded_promotion(monkeypatch):
+    """Codex [P1] (ee47c7bca, live PostgreSQL):
+    When resolve_session_identity(..., refresh_activity=False) resolves owner A
+    from PATH 2 (core.sessions), deferred refresh_resolved_session_activity
+    preserves mint_guard=True, respect_tombstone=True:
+      1. blocked by concurrent owner B (does not overwrite B or call update_session_activity);
+      2. blocked by concurrent unbind tombstone (does not resurrect A or call update_session_activity);
+      3. promotes A into core.session_bindings and updates session activity when slot is clean."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from src.cache.session_cache import _fallback_cache, _observed_pg_rows
+    from src.db.mixins.session import SESSION_UNBOUND_TOMBSTONE_UUID
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    sk = f"mcp-def-p2-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            sess_a = SimpleNamespace(
+                session_id=sk, agent_id=au_a, is_active=True, expires_at=exp, client_info={},
+            )
+            update_activity_spy = AsyncMock()
+
+            def _make_p2_db():
+                db_wrap = MagicMock()
+                db_wrap.init = AsyncMock(return_value=None)
+                db_wrap.get_session_binding = backend.get_session_binding
+                db_wrap.upsert_session_binding = backend.upsert_session_binding
+                db_wrap.refresh_session_binding_ttl = backend.refresh_session_binding_ttl
+                db_wrap.get_session = AsyncMock(return_value=sess_a)
+                db_wrap.update_session_activity = update_activity_spy
+                return db_wrap
+
+            async def _resolve_p2_deferred(db_wrap):
+                with patch.object(resolution, "get_db", return_value=db_wrap), \
+                     patch.object(persistence, "get_db", return_value=db_wrap), \
+                     patch("src.db.get_db", return_value=db_wrap), \
+                     patch.object(resolution, "_get_agent_label", AsyncMock(return_value="AgentA")), \
+                     patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")), \
+                     patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                     patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={"checked": True})), \
+                     patch.object(shared, "_session_identities", {}):
+                    return await resolution.resolve_session_identity(
+                        sk, resume=True, persist=False, refresh_activity=False,
+                    )
+
+            # 1. Concurrent rebind to B between PATH 2 resolve and admission -> blocked!
+            db_wrap = _make_p2_db()
+            res = await _resolve_p2_deferred(db_wrap)
+            assert res["agent_uuid"] == au_a and res["source"] == "postgres"
+            assert await backend.get_session_binding(sk) is None
+            await backend.upsert_session_binding(sk, au_b, display_agent_id="OwnerB", expires_at=exp)
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id=res["agent_id"],
+                    from_postgres=True, trajectory_required=True,
+                )
+            row = await backend.get_session_binding(sk)
+            assert row is not None and row["agent_uuid"] == au_b
+            update_activity_spy.assert_not_awaited()
+
+            # 2. Concurrent tombstone between PATH 2 resolve and admission -> blocked!
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+            db_wrap = _make_p2_db()
+            res = await _resolve_p2_deferred(db_wrap)
+            assert res["agent_uuid"] == au_a
+            assert await backend.delete_session_binding(sk, tombstone_ttl_seconds=3600) is True
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id=res["agent_id"],
+                    from_postgres=True, trajectory_required=True,
+                )
+            tomb = await backend.get_session_binding(sk, include_tombstone=True)
+            assert tomb is not None and tomb["agent_uuid"] == SESSION_UNBOUND_TOMBSTONE_UUID
+            update_activity_spy.assert_not_awaited()
+
+            # 3. Clean slot -> promotes A into core.session_bindings and updates activity!
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+            db_wrap = _make_p2_db()
+            res = await _resolve_p2_deferred(db_wrap)
+            assert res["agent_uuid"] == au_a
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id=res["agent_id"],
+                    from_postgres=True, trajectory_required=True,
+                )
+            promoted = await backend.get_session_binding(sk)
+            assert promoted is not None and promoted["agent_uuid"] == au_a
+            assert promoted["trajectory_required"] is True
+            update_activity_spy.assert_awaited_once_with(sk)
+        finally:
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_live_pg_deferred_memory_fallback_heals_postgres_after_admission(monkeypatch):
+    """Codex [P2] (ee47c7bca, live PostgreSQL):
+    When resolve_session_identity(..., refresh_activity=False) resolves owner A
+    from memory_fallback after PG recovers:
+      1. initial resolve does NOT write PG (refused inferred calls stay unpromoted);
+      2. once admitted, refresh_resolved_session_activity(..., from_postgres=False)
+         heals A into core.session_bindings and clears _fallback_cache;
+      3. if another worker bound owner B or tombstoned the slot before admission,
+         deferred promotion respects mint_guard=True, respect_tombstone=True,
+         leaves PG untouched, and evicts the stale non-pg_write_failed fallback."""
+    from datetime import datetime, timedelta, timezone
+    from src.cache.session_cache import (
+        _fallback_cache,
+        _observed_pg_rows,
+        bind_in_memory_fallback,
+    )
+    from src.db.mixins.session import SESSION_UNBOUND_TOMBSTONE_UUID
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    sk = f"mcp-def-mem-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            db_wrap = MagicMock()
+            db_wrap.init = AsyncMock(return_value=None)
+            db_wrap.get_session_binding = backend.get_session_binding
+            db_wrap.upsert_session_binding = backend.upsert_session_binding
+            db_wrap.refresh_session_binding_ttl = backend.refresh_session_binding_ttl
+            db_wrap.get_session = AsyncMock(return_value=None)
+
+            # 1 & 2. Deferred resolve does not write PG; admitted renewal heals PG!
+            bind_in_memory_fallback(
+                sk, au_a, display_agent_id="FallbackA", label="FallbackLabelA",
+            )
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                res = await resolution.resolve_session_identity(
+                    sk, resume=True, persist=False, refresh_activity=False,
+                )
+            assert res["agent_uuid"] == au_a
+            assert res["source"] == "memory_fallback"
+            assert await backend.get_session_binding(sk) is None
+            assert sk in _fallback_cache
+
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="FallbackA", from_postgres=False,
+                )
+            healed = await backend.get_session_binding(sk)
+            assert healed is not None and healed["agent_uuid"] == au_a
+            assert healed["agent_label"] == "FallbackLabelA"
+            assert sk not in _fallback_cache
+
+            # 3a. Concurrent owner B committed before admission -> blocked, fallback evicted
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+            bind_in_memory_fallback(sk, au_a, display_agent_id="FallbackA")
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                res = await resolution.resolve_session_identity(
+                    sk, resume=True, persist=False, refresh_activity=False,
+                )
+            assert res["source"] == "memory_fallback"
+            await backend.upsert_session_binding(sk, au_b, display_agent_id="OwnerB", expires_at=exp)
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="FallbackA", from_postgres=False,
+                )
+            still_b = await backend.get_session_binding(sk)
+            assert still_b is not None and still_b["agent_uuid"] == au_b
+            assert sk not in _fallback_cache
+
+            # 3b. Concurrent unbind tombstone before admission -> blocked, tombstone preserved
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+            bind_in_memory_fallback(sk, au_a, display_agent_id="FallbackA")
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                res = await resolution.resolve_session_identity(
+                    sk, resume=True, persist=False, refresh_activity=False,
+                )
+            assert res["source"] == "memory_fallback"
+            assert await backend.delete_session_binding(sk, tombstone_ttl_seconds=3600) is True
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="FallbackA", from_postgres=False,
+                )
+            tomb = await backend.get_session_binding(sk, include_tombstone=True)
+            assert tomb is not None and tomb["agent_uuid"] == SESSION_UNBOUND_TOMBSTONE_UUID
+            assert sk not in _fallback_cache
+        finally:
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_live_pg_deferred_redis_readthrough_promotes_and_respects_concurrent_rebind(monkeypatch):
+    """Deferred transitional Redis read-through (refresh_activity=False) promotes
+    into core.session_bindings on admission and respects concurrent owner B /
+    tombstone guards without overwriting or prolonging stale Redis keys."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from src.cache.session_cache import SessionCache, _fallback_cache, _observed_pg_rows
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    sk = f"mcp-def-redis-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            raw_redis = MagicMock()
+            raw_redis.get = AsyncMock(
+                return_value=json.dumps({"agent_id": au_a, "display_agent_id": "RedisA"})
+            )
+            raw_redis.expire = AsyncMock(return_value=True)
+            db_wrap = MagicMock()
+            db_wrap.init = AsyncMock(return_value=None)
+            db_wrap.get_session_binding = backend.get_session_binding
+            db_wrap.upsert_session_binding = backend.upsert_session_binding
+            db_wrap.refresh_session_binding_ttl = backend.refresh_session_binding_ttl
+            db_wrap.get_session = AsyncMock(return_value=None)
+
+            # 1. Deferred Redis read-through heals PG on admission
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch("src.cache.session_cache.get_redis", AsyncMock(return_value=raw_redis)), \
+                 patch("src.cache.redis_client.get_redis", AsyncMock(return_value=raw_redis)), \
+                 patch.object(resolution, "_get_redis", return_value=SessionCache()), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                res = await resolution.resolve_session_identity(
+                    sk, resume=True, persist=False, refresh_activity=False,
+                )
+            assert res["agent_uuid"] == au_a and res["source"] == "redis"
+            assert await backend.get_session_binding(sk) is None
+
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch("src.cache.redis_client.get_redis", AsyncMock(return_value=raw_redis)), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="RedisA", from_postgres=False,
+                )
+            promoted = await backend.get_session_binding(sk)
+            assert promoted is not None and promoted["agent_uuid"] == au_a
+            assert raw_redis.expire.await_count == 1
+
+            # 2. Concurrent rebind to B before admission -> blocked, B preserved, Redis expire skipped
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+            raw_redis.expire.reset_mock()
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch("src.cache.session_cache.get_redis", AsyncMock(return_value=raw_redis)), \
+                 patch("src.cache.redis_client.get_redis", AsyncMock(return_value=raw_redis)), \
+                 patch.object(resolution, "_get_redis", return_value=SessionCache()), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                res = await resolution.resolve_session_identity(
+                    sk, resume=True, persist=False, refresh_activity=False,
+                )
+            assert res["source"] == "redis"
+            await backend.upsert_session_binding(sk, au_b, display_agent_id="OwnerB", expires_at=exp)
+            with patch.object(resolution, "get_db", return_value=db_wrap), \
+                 patch.object(persistence, "get_db", return_value=db_wrap), \
+                 patch("src.db.get_db", return_value=db_wrap), \
+                 patch("src.cache.redis_client.get_redis", AsyncMock(return_value=raw_redis)), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_a, display_agent_id="RedisA", from_postgres=False,
+                )
+            still_b = await backend.get_session_binding(sk)
+            assert still_b is not None and still_b["agent_uuid"] == au_b
+            raw_redis.expire.assert_not_awaited()
+        finally:
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
