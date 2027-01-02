@@ -2159,7 +2159,10 @@ def build_experience_envelope(
         # this ack.
         # An unbound metrics read (no tier hint) has nothing more to fetch
         # at any tier until the caller binds.
-        if friendly_name in _COMPACT_READ_ALIASES and raw_hint is not None:
+        if friendly_name in _COMPACT_READ_ALIASES and not (
+            (friendly_name == "check_working_state" or is_knowledge_details)
+            and raw_hint is None
+        ):
             envelope["raw_governance_available"] = True
         if raw_hint:
             # A finding write's hint names a knowledge(action='details') read

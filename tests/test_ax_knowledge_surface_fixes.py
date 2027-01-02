@@ -150,8 +150,17 @@ async def test_search_shared_memory_opens_full_details_by_discovery_id():
         "src.mcp_handlers.knowledge.handlers.handle_get_discovery_details",
         mock_details,
     ):
-        res = await handle_search_knowledge_graph({"discovery_id": "  disc-123  ", "offset": 99})
-    mock_details.assert_awaited_once_with({"discovery_id": "disc-123"})
+        res = await handle_search_knowledge_graph({
+            "discovery_id": "  disc-123  ",
+            "client_session_id": "agent-abc-123",
+            "agent_id": "00000000-0000-0000-0000-000000000001",
+            "offset": 99,
+        })
+    mock_details.assert_awaited_once_with({
+        "discovery_id": "disc-123",
+        "client_session_id": "agent-abc-123",
+        "agent_id": "00000000-0000-0000-0000-000000000001",
+    })
     payload = json.loads(res[0].text)
     assert payload["discovery"]["id"] == "disc-123"
     assert payload["discovery"]["details"] == "Full untruncated evidence body."
@@ -235,3 +244,36 @@ async def test_search_shared_memory_rejects_discovery_id_with_query_or_blank():
     blank_payload = json.loads(blank_res[0].text)
     assert blank_payload["success"] is False
     assert blank_payload["error_code"] == "INVALID_PARAM"
+
+    filter_res = await handle_search_knowledge_graph(
+        {"discovery_id": "disc-123", "tags": ["governance"]}
+    )
+    filter_payload = json.loads(filter_res[0].text)
+    assert filter_payload["success"] is False
+    assert filter_payload["error_code"] == "INVALID_PARAM"
+
+
+@pytest.mark.asyncio
+async def test_canonical_knowledge_search_discovery_id_bypasses_alias_envelope():
+    """Canonical `knowledge(action='search', discovery_id=...)` is not an
+    experience alias, so envelope_step passes its raw discovery payload through
+    unchanged."""
+    import json
+    from types import SimpleNamespace
+    from mcp.types import TextContent
+    from src.mcp_handlers.middleware.envelope_step import _apply_experience_envelope
+
+    raw = {
+        "success": True,
+        "discovery": {"id": "disc-canon", "summary": "Canon", "details": "Body"},
+    }
+    raw_result = [TextContent(type="text", text=json.dumps(raw))]
+    ctx = SimpleNamespace(original_name="knowledge", alias_info=None)
+    returned = await _apply_experience_envelope(
+        "knowledge",
+        {"action": "search", "discovery_id": "disc-canon"},
+        ctx,
+        raw_result,
+    )
+    assert returned is raw_result
+    assert json.loads(returned[0].text)["discovery"]["details"] == "Body"

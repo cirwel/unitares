@@ -1203,20 +1203,36 @@ async def handle_search_knowledge_graph(
                 "discovery_id must be a non-empty string.",
                 error_code="INVALID_PARAM",
             )]
-        has_query = any(
-            isinstance(arguments.get(k), str) and arguments[k].strip()
-            for k in ("query", "search_query")
-        )
-        if has_query:
+        conflicting = []
+        for filter_key in (
+            "query", "search_query", "tags", "discovery_type",
+            "status", "severity", "agent_id_filter",
+            "created_after", "created_before",
+        ):
+            val = arguments.get(filter_key)
+            if isinstance(val, str):
+                if val.strip():
+                    conflicting.append(filter_key)
+            elif val:
+                conflicting.append(filter_key)
+        if conflicting:
             return [error_response(
-                "Pass either discovery_id (to open one finding's full details) or query (to search), not both.",
+                "Pass either discovery_id (to open one finding's full details) "
+                f"or search filters ({', '.join(conflicting)}), not both.",
                 error_code="INVALID_PARAM",
             )]
-        # Forward only discovery_id (plus response_mode when supplied) so
-        # search_shared_memory's dropped pagination fields are never read here.
+        # Forward discovery_id plus identity/mode plumbing only so
+        # search_shared_memory's dropped pagination fields are never read here
+        # while caller binding and agent_signature remain intact.
         detail_args: Dict[str, Any] = {"discovery_id": cleaned_id}
-        if arguments.get("response_mode") is not None:
-            detail_args["response_mode"] = arguments["response_mode"]
+        for passthrough_key in (
+            "agent_id",
+            "client_session_id",
+            "continuity_token",
+            "response_mode",
+        ):
+            if arguments.get(passthrough_key) is not None:
+                detail_args[passthrough_key] = arguments[passthrough_key]
         return await handle_get_discovery_details(detail_args)
     # The decorator's timeout started a moment earlier; the second pass's
     # response reserve covers the difference.

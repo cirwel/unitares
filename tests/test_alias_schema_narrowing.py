@@ -219,9 +219,18 @@ def test_dropped_params_are_never_read_by_the_injected_action():
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 # handle_search_knowledge_graph delegates single-finding lookups
-                # to handle_get_discovery_details with an explicit {discovery_id,
-                # response_mode} dict, never forwarding search's `arguments`.
+                # to handle_get_discovery_details with an explicit allowlisted
+                # dict; assert `arguments` is never passed directly so a future
+                # refactor cannot silently expose dropped pagination fields.
                 if node.func.id == "handle_get_discovery_details":
+                    passed_names = {
+                        ast.unparse(arg).split(".")[-1]
+                        for arg in list(node.args) + [kw.value for kw in node.keywords]
+                    }
+                    assert "arguments" not in passed_names, (
+                        "handle_search_knowledge_graph must not pass raw `arguments` "
+                        "to handle_get_discovery_details"
+                    )
                     continue
                 helper = getattr(knowledge_handlers, node.func.id, None)
                 if (inspect.isfunction(helper) or inspect.isclass(helper)) and (

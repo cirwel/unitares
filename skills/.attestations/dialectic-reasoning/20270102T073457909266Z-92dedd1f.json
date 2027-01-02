@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "dialectic-reasoning",
-  "verified_at": "2027-01-02T07:13:02Z",
+  "verified_at": "2027-01-02T07:34:57Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: updated dialectic-reasoning (record_external_verdict) and knowledge-graph (search_shared_memory discovery_id details); verified governance-fundamentals, governance-lifecycle, and unitares-governance claims remain accurate after council fixes",
+  "verifier": "gemini-4-neon-xhigh: updated governance-lifecycle contract version to 3.18.0 and re-verified affected skills after Grok 4.7 review fixes",
   "source_digests": {
     "unitares/db/postgres/migrations/075_dialectic_resolution_effects.sql": "7c3ad9308fb77a3e",
     "unitares/db/postgres/migrations/077_dialectic_transcript_revision.sql": "c74d05125d80f7b2",
@@ -25,7 +25,7 @@
     "unitares/src/mcp_handlers/dialectic/session.py": "2670687b939fc7e4",
     "unitares/src/mcp_handlers/identity/operator.py": "b5d86906c9800f00",
     "unitares/src/mcp_handlers/lifecycle/query.py": "73757207d4a7ac43",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "b1ba75ca01bcffe7",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "72013d8900b14ebf",
     "unitares/src/mcp_handlers/schemas/dialectic.py": "ac05dbef1858f77e",
     "unitares/src/mcp_handlers/tool_stability.py": "89f4f39f23bbee0b"
   },

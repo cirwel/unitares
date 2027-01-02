@@ -2386,8 +2386,7 @@ def _attach_response_size(
                 # normalize_compact_search_details already forces
                 # include_details=false, so it can matter only in full.
                 open_one = (
-                    "open one discovery with knowledge(action='details', "
-                    "discovery_id='...')"
+                    "open one discovery with search_shared_memory(discovery_id='...')"
                 )
                 if current == "full":
                     # Name include_details=false only when details are actually
