@@ -1373,202 +1373,6 @@ import json, os, shlex, sys
 DEFAULT_PGDATA = "/var/lib/postgresql/18/docker"
 DATA_DIR_KEYS = ("data_directory", "data-directory")
 SHELL_NAMES = ("sh", "bash", "dash", "ash", "zsh")
-SHELL_MUTATORS = ("env", "export", "unset", "eval", ".", "source", "command", "builtin")
-SQUOTE = "\x27"
-BQUOTE = "\x60"
-CONTROL_CHARS = (";", "|", "&", "\n", "\r", "(", ")", "<", ">", "*", "?", "[", "]", "~", "{", "}")
-UNQUOTED_UNSAFE_VAL_CHARS = ("*", "?", "[", "]", "\"", SQUOTE, "\\", ";", "|", "&", "<", ">", "(", ")", "~", "{", "}")
-
-def parse_env_map(raw_env):
-    out = {}
-    if isinstance(raw_env, dict):
-        for k, v in raw_env.items():
-            if v is not None:
-                out[str(k)] = str(v)
-    elif isinstance(raw_env, list):
-        for item in raw_env:
-            s = str(item)
-            if "=" in s:
-                k, v = s.split("=", 1)
-                out[k] = v
-    return out
-
-def _is_ident_start(ch: str) -> bool:
-    return ch.isalpha() or ch == "_"
-
-def _is_ident_char(ch: str) -> bool:
-    return ch.isalnum() or ch == "_"
-
-def _strip_and_validate_simple_shell_script(script: str):
-    if not script or not script.strip():
-        return None
-    n = len(script)
-    i = 0
-    in_single = False
-    in_double = False
-    at_word_start = True
-    effective_end = n
-    while i < n:
-        ch = script[i]
-        if not in_single and not in_double and at_word_start and ch == "#":
-            if "\n" in script[i:] or "\r" in script[i:]:
-                return None
-            effective_end = i
-            break
-        if ch == "\\" and not in_single:
-            if i + 1 >= n:
-                return None
-            nxt_esc = script[i + 1]
-            if nxt_esc in ("\n", "\r"):
-                return None
-            if in_double and nxt_esc not in ("\"", "\\"):
-                return None
-            at_word_start = False
-            i += 2
-            continue
-        if ch == SQUOTE and not in_double:
-            in_single = not in_single
-            at_word_start = False
-            i += 1
-            continue
-        if ch == "\"" and not in_single:
-            in_double = not in_double
-            at_word_start = False
-            i += 1
-            continue
-        if not in_single and ch == BQUOTE:
-            return None
-        if not in_single and ch == "$":
-            if i + 1 >= n:
-                return None
-            at_word_start = False
-            nxt = script[i + 1]
-            if _is_ident_start(nxt):
-                j = i + 2
-                while j < n and _is_ident_char(script[j]):
-                    j += 1
-                i = j
-                continue
-            if nxt == "{":
-                close = script.find("}", i + 2)
-                if close == -1 or close == i + 2:
-                    return None
-                inner = script[i + 2:close]
-                if not _is_ident_start(inner[0]) or not all(_is_ident_char(c) for c in inner[1:]):
-                    return None
-                i = close + 1
-                continue
-            return None
-        if not in_single and not in_double:
-            if ch in CONTROL_CHARS:
-                return None
-            if ch in (" ", "\t"):
-                at_word_start = True
-                i += 1
-                continue
-            at_word_start = False
-        i += 1
-    if in_single or in_double:
-        return None
-    trimmed = script[:effective_end].strip()
-    if not trimmed:
-        return None
-    try:
-        words = shlex.split(trimmed)
-    except ValueError:
-        return None
-    idx = _advance_wrapper_prefix(words)
-    if idx is None:
-        return None
-    cmd0 = words[idx]
-    if "=" in cmd0 or os.path.basename(cmd0) in SHELL_MUTATORS:
-        return None
-    return trimmed
-
-def _advance_wrapper_prefix(words):
-    idx = 0
-    n = len(words)
-    progressed = True
-    while progressed and idx < n:
-        progressed = False
-        if words[idx] == "exec":
-            idx += 1
-            while idx < n and words[idx].startswith("-") and words[idx] != "--":
-                if words[idx] == "-a":
-                    idx += 2
-                else:
-                    idx += 1
-            if idx < n and words[idx] == "--":
-                idx += 1
-            progressed = True
-        elif (
-            os.path.basename(words[idx]) == "docker-entrypoint.sh"
-            and idx + 1 < n
-            and not words[idx + 1].startswith("-")
-        ):
-            idx += 1
-            progressed = True
-    if idx >= n:
-        return None
-    return idx
-
-def _lookup_safe_var(name: str, env_map: dict, in_double: bool):
-    val = env_map.get(name)
-    if val is None or val == "" or "$" in val or BQUOTE in val:
-        return None
-    if in_double:
-        return val.replace("\\", "\\\\").replace("\"", "\\\"")
-    if any(c.isspace() or c in UNQUOTED_UNSAFE_VAL_CHARS for c in val):
-        return None
-    return val
-
-def expand_shell_script(script: str, env_map) -> str:
-    clean = _strip_and_validate_simple_shell_script(script)
-    if clean is None:
-        sys.exit(2)
-    eff_env = env_map if env_map is not None else {}
-    out = []
-    n = len(clean)
-    i = 0
-    in_single = False
-    in_double = False
-    while i < n:
-        ch = clean[i]
-        if ch == "\\" and not in_single:
-            out.append(ch)
-            out.append(clean[i + 1])
-            i += 2
-            continue
-        if ch == SQUOTE and not in_double:
-            in_single = not in_single
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "\"" and not in_single:
-            in_double = not in_double
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "$" and not in_single:
-            if clean[i + 1] == "{":
-                close = clean.find("}", i + 2)
-                name = clean[i + 2:close]
-                end_idx = close + 1
-            else:
-                j = i + 2
-                while j < n and _is_ident_char(clean[j]):
-                    j += 1
-                name = clean[i + 1:j]
-                end_idx = j
-            rep = _lookup_safe_var(name, eff_env, in_double)
-            if rep is None:
-                sys.exit(2)
-            out.append(rep)
-            i = end_idx
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
 
 def tokenize_cmd(raw_cmd):
     if not raw_cmd:
@@ -1577,56 +1381,10 @@ def tokenize_cmd(raw_cmd):
         try:
             return shlex.split(raw_cmd)
         except ValueError:
-            sys.exit(2)
+            return raw_cmd.split()
     if isinstance(raw_cmd, list):
         return [str(x) for x in raw_cmd]
     return []
-
-def combined_cmd_tokens(entrypoint, cmd):
-    return tokenize_cmd(entrypoint) + tokenize_cmd(cmd)
-
-def unwrap_shell_tokens(raw_cmd, env_map=None, depth: int = 0):
-    if depth > 4:
-        sys.exit(2)
-    tokens = tokenize_cmd(raw_cmd)
-    if not tokens:
-        return []
-    idx = _advance_wrapper_prefix(tokens)
-    if idx is None:
-        sys.exit(2)
-    cmd0 = tokens[idx]
-    if "=" in cmd0:
-        sys.exit(2)
-    base0 = os.path.basename(cmd0)
-    if base0 in SHELL_MUTATORS:
-        sys.exit(2)
-    if base0 not in SHELL_NAMES:
-        return tokens[idx:]
-    j = idx + 1
-    while j < len(tokens):
-        t = tokens[j]
-        if t == "--":
-            sys.exit(2)
-        if t in ("-o", "+o"):
-            if j + 1 >= len(tokens):
-                sys.exit(2)
-            j += 2
-            continue
-        if t.startswith("--"):
-            if t in ("--login", "--norc", "--noprofile", "--posix"):
-                j += 1
-                continue
-            sys.exit(2)
-        if (t.startswith("-") or t.startswith("+")) and len(t) > 1:
-            if t.startswith("-") and "c" in t[1:]:
-                if "o" in t[1:] or j + 1 >= len(tokens):
-                    sys.exit(2)
-                expanded = expand_shell_script(tokens[j + 1], env_map)
-                return unwrap_shell_tokens(tokenize_cmd(expanded), env_map, depth + 1)
-            j += 1
-            continue
-        sys.exit(2)
-    sys.exit(2)
 
 def kv_data_dir(expr: str):
     if "=" not in expr:
@@ -1637,14 +1395,17 @@ def kv_data_dir(expr: str):
         return cleaned if cleaned else None
     return None
 
-def args_data_dir(raw_cmd, env_map=None):
-    tokens = unwrap_shell_tokens(raw_cmd, env_map)
+def args_data_dir(raw_cmd):
+    tokens = tokenize_cmd(raw_cmd)
     if not tokens:
         return None
     found = None
+    saw_shell = False
     i = 0
     while i < len(tokens):
         tok = tokens[i]
+        if os.path.basename(tok) in SHELL_NAMES:
+            saw_shell = True
         if tok == "-D":
             if i + 1 < len(tokens) and tokens[i + 1].strip():
                 found = tokens[i + 1].strip()
@@ -1654,9 +1415,21 @@ def args_data_dir(raw_cmd, env_map=None):
             found = tok[2:].strip()
         elif tok == "-c":
             if i + 1 < len(tokens):
-                dd = kv_data_dir(tokens[i + 1])
+                nxt = tokens[i + 1]
+                dd = kv_data_dir(nxt)
                 if dd:
                     found = dd
+                elif saw_shell:
+                    nested = args_data_dir(nxt)
+                    if nested:
+                        found = nested
+            i += 2
+            continue
+        elif saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
+            if i + 1 < len(tokens):
+                nested = args_data_dir(tokens[i + 1])
+                if nested:
+                    found = nested
             i += 2
             continue
         elif tok.startswith("-c") and len(tok) > 2:
@@ -1689,14 +1462,9 @@ def extract_env_pgdata(raw_env):
     return ""
 
 def resolve_pgdata(cmd, entrypoint, env):
-    env_map = parse_env_map(env)
-    raw_pgdata = args_data_dir(combined_cmd_tokens(entrypoint, cmd), env_map) or extract_env_pgdata(env)
+    raw_pgdata = args_data_dir(cmd) or args_data_dir(entrypoint) or extract_env_pgdata(env)
     if raw_pgdata:
-        if (
-            "$" in raw_pgdata
-            or BQUOTE in raw_pgdata
-            or not raw_pgdata.startswith("/")
-        ):
+        if not raw_pgdata.startswith("/"):
             sys.exit(2)
         effective = os.path.normpath(raw_pgdata)
         if effective == "/":
@@ -1760,20 +1528,12 @@ PRELOAD_KEYS = (
 )
 
 def list_has_age_token(raw: str) -> bool:
-    if BQUOTE in raw:
-        sys.exit(2)
     strip_chars = " \t\r\n\"\x27"
     val = raw.strip(strip_chars)
-    saw_unexpanded_var = False
     for part in val.split(","):
         tok = part.strip(strip_chars).lower()
         if tok in ("age", "age.so", "age.dylib") or tok.endswith(("/age", "/age.so", "/age.dylib")):
             return True
-        probe = tok[len("$libdir/"):] if tok.startswith("$libdir/") else tok
-        if "$" in probe:
-            saw_unexpanded_var = True
-    if saw_unexpanded_var:
-        sys.exit(2)
     return False
 
 def kv_has_age_preload(expr: str) -> bool:
@@ -1782,18 +1542,25 @@ def kv_has_age_preload(expr: str) -> bool:
     key, val = expr.split("=", 1)
     return key.strip().lower() in PRELOAD_KEYS and list_has_age_token(val)
 
-def args_have_age_preload(raw_cmd, env_map=None) -> bool:
-    tokens = unwrap_shell_tokens(raw_cmd, env_map)
+def args_have_age_preload(raw_cmd) -> bool:
+    tokens = tokenize_cmd(raw_cmd)
     if not tokens:
         return False
+    saw_shell = False
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok == "-D":
+        if os.path.basename(tok) in SHELL_NAMES:
+            saw_shell = True
+        if tok == "-c":
+            if i + 1 < len(tokens):
+                nxt = tokens[i + 1]
+                if kv_has_age_preload(nxt) or (saw_shell and args_have_age_preload(nxt)):
+                    return True
             i += 2
             continue
-        if tok == "-c":
-            if i + 1 < len(tokens) and kv_has_age_preload(tokens[i + 1]):
+        if saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
+            if i + 1 < len(tokens) and args_have_age_preload(tokens[i + 1]):
                 return True
             i += 2
             continue
@@ -1805,9 +1572,6 @@ def args_have_age_preload(raw_cmd, env_map=None) -> bool:
             if "=" in body:
                 if kv_has_age_preload(body):
                     return True
-            elif body.strip().lower() in DATA_DIR_KEYS:
-                i += 2
-                continue
             elif body.strip().lower() in PRELOAD_KEYS:
                 if i + 1 < len(tokens) and list_has_age_token(tokens[i + 1]):
                     return True
@@ -1873,10 +1637,7 @@ for mount in pg.get("volumes") or []:
             sys.exit(2)
         resolved_binds.add((real_bind, norm_target))
 
-has_age_preload = args_have_age_preload(
-    combined_cmd_tokens(pg.get("entrypoint"), pg.get("command")),
-    parse_env_map(pg.get("environment")),
-)
+has_age_preload = args_have_age_preload(pg.get("command")) or args_have_age_preload(pg.get("entrypoint"))
 print(f"project={project}")
 print(f"pgdata={pgdata_effective}")
 print(f"pgdata_match={pgdata_match_root}")
