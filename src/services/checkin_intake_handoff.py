@@ -1165,7 +1165,11 @@ def _normalize_handoff_arguments(
         from src.mcp_handlers.schemas.core import ProcessAgentUpdateParams
 
         model = ProcessAgentUpdateParams.model_validate(normalized)
-        coerced = model.model_dump(exclude_unset=True)
+        dumped = model.model_dump()
+        # Preserve top-level caller-set keys (model_fields_set) while using full
+        # model_dump() values so nested submodels (e.g., recent_tool_results items)
+        # carry the exact defaults that MCP validate_params inserts on receipt_only polls.
+        coerced = {k: dumped[k] for k in model.model_fields_set if k in dumped}
         merged = dict(normalized)
         merged.update(coerced)
         normalized = merged
@@ -1258,11 +1262,21 @@ async def maybe_handoff_checkin(
     agent_uuid, proof_origin, canonical_csid = resolved
 
     handoff_args = dict(arguments)
+    # BEAM rejects any arguments containing the `receipt_only` key even when False;
+    # receipt_only=True was already routed directly above.
+    handoff_args.pop("receipt_only", None)
     if not _has_proof_for_beam(handoff_args):
         if canonical_csid:
             handoff_args["client_session_id"] = canonical_csid
         else:
             return await direct_execute()
+
+    if (
+        tool_name == "sync_state"
+        and not handoff_args.get("response_mode")
+        and not handoff_args.get("lite")
+    ):
+        handoff_args["response_mode"] = "receipt"
 
     norm_ok, handoff_args = _normalize_handoff_arguments(tool_name, handoff_args)
     if not norm_ok:

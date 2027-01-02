@@ -825,10 +825,91 @@ async def test_sync_state_normalizes_named_complexity_before_grant_and_wraps_env
     # Named complexity "high" was normalized to float before minting grant & submitting!
     assert isinstance(captured["arguments"]["complexity"], float)
     assert captured["arguments"]["complexity"] > 0.5
+    # Default sync_state response_mode="receipt" is preserved for canonical formatter.
+    assert captured["arguments"]["response_mode"] == "receipt"
     assert isinstance(res, list) and isinstance(res[0], TextContent)
     body = json.loads(res[0].text)
     assert body["late"] is False
     assert "received_at" in body
+
+
+@pytest.mark.asyncio
+async def test_recent_tool_results_nested_defaults_match_mcp_validate_and_receipt_only_false_stripped(
+    monkeypatch,
+):
+    """Regressions for Codex P1/P2: nested recent_tool_results submodels include full
+    Pydantic defaults (matching validate_params on MCP receipt_only polls), and explicit
+    receipt_only=False is stripped before BEAM submit."""
+    from src.mcp_handlers.schemas.core import ProcessAgentUpdateParams
+    from src.services.checkin_delivery_grant import canonical_checkin_content_digest
+
+    env = _base_env(deadline_ms=2000)
+
+    async def _hit(_csid: str):
+        return "uuid-evidence-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+    loop = asyncio.get_running_loop()
+    captured = {}
+
+    def _submit(**kwargs):
+        captured.update(kwargs)
+        args = dict(kwargs["arguments"])
+        args["delivery_grant"] = kwargs["delivery_grant"]
+
+        def _deliver():
+            delivery_ctx, err = prepare_authenticated_intake_delivery(
+                tool_name="process_agent_update", arguments=args, environ=env
+            )
+            assert err is None and delivery_ctx is not None
+            finalize_intake_delivery_reply(
+                _ok_reply("cp-evidence-1"),
+                delivery_ctx=delivery_ctx,
+                resolved_agent_id="uuid-evidence-1",
+                idempotency_key=args["idempotency_key"],
+                environ=env,
+            )
+
+        loop.call_soon_threadsafe(_deliver)
+        return (
+            202,
+            {
+                "ok": True,
+                "stored": True,
+                "intake_id": "k-ev-1",
+                "idempotency_key": kwargs["arguments"]["idempotency_key"],
+                "received_at": kwargs["received_at"],
+                "duplicate": False,
+                "already_settled": False,
+            },
+            None,
+        )
+
+    raw_args = {
+        "response_text": "ran tests",
+        "complexity": 0.3,
+        "client_session_id": "agent-ev-1",
+        "idempotency_key": "idem-ev-1",
+        "receipt_only": False,
+        "recent_tool_results": [
+            {"tool": "pytest", "summary": "tests passed", "is_bad": False}
+        ],
+    }
+    res = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments=dict(raw_args),
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("should-not-run")),
+        submit_fn=_submit,
+        environ=env,
+    )
+    assert json.loads(res[0].text)["checkpoint"]["checkpoint_id"] == "cp-evidence-1"
+    # Explicit receipt_only=False was stripped before sending to BEAM.
+    assert "receipt_only" not in captured["arguments"]
+    # Canonical content digest of handed-off args matches MCP validate_params full model_dump()!
+    mcp_validated = ProcessAgentUpdateParams.model_validate(raw_args).model_dump()
+    assert canonical_checkin_content_digest(
+        captured["arguments"]
+    ) == canonical_checkin_content_digest(mcp_validated)
 
 
 def test_prepare_delivery_defers_substrate_check_before_startup_warmup_and_rejects_null_grant(
