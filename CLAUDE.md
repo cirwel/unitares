@@ -39,7 +39,7 @@ This file carries the judgment tools cannot make. Procedure lives in tools and t
 | Docs, tests and tooling PRs through the merge queue: mark ready and label once validated | Pre-registered stop rules and their thresholds |
 | Choosing a review provider; disposing of non-security review findings with reasons | Waiving a reviewer family on a `second_family_paths` diff |
 | Closing findings with a `closure_class` and its evidence | Spending: metered APIs, subscriptions, paid compute |
-| Telemetry thresholds and noise floors that carry no removal or enforcement authority | New commitments outside this repo: grant text, opening PRs on other projects, public site copy, papers |
+| Telemetry thresholds and noise floors that carry no removal or enforcement authority | New commitments outside this repo: grant text, opening PRs on external upstream repos, public site copy, papers |
 | Moving durable facts out of harness memory into the graph, and pointing harness memory at the graph entry | Dismissing a security finding |
 | Keeping an existing outside commitment accurate: an open PR's description, a rebase, a citation's link | |
 | Auth, identity-enforcement and capability PRs (including new tools, aliases, actions or model channels against [`docs/integration/INTENT_MAP.md`](docs/integration/INTENT_MAP.md)) through the merge queue, once two reviewer families outside the authors have passed (or one, with the operator's recorded waiver; KG decisions `2026-11-20T03:06:05.977062+00:00` #3310, `2026-11-21T09:46:38.842814+00:00`) | |
