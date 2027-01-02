@@ -1,0 +1,1 @@
+- The review gate checks finding titles before allowing a focused follow-up. Quoting the full severity scale or explaining that no line starts with a particular label no longer forces a full review. A label in prose cannot supply a missing title.

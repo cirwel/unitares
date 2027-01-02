@@ -212,8 +212,8 @@ jobs:
 
     - name: Validate documentation tool count against the live registry
       # The binding tool-inventory gate. The documentation-validation workflow
-      # installs no dependencies, so its own --check can only SKIP: it compares
-      # nothing and enforces nothing. This job has the full runtime tree, so
+      # installs no dependencies and does not take the count at all. This job
+      # has the full runtime tree, so
       # the count here is real, and --require-registry turns an unimportable
       # registry into a failure rather than a silent skip — the check must fail
       # toward "unknown", never toward "healthy".
@@ -244,9 +244,9 @@ jobs:
         # the smallest letter group. Each job gets its own DB and filesystem,
         # avoiding the shared-state hazards of pytest-xdist.
         #
-        # Keep four isolated runners; balance by observed elapsed time rather
-        # than filename counts. The Oct 20 runs left u-z idle for ~5 minutes.
-        # Moving e, l-m and s-t gives a-d / e-k / l-r / s-z + nested/agents.
+        # Keep stable job identities. Move the slow queue simulation to the
+        # lighter s-z leg on both interpreters. The gate test executes the
+        # selector and verifies an exact partition including both test roots.
         # Measurements and limits: docs/operations/ci-coverage-validation.md.
         shard: [tests-a-d, tests-e-k, tests-l-r, tests-s-z-and-agents]
 
@@ -337,10 +337,14 @@ jobs:
             targets=(tests/test_[e-k]*.py)
             ;;
           tests-l-r)
-            targets=(tests/test_[l-r]*.py)
+            targets=()
+            for file in tests/test_[l-r]*.py; do
+              [[ "$file" == tests/test_pr_babysitter_queue.py ]] || targets+=("$file")
+            done
             ;;
           tests-s-z-and-agents)
-            targets=(tests/test_[s-z]*.py agents/ tests/*/ tests/smoke_test.py)
+            targets=(tests/test_[s-z]*.py agents/ tests/*/ tests/smoke_test.py
+                     tests/test_pr_babysitter_queue.py)
             ;;
           *)
             echo "unknown test shard: ${{ matrix.shard }}" >&2
@@ -352,8 +356,12 @@ jobs:
         if [ "${{ matrix.python-version }}" = "$COVERAGE_LEG" ]; then
           covargs=(--cov=src --cov=agents/sdk/src/unitares_sdk --cov=agents --cov-report=)
         fi
-        python -m pytest "${targets[@]}" -q -ra \
-          "${covargs[@]}" --durations=25 --durations-min=0.5
+        python scripts/ci/run_shard_parallel.py \
+          --workers auto \
+          --max-workers 4 \
+          --shard-timings="$RUNNER_TEMP/shard-timing.json" \
+          --targets "${targets[@]}" -- \
+          -q -ra "${covargs[@]}" --durations=25 --durations-min=0.5
 
     - name: Upload shard coverage data
       if: ${{ always() && matrix.python-version == env.COVERAGE_LEG }}
@@ -364,6 +372,16 @@ jobs:
         include-hidden-files: true
         if-no-files-found: warn
         retention-days: 1
+
+    - name: Upload file timings
+      timeout-minutes: 1
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: timings-${{ matrix.python-version }}-${{ matrix.shard }}
+        path: ${{ runner.temp }}/shard-timing.json
+        retention-days: 14
+        if-no-files-found: warn
 
   test:
     # Preserve the branch-protection context while the expensive work fans out
@@ -1045,6 +1063,8 @@ jobs:
         macos_matches_allowlist() {
           case "$1" in
             src/__init__.py|\
+            src/http_routes/__init__.py|\
+            src/http_routes/dashboard_paths.py|\
             src/substrate/__init__.py|\
             src/substrate/peer_attestation.py|\
             src/uds_listener.py|\
@@ -1054,6 +1074,7 @@ jobs:
             scripts/unitares|\
             tests/__init__.py|\
             tests/test_db_utils.py|\
+            tests/test_dashboard_macos_paths.py|\
             tests/test_substrate_peer_attestation.py|\
             tests/test_uds_listener.py|\
             tests/test_unitares_cli_script.py|\
@@ -1198,9 +1219,11 @@ jobs:
     # the selected tests need neither Postgres nor Redis. `--noconftest` keeps
     # the 470-file tests/conftest.py out of this job's runtime closure while
     # env vars preserve the root conftest.py guards (EnvLeakGuard is omitted).
-    # Note: three pre-existing macOS/APFS-guarded tests in test_hub_handoff.py
-    # and test_dashboard_token_injection.py import dashboard_auth/server routes
-    # and remain tracked outside this lightweight slice (see test_macos_scope.py).
+    # Note: three pre-existing full-stack macOS/APFS integration tests in
+    # test_hub_handoff.py and test_dashboard_token_injection.py import
+    # dashboard_auth/server routes and run in macos-nightly.yml (while the
+    # pure-stdlib APFS inode-alias classifier they rely on runs here via
+    # tests/test_dashboard_macos_paths.py; see test_macos_scope.py).
     # Every selected test must run, so a skip fails the job rather than passing quietly.
     name: macos platform tests
     needs: macos-scope
@@ -1254,6 +1277,7 @@ jobs:
           tests/test_unitares_cli_script.py::test_install_commands_refuse_a_launchd_install \
           tests/test_lease_plane_canonicalize.py::test_canonicalize_resolves_var_to_private_var_on_macos \
           tests/test_lease_plane_canonicalize.py::test_file_canonicalization_case_insensitive_apfs \
+          tests/test_dashboard_macos_paths.py \
           --noconftest -q -rs -p no:cacheprovider | tee macos-tests.log
         if grep -q '^SKIPPED' macos-tests.log; then
           echo "::error::a macOS-only test skipped on macOS; see the summary above"

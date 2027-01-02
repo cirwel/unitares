@@ -12,6 +12,7 @@ Backends:
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Literal, Any, get_args
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import re
@@ -217,6 +218,75 @@ def closure_evidence_from_stored(value: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+_RESOLUTION_NOTES_SPLIT_RE = re.compile(
+    r"(?:\A|\n\n)Resolution notes \(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\):\n",
+    re.DOTALL,
+)
+
+
+def split_primary_and_resolution_notes(details: Optional[str]) -> tuple[str, str]:
+    """Split discovery details into ``(primary_claim, resolution_notes_tail)``.
+
+    Only genuine ISO-8601 UTC/offset ``Resolution notes (<iso>):`` blocks match;
+    arbitrary ``Resolution notes (x):`` prose remains part of ``primary_claim``.
+    """
+    raw = str(details or "")
+    match = _RESOLUTION_NOTES_SPLIT_RE.search(raw)
+    if match is None:
+        return raw, ""
+    return raw[: match.start()], raw[match.start() :]
+
+
+def primary_claim_details(
+    details: Optional[str],
+    provenance: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Return discovery details stripped only of server-appended ``Resolution notes (<iso>)`` blocks."""
+    raw = str(details or "")
+    if isinstance(provenance, dict) and "server_notes_tail" in provenance:
+        tail = provenance.get("server_notes_tail")
+        if isinstance(tail, str) and tail and raw.endswith(tail):
+            return raw[: len(raw) - len(tail)]
+        return raw
+    primary, _tail = split_primary_and_resolution_notes(raw)
+    return primary
+
+
+def compute_claim_content_sha256(
+    summary: Optional[str],
+    details: Optional[str],
+    provenance: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Deterministic SHA-256 over primary claim content (excluding server-appended resolution notes)."""
+    canonical = json.dumps(
+        {
+            "summary": str(summary or "").strip(),
+            "details": primary_claim_details(details, provenance).strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def is_verification_stale(
+    summary: Optional[str],
+    details: Optional[str],
+    closure_class: Optional[str],
+    closure_evidence: Optional[Dict[str, Any]],
+    provenance: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Whether a ``fix_verified`` discovery's claim text changed after verification."""
+    if closure_class != "fix_verified" or not isinstance(closure_evidence, dict):
+        return False
+    verified_hash = closure_evidence.get("verified_claim_sha256")
+    if not isinstance(verified_hash, str) or not verified_hash.strip():
+        return False
+    return verified_hash.strip() != compute_claim_content_sha256(
+        summary, details, provenance
+    )
+
+
 @dataclass
 class ResponseTo:
     """Typed response link to another discovery"""
@@ -318,6 +388,15 @@ class DiscoveryNode:
             result["closure_class"] = self.closure_class
             if include_details and self.closure_evidence is not None:
                 result["closure_evidence"] = self.closure_evidence
+            if is_verification_stale(
+                self.summary,
+                self.details,
+                self.closure_class,
+                self.closure_evidence,
+                self.provenance,
+            ):
+                result["verification_stale"] = True
+                result["verification_state"] = "claim_modified_after_verification"
 
         # Include provenance if present (agent state at creation)
         if self.provenance:

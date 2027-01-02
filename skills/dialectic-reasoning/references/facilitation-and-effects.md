@@ -1,6 +1,8 @@
 # Dialectic Provenance, Wait Assessment, Facilitation, and Resolution Effects
 
-Reference companion to `skills/dialectic-reasoning/SKILL.md`. Load when filing
+Reference companion to `skills/dialectic-reasoning/SKILL.md`. Under default
+progressive advertisement, invoke `dialectic` actions via
+`use_tool(tool_name="dialectic", arguments={...})`. Load when filing
 detailed `reviewer_provenance`, interpreting `wait_assessment`, handling
 `awaiting_facilitation` / `reassign` / `rejection_stands`, or reconciling
 interrupted resolution effects and `attestation` blocks.
@@ -89,8 +91,16 @@ interrupted resolution effects and `attestation` blocks.
   (`no_reply` is not assent). Unmanaged/human reviewers close this way only by
   answering a reply and still rejecting.
 - **Privileged `reassign`**:
-  ```
-  dialectic(action="reassign", session_id="<id>", new_reviewer_id="<agent-id>", reason="...")
+  ```json
+  use_tool({
+    "tool_name": "dialectic",
+    "arguments": {
+      "action": "reassign",
+      "session_id": "<id>",
+      "new_reviewer_id": "<agent-id>",
+      "reason": "..."
+    }
+  })
   ```
   Allowed only for an authenticated operator or the currently assigned
   independent reviewer handing off its own slot. Can revive an
@@ -103,7 +113,7 @@ interrupted resolution effects and `attestation` blocks.
 
 - A terminal decision and its runtime mutation are linked by a durable
   resolution-effect record. Operators inspect with
-  `dialectic(action="reconcile_effect", session_id="...")`:
+  `use_tool(tool_name="dialectic", arguments={"action": "reconcile_effect", "session_id": "..."})`:
   - `apply_pending` claims an untouched pending effect.
   - An `applying` effect is never replayed automatically: confirm its worker
     stopped, fence the exact `effect_owner_token` with `mark_uncertain`, inspect

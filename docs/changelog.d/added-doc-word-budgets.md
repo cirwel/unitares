@@ -1,0 +1,1 @@
+- **docs:** entry documents (the README, product definition, evidence ledger, manual front pages, glossary, bootstraps and lifecycle skills) now have shrink-only word budgets in `scripts/dev/doc_word_budget.txt`, checked by `scripts/dev/check_doc_word_budget.py` in the repo-scope workflow. A listed file may not grow past its recorded count, and a PR cannot raise its own budget.

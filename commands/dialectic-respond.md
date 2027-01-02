@@ -17,18 +17,20 @@ process is genuinely inheriting work from a finished predecessor.
 
 Do not rely on weaker fingerprint/session fallback when dialectic authorization depends on the exact actor.
 
-Then inspect the target session with:
+Then inspect the target session (under default progressive advertisement, invoke
+`dialectic` via `use_tool`; direct `dialectic(...)` works under
+`UNITARES_TOOL_ADVERTISEMENT=full`):
 
-- `dialectic(action='get', session_id='<session_id>')`
+- `use_tool(tool_name="dialectic", arguments={"action": "get", "session_id": "<session_id>"})`
 
 Use the returned `required_role`, `required_agent_id`, `current_agent_can_submit`, and `recommended_action` fields to decide the next step.
 
 Workflow:
 
-1. If phase is `thesis`: the paused agent should respond via `dialectic(action='thesis', ...)`.
-2. If phase is `antithesis` and the current bound agent is the assigned reviewer: respond via `dialectic(action='antithesis', ...)`.
-3. If phase is `antithesis` and the current bound agent should answer instead of the assigned reviewer: an authenticated operator caller can use `dialectic(action='antithesis', ..., take_over_if_requested=true, takeover_reason='...')`; anyone else gets `TAKEOVER_FORBIDDEN`. Otherwise wait for the assigned reviewer, or have the operator or the current reviewer use `dialectic(action='reassign', session_id=..., new_reviewer_id=...)`.
-4. If phase is `synthesis`: respond via `dialectic(action='synthesis', ...)`.
+1. If phase is `thesis`: the paused agent should respond via `use_tool(tool_name="dialectic", arguments={"action": "thesis", "session_id": "<session_id>", ...})`.
+2. If phase is `antithesis` and the current bound agent is the assigned reviewer: respond via `use_tool(tool_name="dialectic", arguments={"action": "antithesis", "session_id": "<session_id>", ...})`.
+3. If phase is `antithesis` and the current bound agent should answer instead of the assigned reviewer: an authenticated operator caller can pass `take_over_if_requested: true, takeover_reason: "..."` on `action: "antithesis"`; anyone else gets `TAKEOVER_FORBIDDEN`. Otherwise wait for the assigned reviewer, or have the operator or the current reviewer call `use_tool(tool_name="dialectic", arguments={"action": "reassign", "session_id": "<session_id>", "new_reviewer_id": "..."})`.
+4. If phase is `synthesis`: respond via `use_tool(tool_name="dialectic", arguments={"action": "synthesis", "session_id": "<session_id>", ...})`.
 5. If the session is already resolved/failed/escalated, report that instead of trying to write.
 
 When reporting back:

@@ -172,8 +172,9 @@ def test_doc_checks_catch_contract_version_drift_dead_refs_and_standalone_pyproj
     (tmp_path / "docs" / "releases").mkdir(parents=True)
     (tmp_path / "docs" / "releases" / "4.1.0.md").write_text("# 4.1.0\nStatus: tagged\n")
     (tmp_path / "docs" / "INTERFACE_CONTRACT.md").write_text(
-        "**Current contract:** `unitares.interface-contract.v1`, version `2.5.0`\n\n## 2.5.0 (2026-11-21)\n"
+        "**Current contract:** `unitares.interface-contract.v1`, version `2.5.0`\n"
     )
+    (tmp_path / "docs" / "INTERFACE_CHANGELOG.md").write_text("# History\n\n## 2.5.0 (2026-11-21)\n")
     (tmp_path / "docs" / "guides").mkdir(parents=True)
     (tmp_path / "docs" / "guides" / "BAD.md").write_text(
         "See `src/does_not_exist.py` and the latest release v3.0.0.\n"
@@ -192,6 +193,7 @@ def test_doc_checks_catch_contract_version_drift_dead_refs_and_standalone_pyproj
     assert elapsed < 30.0
     joined = "\n".join(errors)
     assert "INTERFACE_CONTRACT_VERSION is 2.6.0" in joined
+    assert "docs/INTERFACE_CHANGELOG.md:3: newest release entry is '## 2.5.0'" in joined
     assert "PUBLISHED_VERSION is 4.1.0" in joined
     assert "dead ref `src/does_not_exist.py`" in joined
 

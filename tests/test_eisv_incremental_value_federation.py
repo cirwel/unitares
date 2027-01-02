@@ -102,7 +102,7 @@ def _site_entry(
         "public_key_base64": public["public_key_base64"],
         "key_status": "active",
         "key_valid_from": "2026-01-01T00:00:00Z",
-        "key_valid_until": "2027-01-01T00:00:00Z",
+        "key_valid_until": "2099-01-01T00:00:00Z",
         "required": required,
         "identity_namespace": "identities-shared",
         "task_namespace": "tasks-shared",

@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.12.0",
+  "version": "3.17.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "c5e086870fd4e5dbf3cfe4160564e959eb44151f6781d2fad9e8667ffb2f9a95",
+  "surface_sha256": "ab49737d10fcd36108f08742238d4526fe5305f961c0240733176c7d5a3a5b83",
   "capabilities": [
     {
       "name": "start_session",
@@ -312,7 +312,7 @@
       "name": "list_inference_hosts",
       "implementation": "list_inference_hosts",
       "kind": "canonical_tool",
-      "input_schema_sha256": "0a0a5ddcb63f1d48163e213f0a51a2ff42b02634672ddb5131d87702a974f431",
+      "input_schema_sha256": "f55c80ab2f18a5704d256f751fed819f1934f29f63447d3dbb1169991feb6cc2",
       "transport_names": {
         "mcp_streamable_http": "list_inference_hosts",
         "rest_v1_tools": "list_inference_hosts",
@@ -334,7 +334,7 @@
       "name": "consult",
       "implementation": "consult",
       "kind": "canonical_tool",
-      "input_schema_sha256": "70823cbf7256eb321b2c1fc3c33bbc2cfefed0a07b89e2890a90dd712c5b1136",
+      "input_schema_sha256": "b9ea781a554da21047888a32d2e8489740db80cf4f32cf8820fffe717326ff73",
       "transport_names": {
         "mcp_streamable_http": "consult",
         "rest_v1_tools": "consult",
@@ -592,6 +592,17 @@
         "mcp_streamable_http": "record_progress_pulse",
         "rest_v1_tools": "record_progress_pulse",
         "stdio": "record_progress_pulse"
+      }
+    },
+    {
+      "name": "agent_mail",
+      "implementation": "agent_mail",
+      "kind": "canonical_tool",
+      "input_schema_sha256": "b2c3940d190bf3d4d026d402493f87c09ffb562acffe3be2912491b8261c4a39",
+      "transport_names": {
+        "mcp_streamable_http": "agent_mail",
+        "rest_v1_tools": "agent_mail",
+        "stdio": "agent_mail"
       }
     }
   ],

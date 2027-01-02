@@ -422,8 +422,31 @@ def _append_more_results(
             continue
         row: Dict[str, Any] = {"discovery_id": discovery_id}
         row.update(
-            _lift(item, "type", "status", "retrieval_tier", "imported_memory", "resolution_notes")
+            _lift(
+                item,
+                "type",
+                "status",
+                "retrieval_tier",
+                "imported_memory",
+                "closure_class",
+                "closure_standard",
+                "verification_stale",
+                "verification_state",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
+                "resolution_notes",
+            )
         )
+        successor = item.get("superseded_by")
+        if isinstance(successor, list):
+            successor = successor[0] if successor else None
+        if successor:
+            row["superseded_by"] = str(successor)
         # "open" alone would present a corrected row as current.
         corrections = item.get("corrected_by")
         if isinstance(corrections, list) and corrections:
@@ -502,6 +525,15 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "verification_stale",
+                "verification_state",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
                 "open_latest_note",
                 "resolution_notes",
             )
@@ -1220,7 +1252,7 @@ def build_experience_envelope(
         next_action = (
             "Save agent_uuid and client_session_id, then check in with "
             "sync_state(response_text='...', complexity=0.5, "
-            "client_session_id=...) as you work."
+            "client_session_id=...) at milestones (a handoff, a revised belief)."
         )
         state_summary = _lift(
             payload,
@@ -1675,6 +1707,7 @@ def build_experience_envelope(
             "operator_used",
             "low_confidence",
             "search_degraded",
+            "annotations_incomplete",
             "tag_filter_dropped",
             # Present only when a queryless listing left imported memory out;
             # the hint names the two ways to read that lane.
@@ -1979,6 +2012,8 @@ def build_experience_envelope(
         "resolution_notes_hint",
         "search_degraded",
         "search_degraded_message",
+        "annotations_incomplete",
+        "annotations_incomplete_reason",
         "knowledge_surfacing_degraded",
     ):
         value = source_payload.get(key)

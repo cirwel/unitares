@@ -13,7 +13,7 @@ formulas with source references are in
 
 ## 5.1 Findings and shared memory
 
-Findings are the durable part of the record. Searching them *before* acting is how agents avoid re-discovering known failures, and it's where closed mysteries and corrected conclusions live. Discipline (agent-facing): **search before writing**; prefer a linked correction or `supersede` (which needs the AGE backend) over a fresh note; store something only when a future agent would search for it and not already find it. Operational runbooks belong in `docs/`, not KG notes. Full operating manual: [`../../skills/knowledge-graph/SKILL.md`](../../skills/knowledge-graph/SKILL.md).
+Findings are the durable part of the record. Searching them *before* acting is how agents avoid re-discovering known failures, and it's where closed mysteries and corrected conclusions live. Discipline (agent-facing): **search before writing**; prefer a linked correction or `supersede` (stored in PostgreSQL `knowledge.discovery_edges`) over a fresh note; store something only when a future agent would search for it and not already find it. Operational runbooks belong in `docs/`, not KG notes. Full operating manual: [`../../skills/knowledge-graph/SKILL.md`](../../skills/knowledge-graph/SKILL.md).
 
 ## 5.2 Outcomes and their trust boundary
 
@@ -73,9 +73,10 @@ An observational pause recommendation does not enter this workflow:
 2. **LLM-assisted dialectic** — when requested, a configured reviewer model supplies an
    antithesis for single-agent reflection; the default reference path supports a
    local model.
-3. **Peer dialectic** — optionally request one with `request_review` (that is,
-   `dialectic(action="request")`); a peer reviews through thesis → antithesis →
-   synthesis.
+3. **Peer dialectic** — optionally request one with `request_review` (or raw
+   `use_tool(tool_name="dialectic", arguments={"action": "request", ...})` on
+   the default progressive surface); a peer reviews through thesis → antithesis
+   → synthesis.
 
 Full protocol: [`../dev/CIRCUIT_BREAKER_DIALECTIC.md`](../dev/CIRCUIT_BREAKER_DIALECTIC.md).
 
@@ -96,7 +97,7 @@ observables ──► observation blend ──► EMA state ──► residual /
                                       proceed/pause       observe/actuate
 ```
 
-The **behavioral EISV** path blends runtime observations and controller history, then smooths them into four indices. It owns the assessment after cold start. The **ODE controller** (`governance_core/`) also affects the final decision: its state supplies structural basin, void and coherence checks, and its coherence and history feed later behavioral observations. The two paths are coupled.
+The **behavioral EISV** path blends runtime observations and smooths them into four indices. It owns the assessment after cold start. The **ODE controller** (`governance_core/`) also affects the final decision: its state supplies structural basin, void and coherence checks, while legacy ODE coherence and controller-history self-loops into behavioral E/I/S are excluded by default under `SN1` (`UNITARES_NEUTRALIZE_SENSOR_SELF_LOOPS=1`).
 
 The current implementation (`HU1`/`SD1`/`SH1` default-ON) has three stages
 counting read check-ins: check-ins 1–5 use the Φ cold-start prior (the first
@@ -136,11 +137,16 @@ Behavioral assessment risk is the **sum of named components** (`low_E`, `low_I`,
 
 ### Calibration input to I
 
-The calibration input currently blended into I on the handler path is a
-lifetime **fleet** aggregate of strategic confidence-versus-trajectory-health
-bins. It is not an accuracy reading for the current claim or just this agent;
-the agent-scoped candidate is measurement-only. I also includes controller
-history and optional consistency features. Inspect the producer and scope in
+Under the default per-agent calibration posture
+(`UNITARES_PER_AGENT_I_CALIBRATION=1`), the calibration input blended into I
+is eligible **per-agent** tactical calibration accuracy rather than the retired
+fleet-wide strategic aggregate (restored only if
+`UNITARES_PER_AGENT_I_CALIBRATION=0`). When an agent has neither eligible
+per-agent calibration nor non-echo outcome consistency, I holds its last
+reading under `HU1` (`UNITARES_HOLD_UNREAD_AXES=1`) rather than filling an
+uncalibrated default. I also includes outcome-consistency and continuity
+features; it is not an accuracy reading for the current claim. Inspect the
+producer and scope in
 [EISV_COMPUTATION.md](../EISV_COMPUTATION.md#step-1--observations-srcbehavioral_sensorpy)
 before interpreting a change as improved or worsened calibration.
 

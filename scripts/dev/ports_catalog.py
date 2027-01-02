@@ -69,7 +69,7 @@ PORTS = [
     {
         "port": 8788,
         "service": "Surface lease plane + governed-effect plane (BEAM); "
-        "file claims only, from the MCP server, under the `unitares` command",
+        "edit leases only, from the MCP server, under the `unitares` command",
         "host": "governance host",
         "source": "`LEASE_PLANE_BASE_URL` default — `src/services/runtime_queries.py`",
         "verify": "src/services/runtime_queries.py",
@@ -217,6 +217,11 @@ The lease/effect plane (`8788`) is bearer-gated (`LEASE_PLANE_BEARER_TOKEN`).
 lsof -nP -iTCP -sTCP:LISTEN | grep -E '87(67|68|70|88|89|90)'
 curl -s http://127.0.0.1:8767/health
 ```
+
+The watchdog checks every registry probe by default. A deployment can set
+`UNITARES_HEALTH_SKIP_PORTS` to comma-separated ports for absent services.
+Each skipped probe produces a `SKIP` log entry. The governance role and
+external probes are always exempt from this setting.
 
 External services are configured by the deployment operator. The optional
 watchdog reads additional probes from `UNITARES_HEALTH_EXTRA_PROBES`; the
