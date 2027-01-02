@@ -1937,6 +1937,73 @@ def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_p
     assert not any("remove" in line for line in _calls(bad_calls))
 
 
+@pytest.mark.parametrize("mutation", ["remote_manual", "plugin_port"])
+def test_duplicate_removal_revalidates_targets_and_snapshot_after_prompt(
+    tmp_path, monkeypatch, capsys, mutation
+):
+    race_dir = tmp_path / mutation
+    race_dir.mkdir()
+    bin_dir = race_dir / "bin"
+    bin_dir.mkdir()
+    calls = race_dir / "calls"
+    mutated = race_dir / "mutated"
+    orig_uvx = str(bin_dir / "uvx")
+    orig_home = _home(race_dir).resolve()
+    (bin_dir / "uvx").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "uvx").chmod(0o755)
+    if mutation == "remote_manual":
+        mutated_get = (
+            '  printf "unitares:\\n  Scope: User config\\n  Type: http\\n'
+            '  URL: https://remote.example/mcp/\\n"\n'
+        )
+        mutated_list = (
+            '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+            '  printf "unitares: https://remote.example/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        )
+    else:
+        mutated_get = (
+            '  printf "unitares:\\n  Scope: User config\\n  Type: stdio\\n'
+            f'  Command: {orig_uvx}\\n  Args: unitares\\n  Environment:\\n'
+            f'    UNITARES_LOCAL_PORT=8767\\n    UNITARES_LOCAL_HOME={orig_home}\\n"\n'
+        )
+        mutated_list = (
+            '  printf "plugin:unitares-governance:unitares: http://localhost:9767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+            f'  printf "unitares: {orig_uvx} unitares - - Not checked\\n"\n'
+        )
+    (bin_dir / "claude").write_text(
+        f'#!/bin/sh\necho "claude $*" >> "{calls}"\n'
+        'if [ "$2" = get ]; then\n'
+        f'  if [ -f "{mutated}" ]; then\n'
+        f'{mutated_get}'
+        '  else\n'
+        '    printf "unitares:\\n  Scope: User config\\n  Type: stdio\\n'
+        f'    Command: {orig_uvx}\\n  Args: unitares\\n  Environment:\\n'
+        f'    UNITARES_LOCAL_PORT=8767\\n    UNITARES_LOCAL_HOME={orig_home}\\n"\n'
+        '  fi\n'
+        '  exit 0\n'
+        'fi\n'
+        f'if [ -f "{mutated}" ]; then\n'
+        f'{mutated_list}'
+        'else\n'
+        '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        f'  printf "unitares: {orig_uvx} unitares - - Not checked\\n"\n'
+        'fi\n'
+    )
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
+
+    def answer(_question):
+        mutated.write_text("changed\n")
+        return "y"
+
+    monkeypatch.setattr(local_install, "_ask", answer)
+    assert local_install._welcome(orig_home, 8767, offer_missing=True, interactive=True, record_welcome=False) is True
+    out = capsys.readouterr().out
+    assert "skipped duplicate removal" in out
+    assert not any("remove" in line for line in _calls(calls))
+
+
 def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     tmp_path, monkeypatch, capsys, answering_server
 ):

@@ -1596,6 +1596,54 @@ def _show_registration(tool: _Tool, entry: _Registration, width: int) -> None:
         print(f"  {'':<{width}}  to see why: claude mcp get {name}")
 
 
+def _verify_claude_dedupe(
+    path: str,
+    home: Path,
+    port: int,
+    enabled_ours: list[_Registration],
+) -> tuple[str, tuple[str, str, int] | None, tuple[list[str], dict[str, str]] | None]:
+    """Verify whether Claude's manual `unitares` entry safely duplicates a live plugin entry.
+
+    Returns ``(status, plugin_ep, snapshot)`` where status is one of
+    ``"safe"``, ``"custom"``, ``"mismatch"``, or ``"unverified"``.
+    """
+    plugin_entries = [r for r in enabled_ours if _is_plugin_entry(r)]
+    verified_plugin = next(
+        (r for r in plugin_entries if r.connected and r.state == "configured"),
+        None,
+    )
+    if verified_plugin is None or not any(
+        r.name == "unitares" and not _is_plugin_entry(r) for r in enabled_ours
+    ):
+        return "unverified", None, None
+    plugin_ep = _extract_url_endpoint(verified_plugin.target)
+    snapshot = _inspect_claude_manual_entry(path, home, "unitares")
+    if snapshot is None:
+        return "custom", plugin_ep, None
+    _, orig_env = snapshot
+    manual_port_raw = orig_env.get("UNITARES_LOCAL_PORT", "").strip()
+    manual_port = int(manual_port_raw) if manual_port_raw.isdigit() else (
+        None if manual_port_raw else DEFAULT_PORT
+    )
+    manual_home_raw = orig_env.get("UNITARES_LOCAL_HOME", "").strip()
+    default_home = (Path.home() / ".local" / "share").resolve() / "unitares" / "server"
+    manual_home = (
+        Path(manual_home_raw).expanduser().resolve()
+        if manual_home_raw
+        else default_home
+    )
+    same_endpoint = (
+        plugin_ep is not None
+        and _is_loopback_host(plugin_ep[1])
+        and manual_port is not None
+        and plugin_ep[2] == manual_port == port
+        and manual_home == home.resolve()
+    )
+    if not same_endpoint:
+        return "mismatch", plugin_ep, snapshot
+    return "safe", plugin_ep, snapshot
+
+
 def _connect_client(tool: _Tool, path: str, home: Path, port: int, entry: list[str], env: dict[str, str]) -> bool:
     # A client can change while the prompt is open. Only a known empty result permits a write.
     if _listing(path, tool, home, port) != []:
@@ -1666,7 +1714,9 @@ def _welcome(
             listings = list(pool.map(lambda pair: _listing(pair[1], pair[0], home, port), found))
         width = max(len(tool.name) for tool, _ in found)
         missing = []
-        dedupe_candidates: list[tuple[_Tool, str, list[str], list[str]]] = []
+        dedupe_candidates: list[
+            tuple[_Tool, str, list[str], list[str], tuple[str, str, int], tuple[list[str], dict[str, str]]]
+        ] = []
         for (tool, path), registrations in zip(found, listings):
             if registrations is None:
                 print(f"  {tool.name:<{width}}  could not check. Inspect its MCP settings before adding UNITARES.")
@@ -1698,72 +1748,53 @@ def _welcome(
                 if remove_cmd is not None and has_manual_unitares and not any(r.state == "failing" for r in plugin_entries):
                     print(f"  {'':<{width}}  once verified, remove the duplicate by hand: {_shown(remove_cmd, tool)}")
             elif plugin_entries and plugin_verified and has_manual_unitares and remove_cmd is not None:
-                snapshot = (
-                    _inspect_claude_manual_entry(path, home, "unitares")
-                    if tool.program == "claude"
-                    else None
-                )
-                verified_plugin = next(
-                    (r for r in plugin_entries if r.connected and r.state == "configured"),
-                    None,
-                )
-                plugin_ep = _extract_url_endpoint(verified_plugin.target) if verified_plugin is not None else None
-                if snapshot is None:
+                if tool.program == "claude":
+                    verdict, plugin_ep, snapshot = _verify_claude_dedupe(path, home, port, enabled_ours)
+                else:
+                    verdict, plugin_ep, snapshot = "custom", None, None
+                if verdict == "custom" or snapshot is None:
                     print(
                         f"  {'':<{width}}  manual `unitares` entry has custom or unreadable settings; "
                         f"inspect `{tool.program} mcp get unitares` before removing by hand"
                     )
+                elif verdict != "safe" or plugin_ep is None:
+                    print(
+                        f"  {'':<{width}}  manual `unitares` entry may target a different server/store than the plugin; "
+                        f"inspect `{tool.program} mcp get unitares` before removing by hand"
+                    )
                 else:
                     orig_argv, orig_env = snapshot
-                    manual_port_raw = orig_env.get("UNITARES_LOCAL_PORT", "").strip()
-                    manual_port = int(manual_port_raw) if manual_port_raw.isdigit() else (
-                        None if manual_port_raw else DEFAULT_PORT
+                    restore_cmd = _add_command(tool, path, orig_argv, orig_env)
+                    print(
+                        f"  {'':<{width}}  the plugin's HTTP entry does not start UNITARES after a reboot; "
+                        "the manual entry does"
                     )
-                    manual_home_raw = orig_env.get("UNITARES_LOCAL_HOME", "").strip()
-                    default_home = (Path.home() / ".local" / "share").resolve() / "unitares" / "server"
-                    manual_home = (
-                        Path(manual_home_raw).expanduser().resolve()
-                        if manual_home_raw
-                        else default_home
-                    )
-                    same_endpoint = (
-                        plugin_ep is not None
-                        and _is_loopback_host(plugin_ep[1])
-                        and manual_port is not None
-                        and plugin_ep[2] == manual_port == port
-                        and manual_home == home.resolve()
-                    )
-                    if not same_endpoint:
-                        print(
-                            f"  {'':<{width}}  manual `unitares` entry may target a different server/store than the plugin; "
-                            f"inspect `{tool.program} mcp get unitares` before removing by hand"
-                        )
-                    else:
-                        restore_cmd = _add_command(tool, path, orig_argv, orig_env)
-                        print(
-                            f"  {'':<{width}}  the plugin's HTTP entry does not start UNITARES after a reboot; "
-                            "the manual entry does"
-                        )
-                        dedupe_candidates.append((tool, path, remove_cmd, restore_cmd))
+                    dedupe_candidates.append((tool, path, remove_cmd, restore_cmd, plugin_ep, snapshot))
             else:
                 print(f"  {'':<{width}}  remove one entry in {tool.name}'s settings so tools do not appear twice")
         if dedupe_candidates:
             answer = (
                 _ask(
                     f"Remove the duplicate manual `unitares` entry from "
-                    f"{_listed([tool.name for tool, _, _, _ in dedupe_candidates])}? [y/N]"
+                    f"{_listed([tool.name for tool, _, _, _, _, _ in dedupe_candidates])}? [y/N]"
                 )
                 if should_offer
                 else None
             )
             if answer in ("y", "yes"):
-                for tool, path, remove_cmd, restore_cmd in dedupe_candidates:
+                for tool, path, remove_cmd, restore_cmd, approved_ep, approved_snapshot in dedupe_candidates:
                     current = _listing(path, tool, home, port)
                     current_enabled = [r for r in (current or ()) if r.state != "off"]
+                    if current is not None and tool.program == "claude":
+                        recheck_verdict, current_ep, current_snapshot = _verify_claude_dedupe(
+                            path, home, port, current_enabled
+                        )
+                    else:
+                        recheck_verdict, current_ep, current_snapshot = "unverified", None, None
                     still_safe = (
-                        current is not None
-                        and any(_is_plugin_entry(r) and r.connected and r.state == "configured" for r in current_enabled)
-                        and any(r.name == "unitares" for r in current_enabled)
+                        recheck_verdict == "safe"
+                        and current_ep == approved_ep
+                        and current_snapshot == approved_snapshot
                     )
                     if not still_safe:
                         print(f"  {tool.name}: skipped duplicate removal. Its settings changed or could not be checked.")
@@ -1800,7 +1831,7 @@ def _welcome(
                         print(f"  To restore it: {restore}")
             else:
                 print("To remove duplicate entries by hand (after a reboot, run `uvx unitares` to start the server):")
-                for tool, _, remove_cmd, _ in dedupe_candidates:
+                for tool, _, remove_cmd, _, _, _ in dedupe_candidates:
                     print(f"  {_shown(remove_cmd, tool)}")
         if missing and entry is None:
             waiting_for_uv = True
