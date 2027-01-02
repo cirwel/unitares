@@ -4256,7 +4256,7 @@ _OWNER_FOOTER = re.compile(
     r"UNITARES agent:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
     re.IGNORECASE,
 )
-_AGENT_BRANCH_PREFIXES = ("claude/", "codex/")
+_AGENT_BRANCH_PREFIXES = Path(__file__).with_name("agent_branch_prefixes.txt")
 _GITHUB_REMOTE = re.compile(r"github\.com[:/]+([^/\s]+/[^/\s]+?)(?:\.git)?/?$")
 
 
@@ -4271,6 +4271,9 @@ def _github_runner() -> str | None:
 
 def _open_agent_prs(runner: str, repo_root: Path) -> list[dict] | None:
     try:
+        prefixes = tuple(p + "/" for p in _AGENT_BRANCH_PREFIXES.read_text(encoding="utf-8").splitlines() if p)
+        if not prefixes:
+            return None
         url = subprocess.run(
             ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
             capture_output=True, text=True, timeout=10, check=True,
@@ -4287,8 +4290,7 @@ def _open_agent_prs(runner: str, repo_root: Path) -> list[dict] | None:
         prs = json.loads(out)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return [p for p in prs
-            if str(p.get("headRefName", "")).startswith(_AGENT_BRANCH_PREFIXES)]
+    return [p for p in prs if str(p.get("headRefName", "")).startswith(prefixes)]
 
 
 def check_pr_owner_footer(db_url: str, repo_root: Path) -> CheckResult:
@@ -4299,7 +4301,7 @@ def check_pr_owner_footer(db_url: str, repo_root: Path) -> CheckResult:
     the server (delivery handovers record ``Delivery mode: manual`` and grant
     comments separately). Local sessions get it stamped by the App runner. Hosted
     cloud sessions type it by hand, so it goes missing or names an identity the
-    server never minted. This reads open ``claude/*`` and ``codex/*`` PRs only:
+    server never minted. This reads open PRs under registered client prefixes:
     attribution matters while a PR is open, and a merged PR is already landed.
 
     A footer uuid can resolve and still be the wrong session (one mobile-app
