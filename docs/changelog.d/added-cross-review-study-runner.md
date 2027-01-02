@@ -1,0 +1,1 @@
+- **evaluation:** Add the offline cross-vendor review runner and synthetic conformance fixtures for protocol v0 through Amendment 2. The runner checks preserved registration bytes, requires approval tied to the amended protocol, and reconciles interrupted receipts and closures before resuming. The registered calendar remains unchanged.
