@@ -179,10 +179,19 @@ def test_bcrypt_hash_is_refused_without_the_library(reloaded, monkeypatch):
         (KEY, ""),
         ("", hashlib.sha256(KEY.encode()).hexdigest()),
         ("$2b$04$" + "a" * 53, "$2b$04$" + "a" * 53),
+        ("$2x$04$" + "a" * 53, "$2x$04$" + "a" * 53),
+        ("$2$04$" + "a" * 53, "$2$04$" + "a" * 53),
+        ("\ud800", hashlib.sha256(KEY.encode()).hexdigest()),
     ],
 )
 def test_matches_stored_hash_rejects_empty_and_bcrypt_pass_the_hash(api_key, stored_hash):
     assert agent_identity_auth._matches_stored_hash(api_key, stored_hash) is False
+
+
+def test_surrogate_key_is_rejected_not_raised(reloaded):
+    meta = reloaded("")
+    meta.api_key = KEY
+    assert agent_identity_auth.verify_agent_ownership("owner-test-agent", "\ud800")[0] is False
 
 
 @pytest.mark.parametrize("stored_plain", [False, True])

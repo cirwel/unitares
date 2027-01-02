@@ -897,6 +897,12 @@ class IdentityMixin:
             return new_count or 0
 
     async def verify_api_key(self, agent_id: str, api_key: str) -> bool:
+        if not isinstance(api_key, str) or not api_key or "\x00" in api_key:
+            return False
+        try:
+            api_key.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
         async with self.acquire() as conn:
             result = await conn.fetchval(
                 """

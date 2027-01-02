@@ -241,7 +241,10 @@ def verify_agent_ownership(agent_id: str, api_key: str, session_bound: bool = Fa
         return False, "API key is required and must be a non-empty string"
 
     if stored_key:
-        matched = secrets.compare_digest(api_key.encode(), stored_key.encode())
+        try:
+            matched = secrets.compare_digest(api_key.encode("utf-8"), stored_key.encode("utf-8"))
+        except UnicodeEncodeError:
+            matched = False
     else:
         matched = _matches_stored_hash(api_key, stored_hash)
     if not matched:
@@ -259,14 +262,18 @@ def _matches_stored_hash(api_key: str, stored_hash: str) -> bool:
     form or the token itself, as ``core.verify_api_key`` accepts.
     Historical rows produced by earlier ``schema.sql`` revisions of
     ``core.hash_api_key`` may hold bcrypt; that form is checked in-process
-    with the ``bcrypt`` package when importable and refused otherwise (and
-    refused in SQL), so an unverifiable hash never reads as a match.
+    with the ``bcrypt`` package when importable (and in SQL via ``pgcrypto``
+    when installed) and refused otherwise, so an unverifiable hash never
+    reads as a match.
     """
     if not api_key or not stored_hash:
         return False
-    provided = api_key.encode()
-    stored = stored_hash.encode()
-    if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
+    try:
+        provided = api_key.encode("utf-8")
+        stored = stored_hash.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if stored_hash.startswith(("$2a$", "$2b$", "$2x$", "$2y$", "$2$")):
         try:
             import bcrypt
         except ImportError:
