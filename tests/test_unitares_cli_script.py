@@ -4777,3 +4777,158 @@ def test_harness_isolates_ambient_state_and_session_vars_and_fails_fast_on_sourc
     assert broken_res.returncode == 7
     assert "boom during source" in broken_res.stderr
     assert "SHOULD_NOT_RUN" not in broken_res.stdout
+
+
+@pytest.mark.parametrize(
+    ("cmd", "entrypoint", "compose_env", "container_env", "expected_pgdata", "expected_match"),
+    [
+        # Codex [P1] regression: split shell wrapper referencing "$PGDATA" with PGDATA in env
+        (
+            ['exec postgres -D "$PGDATA"'],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/custom dir"},
+            ["PGDATA=/pgdata/custom dir"],
+            "/pgdata/custom dir",
+            "/pgdata/custom dir",
+        ),
+        # Split shell wrapper referencing ${PGDATA:-/pgdata/fallback} when PGDATA unset
+        (
+            ['exec postgres -D "${PGDATA:-/pgdata/fallback}"'],
+            ["/bin/sh", "-c"],
+            {},
+            [],
+            "/pgdata/fallback",
+            "/pgdata/fallback",
+        ),
+        # Split shell wrapper referencing "$PGDATA" when Compose omits PGDATA (image default ENV)
+        (
+            ['exec docker-entrypoint.sh postgres -D "$PGDATA"'],
+            ["/bin/sh", "-c"],
+            {},
+            ["PGDATA=/var/lib/postgresql/18/docker"],
+            "/var/lib/postgresql/18/docker",
+            "/var/lib/postgresql",
+        ),
+        # Custom non-PGDATA env var expanded inside double-quoted shell command
+        (
+            ['exec postgres --data-directory="${CUSTOM_PG_ROOT}/cluster"'],
+            ["bash", "-lc"],
+            {"CUSTOM_PG_ROOT": "/pgdata"},
+            ["CUSTOM_PG_ROOT=/pgdata"],
+            "/pgdata/cluster",
+            "/pgdata/cluster",
+        ),
+    ],
+)
+def test_shell_wrapper_expands_pgdata_env_refs_and_fails_closed_on_unknown(
+    tmp_path, cmd, entrypoint, compose_env, container_env, expected_pgdata, expected_match
+):
+    """Split and single-field shell wrappers using $PGDATA / ${PGDATA:-...} must
+    expand known environment variables outside single quotes and still fail closed
+    (rc=2) on unexpanded/unknown variable references or single-quoted '$PGDATA'."""
+    vol_target = "/var/lib/postgresql" if expected_match == "/var/lib/postgresql" else "/pgdata"
+    cfg_json = json.dumps(
+        {
+            "name": "env_exp_proj",
+            "services": {
+                "postgres-age": {
+                    "entrypoint": entrypoint,
+                    "command": cmd,
+                    "environment": compose_env,
+                    "volumes": [
+                        {"type": "volume", "source": "pg_vol", "target": vol_target}
+                    ],
+                }
+            },
+            "volumes": {"pg_vol": {"name": "env_exp_vol"}},
+        }
+    )
+    inspect_json = json.dumps(
+        {
+            "Mounts": [
+                {"Type": "volume", "Name": "env_exp_vol", "Destination": vol_target}
+            ],
+            "Config": {
+                "Entrypoint": entrypoint,
+                "Cmd": cmd,
+                "Env": container_env,
+            },
+        }
+    )
+    cfg_file = tmp_path / "cfg.json"
+    inspect_file = tmp_path / "inspect.json"
+    cfg_file.write_text(cfg_json)
+    inspect_file.write_text(inspect_json)
+
+    res = _source_cli_and_run(
+        f"""
+        _repo_root() {{ printf '%s' "{tmp_path}"; }}
+        _compose() {{
+            case "$*" in
+                "config --format json") cat "{cfg_file}" ;;
+                "ps -a -q postgres-age") echo "cid-env" ;;
+            esac
+        }}
+        docker() {{
+            case "$*" in
+                "inspect --format"*Mounts*) cat "{inspect_file}" ;;
+            esac
+        }}
+        _compose_postgres_meta || exit $?
+        _container_postgres_mounts_match_config || exit $?
+        """
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    out_lines = res.stdout.splitlines()
+    assert f"pgdata={expected_pgdata}" in out_lines
+    assert f"pgdata_match={expected_match}" in out_lines
+    assert f"volume=env_exp_vol|{vol_target}" in out_lines
+
+
+@pytest.mark.parametrize(
+    ("bad_cmd", "bad_entrypoint", "bad_env"),
+    [
+        # Unknown variable in shell wrapper must fail closed (rc=2)
+        (['exec postgres -D "$UNKNOWN_PG_DIR"'], ["/bin/sh", "-c"], {}),
+        # Mid-path unknown variable must fail closed even though path starts with '/'
+        (['exec postgres -D "/pgdata/$UNKNOWN_SUBDIR/db"'], ["/bin/sh", "-c"], {}),
+        # Single-quoted '$PGDATA' inside sh -c is not shell-expanded and must fail closed
+        (["exec postgres -D '$PGDATA'"], ["/bin/sh", "-c"], {"PGDATA": "/pgdata/custom"}),
+        # Non-shell execve ['postgres', '-D', '$PGDATA'] does not expand env and must fail closed
+        (["-D", "$PGDATA"], ["postgres"], {"PGDATA": "/pgdata/custom"}),
+        # Command substitution $(...) inside path must fail closed
+        (['exec postgres -D "/pgdata/$(whoami)"'], ["/bin/sh", "-c"], {}),
+    ],
+)
+def test_shell_wrapper_fails_closed_on_unexpanded_or_unsafe_pgdata_refs(
+    tmp_path, bad_cmd, bad_entrypoint, bad_env
+):
+    cfg_file = tmp_path / "bad_cfg.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "name": "bad_env_proj",
+                "services": {
+                    "postgres-age": {
+                        "entrypoint": bad_entrypoint,
+                        "command": bad_cmd,
+                        "environment": bad_env,
+                        "volumes": [
+                            {"type": "volume", "source": "pg_vol", "target": "/pgdata"}
+                        ],
+                    }
+                },
+                "volumes": {"pg_vol": {"name": "bad_env_vol"}},
+            }
+        )
+    )
+    res = _source_cli_and_run(
+        f"""
+        _repo_root() {{ printf '%s' "{tmp_path}"; }}
+        _compose() {{ cat "{cfg_file}"; }}
+        _compose_postgres_meta && exit 99 || rc=$?
+        printf 'rc=%d\\n' "$rc"
+        """
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "rc=2"
