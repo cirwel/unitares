@@ -98,7 +98,7 @@ The shared record answers five questions about any piece of work:
 - **Shared memory (knowledge graph, KG)** — shared discovery store across agents and sessions so work builds on prior findings. Search via `search_shared_memory` (no identity needed), write via `store_finding`, and revise via `use_tool(tool_name="update_finding", arguments={...})` (outside the default 14-tool progressive surface); `supersede`, `related`, and `responds_to` links live in PostgreSQL `knowledge.discovery_edges`. Discipline: [`../../skills/knowledge-graph/SKILL.md`](../../skills/knowledge-graph/SKILL.md).
 - **Review (dialectic)** — structured thesis → antithesis → synthesis protocol requested via `request_review` for disputed work or decisions; completes when resolved.
 - **Outcomes** — `record_result` stores test, build, exit-code, or review outcomes. CI or operator evidence outranks agent-authored outcomes; controlling both confidence and results allows a forged calibration story.
-- **Local workspaces (SDK / stdio)** — `unitares_sdk.workspace`, `studies`, `workspace_agent`, and `registry` store git-excluded briefs (`.unitares-brief.json`), check source hashes and public PRs on resume, and track local study attempts without a server ([guide](../../agents/sdk/WORKSPACE_BRIEFS.md)).
+- **Local workspaces (SDK / stdio)** — `unitares_sdk.workspace`, `studies`, `workspace_agent`, and `registry` save local briefs (`.unitares-brief.json`; keep out of Git), verify source hashes and public PRs on resume, and track study attempts offline ([guide](../../agents/sdk/WORKSPACE_BRIEFS.md)).
 
 ## 1.5 The policy action
 
