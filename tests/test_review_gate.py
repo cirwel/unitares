@@ -10978,6 +10978,7 @@ def test_concrete_model_major_extraction_and_anti_gaming():
     assert rg._concrete_model_major(_rec("grok-5-beta")) == ("xai", 5)
     assert rg._concrete_model_major(_rec("grok-build", model="grok-5-beta")) == ("xai", 5)
     assert rg._concrete_model_major(_rec("claude", model="claude-opus-4-8")) == ("anthropic", 4)
+    assert rg._concrete_model_major(_rec("anthropic/claude-opus-4.8")) == ("anthropic", 4)
     assert rg._concrete_model_major(_rec("claude", model="claude-opus-5-5")) == ("anthropic", 5)
     assert rg._concrete_model_major(_rec("claude", model="claude-sonnet-5-5")) == ("anthropic", 5)
     assert rg._concrete_model_major(_rec("claude", model="claude-fable-5-2")) == ("anthropic", 5)
@@ -11008,11 +11009,27 @@ def test_concrete_model_major_extraction_and_anti_gaming():
         ("grok-5-latest", ""),
         ("grok-5-reviewer", ""),
         ("unknown-host/grok-5-beta", ""),
-        ("grok-4.7", "grok-5-beta"),  # conflicting model/reviewer
+        ("grok-4.7", "grok-5-beta"),  # conflicting model/reviewer (xai)
+        ("gpt-5.6-sol", "gpt-6.1-sol"),  # conflicting model/reviewer (openai)
+        ("claude-opus-4-8", "claude-opus-5-5"),  # conflicting model/reviewer (anthropic)
+        ("gemini-3-pro", "gemini-4-neon-xhigh"),  # conflicting model/reviewer (google)
+        ("deepseek-v3.2", "deepseek-v4.1-flash-free"),  # conflicting model/reviewer (deepseek)
+        ("z-ai/glm-4.7", "z-ai/glm-5.3"),  # conflicting model/reviewer (zhipu)
         ("deepseek-v41-flash-1017", ""),  # 2-digit slug cannot masquerade as gen 41 vs v4.1
         ("cursor:deepseek-v41-flash-1017", ""),
     ):
         assert rg._concrete_model_major(_rec(reviewer, model)) is None, (reviewer, model)
+    # Matching concrete reviewer + prefixed model stamp is accepted.
+    assert rg._concrete_model_major(_rec("gpt-6.1-sol", "openai/gpt-6.1-sol")) == ("openai", 6)
+    # Conflicting executedModel on non-xai concrete reviewer fails parse-time model evidence validation.
+    bad_marker = (
+        "<!-- unitares-review v1 key=" + "c" * 64
+        + " verdict=CLEAN findings=0 disposed=0 reviewer=gpt-5.6-sol executedModel=gpt-6.1-sol "
+        + "head=" + "a" * 40 + " base=" + "b" * 40 + " scope=full -->\n\nVERDICT: CLEAN"
+    )
+    parsed_bad = rg.parse_record(bad_marker)
+    assert parsed_bad is not None and parsed_bad.unverified_model is True
+    assert rg._concrete_model_major(parsed_bad) is None
 
 
 def test_distinct_major_fallback_policy_and_ci_boundaries(monkeypatch):
@@ -11169,6 +11186,18 @@ def test_record_cli_unavailable_family_flag_and_emit(repo, tmp_path, capsys):
             "--scope", "fix", "--reviewed-from", "HEAD", "--fixes-only",
             "--unavailable-family", "deepseek:quota",
         ])
+    with pytest.raises(SystemExit, match="concrete model ID"):
+        rg.main([
+            "record", str(review_file),
+            "--independent", "--reviewer-name", "subagent:gpt-6.1-sol-fresh-context", "--emit",
+            "--unavailable-family", "deepseek:quota",
+        ])
+    with pytest.raises(SystemExit, match="own family"):
+        rg.main([
+            "record", str(review_file),
+            "--independent", "--reviewer-name", "grok-5-beta", "--emit",
+            "--unavailable-family", "xai:quota",
+        ])
 
 
 def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatch, capsys):
@@ -11238,6 +11267,7 @@ def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatc
     ) == rg.NEEDS_SECOND_FAMILY
     out = capsys.readouterr().out
     assert "existing: gen 4,5" in out
+    assert "./scripts/dev/review.sh record FILE --independent --reviewer-name <verified-model-id>" in out
     assert "--unavailable-family deepseek:<quota|outage|auth|absent>" in out
 
     # Unanchored pass (bare codex label without concrete model ID) asks for TWO concrete-model reviews.
@@ -11248,8 +11278,8 @@ def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatc
         args, "cirwel/unitares", 3529, key, head, 0, passed_family="openai",
     ) == rg.NEEDS_SECOND_FAMILY
     out_codex = capsys.readouterr().out
-    assert "two independent full reviews on this diff from distinct major openai generations" in out_codex
-    assert "a second full review" not in out_codex
+    assert "record two independent full reviews on this diff from distinct major openai generations" in out_codex
+    assert "record a second full review" not in out_codex
 
     # Meta-only pass omits distinct-major hint (hosted Muse currently has only gen 1).
     muse_rec = full_record(key, "CLEAN", 0, False, "hosted:t3", head=head, base=base)

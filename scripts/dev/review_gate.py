@@ -2589,6 +2589,11 @@ def _supplied_model_valid(reviewer: str, model: str) -> bool:
         mod_grok = _concrete_grok_model(raw_mod, allow_local_hyphen_prefix=True)
         if rev_grok and mod_grok and rev_grok != mod_grok:
             return False
+    elif mod_fam in _MAJOR_MODEL_PATTERNS:
+        rev_concrete = _parse_concrete_major_id(raw_rev, mod_fam)
+        mod_concrete = _parse_concrete_major_id(raw_mod, mod_fam)
+        if rev_concrete and mod_concrete and rev_concrete[0] != mod_concrete[0]:
+            return False
     return True
 
 
@@ -3059,7 +3064,7 @@ _RECOGNIZED_MODEL_PREFIXES = frozenset({
 })
 _MAJOR_MODEL_PATTERNS: dict[str, re.Pattern[str]] = {
     "xai": re.compile(r"grok-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*", re.ASCII),
-    "anthropic": re.compile(r"claude-(?:opus|sonnet|haiku|fable)-([1-9])(?:-[a-z0-9]+)*", re.ASCII),
+    "anthropic": re.compile(r"claude-(?:opus|sonnet|haiku|fable)-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
     "openai": re.compile(r"gpt-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
     "google": re.compile(r"gemini-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
     "deepseek": re.compile(r"deepseek-v([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
@@ -3092,21 +3097,12 @@ def _format_unavailable_families(mapping: dict[str, str]) -> str:
     return ",".join(f"{fam}:{mapping[fam]}" for fam in sorted(mapping))
 
 
-def _concrete_model_major(rec: Record) -> tuple[str, int] | None:
-    """Extract ``(family, major_generation)`` from a record with verified model evidence.
-
-    Fails closed on bare lane labels (`codex`, `codex-native`, `claude`, `gemini`),
-    default/placeholder IDs (`antigravity` `model=default`), local/Ollama models,
-    non-mainline side lines (`grok-code-*`, `gpt-oss-*`, `deepseek-r1`), unknown
-    prefixes, or conflicting reviewer/model stamps.
-    """
-    family = record_family(rec)
-    if family is None or family not in _MAJOR_MODEL_PATTERNS:
+def _parse_concrete_major_id(raw: str, family: str) -> tuple[str, int] | None:
+    """Parse one concrete model identifier for ``family`` into ``(canonical_leaf, major)``."""
+    text = (raw or "").strip()
+    if not text or not text.isascii() or text.startswith("-") or not REVIEWER_NAME_RE.fullmatch(text):
         return None
-    raw = (rec.model or "").strip() or (rec.reviewer or "").strip()
-    if not raw or not raw.isascii() or raw.startswith("-") or not REVIEWER_NAME_RE.fullmatch(raw):
-        return None
-    segments = re.split(r"[/:]", raw)
+    segments = re.split(r"[/:]", text)
     if not segments or len(segments) > 3 or any(not seg or seg.startswith("-") for seg in segments):
         return None
     prefixes, leaf = segments[:-1], segments[-1].lower()
@@ -3116,10 +3112,46 @@ def _concrete_model_major(rec: Record) -> tuple[str, int] | None:
         return None
     if family == "xai" and not _concrete_grok_model(leaf):
         return None
-    match = _MAJOR_MODEL_PATTERNS[family].fullmatch(leaf)
+    pattern = _MAJOR_MODEL_PATTERNS.get(family)
+    if pattern is None:
+        return None
+    match = pattern.fullmatch(leaf)
     if not match:
         return None
-    return family, int(match.group(1))
+    return leaf, int(match.group(1))
+
+
+def _concrete_model_major(rec: Record) -> tuple[str, int] | None:
+    """Extract ``(family, major_generation)`` from a record with verified model evidence.
+
+    Fails closed on bare lane labels (`codex`, `codex-native`, `claude`, `gemini`),
+    default/placeholder IDs (`antigravity` `model=default`), local/Ollama models,
+    non-mainline side lines (`grok-code-*`, `gpt-oss-*`, `deepseek-r1`), unknown
+    prefixes, or conflicting concrete reviewer/model stamps across any family.
+    """
+    if rec.unverified_model:
+        return None
+    family = record_family(rec)
+    if family is None or family not in _MAJOR_MODEL_PATTERNS:
+        return None
+    raw_mod = (rec.model or "").strip()
+    raw_rev = (rec.reviewer or "").strip()
+    if raw_mod:
+        mod_parsed = _parse_concrete_major_id(raw_mod, family)
+        if mod_parsed is None:
+            return None
+        if raw_rev:
+            rev_parsed = _parse_concrete_major_id(raw_rev, family)
+            if rev_parsed is not None and rev_parsed[0] != mod_parsed[0]:
+                return None
+            if any(_parse_concrete_major_id(raw_rev, other) is not None
+                   for other in _MAJOR_MODEL_PATTERNS if other != family):
+                return None
+        return family, mod_parsed[1]
+    rev_parsed = _parse_concrete_major_id(raw_rev, family)
+    if rev_parsed is None:
+        return None
+    return family, rev_parsed[1]
 
 
 def distinct_major_fallback_allowed(base: str, changed: list[str] | None,
@@ -6245,13 +6277,15 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
             if existing_majors:
                 existing_str = ",".join(str(m) for m in existing_majors)
                 next_step += (f". If all remaining non-author families ({', '.join(needed)}) are unavailable, "
-                              f"a second full review on this diff from a distinct major {only_fam} generation "
-                              f"(existing: gen {existing_str}) may be recorded with {flags}")
+                              f"record a second full review on this diff from a distinct major {only_fam} "
+                              f"generation (existing: gen {existing_str}) via "
+                              f"./scripts/dev/review.sh record FILE --independent --reviewer-name "
+                              f"<verified-model-id> {flags}")
             else:
                 next_step += (f". If all remaining non-author families ({', '.join(needed)}) are unavailable, "
-                              f"two independent full reviews on this diff from distinct major {only_fam} "
-                              f"generations with verified concrete model IDs may be recorded "
-                              f"(at least one with {flags})")
+                              f"record two independent full reviews on this diff from distinct major {only_fam} "
+                              f"generations via ./scripts/dev/review.sh record FILE --independent "
+                              f"--reviewer-name <verified-model-id> (at least one with {flags})")
     subject_phrase = (f"{sensitive[0]} is security-sensitive"
                       if sensitive else "this PR is classified as capability")
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
@@ -6772,6 +6806,18 @@ def cmd_record(args) -> int:
                 f"reasons: {', '.join(sorted(_UNAVAILABLE_REASONS))})"
             )
         unavailable_families = parsed_unavail
+        probe = Record("0" * 64, verdict, n, False, args.reviewer_name, model=served)
+        mm = _concrete_model_major(probe)
+        if mm is None:
+            raise SystemExit(
+                "review_gate: --unavailable-family requires a verified concrete model ID in "
+                "--reviewer-name (e.g. grok-5-beta, gpt-6.1-sol, claude-opus-5-5)"
+            )
+        if mm[0] in unavailable_families:
+            raise SystemExit(
+                f"review_gate: --unavailable-family cannot claim the reviewer's own family "
+                f"({mm[0]}) is unavailable"
+            )
     heading = (f"{verdict if verdict == 'CLEAN' else f'FINDINGS({n})'} "
                f"(recorded, reviewed by {args.reviewer_name})")
     if args.emit:

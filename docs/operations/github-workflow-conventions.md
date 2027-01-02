@@ -717,9 +717,11 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     verified concrete model IDs (for example `grok-4.7` + `grok-5-beta`,
     `gpt-5.6-sol` + `gpt-6.1-sol`, or `claude-opus-4-8` + `claude-opus-5-5`) —
     **only** when every remaining non-author family is unavailable and attested
-    on at least one full record via repeatable
-    `--unavailable-family FAMILY:REASON` (`quota`, `outage`, `auth`, or
-    `absent`). Bare lane labels without a concrete model ID (such as `codex`),
+    on at least one full record via
+    `review.sh record FILE --independent --reviewer-name <verified-model-id> --unavailable-family FAMILY:REASON`
+    (`quota`, `outage`, `auth`, or `absent`; pass the bare concrete model ID or
+    a recognized provider prefix in `--reviewer-name`, not `subagent:...`). Bare
+    lane labels without a concrete model ID (such as `codex`),
     same-generation variants/tiers (`grok-4.7` + `grok-4-fast-reasoning`,
     `claude-opus-5-5` + `claude-sonnet-5-5`, `gpt-6.1-sol` + `gpt-6.3-astra`),
     non-mainline/placeholder IDs (`grok-code-*`, `gpt-oss-*`, `deepseek-r1`,
