@@ -218,6 +218,11 @@ CREATE TABLE IF NOT EXISTS core.agent_state (
     -- or calibration logic change in a way that invalidates existing rows.)
     epoch               INTEGER NOT NULL DEFAULT 1,
 
+    -- Optional link to the neutral checkpoint that produced this assessed state
+    -- row (migration 095 adds FK to core.checkpoints(checkpoint_id) ON DELETE
+    -- SET NULL after migration 081 creates core.checkpoints).
+    checkpoint_id       UUID,
+
     -- Unique constraint: one state per identity per timestamp
     UNIQUE (identity_id, recorded_at)
 );
@@ -228,6 +233,9 @@ CREATE INDEX IF NOT EXISTS idx_agent_state_epoch ON core.agent_state(epoch);
 CREATE INDEX IF NOT EXISTS idx_agent_state_epistemic_class
     ON core.agent_state(epistemic_class, recorded_at DESC)
     WHERE epistemic_class IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_state_checkpoint_id
+    ON core.agent_state(checkpoint_id)
+    WHERE checkpoint_id IS NOT NULL;
 
 -- -----------------------------------------------------------------------------
 -- Substrate Observations (identity-free check-in floor; migration 048)

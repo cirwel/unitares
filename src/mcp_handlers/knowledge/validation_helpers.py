@@ -1247,7 +1247,7 @@ def _non_owner_edit_refusal(
             "action": action,
             "related_tools": [
                 "knowledge",
-                "search_knowledge_graph",
+                "search_shared_memory",
             ],
         },
     )
@@ -1314,7 +1314,7 @@ def _authorize_high_severity_update(
                     ),
                     "related_tools": [
                         "knowledge",
-                        "search_knowledge_graph",
+                        "search_shared_memory",
                     ],
                 },
             )

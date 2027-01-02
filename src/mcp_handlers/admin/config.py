@@ -13,7 +13,12 @@ logger = get_logger(__name__)
 
 # Import from mcp_server_std module (using shared utility)
 
-@mcp_tool("get_thresholds", timeout=10.0)
+@mcp_tool(
+    "get_thresholds",
+    timeout=10.0,
+    deprecated=True,
+    superseded_by="config",
+)
 async def handle_get_thresholds(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Get current governance threshold configuration"""
     from src.runtime_config import describe_thresholds, get_thresholds
@@ -42,7 +47,12 @@ async def handle_get_thresholds(arguments: Dict[str, Any]) -> Sequence[TextConte
         arguments=arguments,
     )
 
-@mcp_tool("set_thresholds", timeout=15.0)
+@mcp_tool(
+    "set_thresholds",
+    timeout=15.0,
+    deprecated=True,
+    superseded_by="config",
+)
 async def handle_set_thresholds(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Set runtime threshold overrides - requires elevated permissions"""
     from src.runtime_config import set_thresholds, get_thresholds

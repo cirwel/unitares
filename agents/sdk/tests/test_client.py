@@ -344,49 +344,12 @@ class TestToolMapping:
         assert args["tags"] == ["watcher"]
 
     @pytest.mark.asyncio
-    async def test_call_model_passes_none_provider_through(self):
-        """When provider/model are None, they should not appear in args (server decides)."""
-        session = AsyncMock()
-        session.call_tool = AsyncMock(return_value=make_mcp_result({
-            "success": True,
-            "response": "hello",
-        }))
-        client = make_client_with_session(session)
-
-        with pytest.warns(DeprecationWarning, match="consult"):
-            await client.call_model("test prompt")
-        args = session.call_tool.call_args[0][1]
-        assert "provider" not in args
-        assert "model" not in args
-        assert args["prompt"] == "test prompt"
-
-    @pytest.mark.asyncio
-    async def test_call_model_passes_host_id_and_parses_provenance(self):
-        session = AsyncMock()
-        session.call_tool = AsyncMock(return_value=make_mcp_result({
-            "success": True,
-            "response": "hello",
-            "model_used": "gemma4:latest",
-            "tokens_used": 12,
-            "energy_cost": 0.01,
-            "routed_via": "ollama",
-            "task_type": "reasoning",
-            "inference": {
-                "schema": "unitares.inference_result.v0",
-                "host_id": "ollama:local",
-                "provider_kind": "ollama",
-            },
-        }))
-        client = make_client_with_session(session)
-
-        with pytest.warns(DeprecationWarning, match="consult"):
-            result = await client.call_model("test prompt", host_id="ollama:local")
-
-        args = session.call_tool.call_args[0][1]
-        assert args["host_id"] == "ollama:local"
-        assert result.model_used == "gemma4:latest"
-        assert result.inference is not None
-        assert result.inference.host_id == "ollama:local"
+    async def test_call_model_method_is_removed(self):
+        """The SDK method dispatched the pruned server tool; consult() is
+        the surviving advisory lane."""
+        client = make_client_with_session(AsyncMock())
+        assert not hasattr(client, "call_model")
+        assert hasattr(client, "consult")
 
     @pytest.mark.asyncio
     async def test_consult_maps_tool_args_and_timeout(self):

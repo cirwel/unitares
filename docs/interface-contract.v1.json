@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.17.0",
+  "version": "4.1.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "ab49737d10fcd36108f08742238d4526fe5305f961c0240733176c7d5a3a5b83",
+  "surface_sha256": "971de34456dae81e443e1590480f391df09cabb329f686926355a92e9c2db761",
   "capabilities": [
     {
       "name": "start_session",
@@ -37,7 +37,7 @@
       "name": "sync_state",
       "implementation": "process_agent_update",
       "kind": "workflow_alias",
-      "input_schema_sha256": "cdf6def4479ba2e2fc293967ae69121e529d445c7df99a030a852f6fe8b48e0c",
+      "input_schema_sha256": "13fbdb82e3563e05b8a5a1676685b91228a977d911e985abbe09f7a2fb1426a6",
       "transport_names": {
         "mcp_streamable_http": "sync_state",
         "rest_v1_tools": "sync_state",
@@ -59,7 +59,7 @@
       "name": "search_shared_memory",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "97994532ebc0a56ae74b4477331cffb440350afb28c0ade181ed45441303162c",
+      "input_schema_sha256": "17c6805b9aa6db66604adb4492b000d142e7c6654e2533b7958235c0363bee8f",
       "transport_names": {
         "mcp_streamable_http": "search_shared_memory",
         "rest_v1_tools": "search_shared_memory",
@@ -136,7 +136,7 @@
       "name": "process_agent_update",
       "implementation": "process_agent_update",
       "kind": "canonical_tool",
-      "input_schema_sha256": "a19fecb89ac3606a92ebb928fcabf725126e70491bb9c36b2a65a4cf6f5fc47a",
+      "input_schema_sha256": "67d1c175b9bba248b422eb484e6dd5a37331a6ccd3d42a3060974cc69acd54c1",
       "transport_names": {
         "mcp_streamable_http": "process_agent_update",
         "rest_v1_tools": "process_agent_update",
@@ -287,17 +287,6 @@
       }
     },
     {
-      "name": "search_knowledge_graph",
-      "implementation": "search_knowledge_graph",
-      "kind": "canonical_tool",
-      "input_schema_sha256": "0d7e4c110bcc44d3d17bfdb46c8e8fb59c190f04d25567d0e630bde7a4d757cd",
-      "transport_names": {
-        "mcp_streamable_http": "search_knowledge_graph",
-        "rest_v1_tools": "search_knowledge_graph",
-        "stdio": "search_knowledge_graph"
-      }
-    },
-    {
       "name": "leave_note",
       "implementation": "leave_note",
       "kind": "canonical_tool",
@@ -339,17 +328,6 @@
         "mcp_streamable_http": "consult",
         "rest_v1_tools": "consult",
         "stdio": "consult"
-      }
-    },
-    {
-      "name": "call_model",
-      "implementation": "call_model",
-      "kind": "canonical_tool",
-      "input_schema_sha256": "b900d9d4ccb2b6122d12ba16489b589c15bbfe96bb54d174167caf2e2bd2c699",
-      "transport_names": {
-        "mcp_streamable_http": "call_model",
-        "rest_v1_tools": "call_model",
-        "stdio": "call_model"
       }
     },
     {
@@ -510,7 +488,7 @@
       "name": "dialectic",
       "implementation": "dialectic",
       "kind": "canonical_tool",
-      "input_schema_sha256": "62ad6c454e6efbe7eaed05b6049712fd2de21a8a4cd93fa09e8e7feb61fc6b9e",
+      "input_schema_sha256": "1648515eeaa2491a340ba818892769d70702dbbbe1f223d23d28ac31947b1699",
       "transport_names": {
         "mcp_streamable_http": "dialectic",
         "rest_v1_tools": "dialectic",

@@ -8,7 +8,7 @@ registry for timeouts, identity and actions, `src/tool_meta.py` for category,
 tier and operation, the alias table for each tool's other names, and the
 description `describe_tool` serves. Regenerate with `make docs`.
 
-**45 registered tools · 53 advertised tools** in the full catalog: the registered tools plus 8 workflow aliases.
+**43 registered tools · 51 advertised tools** in the full catalog: the registered tools plus 8 workflow aliases.
 The default progressive `tools/list` starts with 14 of them; `list_tools`,
 `describe_tool` and `use_tool` reach the rest.
 
@@ -26,7 +26,7 @@ The default progressive `tools/list` starts with 14 of them; `list_tools`,
   of its own; see [`identity.md`](../ontology/identity.md).
 - **Timeouts** are the limits each tool's `@mcp_tool` wrapper enforces, at the
   shipped defaults. On a running server these variables change some of them:
-  `UNITARES_DIALECTIC_REVIEW_BUDGET`, `UNITARES_CALL_MODEL_TIMEOUT`.
+  `UNITARES_DIALECTIC_REVIEW_BUDGET`.
   The direct REST handler for `get_governance_metrics` always skips the wrapper.
   The direct REST handler for `health_check` skips the wrapper for live checks
   and uses the wrapped cache reader for the public health summary.
@@ -57,9 +57,9 @@ The default progressive `tools/list` starts with 14 of them; `list_tools`,
 | [Identity & Onboarding](#identity--onboarding) | 6 |
 | [Core Governance](#core-governance) | 10 |
 | [Agent Lifecycle](#agent-lifecycle) | 5 |
-| [Knowledge Graph](#knowledge-graph) | 3 |
+| [Knowledge Graph](#knowledge-graph) | 2 |
 | [Observability](#observability) | 4 |
-| [Inference](#inference) | 5 |
+| [Inference](#inference) | 4 |
 | [Export & History](#export--history) | 1 |
 | [Configuration](#configuration) | 3 |
 | [Admin & Diagnostics](#admin--diagnostics) | 6 |
@@ -976,121 +976,6 @@ RETURNS:
 
 Store and search discoveries, insights, and notes
 
-### `search_knowledge_graph`
-
-- **Tier** common · **operation** read · **stability** stable
-- **Identity:** `pre_onboard`
-- **Timeout:** 15s
-- **Related:** `knowledge(action='store')`, `knowledge(action='details')`
-
-Search the shared knowledge graph; prefer search_shared_memory or knowledge(action='search'), which reach this same handler.
-Returns summaries unless include_details=true or <=3 rows match; excludes archived and cold rows unless status is set.
-
-Search the shared cross-agent knowledge graph; prefer knowledge(action='search') or search_shared_memory, which reach this same handler. Full bodies attach only with include_details=true, or automatically when a request that leaves it unset matches three or fewer rows. Archived and cold rows are excluded from the primary pass unless status is set (a second-pass fallback appends lower-ranked archived/cold matches when fewer than 3 primary matches are found). search_mode 'semantic' or 'hybrid' errors on a backend lacking it rather than downgrading.
-
-Search knowledge graph - returns summaries only (use knowledge(action='details') for full content).
-
-USE CASES:
-- Find discoveries by tags
-- Search by agent, type, severity
-- Query system knowledge
-- Learn from past discoveries
-- Full-text search (PostgreSQL FTS)
-- Semantic search (vector embeddings) - find similar meaning, not just keywords
-
-SEE ALSO:
-- knowledge(action='get') - Get ALL knowledge for ONE agent (no search)
-- knowledge(action='details') - Get full content for a specific discovery (after search)
-- knowledge(action='list') - See statistics (not individual discoveries)
-- knowledge(action='store') - Store new discoveries (write, not read)
-
-ALTERNATIVES:
-- Want one agent's knowledge? → Use knowledge(action='get', agent_id="...") (no search needed)
-- Want full content? → Use knowledge(action='details', discovery_id="...") (after finding via search)
-- Want statistics? → Use knowledge(action='list') (counts, not discoveries)
-- Want to store knowledge? → Use knowledge(action='store') (write, not read)
-
-~~~text
-SEARCH BEHAVIOR:
-- Multi-term queries (e.g., "coherence basin") use AND operator by default
-  → Finds discoveries matching ALL terms; pass operator="OR" to match any term
-- If 0 results under AND, automatically retries with OR fallback (reported via fts_fallback_used=true)
-- Single-term queries: exact token/stem match
-- tags is an exact filter in every search mode (a discovery matches when it carries any of the given tags)
-~~~
-
-PERFORMANCE:
-- O(indexes) not O(n) - scales logarithmically
-- ~0.1ms for typical queries
-- Returns summaries only to prevent context overflow
-
-~~~text
-RETURNS:
-{
-  "success": true,
-  "discoveries": [
-    {
-      "id": "...",
-      "summary": "...",
-      "has_details": true,
-      "details_preview": "First 500 chars...",
-      "has_more_details": true,
-      "details_length": 1234
-    }
-  ],
-  "count": int,
-  "message": "Found N discovery(ies) (use knowledge(action='details') for full content)"
-}
-~~~
-
-RELATED TOOLS:
-- knowledge(action='details'): Get full content for a specific discovery
-- knowledge(action='list'): See statistics
-- knowledge(action='get'): Get agent's knowledge
-
-VALID ENUM VALUES:
-- discovery_type: the values listed in the discovery_type parameter description (describe_tool)
-- severity: "low" | "medium" | "high" | "critical"
-- status: "open" | "resolved" | "closed" | "wont_fix" | "superseded" | "disputed" | "archived" | "cold"
-
-~~~text
-EXAMPLE REQUEST:
-{
-  "tags": ["security", "bug"],
-  "discovery_type": "bug_found",  # Valid values: see the discovery_type parameter description
-  "severity": "high",  # Valid: "low" | "medium" | "high" | "critical"
-  "limit": 10
-}
-~~~
-
-~~~text
-FULL-TEXT EXAMPLE:
-{
-  "query": "coherence",
-  "limit": 10
-}
-~~~
-
-~~~text
-SEMANTIC SEARCH EXAMPLE (vector embeddings):
-{
-  "query": "uncertainty in confidence calculations",
-  "semantic": true,
-  "min_similarity": 0.3,
-  "connectivity_weight": 0.3,
-  "exclude_orphans": false,
-  "limit": 10
-}
-Note: Semantic search finds discoveries similar in meaning, not just matching keywords.
-      Example: "uncertainty" will find discoveries about "confidence", "certainty", "risk", etc.
-      Connectivity weight blends similarity with graph connectivity - well-linked discoveries rank higher.
-~~~
-
-DEPENDENCIES:
-- All parameters optional (filters)
-- Returns summaries only by default
-- Use knowledge(action='details') for full content
-
 ### `leave_note`
 
 - **Tier** essential · **operation** write · **stability** beta
@@ -1126,17 +1011,17 @@ RETURNS:
 
 SEE ALSO:
 - knowledge(action='store') - Full-featured discovery storage (more fields, types, severity)
-- search_knowledge_graph() - Find notes and other discoveries (read, not write)
+- search_shared_memory() - Find notes and other discoveries (read, not write)
 - knowledge(action='get') - Get your notes (read, not write)
 
 ALTERNATIVES:
 - Want full control? → Use knowledge(action='store') (more fields, can set type/severity)
-- Want to find notes? → Use search_knowledge_graph() (read, not write)
+- Want to find notes? → Use search_shared_memory() (read, not write)
 - Want your notes? → Use knowledge(action='get') (read, not write)
 
 RELATED TOOLS:
 - knowledge(action='store'): Full-featured discovery storage (more fields)
-- search_knowledge_graph: Find notes and other discoveries
+- search_shared_memory: Find notes and other discoveries
 
 ~~~text
 EXAMPLE REQUEST (simple):
@@ -1186,7 +1071,7 @@ DEPENDENCIES:
 - **Workflow alias:** `search_shared_memory` (action `search`)
 - **Workflow alias:** `store_finding` (action `store`)
 - **Workflow alias:** `update_finding` (action `update`)
-- **Related:** `search_knowledge_graph`, `leave_note`
+- **Related:** `leave_note`
 
 Manage the shared knowledge graph; for one plain call use search_shared_memory, store_finding, or update_finding.
 Actions: search, get, list, details, stats (unbound); store, update, note, cleanup, synthesize, supersede, promote, audit, notices (bound).
@@ -1391,13 +1276,13 @@ Ask an advisory model, and list the hosts that serve one
 - **Tier** common · **operation** read · **stability** beta
 - **Identity:** `pre_onboard`
 - **Timeout:** 5s
-- **Related:** `describe_inference_host`, `consult`, `call_model`, `delegate_inference`
+- **Related:** `describe_inference_host`, `consult`, `delegate_inference`
 
 List configured inference hosts by default; include_unconfigured=true returns the full registered inventory.
 
 Configured hosts remain listed during outages or quota/auth cooldowns; inspect available and cooldown before calling. For any registered id, including an unconfigured host, use describe_inference_host.
 
-Read two fields as different questions: available says the adapter could run (a cached readiness check, not a promise), accepts_host_id_from says which tool will take that host as host_id — consult accepts all advisory hosts (standard effort for Ollama/Hugging Face; thorough effort for Claude, Codex, Antigravity, Hermes, Muse, Grok and OpenCode). Legacy call_model and delegate_inference are deprecated. The CLI adapters are an operator extension (the agent orchestrator, a process supervisor that starts and stops the CLIs; it is not a model) that a default install does not run; the extensions field says whether this server has it. Listing works before onboarding; inference calls need a bound identity.
+Read two fields as different questions: available says the adapter could run (a cached readiness check, not a promise), accepts_host_id_from says which tool will take that host as host_id — consult accepts all advisory hosts (standard effort for Ollama/Hugging Face; thorough effort for Claude, Codex, Antigravity, Hermes, Muse, Grok and OpenCode). Legacy delegate_inference is deprecated. The CLI adapters are an operator extension (the agent orchestrator, a process supervisor that starts and stops the CLIs; it is not a model) that a default install does not run; the extensions field says whether this server has it. Listing works before onboarding; inference calls need a bound identity.
 
 ### `describe_inference_host`
 
@@ -1405,35 +1290,22 @@ Read two fields as different questions: available says the adapter could run (a 
 - **Identity:** `pre_onboard`
 - **Timeout:** 5s
 - **Depends on:** `list_inference_hosts`
-- **Related:** `consult`, `call_model`, `delegate_inference`
+- **Related:** `consult`, `delegate_inference`
 
 Inspect one inference host by host_id: registry record and readiness; to find ids use list_inference_hosts.
 
-Read accepts_host_id_from, not available, to learn which tool will take it. An unregistered id returns INFERENCE_HOST_NOT_FOUND rather than an empty record, so enumerate ids with list_inference_hosts; consult reaches every advisory host (legacy call_model and delegate_inference are deprecated). Reading the record neither invokes the host nor proves its credentials work.
+Read accepts_host_id_from, not available, to learn which tool will take it. An unregistered id returns INFERENCE_HOST_NOT_FOUND rather than an empty record, so enumerate ids with list_inference_hosts; consult reaches every advisory host (legacy delegate_inference is deprecated). Reading the record neither invokes the host nor proves its credentials work.
 
 ### `consult`
 
 - **Tier** essential · **operation** read · **stability** beta
 - **Identity:** `required`
 - **Timeout:** 480s
-- **Related:** `call_model`, `delegate_inference`, `request_review`
+- **Related:** `delegate_inference`, `request_review`
 
 Ask a local model (model=...) or CLI peers (host_id/host_ids, model/models, cloud_allowed) for advice. Brief only unless project_dir.
 
 Send a brief, get back advisory model evidence, never a governed verdict. Paste the diff, text and any source excerpts into the brief. project_dir also lets Claude or Codex read one project the operator listed, never its git history or your live system. effort='thorough' asks a strong model (Claude, Codex, Antigravity, Hermes, Muse, Grok or OpenCode) from a family other than the caller's, when detectable, unless host_id explicitly pins an existing host. Automatic selection follows consult.thorough.prefer excluding explicit_only entries in UNITARES_INFERENCE_HOSTS_FILE; without that order it requires exactly one eligible available peer. It needs privacy='cloud_allowed' and an operator extension a default install lacks (see list_inference_hosts); without both it fails unless automatic routing uses allow_degraded=true, which returns a local answer instead. Requires a bound identity. Audited as event_type='consultation', readable by bound agents: route and keyed hashes, never text (key: record.hash_key). Does not update your governance state. host_id pins a host and infers omitted effort (standard for Ollama/HF, thorough for CLI); an explicit effort must match. External hosts require cloud_allowed and pinned calls require allow_degraded=false. No host fallback or same-family exclusion applies to explicit selection. host_ids asks 2 or 3 CLI hosts the same brief in parallel: each answers separately under members, with its own record, and nothing combines the answers. model picks a local model on the standard lane or a model within a pinned CLI host's own family (opencode:host-adapter stays pinned to the operator's free DeepSeek model). models maps host_id to model for host_ids calls under the same per-family rule. consult takes no sampling controls; optional timeout_s (5-420s) caps each attempt (legacy delegate_inference is deprecated). Full diagnostics explain tokens_used: backend aggregate usage, not answer length or comparable billed cost.
-
-### `call_model`
-
-- **Tier** common · **operation** read · **stability** beta
-- **Identity:** `required`
-- **Timeout:** 240s
-- **Deprecated**; use `consult`
-- **Related:** `consult`, `list_inference_hosts`, `describe_inference_host`, `knowledge`, `dialectic`
-
-Run a deprecated raw completion on a local or HF HTTP host; use consult(effort='standard') instead.
-Deprecated legacy lane returning advisory tool evidence, never a governed review; provider='hf' requires privacy='cloud' or 'auto'.
-
-Deprecated since 2026-10-16: use consult(effort='standard'), which reaches the same local host. Still callable until its removal, no earlier than 2026-12-02. HF model selection, temperature and max_tokens retire with it. Report dependencies with leave_note. Use consult(model=...) for a local model or consult(host_id=..., model=..., privacy='cloud_allowed') for a CLI model. One synchronous advisory completion on the local Ollama lane or the Hugging Face router, returning tool evidence, never a governed review record. provider='hf' also needs privacy='cloud' or 'auto', since the default privacy='local' refuses it — yet that local default does not screen model ids, so a deepseek-ai/, Qwen/, hf: or openai/gpt-oss model still routes off-box. host_id rejects the Claude, Codex, Antigravity, Hermes, Muse, Grok and OpenCode adapters; those are delegate_inference's. Requires a bound identity. Audited as event_type='inference_call' (route, privacy class and outcome, never prompt or response text); it does not run a governance update.
 
 ### `delegate_inference`
 
@@ -1478,12 +1350,13 @@ Configure thresholds and system settings
 - **Tier** common · **operation** read · **stability** beta
 - **Identity:** `required`
 - **Timeout:** 10s
+- **Deprecated**; use `config`
 - **Related:** `set_thresholds`, `process_agent_update`
 
-Read effective decision thresholds in this process and whether each key is settable; for unbound reads use config(action='get').
-Identity-gated (an unbound call resolves or mints an identity first); most reported keys are structural and read-only.
+Read effective decision thresholds (deprecated: use config(action='get'), which also serves unbound callers).
+Deprecated standalone wrapper; identity-gated, most reported keys are structural and read-only.
 
-Read the decision thresholds this process is actually applying, with the layer each value came from and whether it is settable at all; most reported keys are structural and cannot be written. coherence_critical_threshold is legacy controller-policy compatibility, not a health threshold. It is identity-gated and an unbound call resolves or mints an identity first, so take the same read through config(action='get') when your session has none.
+DEPRECATED since 2027-01-02 (removal no earlier than 2027-03-01): use config(action='get'), which calls the same handler and also serves unbound callers. Read the decision thresholds this process is actually applying, with the layer each value came from and whether it is settable at all; most reported keys are structural and cannot be written. coherence_critical_threshold is legacy controller-policy compatibility, not a health threshold. It is identity-gated and an unbound call resolves or mints an identity first, so take the same read through config(action='get') when your session has none.
 
 USE CASES:
 - Understand decision boundaries
@@ -1535,13 +1408,14 @@ DEPENDENCIES:
 - **Tier** advanced · **operation** write · **stability** beta
 - **Identity:** `required`
 - **Timeout:** 15s
+- **Deprecated**; use `config`
 - **Depends on:** `get_thresholds`
 - **Related:** `get_thresholds`, `process_agent_update`
 
-Set runtime governance decision thresholds in this process (admin tag required); read current values with get_thresholds.
-Overrides are process-local, affect every agent, and vanish on restart; requires bound agent_id with operator-granted 'admin' tag.
+Set runtime governance decision thresholds (deprecated: use config(action='set', thresholds={...}); admin tag required).
+Deprecated standalone wrapper; overrides are process-local, vanish on restart, and require an operator-granted 'admin' tag.
 
-Overwrite governance decision thresholds in the running process; requires an operator-granted 'admin' tag on the bound agent, plus an agent_id the schema does not mark required. A batch containing a structural or unknown key still applies its valid keys while reporting success=false, and tight_band_fraction is settable though the schema's key list omits it. Overrides are process-local: every agent this process serves gets them, a restart loses them, and no tool clears one, so revert by writing back the value get_thresholds reports. coherence_critical_threshold is legacy controller-policy compatibility, not a health threshold: migrate it by prospective shadow evidence, never variance recalibration.
+DEPRECATED since 2027-01-02 (removal no earlier than 2027-03-01): use config(action='set', thresholds={...}), which calls the exact same admin-gated handler. Overwrite governance decision thresholds in the running process; requires an operator-granted 'admin' tag on the bound agent, plus an agent_id the schema does not mark required. A batch containing a structural or unknown key still applies its valid keys while reporting success=false, and tight_band_fraction is settable though the schema's key list omits it. Overrides are process-local: every agent this process serves gets them, a restart loses them, and no tool clears one, so revert by writing back the value get_thresholds reports. coherence_critical_threshold is legacy controller-policy compatibility, not a health threshold: migrate it by prospective shadow evidence, never variance recalibration.
 
 USE CASES:
 - Adjust decision boundaries at runtime
@@ -1810,12 +1684,13 @@ Workspace health and file validation
 - **Tier** common · **operation** read · **stability** beta
 - **Identity:** `required`
 - **Timeout:** 20s
+- **Deprecated**; use `admin`
 - **Related:** `health_check`, `admin(action='server_info')`
 
-Check installed Python dependencies and server modules. For component status use health_check(client_session_id=...).
-Headless-safe server check; never inspects the caller's machine or probes live responsiveness.
+Check installed Python dependencies and server modules (deprecated: use admin(action='workspace_health')).
+Deprecated standalone wrapper; headless-safe check, use health_check(client_session_id=...) for live component status.
 
-Checks this server installation's Python dependencies and server-module availability. The default call works in headless, container, and packaged installs: it does not discover desktop clients, read personal configuration files, or require development-checkout documents. It never sees the caller's own machine and does not probe live server responsiveness. Use health_check(client_session_id=...) for cached running-subsystem health.
+DEPRECATED since 2027-01-02 (removal no earlier than 2027-03-01): use admin(action='workspace_health'), which calls the exact same handler with identical authorization and payload. Checks this server installation's Python dependencies and server-module availability. The default call works in headless, container, and packaged installs: it does not discover desktop clients, read personal configuration files, or require development-checkout documents. It never sees the caller's own machine and does not probe live server responsiveness. Use health_check(client_session_id=...) for cached running-subsystem health.
 
 RETURNS:
 - health: healthy, moderate, unhealthy, or error; grades only the checks actually performed
@@ -1854,9 +1729,9 @@ Structured peer review and recovery protocol
 - **Related:** `request_review`, `process_agent_update`
 
 Open and advance governed, on-record peer review sessions; to open one prefer request_review, for advice use consult.
-Actions: get, list (unbound); quick, request, thesis, antithesis, synthesis, consult, reassign, reconcile_effect (bound; reconcile_effect is operator-only).
+Actions: get, list (unbound); quick, request, thesis, antithesis, synthesis, record_external_verdict (alias: consult), reassign, reconcile_effect (bound; reconcile_effect is operator-only).
 
-To OPEN a review, use request_review; this lane can change governance state. For advice outside a governed-review session, use consult; consultation audit metadata still applies. get and list serve unbound callers; every other action needs a bound identity, quick fails without issue_description, and thesis, antithesis, synthesis, consult, reassign and reconcile_effect each need a session_id. The flat schema cannot mark a parameter required for one action: describe_tool(tool_name='dialectic', action=...) shows what each action reads and requires. A parameter sent to an action that does not read it is not recorded, and a successful response names it under unused_parameters. request refuses with SESSION_EXISTS while your agent already has an active session. For a bound caller get with check_timeout=true becomes a write that can flag the session for facilitation or flip its phase to FAILED. By default an in-process reviewer answers on the local model. The orchestrated reviewer is an operator extension (UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1 and the agent orchestrator); UNITARES_DIALECTIC_REVIEWER_HOST picks its backend (local, codex, claude, antigravity, or external, alias gemini), and a failure there degrades to local inference and records the fallback. request_review is the one-call alias for request. The separate consult tool advises without opening a record; dialectic(action='consult') is different: it files an outside verdict on an existing session as a non-authoritative transcript record. reconcile_effect is an operator-only recovery action: it may apply a still-pending durable terminal effect, but it never automatically replays an applying or unknown-partial effect.
+To OPEN a review, use request_review; this lane can change governance state. For advice outside a governed-review session, use consult; consultation audit metadata still applies. get and list serve unbound callers; every other action needs a bound identity, quick fails without issue_description, and thesis, antithesis, synthesis, record_external_verdict (deprecated alias: consult), reassign and reconcile_effect each need a session_id. The flat schema cannot mark a parameter required for one action: describe_tool(tool_name='dialectic', action=...) shows what each action reads and requires. A parameter sent to an action that does not read it is not recorded, and a successful response names it under unused_parameters. request refuses with SESSION_EXISTS while your agent already has an active session. For a bound caller get with check_timeout=true becomes a write that can flag the session for facilitation or flip its phase to FAILED. By default an in-process reviewer answers on the local model. The orchestrated reviewer is an operator extension (UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1 and the agent orchestrator); UNITARES_DIALECTIC_REVIEWER_HOST picks its backend (local, codex, claude, antigravity, or external, alias gemini), and a failure there degrades to local inference and records the fallback. request_review is the one-call alias for request. The separate consult tool advises without opening a record; dialectic(action='record_external_verdict') (deprecated alias: action='consult') is different: it files an outside verdict on an existing session as a non-authoritative transcript record. reconcile_effect is an operator-only recovery action: it may apply a still-pending durable terminal effect, but it never automatically replays an applying or unknown-partial effect.
 
 | Action | Identity | Timeout (at most) | Older names |
 |---|---|---|---|
@@ -1867,6 +1742,7 @@ To OPEN a review, use request_review; this lane can change governance state. For
 | `quick` | required | 10s | — |
 | `reassign` | required | 15s | — |
 | `reconcile_effect` | required | 30s | — |
+| `record_external_verdict` | required | 10s | — |
 | `request` | required | 105s | — |
 | `synthesis` | required | 15s | — |
 | `thesis` | required | 90s | — |

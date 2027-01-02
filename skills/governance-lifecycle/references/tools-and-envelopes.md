@@ -152,10 +152,10 @@ replies omit session keys.
   reference companions.
 - `bind_session(...)` — explicit transport session binding (never a side effect
   of `identity()`).
-- `call_model()` — deprecated since 2026-10-16: use `consult(effort="standard")`,
-  which reaches the same local host. Still callable until removal no earlier
-  than 2026-12-02; `temperature` and `max_tokens` go with it (`consult` omits
-  them by design). Choose a local model via `consult(model=...)` from
+- `consult(effort="standard")` — the local advisory lane. The older
+  `call_model` name was deprecated 2026-10-16 and pruned after its window;
+  `temperature` and `max_tokens` went with it (`consult` omits them by
+  design). Choose a local model via `consult(model=...)` from
   `list_inference_hosts` for `ollama:local`.
 - `delegate_inference()` — deprecated since 2027-01-01: use
   `consult(host_id=..., privacy="cloud_allowed")` (with `model=...`,

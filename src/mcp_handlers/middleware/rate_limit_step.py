@@ -27,7 +27,7 @@ _READ_ONLY_TOOLS = call_set(
     "rate_limit.read_only",
     tools={
         "health_check", "list_tools", "get_thresholds",
-        "search_knowledge_graph", "get_governance_metrics", "skills",
+        "get_governance_metrics", "skills",
         "detect_stuck_agents", "list_inference_hosts",
         "describe_inference_host",
     },

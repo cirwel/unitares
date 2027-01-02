@@ -279,7 +279,7 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
             ],
             "related_tools": [
                 "knowledge",
-                "search_knowledge_graph"
+                "search_shared_memory"
             ],
             "tip": "Resolving discoveries helps maintain knowledge graph quality. Use response_to for corrections or additions."
         }

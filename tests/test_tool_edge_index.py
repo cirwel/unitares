@@ -844,12 +844,11 @@ def test_every_mode_declines_with_exit_2_when_the_registrar_dependency_is_absent
 
 
 def test_timeout_overrides_do_not_reach_the_committed_index():
-    """The index prints every tool's timeout, and two of them are computed from
-    environment variables at import. With both overridden, --check must still
-    find the committed index current: the overrides are pinned away first."""
+    """The index prints every tool's timeout, and one of them is computed from
+    an environment variable at import. With it overridden, --check must still
+    find the committed index current: the override is pinned away first."""
     overrides = {
         "UNITARES_DIALECTIC_REVIEW_BUDGET": "70",
-        "UNITARES_CALL_MODEL_TIMEOUT": "999",
     }
     assert set(overrides) == set(tei.PINNED_TIMEOUT_VARIABLES)
     result = subprocess.run(
