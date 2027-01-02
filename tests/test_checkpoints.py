@@ -65,3 +65,74 @@ def test_execution_claim_projection_never_exposes_claim_token_or_promises_redeli
     projected = claim.to_dict()
     assert projected["automatic_retry"] is False
     assert "secret-token" not in json.dumps(projected)
+
+
+def test_capture_checkpoint_request_encodes_date_and_datetime_deterministically():
+    from datetime import date
+    from types import SimpleNamespace
+    from src.services.checkpoint_service import capture_checkpoint_request
+
+    ts1 = datetime(2027, 1, 2, 18, 0, tzinfo=timezone.utc)
+    ts2 = datetime(2027, 1, 2, 18, 5, tzinfo=timezone.utc)
+
+    ctx_a = SimpleNamespace(arguments={
+        "idempotency_key": "k-obs-1",
+        "response_text": "check-in with observed_at",
+        "recent_tool_results": [{
+            "kind": "test",
+            "tool": "pytest",
+            "summary": "passed",
+            "is_bad": False,
+            "observed_at": ts1,
+        }],
+    })
+    ctx_b = SimpleNamespace(arguments={
+        "idempotency_key": "k-obs-1",
+        "response_text": "check-in with observed_at",
+        "recent_tool_results": [{
+            "kind": "test",
+            "tool": "pytest",
+            "summary": "passed",
+            "is_bad": False,
+            "observed_at": ts1,
+        }],
+    })
+    ctx_diff = SimpleNamespace(arguments={
+        "idempotency_key": "k-obs-1",
+        "response_text": "check-in with observed_at",
+        "recent_tool_results": [{
+            "kind": "test",
+            "tool": "pytest",
+            "summary": "passed",
+            "is_bad": False,
+            "observed_at": ts2,
+        }],
+    })
+    ctx_date = SimpleNamespace(arguments={
+        "idempotency_key": "k-obs-date",
+        "response_text": "check-in with plain date",
+        "provenance_context": {"recorded_on": date(2027, 1, 2)},
+    })
+    ctx_none = SimpleNamespace(arguments={
+        "idempotency_key": "k-no-obs",
+        "response_text": "plain check-in",
+        "recent_tool_results": [{
+            "kind": "test",
+            "tool": "pytest",
+            "summary": "passed",
+            "is_bad": False,
+            "observed_at": None,
+        }],
+    })
+
+    for c in (ctx_a, ctx_b, ctx_diff, ctx_date, ctx_none):
+        capture_checkpoint_request(c)
+
+    assert ctx_a.checkpoint_request == ctx_b.checkpoint_request
+    assert ctx_a.checkpoint_request != ctx_diff.checkpoint_request
+    parsed_a = json.loads(ctx_a.checkpoint_request.decode("utf-8"))
+    assert parsed_a["submitted"]["recent_tool_results"][0]["observed_at"] == ts1.isoformat()
+    parsed_date = json.loads(ctx_date.checkpoint_request.decode("utf-8"))
+    assert parsed_date["submitted"]["provenance_context"]["recorded_on"] == "2027-01-02"
+    parsed_none = json.loads(ctx_none.checkpoint_request.decode("utf-8"))
+    assert parsed_none["submitted"]["recent_tool_results"][0]["observed_at"] is None
