@@ -44,6 +44,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 import contextvars
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hmac
@@ -1142,11 +1143,31 @@ def _has_proof_for_beam(arguments: Mapping[str, Any]) -> bool:
 
 
 def _normalize_handoff_arguments(
-    tool_name: str, handoff_args: dict[str, Any]
+    tool_name: str,
+    handoff_args: dict[str, Any],
+    *,
+    uses_pydantic_validation: bool = True,
 ) -> tuple[bool, dict[str, Any]]:
-    """Apply alias normalization (e.g., sync_state complexity labels) and Pydantic
-    coercion so ingress digest, BEAM delivery, and direct receipt_only lookup agree."""
+    """Apply surface-matching normalization so ingress digest, BEAM delivery,
+    direct fallback, and direct ``receipt_only=True`` lookup agree.
+
+    - Surfaces dispatched through ``validate_params`` (MCP ``process_agent_update``,
+      MCP ``sync_state``, and REST ``sync_state``) apply alias normalization,
+      ``apply_param_aliases``, and Pydantic coercion / nested submodel defaults.
+    - Direct REST ``process_agent_update`` bypasses ``validate_params`` in
+      ``execute_http_tool``; validate read-only via ``ProcessAgentUpdateParams``
+      without mutating caller fields or expanding nested submodel defaults.
+    """
     normalized = dict(handoff_args)
+    if not uses_pydantic_validation:
+        try:
+            from src.mcp_handlers.schemas.core import ProcessAgentUpdateParams
+
+            ProcessAgentUpdateParams.model_validate(normalized)
+        except Exception:
+            return False, handoff_args
+        return True, normalized
+
     if tool_name == "sync_state":
         try:
             from src.mcp_handlers.tool_stability import resolve_tool_alias
@@ -1157,10 +1178,26 @@ def _normalize_handoff_arguments(
         except Exception:
             return False, handoff_args
 
+    try:
+        from src.mcp_handlers.validators import apply_param_aliases
+        from src.provenance_context import recover_mangled_s22_provenance
+
+        normalized = apply_param_aliases("process_agent_update", normalized)
+        if (
+            isinstance(normalized.get("recent_tool_results"), list)
+            and normalized["recent_tool_results"]
+            and recover_mangled_s22_provenance(copy.deepcopy(normalized))
+        ):
+            # Fall back to direct validate_params so mangled S22 provenance
+            # recovery warnings and lifted metadata stay byte-identical.
+            return False, handoff_args
+    except Exception:
+        return False, handoff_args
+
     # Validate & coerce known ProcessAgentUpdateParams fields (e.g., "0.3" -> 0.3,
-    # [0, 0, 0] -> [0.0, 0.0, 0.0]) so MCP receipt_only validation matches delivery.
-    # Invalid inputs (e.g., complexity=5.0) return False -> fall back to direct path
-    # so standard Pydantic validation errors fire.
+    # [0, 0, 0] -> [0.0, 0.0, 0.0]) so MCP/sync_state receipt_only validation
+    # matches delivery. Invalid inputs (e.g., complexity=5.0) return False ->
+    # fall back to direct path so standard Pydantic validation errors fire.
     try:
         from src.mcp_handlers.schemas.core import ProcessAgentUpdateParams
 
@@ -1168,7 +1205,7 @@ def _normalize_handoff_arguments(
         dumped = model.model_dump()
         # Preserve top-level caller-set keys (model_fields_set) while using full
         # model_dump() values so nested submodels (e.g., recent_tool_results items)
-        # carry the exact defaults that MCP validate_params inserts on receipt_only polls.
+        # carry the exact defaults that validate_params inserts on receipt_only polls.
         coerced = {k: dumped[k] for k in model.model_fields_set if k in dumped}
         merged = dict(normalized)
         merged.update(coerced)
@@ -1219,6 +1256,7 @@ async def maybe_handoff_checkin(
     csid_transport_injected: bool = False,
     csid_injected_source: str | None = None,
     agent_scope: str | None = None,
+    uses_pydantic_validation: bool = True,
     submit_fn: Callable[..., tuple[int | None, dict[str, Any] | None, str | None]] = _submit_to_beam,
     environ: Mapping[str, str] | None = None,
 ) -> Any:
@@ -1232,188 +1270,207 @@ async def maybe_handoff_checkin(
         or _active_delivery.get() is not None
         or _in_handoff.get()
         or not is_checkin_tool(tool_name)
-        or "kwargs" in arguments
-        or arguments.get("receipt_only") is True
     ):
         return await direct_execute()
 
-    key_ok, caller_key = _validate_caller_idempotency_key(arguments)
-    if not key_ok:
-        return await direct_execute()
-
-    # Fast check: BEAM bearer token must exist to submit.
-    env = os.environ if environ is None else environ
-    if not (env.get("LEASE_PLANE_BEARER_TOKEN") or "").strip():
-        _rate_limited_warning(
-            "checkin intake handoff enabled but LEASE_PLANE_BEARER_TOKEN is unset; "
-            "falling back to direct execution"
-        )
-        return await direct_execute()
-
-    resolved = await resolve_caller_without_pg(
-        arguments,
-        signals=signals,
-        csid_transport_injected=csid_transport_injected,
-        csid_injected_source=csid_injected_source,
-        agent_scope=agent_scope,
-    )
-    if resolved is None:
-        return await direct_execute()
-    agent_uuid, proof_origin, canonical_csid = resolved
-
-    handoff_args = dict(arguments)
-    # BEAM rejects any arguments containing the `receipt_only` key even when False;
-    # receipt_only=True was already routed directly above.
-    handoff_args.pop("receipt_only", None)
-    if not _has_proof_for_beam(handoff_args):
-        if canonical_csid:
-            handoff_args["client_session_id"] = canonical_csid
-        else:
-            return await direct_execute()
-
-    if (
-        tool_name == "sync_state"
-        and not handoff_args.get("response_mode")
-        and not handoff_args.get("lite")
-    ):
-        handoff_args["response_mode"] = "receipt"
-
-    norm_ok, handoff_args = _normalize_handoff_arguments(tool_name, handoff_args)
-    if not norm_ok:
-        return await direct_execute()
-
-    effective_key = caller_key or f"intake-{secrets.token_hex(16)}"
-    handoff_args["idempotency_key"] = effective_key
-    received_at = datetime.now(timezone.utc).isoformat()
-
-    try:
-        delivery_grant, claims = mint_delivery_grant(
-            agent_uuid=agent_uuid,
-            queue_key=agent_uuid,
-            idempotency_key=effective_key,
-            arguments=handoff_args,
-            proof_origin=proof_origin,
-            csid_transport_injected=csid_transport_injected,
-            received_at=received_at,
-            client_fingerprint=(
-                getattr(signals, "ip_ua_fingerprint", None) if signals is not None else None
-            ),
-            environ=environ,
-        )
-    except DeliveryGrantConfigError as exc:
-        _rate_limited_warning(
-            "checkin intake handoff cannot mint delivery grant (%s); falling back to direct execution",
-            exc,
-        )
-        return await direct_execute()
-    except Exception as exc:
-        logger.debug("checkin intake handoff grant mint failed (%s); using direct path", exc)
-        return await direct_execute()
-
-    content_digest = claims.content_digest
-    deadline_ms = handoff_deadline_ms(environ)
-    deadline_s = deadline_ms / 1000.0
-    started = time.monotonic()
-
-    waiter = _registry.register(agent_uuid, effective_key, content_digest)
     handoff_token = _in_handoff.set(True)
     try:
-        status, body, err = await asyncio.to_thread(
-            submit_fn,
-            queue_key=agent_uuid,
-            arguments=handoff_args,
-            delivery_grant=delivery_grant,
-            received_at=received_at,
-            environ=environ,
-        )
-
-        # Explicit content conflict MUST take precedence over any waiter state
-        # so a concurrent conflicting submission never inherits another report's reply.
-        if status == 409 and isinstance(body, dict) and body.get("error") == "key_conflict":
-            _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
-            return make_grant_error_reply(
-                "This idempotency key is already bound to different submitted check-in content.",
-                error_code="CHECKPOINT_KEY_CONFLICT",
-                error_category="validation_error",
-                reason="checkpoint_key_conflict",
-            )
-
-        # If BEAM already delivered this exact content back while submit was returning
-        # (even if the submit response read timed out), return the completed result directly!
-        if waiter.done() and not waiter.cancelled():
-            return await _maybe_wrap_sync_state_reply(
-                tool_name, handoff_args, waiter.result()
-            )
-
-        # Require BEAM's durable 202 sync ack BEFORE returning any pending receipt.
+        receipt_only = arguments.get("receipt_only")
         if (
-            status != 202
-            or not isinstance(body, dict)
-            or body.get("stored") is not True
-            or not isinstance(body.get("intake_id"), str)
-            or not body["intake_id"]
+            "kwargs" in arguments
+            or (receipt_only is not None and receipt_only is not False)
         ):
-            _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
-            # On any ambiguous failure (transport error, 5xx including
-            # 503 intake_unavailable, or malformed 202), keep the fixed key so
-            # PG deduplicates if BEAM actually wrote the record to disk_log.
-            if err is not None or status == 202 or (status is not None and status >= 500):
-                arguments["idempotency_key"] = effective_key
-            if err is not None:
-                _rate_limited_warning(
-                    "checkin intake submit failed (%s); falling back to direct execution",
-                    err,
-                )
-            else:
-                _rate_limited_warning(
-                    "checkin intake submit refused (HTTP %s); falling back to direct execution",
-                    status,
-                )
             return await direct_execute()
 
-        # Duplicate key already settled (or just completed in Python before BEAM's
-        # Journal.settle finished): return immediately without waiting 5 s.
-        if body.get("duplicate") is True:
-            recent = _registry.get_recent_result(agent_uuid, effective_key, content_digest)
-            if recent is not None:
-                _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
-                return await _maybe_wrap_sync_state_reply(
-                    tool_name, handoff_args, recent
-                )
-            if body.get("already_settled") is True:
-                _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
-                arguments["idempotency_key"] = effective_key
+        if not uses_pydantic_validation:
+            include_assessment_result = arguments.get("include_assessment_result")
+            if (
+                include_assessment_result is not None
+                and type(include_assessment_result) is not bool
+            ):
                 return await direct_execute()
 
-        intake_id = body["intake_id"]
-        receipt_received_at = (
-            body["received_at"]
-            if isinstance(body.get("received_at"), str) and body["received_at"]
-            else received_at
+        key_ok, caller_key = _validate_caller_idempotency_key(arguments)
+        if not key_ok:
+            return await direct_execute()
+
+        # Fast check: BEAM bearer token must exist to submit.
+        env = os.environ if environ is None else environ
+        if not (env.get("LEASE_PLANE_BEARER_TOKEN") or "").strip():
+            _rate_limited_warning(
+                "checkin intake handoff enabled but LEASE_PLANE_BEARER_TOKEN is unset; "
+                "falling back to direct execution"
+            )
+            return await direct_execute()
+
+        resolved = await resolve_caller_without_pg(
+            arguments,
+            signals=signals,
+            csid_transport_injected=csid_transport_injected,
+            csid_injected_source=csid_injected_source,
+            agent_scope=agent_scope,
         )
+        if resolved is None:
+            return await direct_execute()
+        agent_uuid, proof_origin, canonical_csid = resolved
 
-        if waiter.done() and not waiter.cancelled():
-            return await _maybe_wrap_sync_state_reply(
-                tool_name, handoff_args, waiter.result()
-            )
+        handoff_args = dict(arguments)
+        # BEAM rejects any arguments containing the `receipt_only` key even when False;
+        # only None or literal False reach here (True and non-bool values routed direct above).
+        handoff_args.pop("receipt_only", None)
+        if not _has_proof_for_beam(handoff_args):
+            if canonical_csid:
+                handoff_args["client_session_id"] = canonical_csid
+            else:
+                return await direct_execute()
 
-        remaining = max(0.0, deadline_s - (time.monotonic() - started))
+        if (
+            tool_name == "sync_state"
+            and not handoff_args.get("response_mode")
+            and not handoff_args.get("lite")
+        ):
+            handoff_args["response_mode"] = "receipt"
+
+        norm_ok, handoff_args = _normalize_handoff_arguments(
+            tool_name,
+            handoff_args,
+            uses_pydantic_validation=uses_pydantic_validation,
+        )
+        if not norm_ok:
+            return await direct_execute()
+
+        effective_key = caller_key or f"intake-{secrets.token_hex(16)}"
+        handoff_args["idempotency_key"] = effective_key
+        received_at = datetime.now(timezone.utc).isoformat()
+
         try:
-            completed = await asyncio.wait_for(asyncio.shield(waiter), timeout=remaining)
-            return await _maybe_wrap_sync_state_reply(
-                tool_name, handoff_args, completed
+            delivery_grant, claims = mint_delivery_grant(
+                agent_uuid=agent_uuid,
+                queue_key=agent_uuid,
+                idempotency_key=effective_key,
+                arguments=handoff_args,
+                proof_origin=proof_origin,
+                csid_transport_injected=csid_transport_injected,
+                received_at=received_at,
+                client_fingerprint=(
+                    getattr(signals, "ip_ua_fingerprint", None) if signals is not None else None
+                ),
+                environ=environ,
             )
-        except asyncio.TimeoutError:
+        except DeliveryGrantConfigError as exc:
+            _rate_limited_warning(
+                "checkin intake handoff cannot mint delivery grant (%s); falling back to direct execution",
+                exc,
+            )
+            return await direct_execute()
+        except Exception as exc:
+            logger.debug("checkin intake handoff grant mint failed (%s); using direct path", exc)
+            return await direct_execute()
+
+        content_digest = claims.content_digest
+        deadline_ms = handoff_deadline_ms(environ)
+        deadline_s = deadline_ms / 1000.0
+        started = time.monotonic()
+
+        waiter = _registry.register(agent_uuid, effective_key, content_digest)
+        try:
+            status, body, err = await asyncio.to_thread(
+                submit_fn,
+                queue_key=agent_uuid,
+                arguments=handoff_args,
+                delivery_grant=delivery_grant,
+                received_at=received_at,
+                environ=environ,
+            )
+
+            # Explicit content conflict MUST take precedence over any waiter state
+            # so a concurrent conflicting submission never inherits another report's reply.
+            if status == 409 and isinstance(body, dict) and body.get("error") == "key_conflict":
+                _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
+                return make_grant_error_reply(
+                    "This idempotency key is already bound to different submitted check-in content.",
+                    error_code="CHECKPOINT_KEY_CONFLICT",
+                    error_category="validation_error",
+                    reason="checkpoint_key_conflict",
+                )
+
+            # If BEAM already delivered this exact content back while submit was returning
+            # (even if the submit response read timed out), return the completed result directly!
             if waiter.done() and not waiter.cancelled():
                 return await _maybe_wrap_sync_state_reply(
                     tool_name, handoff_args, waiter.result()
                 )
-            return build_accepted_pending_receipt(
-                intake_id=intake_id,
-                idempotency_key=effective_key,
-                received_at=receipt_received_at,
-                deadline_ms=deadline_ms,
+
+            # Require BEAM's durable 202 sync ack BEFORE returning any pending receipt.
+            if (
+                status != 202
+                or not isinstance(body, dict)
+                or body.get("stored") is not True
+                or not isinstance(body.get("intake_id"), str)
+                or not body["intake_id"]
+            ):
+                _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
+                # On any ambiguous failure (transport error, 5xx including
+                # 503 intake_unavailable, or malformed 202), keep the fixed key so
+                # PG deduplicates if BEAM actually wrote the record to disk_log.
+                if err is not None or status == 202 or (status is not None and status >= 500):
+                    arguments["idempotency_key"] = effective_key
+                if err is not None:
+                    _rate_limited_warning(
+                        "checkin intake submit failed (%s); falling back to direct execution",
+                        err,
+                    )
+                else:
+                    _rate_limited_warning(
+                        "checkin intake submit refused (HTTP %s); falling back to direct execution",
+                        status,
+                    )
+                return await direct_execute()
+
+            # Duplicate key already settled (or just completed in Python before BEAM's
+            # Journal.settle finished): return immediately without waiting 5 s.
+            if body.get("duplicate") is True:
+                recent = _registry.get_recent_result(agent_uuid, effective_key, content_digest)
+                if recent is not None:
+                    _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
+                    return await _maybe_wrap_sync_state_reply(
+                        tool_name, handoff_args, recent
+                    )
+                if body.get("already_settled") is True:
+                    _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
+                    arguments["idempotency_key"] = effective_key
+                    return await direct_execute()
+
+            intake_id = body["intake_id"]
+            receipt_received_at = (
+                body["received_at"]
+                if isinstance(body.get("received_at"), str) and body["received_at"]
+                else received_at
             )
+
+            if waiter.done() and not waiter.cancelled():
+                return await _maybe_wrap_sync_state_reply(
+                    tool_name, handoff_args, waiter.result()
+                )
+
+            remaining = max(0.0, deadline_s - (time.monotonic() - started))
+            try:
+                completed = await asyncio.wait_for(asyncio.shield(waiter), timeout=remaining)
+                return await _maybe_wrap_sync_state_reply(
+                    tool_name, handoff_args, completed
+                )
+            except asyncio.TimeoutError:
+                if waiter.done() and not waiter.cancelled():
+                    return await _maybe_wrap_sync_state_reply(
+                        tool_name, handoff_args, waiter.result()
+                    )
+                return build_accepted_pending_receipt(
+                    intake_id=intake_id,
+                    idempotency_key=effective_key,
+                    received_at=receipt_received_at,
+                    deadline_ms=deadline_ms,
+                )
+        finally:
+            _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
     finally:
-        _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
         _in_handoff.reset(handoff_token)

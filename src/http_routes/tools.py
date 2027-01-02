@@ -14,7 +14,10 @@ from starlette.responses import JSONResponse
 
 from src.logging_utils import get_logger
 from src.mcp_handlers.middleware.params_step import remove_reserved_dispatch_keys
-from src.services.http_tool_service import execute_http_tool
+from src.services.http_tool_service import (
+    execute_http_tool,
+    get_direct_http_tool_handler,
+)
 from src.services.http_request_parser import (
     HttpToolRequestError,
     deprecated_http_tool_payload,
@@ -729,6 +732,9 @@ async def http_call_tool(request):
                         csid_transport_injected=get_csid_transport_injected(),
                         csid_injected_source=get_csid_injected_source(),
                         agent_scope=agent_scope,
+                        uses_pydantic_validation=(
+                            get_direct_http_tool_handler(parsed.tool_name) is None
+                        ),
                     )
                 return await _direct()
 

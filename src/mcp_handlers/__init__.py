@@ -241,6 +241,7 @@ async def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]]) -> Seque
                 signals=get_session_signals(),
                 csid_transport_injected=get_csid_transport_injected(),
                 csid_injected_source=get_csid_injected_source(),
+                uses_pydantic_validation=True,
             )
         return await _run_pipeline()
 

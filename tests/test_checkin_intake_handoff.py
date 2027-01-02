@@ -1333,3 +1333,193 @@ async def test_concurrent_same_key_conflicting_content_never_cross_resolves_and_
     assert body_b["error_code"] == "CHECKPOINT_KEY_CONFLICT"
     assert body_b.get("checkpoint") is None
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_receipt_only", [True, "true", 1, 0, "false"])
+async def test_non_false_receipt_only_always_bypasses_handoff_without_stripping(
+    monkeypatch, bad_receipt_only
+):
+    """Regression for Codex P1: truthy/non-bool receipt_only ('true', 1, 0, 'false')
+    must never be stripped into a normal check-in write."""
+    env = _base_env(deadline_ms=2000)
+
+    async def _hit(_csid: str):
+        return "uuid-ro-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+    submit_called = False
+
+    def _submit(**_kwargs):
+        nonlocal submit_called
+        submit_called = True
+        raise AssertionError("submit_fn must not be called for non-False receipt_only")
+
+    seen_direct_args: dict = {}
+
+    async def _direct():
+        seen_direct_args.update(args)
+        return _ok_reply("direct-ro")
+
+    args = {
+        "response_text": "lookup probe",
+        "client_session_id": "agent-ro-1",
+        "idempotency_key": "k-ro-1",
+        "receipt_only": bad_receipt_only,
+    }
+    res = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments=args,
+        direct_execute=_direct,
+        submit_fn=_submit,
+        environ=env,
+    )
+    assert submit_called is False
+    assert seen_direct_args["receipt_only"] == bad_receipt_only
+    assert json.loads(res[0].text)["checkpoint"]["checkpoint_id"] == "direct-ro"
+
+
+@pytest.mark.asyncio
+async def test_rest_direct_process_agent_update_preserves_unexpanded_recent_tool_results_and_strict_bools(
+    monkeypatch,
+):
+    """Regression for Codex P1: direct REST process_agent_update skips validate_params,
+    so hand-off keeps unexpanded recent_tool_results matching REST receipt_only=True
+    and REST direct fallback, and routes non-bool include_assessment_result direct."""
+    from src.services.checkin_delivery_grant import canonical_checkin_content_digest
+
+    env = _base_env(deadline_ms=2000)
+
+    async def _hit(_csid: str):
+        return "uuid-rest-ev-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+    loop = asyncio.get_running_loop()
+    captured = {}
+
+    def _submit(**kwargs):
+        captured.update(kwargs)
+        args = dict(kwargs["arguments"])
+        args["delivery_grant"] = kwargs["delivery_grant"]
+
+        def _deliver():
+            delivery_ctx, err = prepare_authenticated_intake_delivery(
+                tool_name="process_agent_update", arguments=args, environ=env
+            )
+            assert err is None and delivery_ctx is not None
+            finalize_intake_delivery_reply(
+                _ok_reply("cp-rest-ev-1"),
+                delivery_ctx=delivery_ctx,
+                resolved_agent_id="uuid-rest-ev-1",
+                idempotency_key=args["idempotency_key"],
+                environ=env,
+            )
+
+        loop.call_soon_threadsafe(_deliver)
+        return (
+            202,
+            {
+                "ok": True,
+                "stored": True,
+                "intake_id": "k-rest-ev-1",
+                "idempotency_key": kwargs["arguments"]["idempotency_key"],
+                "received_at": kwargs["received_at"],
+                "duplicate": False,
+                "already_settled": False,
+            },
+            None,
+        )
+
+    raw_rest_args = {
+        "response_text": "ran tests on REST",
+        "complexity": 0.3,
+        "client_session_id": "agent-rest-ev-1",
+        "idempotency_key": "idem-rest-ev-1",
+        "recent_tool_results": [
+            {"tool": "pytest", "summary": "tests passed", "is_bad": False}
+        ],
+    }
+    res = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments=dict(raw_rest_args),
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("should-not-run")),
+        uses_pydantic_validation=False,
+        submit_fn=_submit,
+        environ=env,
+    )
+    assert json.loads(res[0].text)["checkpoint"]["checkpoint_id"] == "cp-rest-ev-1"
+    # Raw unexpanded dict shape preserved so direct REST receipt_only=True matches!
+    assert captured["arguments"]["recent_tool_results"] == raw_rest_args["recent_tool_results"]
+    assert canonical_checkin_content_digest(
+        captured["arguments"]
+    ) == canonical_checkin_content_digest(raw_rest_args)
+
+    # Non-bool include_assessment_result on direct REST routes straight to phases.py INVALID_PARAM.
+    submit_called = False
+
+    def _fail_submit(**_kwargs):
+        nonlocal submit_called
+        submit_called = True
+        raise AssertionError("must not submit invalid REST include_assessment_result")
+
+    res_bad = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={**raw_rest_args, "include_assessment_result": "true"},
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("direct-invalid-param")),
+        uses_pydantic_validation=False,
+        submit_fn=_fail_submit,
+        environ=env,
+    )
+    assert submit_called is False
+    assert json.loads(res_bad[0].text)["checkpoint"]["checkpoint_id"] == "direct-invalid-param"
+
+
+def test_http_call_tool_wires_uses_pydantic_validation_per_tool(monkeypatch):
+    """REST process_agent_update sets uses_pydantic_validation=False (direct handler),
+    whereas REST sync_state sets uses_pydantic_validation=True (dispatch_tool fallback)."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from src.http_routes import access, tools
+
+    monkeypatch.setenv(HANDOFF_ENABLED_ENV, "1")
+    monkeypatch.setattr(access, "_check_http_auth", lambda *a, **kw: True)
+
+    async def _fake_inject(request, arguments, tool_name=None):
+        return arguments.get("client_session_id") or "sess-wire-1"
+
+    monkeypatch.setattr(tools, "_inject_http_client_session", _fake_inject)
+
+    seen_flags: list[tuple[str, bool]] = []
+
+    async def _spy_handoff(*, tool_name, uses_pydantic_validation, direct_execute, **_kwargs):
+        seen_flags.append((tool_name, uses_pydantic_validation))
+        return _ok_reply(f"spy-{tool_name}")
+
+    monkeypatch.setattr(handoff, "maybe_handoff_checkin", _spy_handoff)
+
+    async def _endpoint(request):
+        request.state._http_api_mcp_server_name = "governance"
+        return await tools.http_call_tool(request)
+
+    app = Starlette(routes=[Route("/v1/tools/call", _endpoint, methods=["POST"])])
+    client = TestClient(app)
+
+    r1 = client.post(
+        "/v1/tools/call",
+        json={
+            "name": "process_agent_update",
+            "arguments": {"response_text": "a", "client_session_id": "sess-wire-1"},
+        },
+    )
+    r2 = client.post(
+        "/v1/tools/call",
+        json={
+            "name": "sync_state",
+            "arguments": {"response_text": "b", "client_session_id": "sess-wire-1"},
+        },
+    )
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert seen_flags == [("process_agent_update", False), ("sync_state", True)]
+
+
