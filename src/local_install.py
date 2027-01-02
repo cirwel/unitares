@@ -159,11 +159,50 @@ def _own_port(home: Path) -> int | None:
     return None
 
 
+def _kernel_address(family: int, address: str) -> str:
+    """An address as /proc/net/tcp and tcp6 write it: 32-bit words in this machine's byte order."""
+    packed = socket.inet_pton(family, address)
+    words = (packed[at:at + 4] for at in range(0, len(packed), 4))
+    return "".join(f"{int.from_bytes(word, sys.byteorder):08X}" for word in words)
+
+
+# Which listener answers a connection to 127.0.0.1, the address every check and
+# agent here uses: the one bound to it, else one on every address.
+_ANSWERS_LOOPBACK = tuple(_kernel_address(family, address) for family, address in (
+    (socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::ffff:127.0.0.1"),
+    (socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::ffff:0.0.0.0"), (socket.AF_INET6, "::"),
+))
+
+
+def _belongs_to_someone_else(port: int) -> bool:
+    """Whether another person's account runs the server on this port.
+
+    Only Linux says who owns a listener. A server run by root (Docker) or by an
+    account numbered below people's is this machine's own, and root is not kept
+    out of anything. People's accounts have no upper limit: directory services
+    number them in the millions.
+    """
+    me = os.getuid()
+    if me == 0:
+        return False
+    owners: dict[str, int] = {}
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            for line in Path(table).read_text(encoding="ascii").splitlines()[1:]:
+                field = line.split()
+                address, _, number = field[1].rpartition(":")
+                if field[3] == "0A" and int(number, 16) == port:  # 0A: listening
+                    owners[address] = int(field[7])
+    owner = next((owners[address] for address in _ANSWERS_LOOPBACK if address in owners), None)
+    return owner is not None and owner != me and owner >= _FIRST_PERSON_UID
+
+
 def running_port(home: Path) -> int | None:
     """Port of the server to join: this install's, else one already answering.
 
-    There is one store per machine unless the person asks otherwise, so a server
-    installed another way is joined rather than started beside.
+    There is one store per person on a machine unless they ask otherwise, so a
+    server installed another way is joined rather than started beside. Another
+    person's is joined only when its port is named.
     """
     own = _own_port(home)
     wanted = _wanted_port()
@@ -175,7 +214,9 @@ def running_port(home: Path) -> int | None:
             )
         return own
     port = wanted or DEFAULT_PORT
-    return port if _health(port) is not None else None
+    if _health(port) is None or (wanted is None and _belongs_to_someone_else(port)):
+        return None
+    return port
 
 
 # --- starting the server ------------------------------------------------------
@@ -654,6 +695,37 @@ def _prepare_pg_socket_root(home: Path) -> tuple[Path, Path | None]:
     return pgdata, None  # pragma: no cover - _check_pgdata_path always raises above
 
 
+def _start_database(package: Any, pgdata: Path) -> Any:
+    """Start the database, or take over one that a crash left running.
+
+    The package stops it only when the last process on its list lets go. The
+    caller holds this home's lock, so any process still listed was killed, and
+    would keep the database running after every later stop.
+    """
+    (pgdata / ".handle_pids.json").unlink(missing_ok=True)
+    return package.get_server(pgdata)
+
+
+def _database_package(home: Path) -> Any:
+    """The database package, with its lock file in this home.
+
+    On Linux the package keeps one lock for the whole machine in the shared
+    temporary directory. The file belongs to whoever started a database first,
+    and nobody else may open it, so theirs would never start.
+    """
+    import pixeltable_pgserver
+
+    shared = pixeltable_pgserver.PostgresServer
+    lock = getattr(shared, "_lock", None)
+    if lock is not None:  # Else a newer version locks in some other way: use that.
+        shared._lock = type(lock)(home / "database.lock")
+    return pixeltable_pgserver
+
+
+# What serve() starts the HTTP process with, and _left_http() knows it by.
+_SERVER_OPTIONS = ("--host", "127.0.0.1", "--port")
+
+
 def serve() -> int:
     """Run the database and the server until told to stop."""
     _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
@@ -678,8 +750,10 @@ def serve() -> int:
         # PGPORT, PGSSLMODE and the like are for the person's own databases.
         for name in [name for name in os.environ if name.startswith("PG")]:
             del os.environ[name]
-        import pixeltable_pgserver
-
+        # A killed server's HTTP process that no longer answers, or nobody would
+        # be starting. Its database is taken over, but this would be left for good.
+        _refuse_survivors(_end_processes(_left_http(home), signal.SIGTERM, _PATIENCE_AT_START))
+        pixeltable_pgserver = _database_package(home)
         home.chmod(0o700)
         # Check/prepare the socket root before read_settings or install_program
         # so callers that must refuse (root or no short parent) fail fast
@@ -693,7 +767,7 @@ def serve() -> int:
                 return 0
             if private_socket_root is not None:
                 pixeltable_pgserver.PostgresServer.runtime_path = private_socket_root
-            database = pixeltable_pgserver.get_server(pgdata)
+            database = _start_database(pixeltable_pgserver, pgdata)
             if not stopping:
                 # A stop that arrives during this waits for it: half a migration
                 # is worse than a slow stop.
@@ -709,7 +783,7 @@ def serve() -> int:
                 return 0
             port = _choose_port()
             child = subprocess.Popen(
-                [sys.executable, str(program / "src" / "mcp_server.py"), "--host", "127.0.0.1", "--port", str(port)],
+                [sys.executable, str(program / "src" / "mcp_server.py"), *_SERVER_OPTIONS, str(port)],
                 cwd=program, env=server_environment(database.get_uri(DATABASE), settings),
             )
             if stopping:  # It arrived before there was a child to pass it to.
@@ -916,16 +990,108 @@ def _show_status(home: Path) -> int:
     return 0
 
 
+# Seconds a leftover process gets to end when asked, and after a kill.
+_PATIENCE = (30.0, 5.0)
+_PATIENCE_AT_START = (5.0, 5.0)  # An agent is waiting for the new server.
+
+
+# A killed server leaves its HTTP process and its database running.
+def _left_http(home: Path) -> list[Any]:
+    """This home's HTTP processes, known by exactly the command serve() starts
+    them with. An editor or a `tail` with the same file open is not one."""
+    import psutil
+
+    def ours(command: list[str]) -> bool:
+        script = Path("".join(command[1:2]))
+        if (len(command) != 6 or command[2:5] != [*_SERVER_OPTIONS] or not command[5].isdigit()
+                or script.parts[-2:] != ("src", "mcp_server.py") or ".." in script.parts):
+            return False
+        with contextlib.suppress(OSError, IndexError):  # Its version's folder may be gone by now.
+            return os.path.samefile(script.parents[2], home / "app")
+        return False
+
+    return [each for each in psutil.process_iter(["cmdline"]) if ours(each.info["cmdline"] or [])]
+
+
+def _left_database(home: Path) -> list[Any]:
+    """This home's database, known by the pid in its own folder. That pid may
+    belong to another program by now, but PostgreSQL works in that folder."""
+    import psutil
+
+    with contextlib.suppress(OSError, ValueError, IndexError, psutil.Error):
+        process = psutil.Process(int((home / "database" / "postmaster.pid").read_text().split()[0]))
+        if process.name() == "postgres" and os.path.samefile(process.cwd(), home / "database"):
+            return [process]
+    return []
+
+
+def _end_processes(alive: list[Any], polite: signal.Signals, limits: tuple[float, float]) -> list[int]:
+    """End these, and return the pids that survived.
+
+    Only for the holder of this home's lock, which proves that no server owns them.
+    """
+    import psutil
+
+    def still_there(process: Any) -> bool:
+        try:
+            # In a container nobody may collect an ended orphan: a zombie is gone.
+            return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.Error:
+            return True
+
+    for ask, patience in zip((polite, signal.SIGKILL), limits):
+        for process in alive:
+            with contextlib.suppress(psutil.Error):
+                process.send_signal(ask)
+        deadline = time.monotonic() + patience
+        while (alive := [each for each in alive if still_there(each)]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    return [process.pid for process in alive]
+
+
+def _refuse_survivors(pids: list[int]) -> None:
+    if pids:
+        raise LocalInstallError(
+            "UNITARES had crashed, and this is still running: process " + ", ".join(map(str, pids))
+        )
+
+
+def _end_leftovers(home: Path) -> bool:
+    """End what this home's killed server left running; whether there was any."""
+    if not home.is_dir():
+        return False
+    # Another stop takes the lock's holder for a server and sends it SIGTERM.
+    before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with _only_server(home) as mine:
+            if not mine:
+                return False
+            # The database goes last, and SIGINT is its orderly stop that does not wait for clients.
+            http, database = _left_http(home), _left_database(home)
+            survivors = (_end_processes(http, signal.SIGTERM, _PATIENCE)
+                         + _end_processes(database, signal.SIGINT, _PATIENCE))
+            _refuse_survivors(survivors)
+            return bool(http or database)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
 def _stop(home: Path) -> int:
     pid = _server_pid(home)
     if pid is None:
+        if _end_leftovers(home):
+            print("UNITARES had crashed. What was left of it is stopped. Your data is kept.")
+            return 0
         print("UNITARES was not started by this install; nothing to stop.")
         return 1
     with contextlib.suppress(ProcessLookupError):  # It ended by itself just now.
         os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 80  # Longer than another stop's cleanup can take.
     while time.monotonic() < deadline:
         if _server_pid(home) is None:
+            _end_leftovers(home)  # It was killed just now, or another stop could not finish.
             print("UNITARES stopped. Your data is kept.")
             return 0
         time.sleep(0.2)

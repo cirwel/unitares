@@ -147,6 +147,20 @@ One-command installs update with `uvx unitares stop`, then
 uses its own
 [updater](../install/CHOOSING_INSTALLATION.md#control-a-configured-homebrew-installation).
 
+### Remove a one-command install
+
+Note the folder that `uvx unitares status` calls "Your data", remove UNITARES
+from each client, then stop it. A client that still lists it starts it again.
+
+```bash
+claude mcp remove unitares -s user   # Claude Code
+codex mcp remove unitares            # Codex
+uvx unitares stop
+uv cache clean unitares
+```
+
+Your findings are still in that folder. Delete it too if you do not want them.
+
 ### Docker
 
 Check for a newer published release and upgrade:

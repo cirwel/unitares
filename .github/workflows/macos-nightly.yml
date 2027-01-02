@@ -81,3 +81,28 @@ jobs:
           echo "::error::a full-stack macOS integration test skipped on macOS; see the summary above"
           exit 1
         fi
+
+    # The one-command install with its real database, processes and signals.
+    # Killing the server and stopping what is left behaves differently here.
+    - name: Run the local install on macOS and refuse skips
+      shell: bash
+      env:
+        PYTHON_DOTENV_DISABLED: "1"
+        REDIS_URL: "redis://127.0.0.1:1/0"
+      run: |
+        unset REDIS_SENTINEL_HOSTS
+        python -m pytest \
+          tests/test_local_install.py::test_two_agents_share_one_server_from_nothing \
+          tests/test_local_install.py::test_the_database_lock_is_in_this_home_not_shared_by_every_user \
+          tests/test_local_install.py::test_stop_ends_the_database_even_after_an_earlier_crash \
+          tests/test_local_install.py::test_stop_ends_what_a_killed_server_left_running \
+          tests/test_local_install.py::test_a_new_server_ends_the_http_process_a_killed_one_left \
+          tests/test_local_install.py::test_a_second_stop_waits_for_the_first_to_finish_after_a_crash \
+          tests/test_local_install.py::test_stop_also_ends_what_the_last_holder_of_the_lock_did_not \
+          tests/test_local_install.py::test_a_database_pid_that_now_belongs_to_another_program_is_left_alone \
+          tests/test_local_install.py::test_stop_says_so_when_something_survives_it \
+          --noconftest -q -rs -p no:cacheprovider | tee macos-local-install-tests.log
+        if grep -q '^SKIPPED' macos-local-install-tests.log; then
+          echo "::error::a local install test skipped on macOS; see the summary above"
+          exit 1
+        fi

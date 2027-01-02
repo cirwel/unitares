@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -57,6 +58,13 @@ def answering_server():
     for server in servers:
         server.shutdown()
         server.server_close()
+
+
+def _fake_package(server):
+    """Stands in for pixeltable_pgserver: one server, and the lock it is given."""
+    return types.SimpleNamespace(
+        get_server=lambda path: server, PostgresServer=types.SimpleNamespace(_lock=Path("shared"))
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -158,6 +166,75 @@ def test_a_named_port_joins_the_server_there_instead_of_starting_a_second_store(
     port = answering_server(READY)
     monkeypatch.setenv("UNITARES_LOCAL_PORT", str(port))
     assert local_install.running_port(tmp_path) == port
+
+
+@pytest.mark.parametrize("uid, joins", [
+    (1000, True),   # Mine.
+    (1001, False),  # Another person's: their findings are not mine to read or add to.
+    (0, True),      # Docker publishes its port as root.
+    (999, True),    # A system account.
+    (60000, False), (1_200_000_001, False),  # People too: directory services number accounts this high.
+])
+def test_another_persons_server_is_joined_only_when_its_port_is_named(
+    tmp_path, monkeypatch, answering_server, uid, joins
+):
+    port = answering_server(READY)
+    _listeners(monkeypatch, port, ("127.0.0.1", uid))
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    assert local_install.running_port(tmp_path) == (port if joins else None)
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", str(port))
+    assert local_install.running_port(tmp_path) == port
+
+
+def _listeners(monkeypatch, port, *listeners):
+    """What the kernel lists for account 1000: these addresses and owners, and one open connection."""
+    def row(address, uid, state="0A"):
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return (f"   0: {local_install._kernel_address(family, address)}:{port:04X} 00000000:0000 {state}"
+                f" 00000000:00000000 00:00000000 00000000  {uid} 0 1\n")
+
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+    tables = {
+        "/proc/net/tcp": header + row("127.0.0.1", 1002, "01")
+        + "".join(row(address, uid) for address, uid in listeners if ":" not in address),
+        "/proc/net/tcp6": header + "".join(row(address, uid) for address, uid in listeners if ":" in address),
+    }
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: tables.get(str(self)) or real(self, *a, **k))
+    monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", 1000)
+    monkeypatch.setattr(local_install.os, "getuid", lambda: 1000)
+
+
+@pytest.mark.parametrize("listeners, someone_else", [
+    ([("127.0.0.1", 1001), ("::1", 1000)], True),  # Mine is not the one that answers.
+    ([("127.0.0.1", 1000), ("::1", 1001)], False),
+    ([("127.0.0.1", 1001), ("192.0.2.7", 1000)], True),
+    ([("0.0.0.0", 1001), ("::", 1000)], True),
+    ([("::", 1001)], True),  # One socket for both families.
+    ([("::ffff:127.0.0.1", 1001)], True),
+    ([("::1", 1001)], False),
+    ([], False),
+])
+def test_the_owner_is_read_from_the_listener_that_answers(monkeypatch, listeners, someone_else):
+    _listeners(monkeypatch, 8767, *listeners)
+    assert local_install._belongs_to_someone_else(8767) is someone_else
+
+
+@pytest.mark.skipif(not Path("/proc/net/tcp").exists(), reason="only Linux lists who owns a listener")
+@pytest.mark.parametrize("family, address", [
+    (socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::"),
+])
+def test_the_kernel_writes_addresses_the_way_they_are_compared(monkeypatch, family, address):
+    try:
+        listener = socket.create_server((address, 0), family=family, dualstack_ipv6=family == socket.AF_INET6)
+    except (OSError, ValueError):
+        pytest.skip("no IPv6 here")
+    with listener:
+        port = listener.getsockname()[1]
+        me = os.getuid()
+        monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", 0)
+        monkeypatch.setattr(local_install.os, "getuid", lambda: me + 1)
+        assert local_install._belongs_to_someone_else(port) is True
 
 
 def test_a_named_port_is_used_or_refused_never_swapped(tmp_path, monkeypatch, answering_server):
@@ -554,7 +631,7 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
             return 0
 
     handlers = {}
-    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", types.SimpleNamespace(get_server=lambda path: Database()))
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", _fake_package(Database()))
     monkeypatch.setattr(local_install.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler))
     monkeypatch.setattr(local_install.subprocess, "Popen", Child)
     monkeypatch.setattr(local_install, "server_home", lambda: Path("/tmp") / f"uni-stop-{os.getpid()}")
@@ -572,6 +649,30 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
         assert local_install._server_pid(local_install.server_home()) is None
     finally:
         shutil.rmtree(local_install.server_home(), ignore_errors=True)
+
+
+def test_the_database_lock_is_in_this_home_not_shared_by_every_user(short_home):
+    """In the shared temporary directory it belongs to whoever ran UNITARES
+    first on the machine, and no other user's database could start."""
+    pytest.importorskip("pixeltable_pgserver")
+    start = (
+        "import sys, pathlib; from src.local_install import _database_package\n"
+        "home = pathlib.Path(sys.argv[1])\n"
+        "_database_package(home).get_server(home / 'database').cleanup()\n"
+    )
+    shared_tmp = short_home / "tmp"
+    shared_tmp.mkdir()
+    (shared_tmp / ".lockfile").mkdir()  # Cannot be opened, whoever runs this test.
+    env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"} | {"TMPDIR": str(shared_tmp)}
+    ran = subprocess.run([sys.executable, "-c", start, str(short_home)], cwd=REPO, env=env, capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr
+    assert (short_home / "database.lock").is_file()
+
+
+def test_a_database_package_without_that_lock_still_starts(tmp_path, monkeypatch):
+    package = types.SimpleNamespace(PostgresServer=types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", package)
+    assert local_install._database_package(tmp_path) is package
 
 
 def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
@@ -597,7 +698,7 @@ def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
 
     home = Path("/tmp") / f"uni-full-{os.getpid()}"
     database = types.SimpleNamespace(get_uri=lambda name: name, cleanup=lambda: events.append("database stopped"))
-    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", types.SimpleNamespace(get_server=lambda path: database))
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", _fake_package(database))
     monkeypatch.setattr(local_install.signal, "signal", lambda *args: None)
     monkeypatch.setattr(local_install.subprocess, "Popen", Child)
     monkeypatch.setattr(local_install, "server_home", lambda: home)
@@ -627,10 +728,182 @@ def short_home():
 
 @pytest.fixture
 def private_database(short_home):
-    pgserver = pytest.importorskip("pixeltable_pgserver")
-    server = pgserver.get_server(short_home / "database")
+    pytest.importorskip("pixeltable_pgserver")
+    server = local_install._database_package(short_home).get_server(short_home / "database")
     yield server
     server.cleanup()
+
+
+def test_stop_ends_the_database_even_after_an_earlier_crash(short_home):
+    pytest.importorskip("pixeltable_pgserver")
+    package = local_install._database_package(short_home)
+    pgdata = short_home / "database"
+    pgdata.mkdir()
+    killed = subprocess.Popen([sys.executable, "-c", ""])
+    killed.wait()
+    (pgdata / ".handle_pids.json").write_text(json.dumps([killed.pid]))
+    server = local_install._start_database(package, pgdata)
+    assert (pgdata / "postmaster.pid").exists()
+    server.cleanup()
+    assert not (pgdata / "postmaster.pid").exists()
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_stop_ends_what_a_killed_server_left_running(short_home, capsys, linked):
+    """`kill -9` on the process that holds the lock leaves the other two."""
+    pytest.importorskip("pixeltable_pgserver")
+    pgdata = short_home / "database"
+    if linked:  # Someone moved it to another disk.
+        (short_home / "disk").mkdir()
+        pgdata.symlink_to(short_home / "disk")
+    start = (
+        "import os, signal, sys, pathlib; from src import local_install as li\n"
+        "home = pathlib.Path(sys.argv[1])\n"
+        "li._start_database(li._database_package(home), home / 'database')\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    assert subprocess.run([sys.executable, "-c", start, str(short_home)], cwd=REPO).returncode == -signal.SIGKILL
+    os.kill(int((pgdata / "postmaster.pid").read_text().split()[0]), 0)
+    idle = "import time; time.sleep(600)"
+    left = _leftover_server(short_home, idle)
+    others = [_leftover_server(short_home / "elsewhere", idle)] + [
+        subprocess.Popen([sys.executable, "-c", idle, *arguments]) for arguments in (
+            [left.args[1]],  # An editor with the file open.
+            [left.args[1], *local_install._SERVER_OPTIONS],
+            ["-D", str(pgdata)],
+        )
+    ]
+    try:
+        with local_install._only_server(short_home):
+            assert local_install._end_leftovers(short_home) is False  # Not a crash: that server is running.
+        assert left.poll() is None
+
+        assert local_install._stop(short_home) == 0
+        assert "Your data is kept" in capsys.readouterr().out
+        left.wait(timeout=10)
+        assert not (pgdata / "postmaster.pid").exists()
+        assert [other.poll() for other in others] == [None] * 4
+        assert local_install._stop(short_home) == 1
+    finally:
+        for process in (left, *others):
+            process.kill()
+            process.wait()
+
+
+def _leftover_server(home, code):
+    """A process that looks like the one serve() starts in this home."""
+    script = home / "app" / "version" / "src" / "mcp_server.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(code)
+    return subprocess.Popen([sys.executable, str(script), *local_install._SERVER_OPTIONS, "1"], stdout=subprocess.PIPE)
+
+
+def test_a_new_server_ends_the_http_process_a_killed_one_left(short_home, monkeypatch):
+    """A later stop ends only the new server's own."""
+    left = _leftover_server(short_home, "import time; time.sleep(600)")
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(short_home))
+
+    class Started(Exception):
+        pass
+
+    def start(home):
+        raise Started
+
+    monkeypatch.setattr(local_install, "_database_package", start)
+    monkeypatch.setattr(local_install.signal, "signal", lambda *_: None)
+    try:
+        with pytest.raises(Started):
+            local_install.serve()
+        left.wait(timeout=10)
+    finally:
+        left.kill()
+        left.wait()
+
+
+def test_a_new_server_does_not_start_beside_one_that_cannot_be_ended(short_home, monkeypatch):
+    import psutil
+
+    left = _leftover_server(short_home, "import time; time.sleep(600)")
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(short_home))
+    monkeypatch.setattr(psutil.Process, "send_signal", lambda self, sig: None)
+    monkeypatch.setattr(local_install, "_PATIENCE_AT_START", (0.1, 0.1))
+    monkeypatch.setattr(local_install, "_database_package", lambda home: pytest.fail("took over the database"))
+    monkeypatch.setattr(local_install.signal, "signal", lambda *_: None)
+    try:
+        with pytest.raises(local_install.LocalInstallError, match=f"still running: process {left.pid}"):
+            local_install.serve()
+    finally:
+        left.kill()
+        left.wait()
+
+
+def test_a_second_stop_waits_for_the_first_to_finish_after_a_crash(short_home):
+    left = _leftover_server(short_home, (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: (print('asked', flush=True), time.sleep(2), sys.exit()))\n"
+        "print('ready', flush=True); time.sleep(600)\n"
+    ))
+    code = "import sys, pathlib; from src import local_install as li; sys.exit(li._stop(pathlib.Path(sys.argv[1])))"
+    stop = [sys.executable, "-c", code, str(short_home)]
+    try:
+        assert left.stdout.readline() == b"ready\n"
+        first = subprocess.Popen(stop, cwd=REPO)
+        assert left.stdout.readline() == b"asked\n"
+        second = subprocess.run(stop, cwd=REPO, timeout=60)
+        assert (first.wait(timeout=60), second.returncode) == (0, 0)
+    finally:
+        left.kill()
+        left.wait()
+
+
+def test_stop_also_ends_what_the_last_holder_of_the_lock_did_not(short_home):
+    """A server killed while it stops, or another stop that gave up."""
+    left = _leftover_server(short_home, "import time; time.sleep(600)")
+    hold = (
+        "import pathlib, sys, time; from src import local_install as li\n"
+        "with li._only_server(pathlib.Path(sys.argv[1])): print('held', flush=True); time.sleep(600)\n"
+    )
+    holder = subprocess.Popen([sys.executable, "-c", hold, str(short_home)], cwd=REPO, stdout=subprocess.PIPE)
+    try:
+        assert holder.stdout.readline() == b"held\n"
+        assert local_install._stop(short_home) == 0
+        left.wait(timeout=10)
+    finally:
+        for process in (left, holder):
+            process.kill()
+            process.wait()
+
+
+def test_a_database_pid_that_now_belongs_to_another_program_is_left_alone(short_home):
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        (short_home / "database").mkdir()
+        (short_home / "database" / "postmaster.pid").write_text(f"{other.pid}\n{short_home / 'database'}\n")
+        assert local_install._stop(short_home) == 1
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_stop_says_so_when_something_survives_it(short_home, monkeypatch, readable):
+    import psutil
+
+    def denied(self):
+        raise psutil.AccessDenied(self.pid)
+
+    left = _leftover_server(short_home, "import time; time.sleep(600)")
+    if not readable:
+        monkeypatch.setattr(psutil.Process, "status", denied)
+    monkeypatch.setattr(psutil.Process, "send_signal", lambda self, sig: None)
+    monkeypatch.setattr(local_install, "_PATIENCE", (0.1, 0.1))
+    try:
+        with pytest.raises(local_install.LocalInstallError, match=f"still running: process {left.pid}"):
+            local_install._stop(short_home)
+    finally:
+        left.kill()
+        left.wait()
 
 
 def test_database_is_created_once_updated_with_a_backup_and_never_replaced(private_database, short_home):
@@ -1065,6 +1338,7 @@ def test_serve_wires_and_cleans_private_socket_root_and_refuses_root_before_inst
     seen: dict[str, object] = {}
 
     class FakePostgresServer:
+        _lock = Path("shared")
         runtime_path = None
 
     class FakeDatabase:
