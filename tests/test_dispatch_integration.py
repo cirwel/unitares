@@ -1071,7 +1071,7 @@ class TestInjectIdentity:
         from src.mcp_handlers.middleware import inject_identity
         # inject_identity runs after resolve_alias, so it sees router names.
         browsable = [
-            ("search_knowledge_graph", {}),
+            ("knowledge", {"action": "search"}),
             ("knowledge", {"action": "list"}),
             ("dialectic", {"action": "list"}),
             ("dialectic", {"action": "get"}),

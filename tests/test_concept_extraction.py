@@ -354,6 +354,26 @@ class TestBackgroundTaskSurfacesErrors:
         assert "RuntimeError" in message and "column arity" in message
         mock_logger.debug.assert_not_called()
 
+    def test_start_all_background_tasks_does_not_schedule_concept_extraction(self):
+        """Stage-1 retirement (#3406): server startup does not schedule daily
+        concept_extraction while ConceptExtractor and its helper stay importable."""
+        from src import background_tasks
+
+        scheduled: list[str | None] = []
+
+        def _capture_task(coro, *, name=None):
+            scheduled.append(name)
+            coro.close()
+            return MagicMock()
+
+        with patch.object(background_tasks, "_supervised_create_task", side_effect=_capture_task), \
+                patch("src.local_embedding_model.local_runtime_selected", return_value=False):
+            background_tasks.start_all_background_tasks(lambda: None)
+
+        assert "concept_extraction" not in scheduled
+        assert "kg_synthesis" in scheduled
+        assert callable(background_tasks.concept_extraction_background_task)
+
 
 class TestStaleConceptsArePruned:
     """A regrouped cluster gets a new id; the run must remove old concept rows."""

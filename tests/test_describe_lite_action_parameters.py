@@ -562,7 +562,8 @@ _DIALECTIC_SESSION_WRITES = sorted(
 
 def test_the_survey_found_the_dialectic_session_writes():
     assert _DIALECTIC_SESSION_WRITES == [
-        "antithesis", "consult", "reassign", "reconcile_effect", "synthesis", "thesis",
+        "antithesis", "consult", "reassign", "reconcile_effect",
+        "record_external_verdict", "synthesis", "thesis",
     ]
 
 

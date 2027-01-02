@@ -322,6 +322,7 @@ class DatabaseBackend(ABC):
         state_json: Optional[Dict[str, Any]] = None,
         risk_score: Optional[float] = None,
         epistemic_class: Optional[str] = None,
+        checkpoint_id: Optional[str] = None,
     ) -> int:
         """Record a new state snapshot. Returns state_id."""
         pass

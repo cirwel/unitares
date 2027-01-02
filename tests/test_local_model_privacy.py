@@ -538,9 +538,9 @@ def test_discovery_reports_an_external_endpoint_as_external(external_endpoint, m
     host = inference_registry.get_inference_host("ollama:local")
     assert host["privacy_class"] == "external"
     assert host["cost_class"] == "unknown"
-    # Not advertised as a call_model host_id: that call forces local privacy.
+    # Not advertised as a consult host_id: that host forces local privacy.
     assert host["accepts_host_id_from"] == []
-    assert "privacy='auto'" in host["notes"]
+    assert "privacy='cloud_allowed'" in host["notes"]
 
 
 def test_discovery_keeps_the_default_endpoint_local(monkeypatch):

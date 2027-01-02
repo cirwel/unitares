@@ -533,9 +533,9 @@ class TestDispatchToolBrowsableData:
             received_args.update(arguments)
             return [TextContent(type="text", text='{"ok": true}')]
 
-        _register_in_defs("search_knowledge_graph", capture_handler)
+        _register_in_defs("knowledge", capture_handler)
 
-        await dispatch_tool("search_knowledge_graph", {"query": "test"})
+        await dispatch_tool("knowledge", {"action": "search", "query": "test"})
         # agent_id should NOT be auto-injected for browsable tools
         assert "agent_id" not in received_args or received_args.get("agent_id") is None
 

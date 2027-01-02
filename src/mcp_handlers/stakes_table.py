@@ -205,12 +205,13 @@ _BASELINE: frozenset[tuple[str, Optional[str]]] = frozenset({
     ("dialectic", "request"),
     ("dialectic", "thesis"),
     ("dialectic", "antithesis"),
-    # consult files an outside verdict with no authority: no phase move, no
-    # verdict, no liveness refresh. Participation, not resolution.
+    # record_external_verdict (deprecated alias: consult) files an outside
+    # verdict with no authority: no phase move, no verdict, no liveness
+    # refresh. Participation, not resolution.
+    ("dialectic", "record_external_verdict"),
     ("dialectic", "consult"),
     # single-purpose: identity lifecycle + self-governance + reads
     ("bind_session", None),
-    ("call_model", None),
     ("consult", None),
     ("delegate_inference", None),
     ("dashboard", None),
@@ -236,7 +237,6 @@ _BASELINE: frozenset[tuple[str, Optional[str]]] = frozenset({
     ("outcome_event", None),
     ("process_agent_update", None),  # produces the verdict — MUST be baseline
     ("record_progress_pulse", None),
-    ("search_knowledge_graph", None),
     ("self_recovery", None),
     ("simulate_update", None),
     ("skills", None),

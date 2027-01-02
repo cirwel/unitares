@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.17.0`
+**Current contract:** `unitares.interface-contract.v1`, version `4.1.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -297,20 +297,21 @@ These releases set rules that are still in force. Each links its full entry in [
   `UNITARES_CHECKIN_ASSESSOR=none`, check-ins return `assessor: "none"` and the
   checkpoint receipt with no verdict, risk or action, reads report
   `last_checkpoint`, and estimator-only tools refuse with `ASSESSOR_DISABLED`.
-  A client branches on `assessor == "none"` rather than reading a missing
-  action as `proceed`.
+  Branch on `assessor == "none"`; never read a missing action as `proceed`.
 - **Short caller-model block on routine replies** ([3.4.0](INTERFACE_CHANGELOG.md#340-2026-12-22)):
   routine replies trim `caller_model_observation` to six fields; `identity` and
   `check_working_state` (`get_governance_metrics`) return the whole block.
 - **Diagnostic access needs proof** ([3.7.0](INTERFACE_CHANGELOG.md#370-2026-12-26)): health and
   process details, fleet scans and connection identity require a proven
   caller.
-- **Receipt lookup without a new check-in** ([3.8.0](INTERFACE_CHANGELOG.md#380-2026-12-26)):
-  `receipt_only` with the original `idempotency_key` and content reports an
-  existing check-in and accepts nothing.
+- **Receipt lookup** ([3.8.0](INTERFACE_CHANGELOG.md#380-2026-12-26),
+  [4.1.0](INTERFACE_CHANGELOG.md#410-2027-01-02)): `receipt_only` with the
+  original `idempotency_key` and content reports an existing check-in and
+  accepts nothing; opt-in `include_assessment_result` attaches persisted
+  `assessment_result` once completed (or pending status without a synthetic
+  verdict).
 
 ## Version history
 
-Each release of this contract, from 1.34.0 on, has a dated entry in
-[`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md). The last entry there is the
-current version.
+Dated releases from 1.34.0 live in
+[`INTERFACE_CHANGELOG.md`](INTERFACE_CHANGELOG.md); the last entry is current.

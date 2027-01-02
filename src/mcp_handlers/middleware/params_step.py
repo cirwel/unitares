@@ -18,12 +18,12 @@ logger = get_logger(__name__)
 # an alias's action is already in the arguments. These sets are matched on
 # the call, which gives the same answer whichever name a caller used.
 #
-# Reads that must not be filtered to the bound agent: search_knowledge_graph,
-# every dialectic action, and the browse actions of knowledge. Writes on
+# Reads that must not be filtered to the bound agent: every dialectic
+# action, and the browse actions of knowledge. Writes on
 # knowledge (store / note / update / supersede) still need attribution.
 _BROWSABLE_CALLS = call_set(
     "inject_identity.browsable",
-    tools={"search_knowledge_graph", "dialectic"},
+    tools={"dialectic"},
     actions={("knowledge", action) for action in ("search", "list", "stats", "details", "get")},
 )
 
@@ -35,7 +35,6 @@ _BROWSABLE_CALLS = call_set(
 # as "the caller's sessions" there, and changing that is a separate decision.
 _KNOWLEDGE_READS = call_set(
     "rest_prebind.knowledge_reads",
-    tools={"search_knowledge_graph"},
     actions={("knowledge", action) for action in ("search", "list", "stats", "details", "get")},
 )
 
