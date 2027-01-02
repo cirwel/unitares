@@ -247,7 +247,7 @@ defmodule UnitaresLeasePlane.Application do
     with {:ok, pid} <- Supervisor.start_link(children, opts) do
       # After everything else is up, and never able to fail this start: the
       # check-in intake is a temporary child that the lease plane can run
-      # without. Off unless UNITARES_CHECKIN_INTAKE is `1` or `observe`.
+      # without. Off unless UNITARES_CHECKIN_INTAKE is `1`, `drain`, or `observe`.
       UnitaresLeasePlane.CheckinIntake.start_under(pid)
       {:ok, pid}
     end
