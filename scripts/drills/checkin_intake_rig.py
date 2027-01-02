@@ -172,13 +172,27 @@ def call(method: str, url: str, body=None, token: str | None = None, timeout: fl
 
 
 class Rig:
-    def __init__(self, workdir: Path, observe: bool = False):
+    def __init__(
+        self,
+        workdir: Path,
+        observe: bool = False,
+        *,
+        stage2: bool = False,
+        handoff_enabled: bool = False,
+        deadline_ms: int = 5000,
+        grant_ttl_seconds: int = 14400,
+    ):
         # Python handles every check-in and the intake is only told of them.
         self.observe = observe
+        self.stage2 = stage2
+        self.handoff_enabled = handoff_enabled
+        self.deadline_ms = deadline_ms
+        self.grant_ttl_seconds = grant_ttl_seconds
         _assert_safe_test_db_name(TEST_DB_URL)
         self.dir = workdir
         self.api_token = secrets.token_hex(16)
         self.lease_token = secrets.token_hex(16)
+        self.grant_secret = secrets.token_hex(32)
         self.redis_port = free_port()
         self.python_port = free_port()
         self.lease_port = free_port()
@@ -232,7 +246,14 @@ class Rig:
                 "UNITARES_CHECKIN_INTAKE_NOTICES": "1",
                 "LEASE_PLANE_BASE_URL": f"http://127.0.0.1:{self.lease_port}",
                 "LEASE_PLANE_BEARER_TOKEN": self.lease_token,
-            } if self.observe else {}),
+            } if self.observe else {}) | ({
+                "UNITARES_CHECKIN_INTAKE_HANDOFF": "1" if self.handoff_enabled else "0",
+                "UNITARES_CHECKIN_INTAKE_DEADLINE_MS": str(self.deadline_ms),
+                "UNITARES_CHECKIN_INTAKE_GRANT_TTL_SECONDS": str(self.grant_ttl_seconds),
+                "UNITARES_CHECKIN_DELIVERY_GRANT_SECRET": self.grant_secret,
+                "LEASE_PLANE_BASE_URL": f"http://127.0.0.1:{self.lease_port}",
+                "LEASE_PLANE_BEARER_TOKEN": self.lease_token,
+            } if self.stage2 else {}),
         )
 
     def start_lease_plane(self):
@@ -313,6 +334,26 @@ class Rig:
             {"queue_key": queue_key, "arguments": arguments}, token=self.lease_token, timeout=timeout,
         )
 
+    def drain(self, timeout: float = 15.0):
+        return call(
+            "POST", f"http://127.0.0.1:{self.lease_port}/v1/checkin-intake/drain",
+            {}, token=self.lease_token, timeout=timeout,
+        )
+
+    def export(self, query: str = "", timeout: float = 15.0):
+        suffix = f"?{query}" if query else ""
+        return call(
+            "GET", f"http://127.0.0.1:{self.lease_port}/v1/checkin-intake/export{suffix}",
+            token=self.lease_token, timeout=timeout,
+        )
+
+    def substrate_claims_warmed(self) -> bool:
+        log = self.dir / "python.log"
+        if not log.exists():
+            return False
+        text = log.read_text(errors="replace")
+        return "substrate-claimed identities loaded" in text
+
     async def start(self):
         await self.db.start()
         await self.api.start()
@@ -321,6 +362,8 @@ class Rig:
         self.start_lease_plane()
         await self.wait_for("python server", self.python_health)
         await self.wait_for("intake", self.intake_ready)
+        if self.stage2:
+            await self.wait_for("substrate claims warmup", self.substrate_claims_warmed, timeout=30.0)
 
     async def stop(self):
         self.db.set("pass")

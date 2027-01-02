@@ -329,13 +329,78 @@ async def _execute_http_tool_in_context(
         client_session_id=client_session_id,
     )
     try:
-        await access._resolve_http_bound_agent(tool_name, arguments, signals)
-        if agent_scope is not None:
-            from src.mcp_handlers.context import get_context_resolved_agent_id
+        from src.mcp_handlers.context import get_context_resolved_agent_id
+        from src.services.checkin_intake_handoff import (
+            enrich_receipt_only_reply,
+            finalize_intake_delivery_reply,
+            get_active_intake_delivery,
+            make_grant_error_reply,
+            verify_live_pg_agent_lifecycle,
+        )
 
+        active_delivery = get_active_intake_delivery()
+        if active_delivery is not None and active_delivery.claims is not None:
+            # Defense-in-depth v0 UDS exclusion at delivery boundary.
+            if signals.transport == "uds" or signals.peer_pid is not None:
+                uds_refusal = make_grant_error_reply(
+                    "UDS substrate-claimed residents are excluded from check-in intake delivery in v0",
+                    error_code="DELIVERY_GRANT_SUBSTRATE_EXCLUDED",
+                    reason="substrate_resident_excluded",
+                )
+                return finalize_intake_delivery_reply(
+                    uds_refusal,
+                    delivery_ctx=active_delivery,
+                    resolved_agent_id=None,
+                    idempotency_key=arguments.get("idempotency_key"),
+                )
+            # Mandatory live PG re-validation BEFORE identity resolution so a PG
+            # outage always returns retryable REGISTRY_UNAVAILABLE (even for
+            # continuity_token / keyed sessions) and pauses/archives/revoked
+            # non-keyed sessions/substrate claims are always enforced live.
+            if not active_delivery.receipt_only:
+                lifecycle_refusal = await verify_live_pg_agent_lifecycle(
+                    active_delivery.claims.agent_uuid,
+                    arguments=arguments,
+                )
+                if lifecycle_refusal is not None:
+                    return finalize_intake_delivery_reply(
+                        lifecycle_refusal,
+                        delivery_ctx=active_delivery,
+                        resolved_agent_id=active_delivery.claims.agent_uuid,
+                        idempotency_key=arguments.get("idempotency_key"),
+                    )
+
+        await access._resolve_http_bound_agent(tool_name, arguments, signals)
+        resolved = get_context_resolved_agent_id()
+        if active_delivery is not None and active_delivery.claims is not None:
+            if resolved is None and not active_delivery.receipt_only:
+                unresolved_reply = make_grant_error_reply(
+                    "Live session identity could not be verified at delivery time",
+                    error_code="AUTHENTICATION_FAILED",
+                    reason="delivery_live_identity_unresolved",
+                )
+                return finalize_intake_delivery_reply(
+                    unresolved_reply,
+                    delivery_ctx=active_delivery,
+                    resolved_agent_id=None,
+                    idempotency_key=arguments.get("idempotency_key"),
+                )
+            if resolved is not None and resolved != active_delivery.claims.agent_uuid:
+                mismatch_reply = make_grant_error_reply(
+                    "Delivery grant identity does not match live session identity",
+                    error_code="DELIVERY_GRANT_IDENTITY_MISMATCH",
+                    reason="delivery_grant_identity_mismatch",
+                )
+                return finalize_intake_delivery_reply(
+                    mismatch_reply,
+                    delivery_ctx=active_delivery,
+                    resolved_agent_id=resolved,
+                    idempotency_key=arguments.get("idempotency_key"),
+                )
+
+        if agent_scope is not None:
             # An agent token authorizes its own agent's calls only. The caller
             # is resolved the normal way first; the token never binds it.
-            resolved = get_context_resolved_agent_id()
             if resolved is None:
                 # The session's binding is gone from every store (an outage
                 # longer than the session TTL). No client call can recreate
@@ -361,7 +426,24 @@ async def _execute_http_tool_in_context(
                     },
                     status_code=403,
                 )
-        return await (execute or execute_http_tool)(tool_name, arguments)
+        result = await (execute or execute_http_tool)(tool_name, arguments)
+        if active_delivery is not None:
+            result = finalize_intake_delivery_reply(
+                result,
+                delivery_ctx=active_delivery,
+                resolved_agent_id=resolved,
+                idempotency_key=arguments.get("idempotency_key"),
+            )
+        elif (
+            arguments.get("receipt_only") is True
+            and tool_name in ("process_agent_update", "sync_state")
+        ):
+            result = enrich_receipt_only_reply(
+                result,
+                agent_uuid=resolved,
+                idempotency_key=arguments.get("idempotency_key"),
+            )
+        return result
     finally:
         reset_session_context(context_token)
         reset_unbound_resolution(unbound_res_token)
@@ -480,6 +562,46 @@ async def http_call_tool(request):
         # Before client enrichment, session injection and prebind read the
         # arguments: only dispatch middleware may write these keys.
         remove_reserved_dispatch_keys(parsed.arguments)
+
+        # Stage 2 internal intake delivery boundary: untrusted callers may never
+        # supply `delivery_grant` or internal intake delivery headers.
+        from src.services.checkin_intake_handoff import (
+            handoff_enabled,
+            has_intake_delivery_markers,
+            is_authenticated_internal_intake,
+            maybe_handoff_checkin,
+            prepare_authenticated_intake_delivery,
+            reset_active_intake_delivery,
+            set_active_intake_delivery,
+        )
+
+        delivery_ctx = None
+        if has_intake_delivery_markers(request.headers, parsed.arguments):
+            if not is_authenticated_internal_intake(
+                request.headers, agent_grant=agent_grant
+            ):
+                raise HttpToolRequestError(
+                    {
+                        "success": False,
+                        "error": (
+                            "Internal check-in intake delivery credentials are not "
+                            "authorized on this caller"
+                        ),
+                        "error_code": "DELIVERY_GRANT_FORBIDDEN",
+                        "error_category": "authorization_error",
+                        "error_type": "AuthorizationError",
+                    },
+                    status_code=403,
+                )
+            delivery_ctx, grant_error = prepare_authenticated_intake_delivery(
+                tool_name=parsed.tool_name,
+                arguments=parsed.arguments,
+            )
+            if grant_error is not None:
+                return JSONResponse(
+                    _build_http_tool_response(parsed.tool_name, grant_error)
+                )
+
         deprecated = deprecated_http_tool_payload(parsed.tool_name)
         if deprecated:
             return JSONResponse(deprecated)
@@ -499,6 +621,8 @@ async def http_call_tool(request):
 
         from src.mcp_handlers.context import (
             clear_continuity_token_invalid,
+            get_csid_injected_source,
+            get_csid_transport_injected,
             reset_caller_proof_exemption,
             reset_continuity_token_invalid,
             reset_credential_proof_uuid,
@@ -530,24 +654,46 @@ async def http_call_tool(request):
         unbound_res_token = set_unbound_resolution(None)
         csid_injected_token = set_csid_transport_injected(False)
         csid_source_token = set_csid_injected_source(None)
+        delivery_token = set_active_intake_delivery(delivery_ctx)
         try:
             async def _answer():
                 client_session_id = await _inject_http_client_session(
                     request, parsed.arguments, tool_name=parsed.tool_name
                 )
-                return await _execute_http_tool_in_context(
-                    request,
-                    parsed.tool_name,
-                    parsed.arguments,
-                    client_session_id,
-                    agent_scope,
-                )
+                if (
+                    delivery_ctx is not None
+                    and delivery_ctx.claims is not None
+                    and delivery_ctx.claims.csid_transport_injected
+                ):
+                    set_csid_transport_injected(True)
+
+                async def _direct():
+                    return await _execute_http_tool_in_context(
+                        request,
+                        parsed.tool_name,
+                        parsed.arguments,
+                        client_session_id,
+                        agent_scope,
+                    )
+
+                if delivery_ctx is None and handoff_enabled():
+                    return await maybe_handoff_checkin(
+                        tool_name=parsed.tool_name,
+                        arguments=parsed.arguments,
+                        direct_execute=_direct,
+                        signals=access._build_http_session_signals(request),
+                        csid_transport_injected=get_csid_transport_injected(),
+                        csid_injected_source=get_csid_injected_source(),
+                        agent_scope=agent_scope,
+                    )
+                return await _direct()
 
             # Around the identity prebind, which can wait on the database.
             from src.services.checkin_intake_notices import with_notices
 
             result = await with_notices(parsed.tool_name, parsed.arguments, _answer)
         finally:
+            reset_active_intake_delivery(delivery_token)
             reset_csid_injected_source(csid_source_token)
             reset_csid_transport_injected(csid_injected_token)
             reset_unbound_resolution(unbound_res_token)

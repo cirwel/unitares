@@ -335,6 +335,32 @@ defmodule UnitaresLeasePlane.CheckinIntake.ClassifierTest do
       assert Classifier.classify(ok(strong_identity)) == {:park, "STRONG_IDENTITY_REQUIRED"}
     end
 
+    test "DELIVERY_GRANT_EXPIRED and delivery grant authorization errors always park" do
+      expired = %{
+        "success" => false,
+        "error" => "Check-in delivery grant expired before delivery",
+        "error_code" => "DELIVERY_GRANT_EXPIRED",
+        "error_category" => "authorization_error",
+        "details" => %{"error_type" => "delivery_grant_expired"}
+      }
+
+      assert Classifier.classify(ok(expired)) == {:park, "DELIVERY_GRANT_EXPIRED"}
+
+      for code <- ~w(
+            INVALID_DELIVERY_GRANT
+            DELIVERY_GRANT_IDENTITY_MISMATCH
+            DELIVERY_GRANT_SUBSTRATE_EXCLUDED
+          ) do
+        body = %{
+          "success" => false,
+          "error_code" => code,
+          "error_category" => "authorization_error"
+        }
+
+        assert Classifier.classify(ok(body)) == {:park, code}
+      end
+    end
+
     test "refusals with no code" do
       loop = %{
         "success" => false,

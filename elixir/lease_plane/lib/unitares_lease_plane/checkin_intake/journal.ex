@@ -151,6 +151,20 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   end
 
   @doc """
+  Same as `append/3`, except duplicate matches atomically return
+  `{:ok, :duplicate, ordinal, %{already_settled: bool, received_at: DateTime.t() | nil}}`
+  in the same GenServer call so callers avoid a second flush or compaction TOCTOU.
+  """
+  @spec submit_append(GenServer.server(), map(), timeout()) ::
+          {:ok, pos_integer()}
+          | {:ok, :resubmitted, pos_integer()}
+          | {:ok, :duplicate, pos_integer(), map()}
+          | {:error, term()}
+  def submit_append(journal, attrs, timeout \\ 15_000) do
+    GenServer.call(journal, {:submit_append, attrs}, timeout)
+  end
+
+  @doc """
   Records the final outcome of an item and returns after it is synced.
 
   Settling an unknown id is `{:error, :unknown_id}`; settling twice is
@@ -230,6 +244,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   """
   @spec stats(GenServer.server(), timeout()) :: map()
   def stats(journal, timeout \\ 5_000), do: GenServer.call(journal, :stats, timeout)
+
+  @doc "Returns `:pending`, `:settled`, `:parked`, or `:unknown` for an item id."
+  @spec item_state(GenServer.server(), String.t(), timeout()) ::
+          :pending | :settled | :parked | :unknown
+  def item_state(journal, id, timeout \\ 5_000) when is_binary(id),
+    do: GenServer.call(journal, {:item_state, id}, timeout)
 
   @doc """
   Non-mutating, bounded export of held `pending` and `parked` entries in
@@ -357,61 +377,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   end
 
   @impl true
-  def handle_call({:append, attrs}, from, state) do
-    with {:ok, attrs} <- validate(attrs),
-         :new <- lookup(state, attrs),
-         :ok <- check_not_draining(state),
-         :ok <- check_integrity(state) do
-      item = %{
-        id: attrs.id,
-        key: attrs.key,
-        queue_key: attrs.queue_key,
-        ordinal: state.next_ordinal,
-        received_at: Map.get(attrs, :received_at) || DateTime.utc_now(),
-        digest: attrs.digest,
-        payload: attrs.payload
-      }
+  def handle_call({:append, attrs}, from, state),
+    do: do_append(attrs, from, state, false)
 
-      record = {:v1, :accept, state.next_n, item}
-
-      with :ok <- check_room(state, record),
-           :ok <- :disk_log.log(state.log, record) do
-        state = %{
-          state
-          | bytes: state.bytes + record_bytes(record),
-            next_n: state.next_n + 1,
-            next_ordinal: state.next_ordinal + 1,
-            index:
-              Map.put(state.index, item.id, %{
-                ordinal: item.ordinal,
-                digest: item.digest,
-                settled?: false
-              }),
-            pending: Map.put(state.pending, item.ordinal, item)
-        }
-
-        {:noreply, await_flush(state, from, {:ok, item.ordinal}, {:append, item}, item)}
-      else
-        {:error, :full} ->
-          {:reply, {:error, :full}, state}
-
-        {:error, reason} ->
-          {:reply, {:error, {:write_failed, reason}}, state}
-      end
-    else
-      {:duplicate, %{settled?: :parked} = entry} ->
-        resubmit(state, from, attrs, entry)
-
-      {:duplicate, entry} ->
-        reply_after_sync(state, from, {:ok, :duplicate, entry.ordinal})
-
-      {:error, :id_conflict} = err ->
-        reply_after_sync(state, from, err)
-
-      {:error, _} = err ->
-        {:reply, err, state}
-    end
-  end
+  def handle_call({:submit_append, attrs}, from, state),
+    do: do_append(attrs, from, state, true)
 
   def handle_call({:settle, id, arrival, outcome}, from, state) do
     case Map.fetch(state.index, id) do
@@ -510,6 +480,24 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
+  def handle_call({:item_state, id}, _from, state) do
+    case flush(state) do
+      %{broken: nil} = state ->
+        status =
+          case Map.get(state.index, id) do
+            %{settled?: false} -> :pending
+            %{settled?: :parked} -> :parked
+            %{settled?: true} -> :settled
+            nil -> :unknown
+          end
+
+        {:reply, status, state}
+
+      %{broken: reason} = state ->
+        {:stop, {:sync_failed, reason}, state}
+    end
+  end
+
   def handle_call({:export, opts}, _from, state) do
     case flush(state) do
       %{broken: nil} = state ->
@@ -597,6 +585,76 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # The new arrival is one ordinary accept record under the same id, which
   # replay takes as replacing the parked one. It keeps the time the report
   # first arrived.
+  defp do_append(attrs, from, state, with_meta?) do
+    with {:ok, attrs} <- validate(attrs),
+         :new <- lookup(state, attrs),
+         :ok <- check_not_draining(state),
+         :ok <- check_integrity(state) do
+      item = %{
+        id: attrs.id,
+        key: attrs.key,
+        queue_key: attrs.queue_key,
+        ordinal: state.next_ordinal,
+        received_at: Map.get(attrs, :received_at) || DateTime.utc_now(),
+        digest: attrs.digest,
+        payload: attrs.payload
+      }
+
+      record = {:v1, :accept, state.next_n, item}
+
+      with :ok <- check_room(state, record),
+           :ok <- :disk_log.log(state.log, record) do
+        state = %{
+          state
+          | bytes: state.bytes + record_bytes(record),
+            next_n: state.next_n + 1,
+            next_ordinal: state.next_ordinal + 1,
+            index:
+              Map.put(state.index, item.id, %{
+                ordinal: item.ordinal,
+                digest: item.digest,
+                settled?: false
+              }),
+            pending: Map.put(state.pending, item.ordinal, item)
+        }
+
+        {:noreply, await_flush(state, from, {:ok, item.ordinal}, {:append, item}, item)}
+      else
+        {:error, :full} ->
+          {:reply, {:error, :full}, state}
+
+        {:error, reason} ->
+          {:reply, {:error, {:write_failed, reason}}, state}
+      end
+    else
+      {:duplicate, %{settled?: :parked} = entry} ->
+        resubmit(state, from, attrs, entry)
+
+      {:duplicate, entry} ->
+        reply =
+          if with_meta? do
+            stored_received_at =
+              case Map.get(state.pending, entry.ordinal) do
+                %{received_at: %DateTime{} = dt} -> dt
+                _ -> nil
+              end
+
+            {:ok, :duplicate, entry.ordinal,
+             %{already_settled: entry.settled? == true, received_at: stored_received_at}}
+          else
+            {:ok, :duplicate, entry.ordinal}
+          end
+
+        reply_after_sync(state, from, reply)
+
+      {:error, :id_conflict} = err ->
+        reply_after_sync(state, from, err)
+
+      {:error, _} = err ->
+        {:reply, err, state}
+    end
+  end
+
   defp resubmit(state, from, attrs, entry) do
     with :ok <- check_not_draining(state),
          :ok <- check_integrity(state) do

@@ -762,7 +762,20 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
     """
     from .validators import apply_param_aliases
     from .updates.context import UpdateContext
+    from src.services.checkin_delivery_grant import (
+        contains_delivery_grant,
+        strip_delivery_grant,
+    )
+    from src.services.checkin_intake_handoff import make_grant_error_reply
     import src.mcp_handlers.updates.enrichments  # noqa: F401 — triggers registration
+
+    if contains_delivery_grant(arguments):
+        strip_delivery_grant(arguments)
+        return make_grant_error_reply(
+            "delivery_grant is restricted to authenticated internal check-in intake deliveries",
+            error_code="DELIVERY_GRANT_FORBIDDEN",
+            reason="delivery_grant_forbidden",
+        )
 
     # MAGNET PATTERN: Accept fuzzy inputs (text, message, work -> response_text)
     arguments = dict(apply_param_aliases("process_agent_update", arguments))
@@ -806,6 +819,14 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
         # has exited.
         if arguments.get("receipt_only") is None or arguments["receipt_only"] is False:
             _schedule_agent_presence_heartbeat(ctx)
+        elif arguments.get("receipt_only") is True:
+            from src.services.checkin_intake_handoff import enrich_receipt_only_reply
+
+            result = enrich_receipt_only_reply(
+                result,
+                agent_uuid=getattr(ctx, "agent_uuid", None) or getattr(ctx, "agent_id", None),
+                idempotency_key=arguments.get("idempotency_key"),
+            )
         return result
     except PermissionError as e:
         return [error_response(

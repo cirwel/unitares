@@ -1399,5 +1399,135 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       assert %{"state" => "start_failed"} = health()["checkin_intake"]
       lease_route_answers()
     end
+
+    test "submit persists opaque delivery_grant and received_at, forwards opaquely, redacts in export, and reports already_settled",
+         %{parent: parent, dir: dir} do
+      CheckinIntake.configure_from_env(%{
+        "UNITARES_CHECKIN_INTAKE" => "1",
+        "UNITARES_CHECKIN_INTAKE_DIR" => dir
+      })
+
+      test = self()
+
+      deliver = fn item ->
+        send(test, {:delivered_grant_item, item})
+
+        case item.key do
+          "k-park-grant" ->
+            {:ok, 200,
+             %{
+               "result" => %{
+                 "success" => false,
+                 "error_code" => "DELIVERY_GRANT_EXPIRED",
+                 "error_category" => "authorization_error"
+               }
+             }}
+
+          _ ->
+            {:ok, 200,
+             %{
+               "result" => %{
+                 "success" => true,
+                 "checkpoint" => %{
+                   "status" => "accepted",
+                   "checkpoint_id" => "cp-" <> item.id,
+                   "assessment" => %{"status" => "completed"}
+                 }
+               }
+             }}
+        end
+      end
+
+      assert :ok =
+               start(parent,
+                 deliver: deliver,
+                 lookup: fn _ -> :not_found end,
+                 forwarder_opts: [observer: self(), unanswered_ms: 0, base_backoff_ms: 10]
+               )
+
+      grant = "cdg.v1.opaque-not-parsed-by-beam.deadbeef"
+      received_at = "2027-01-02T14:00:00Z"
+
+      # Oversized or blank delivery_grant / invalid received_at rejected 422.
+      for bad <- [
+            %{"delivery_grant" => "  "},
+            %{"delivery_grant" => String.duplicate("a", 8_193)},
+            %{"delivery_grant" => 123},
+            %{"received_at" => "not-a-timestamp"}
+          ] do
+        body =
+          Map.merge(
+            %{
+              "queue_key" => "agent-g",
+              "arguments" => %{"client_session_id" => "s1", "response_text" => "bad"}
+            },
+            bad
+          )
+
+        assert {422, %{"error" => "schema_invalid"}} = call(:post, "/v1/checkin-intake/submit", body)
+      end
+
+      # Valid submit with opaque delivery_grant and received_at succeeds.
+      assert {202, ok_receipt} =
+               call(:post, "/v1/checkin-intake/submit", %{
+                 "queue_key" => "agent-g",
+                 "delivery_grant" => grant,
+                 "received_at" => received_at,
+                 "arguments" => %{
+                   "client_session_id" => "s1",
+                   "idempotency_key" => "k-ok-grant",
+                   "response_text" => "ok"
+                 }
+               })
+
+      assert ok_receipt["received_at"] == received_at
+      assert ok_receipt["already_settled"] == false
+      ok_id = ok_receipt["intake_id"]
+
+      assert_receive {:delivered_grant_item, %{id: ^ok_id, payload: payload, received_at: dt}}, 2_000
+      assert payload["delivery_grant"] == grant
+      assert DateTime.to_iso8601(dt) == received_at
+      assert_receive {:checkin_intake_settled, ^ok_id, {:delivered, _}}, 2_000
+
+      # Duplicate submit after settlement reports duplicate: true and already_settled: true.
+      assert {202, dup_receipt} =
+               call(:post, "/v1/checkin-intake/submit", %{
+                 "queue_key" => "agent-g",
+                 "delivery_grant" => "cdg.v1.fresh-grant.sig",
+                 "arguments" => %{
+                   "client_session_id" => "s1",
+                   "idempotency_key" => "k-ok-grant",
+                   "response_text" => "ok"
+                 }
+               })
+
+      assert dup_receipt["duplicate"] == true
+      assert dup_receipt["already_settled"] == true
+
+      # Expired grant parks cleanly and export redacts top-level delivery_grant.
+      assert {202, park_receipt} =
+               call(:post, "/v1/checkin-intake/submit", %{
+                 "queue_key" => "agent-g",
+                 "delivery_grant" => "cdg.v1.secret-expired-grant.sig999",
+                 "received_at" => received_at,
+                 "arguments" => %{
+                   "client_session_id" => "s1",
+                   "idempotency_key" => "k-park-grant",
+                   "response_text" => "expired"
+                 }
+               })
+
+      park_id = park_receipt["intake_id"]
+      assert_receive {:checkin_intake_settled, ^park_id, {:parked, "DELIVERY_GRANT_EXPIRED"}}, 2_000
+
+      assert {200, %{"total_parked" => 1, "entries" => [entry]}} =
+               call(:get, "/v1/checkin-intake/export?status=parked")
+
+      assert entry["intake_id"] == park_id
+      assert entry["reason"] == "DELIVERY_GRANT_EXPIRED"
+      assert entry["payload"]["delivery_grant"] == "[REDACTED]"
+      assert "delivery_grant" in entry["redacted_fields"]
+      refute Jason.encode!(entry) =~ "secret-expired-grant"
+    end
   end
 end

@@ -40,10 +40,12 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   ## Observing
 
   `UNITARES_CHECKIN_INTAKE=observe` starts a different, smaller tree: a
-  journal and an `Observer`, which records notices about check-ins that the
-  Python server handles itself. No forwarder runs and `submit/1` stays off,
-  so nothing can be delivered. Its files are in the `observe` directory
-  under the intake's own, so a later switch to `1` never finds them.
+  journal, an `Observer`, and a `Compactor`, which record notices about
+  check-ins that the Python server handles itself and compact settled
+  entries periodically at the 25% threshold. No forwarder runs and
+  `submit/1` stays off, so nothing can be delivered. Its files are in the
+  `observe` directory under the intake's own, so a later switch to `1`
+  never finds them.
 
   ## Before real check-ins are sent here
 
@@ -81,6 +83,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   @max_key_bytes 200
   @default_max_arguments_bytes 262_144
+  @max_delivery_grant_bytes 8_192
   @default_parked_escalation_seconds 7 * 86_400
   @status_timeout_ms 1_000
   @default_drain_timeout_ms 15_000
@@ -98,7 +101,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   # report sent again after a rebind is the same report.
   @not_content ~w(
     client_session_id continuity_token api_key require_strong_identity
-    response_mode lite include_memory_suggestions
+    response_mode lite include_memory_suggestions delivery_grant
   )
 
   # Restarts allowed before the intake stops for good. A journal that
@@ -427,6 +430,8 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     else
       with {:ok, queue_key} <- queue_key(params),
            {:ok, arguments} <- arguments(params),
+           {:ok, delivery_grant} <- optional_delivery_grant(params),
+           {:ok, received_at} <- optional_received_at(params),
            :ok <- check_proof(arguments),
            {:ok, key, origin} <- effective_key(arguments),
            :ok <- check_draining_for_origin(origin),
@@ -442,12 +447,20 @@ defmodule UnitaresLeasePlane.CheckinIntake do
               "g-" <> hex(:crypto.strong_rand_bytes(24))
           end
 
+        payload =
+          if is_binary(delivery_grant),
+            do: %{"arguments" => arguments, "delivery_grant" => delivery_grant},
+            else: %{"arguments" => arguments}
+
+        effective_received_at = received_at || DateTime.utc_now()
+
         attrs = %{
           id: id,
           key: key,
           queue_key: queue_key,
+          received_at: effective_received_at,
           digest: hex(:crypto.hash(:sha256, content)),
-          payload: %{"arguments" => arguments}
+          payload: payload
         }
 
         append(attrs, origin)
@@ -468,12 +481,23 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   defp check_draining_for_origin(:caller), do: :ok
 
   defp append(attrs, origin, retry? \\ true) do
-    case Journal.append(@journal, attrs) do
+    case Journal.submit_append(@journal, attrs) do
       {:ok, ordinal} ->
-        {:ok, receipt(attrs, origin, ordinal, :new)}
+        {:ok, receipt(attrs, origin, ordinal, :new, false, attrs.received_at)}
 
-      {:ok, known, ordinal} when known in [:duplicate, :resubmitted] ->
-        {:ok, receipt(attrs, origin, ordinal, known)}
+      {:ok, :duplicate, ordinal, meta} ->
+        {:ok,
+         receipt(
+           attrs,
+           origin,
+           ordinal,
+           :duplicate,
+           Map.get(meta, :already_settled, false),
+           Map.get(meta, :received_at) || attrs.received_at
+         )}
+
+      {:ok, :resubmitted, ordinal} ->
+        {:ok, receipt(attrs, origin, ordinal, :resubmitted, false, attrs.received_at)}
 
       {:error, :draining} ->
         {:error, :draining}
@@ -509,18 +533,51 @@ defmodule UnitaresLeasePlane.CheckinIntake do
       else: :ok
   end
 
-  defp receipt(attrs, origin, ordinal, arrival) do
+  defp receipt(attrs, origin, ordinal, arrival, already_settled, received_at) do
     %{
       intake_id: attrs.id,
       idempotency_key: attrs.key,
       key_origin: origin,
       ordinal: ordinal,
+      received_at: DateTime.to_iso8601(received_at),
       duplicate: arrival != :new,
       resubmitted: arrival == :resubmitted,
+      already_settled: already_settled,
       stored: true,
       accepted_by_server: "not_yet_known"
     }
   end
+
+  defp optional_delivery_grant(%{"delivery_grant" => nil}), do: {:ok, nil}
+
+  defp optional_delivery_grant(%{"delivery_grant" => grant})
+       when is_binary(grant) and byte_size(grant) <= @max_delivery_grant_bytes do
+    if text?(grant),
+      do: {:ok, grant},
+      else: {:error, {:invalid, "delivery_grant must not be blank"}}
+  end
+
+  defp optional_delivery_grant(%{"delivery_grant" => _other}),
+    do:
+      {:error,
+       {:invalid,
+        "delivery_grant must be a non-blank string of at most #{@max_delivery_grant_bytes} bytes"}}
+
+  defp optional_delivery_grant(_params), do: {:ok, nil}
+
+  defp optional_received_at(%{"received_at" => nil}), do: {:ok, nil}
+
+  defp optional_received_at(%{"received_at" => raw}) when is_binary(raw) and byte_size(raw) <= 64 do
+    case DateTime.from_iso8601(String.trim(raw)) do
+      {:ok, dt, _offset} -> {:ok, dt}
+      {:error, _reason} -> {:error, {:invalid, "received_at must be an ISO-8601 timestamp"}}
+    end
+  end
+
+  defp optional_received_at(%{"received_at" => _other}),
+    do: {:error, {:invalid, "received_at must be an ISO-8601 timestamp"}}
+
+  defp optional_received_at(_params), do: {:ok, nil}
 
   defp queue_key(%{"queue_key" => key})
        when is_binary(key) and key != "" and byte_size(key) <= @max_key_bytes,

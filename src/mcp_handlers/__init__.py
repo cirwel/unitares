@@ -201,14 +201,47 @@ async def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]]) -> Seque
     Pipeline: kwargs → identity → trajectory → alias → inject → validate → rate limit → patterns → execute.
     Each step is defined in middleware.py for testability.
     """
+    from .context import (
+        get_csid_injected_source,
+        get_csid_transport_injected,
+        get_session_signals,
+    )
     from .middleware import PRE_DISPATCH_STEPS, POST_VALIDATION_STEPS, POST_EXECUTION_STEPS
+    from src.services.checkin_delivery_grant import contains_delivery_grant
+    from src.services.checkin_intake_handoff import (
+        handoff_enabled,
+        make_grant_error_reply,
+        maybe_handoff_checkin,
+    )
     from src.services.checkin_intake_notices import with_notices
     from src.services.tool_dispatch_service import run_tool_dispatch_pipeline
 
-    return await with_notices(name, arguments, lambda: run_tool_dispatch_pipeline(
-        name=name,
-        arguments=arguments,
-        pre_steps=PRE_DISPATCH_STEPS,
-        post_steps=POST_VALIDATION_STEPS,
-        post_execution_steps=POST_EXECUTION_STEPS,
-    ))
+    if contains_delivery_grant(arguments):
+        return make_grant_error_reply(
+            "delivery_grant is restricted to authenticated internal check-in intake deliveries",
+            error_code="DELIVERY_GRANT_FORBIDDEN",
+            reason="delivery_grant_forbidden",
+        )
+
+    async def _run_pipeline():
+        return await run_tool_dispatch_pipeline(
+            name=name,
+            arguments=arguments,
+            pre_steps=PRE_DISPATCH_STEPS,
+            post_steps=POST_VALIDATION_STEPS,
+            post_execution_steps=POST_EXECUTION_STEPS,
+        )
+
+    async def _answer():
+        if handoff_enabled() and isinstance(arguments, dict) and "kwargs" not in arguments:
+            return await maybe_handoff_checkin(
+                tool_name=name,
+                arguments=arguments,
+                direct_execute=_run_pipeline,
+                signals=get_session_signals(),
+                csid_transport_injected=get_csid_transport_injected(),
+                csid_injected_source=get_csid_injected_source(),
+            )
+        return await _run_pipeline()
+
+    return await with_notices(name, arguments, _answer)

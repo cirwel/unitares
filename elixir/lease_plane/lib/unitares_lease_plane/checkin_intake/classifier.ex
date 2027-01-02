@@ -44,6 +44,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Classifier do
   # Answers the same request will always get.
   @final_codes ~w(CHECKPOINT_KEY_CONFLICT)
 
+  # Delivery grant authorization outcomes that must always park for inspection
+  # or late verification, never drop silently and never retry indefinitely.
+  @park_codes ~w(
+    DELIVERY_GRANT_EXPIRED INVALID_DELIVERY_GRANT
+    DELIVERY_GRANT_IDENTITY_MISMATCH DELIVERY_GRANT_SUBSTRATE_EXCLUDED
+  )
+
   # Dependency failures. `TIMEOUT` is the 60 s handler limit or an
   # exception whose text says "timed out"; both are retried with the same
   # key. `CHECKPOINT_UNCONFIRMED` is any failure of the accept step.
@@ -96,6 +103,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Classifier do
   end
 
   defp classify_result(%{"error_code" => code}) when code in @final_codes, do: {:final, code}
+  defp classify_result(%{"error_code" => code}) when code in @park_codes, do: {:park, code}
   defp classify_result(%{"error_code" => code}) when code in @retry_codes, do: {:retry, code}
 
   defp classify_result(%{"status" => "identity_required"} = result) do

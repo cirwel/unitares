@@ -81,7 +81,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   @spec deliver(item(), keyword()) :: {:ok, non_neg_integer(), term()} | {:error, term()}
   def deliver(item, opts \\ []) do
     with {:ok, arguments} <- arguments(item) do
-      post(Map.delete(arguments, "receipt_only"), opts)
+      post(Map.delete(arguments, "receipt_only"), opts, intake_headers(item, opts))
     end
   end
 
@@ -95,7 +95,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   def lookup(item, opts \\ []) do
     with {:ok, arguments} <- arguments(item),
          :ok <- ensure_receipt_lookup(opts) do
-      arguments |> Map.put("receipt_only", true) |> post(opts) |> read_lookup()
+      arguments
+      |> Map.put("receipt_only", true)
+      |> post(opts, intake_headers(item, opts))
+      |> read_lookup()
     end
   end
 
@@ -224,10 +227,20 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   # ── Internals ─────────────────────────────────────────────────────────
 
   # The effective key is fixed when the item is stored. Every attempt and
-  # every lookup carries it, whatever the stored arguments say.
-  defp arguments(%{key: key, payload: %{"arguments" => arguments}})
+  # every lookup carries it, whatever the stored arguments say. An optional
+  # opaque `delivery_grant` stored alongside arguments is forwarded untouched
+  # (Criterion 8: BEAM never parses or verifies delivery grants).
+  defp arguments(%{key: key, payload: %{"arguments" => arguments} = payload})
        when is_binary(key) and is_map(arguments) do
-    {:ok, Map.put(arguments, "idempotency_key", key)}
+    base = Map.put(arguments, "idempotency_key", key)
+
+    with_grant =
+      case Map.get(payload, "delivery_grant") do
+        grant when is_binary(grant) and grant != "" -> Map.put(base, "delivery_grant", grant)
+        _ -> base
+      end
+
+    {:ok, with_grant}
   end
 
   defp arguments(_item), do: {:error, :malformed_item}
@@ -244,12 +257,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   defp bound(text) when byte_size(text) <= 64, do: text
   defp bound(text), do: text |> binary_part(0, 64) |> String.replace_invalid("")
 
-  defp post(arguments, opts) do
+  defp post(arguments, opts, extra_headers) do
     with {:ok, base} <- base_url(opts),
          {:ok, body} <- Jason.encode(%{"name" => @tool, "arguments" => arguments}) do
       request = {
         String.to_charlist(base <> "/v1/tools/call"),
-        headers(opts),
+        headers(opts) ++ extra_headers,
         ~c"application/json",
         body
       }
@@ -364,5 +377,27 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
         else: []
 
     [{~c"connection", ~c"close"} | auth]
+  end
+
+  defp intake_headers(item, opts) do
+    intake_token =
+      Keyword.get(opts, :intake_token) || Application.get_env(:lease_plane, :bearer_token)
+
+    if is_binary(intake_token) and intake_token != "" do
+      base = [
+        {~c"x-unitares-checkin-intake", ~c"1"},
+        {~c"x-unitares-intake-bearer", String.to_charlist(intake_token)}
+      ]
+
+      case Map.get(item, :received_at) do
+        %DateTime{} = dt ->
+          base ++ [{~c"x-unitares-checkin-received-at", String.to_charlist(DateTime.to_iso8601(dt))}]
+
+        _ ->
+          base
+      end
+    else
+      []
+    end
   end
 end
