@@ -295,28 +295,35 @@ class TestInvocationRoutingDisclosure:
     """
 
     @pytest.mark.asyncio
-    async def test_describe_recommends_delegate_inference_for_host_adapters(self):
-        """The regression this exists for: following `invocation.tool` on a
-        Codex or Claude host lands on call_model, which fails closed."""
+    async def test_describe_recommends_consult_for_host_adapters(self):
+        """With delegate_inference deprecated in favour of consult, discovery
+        recommends consult for every CLI host adapter while keeping the frozen
+        legacy `invocation.tool` scalar untouched."""
         from src.mcp_handlers.support.model_inference import handle_describe_inference_host
 
         for host_id in ("codex:host-adapter", "claude:host-adapter"):
             result = await handle_describe_inference_host({"host_id": host_id})
             parsed = _parse_text_content(result)
 
-            assert parsed["invocation"]["recommended_tool"] == "delegate_inference", host_id
+            assert parsed["invocation"]["recommended_tool"] == "consult", host_id
             # The legacy scalar is preserved verbatim, and labelled.
             assert parsed["invocation"]["tool"] == "call_model", host_id
             assert parsed["invocation"]["tool_authoritative"] is False, host_id
 
     @pytest.mark.asyncio
-    async def test_describe_recommends_call_model_for_call_model_hosts(self):
+    async def test_describe_recommends_consult_for_http_hosts(self):
         from src.mcp_handlers.support.model_inference import handle_describe_inference_host
 
         result = await handle_describe_inference_host({"host_id": "ollama:local"})
         parsed = _parse_text_content(result)
 
-        assert parsed["invocation"]["recommended_tool"] == "call_model"
+        assert parsed["invocation"]["recommended_tool"] == "consult"
+
+    def test_recommended_tool_falls_back_when_only_deprecated_tools_accepted(self):
+        from src.mcp_handlers.support.model_inference import _recommended_tool
+
+        assert _recommended_tool({"accepts_host_id_from": ["call_model"]}) == "call_model"
+        assert _recommended_tool({"accepts_host_id_from": ["delegate_inference"]}) == "delegate_inference"
 
     @pytest.mark.asyncio
     async def test_recommended_tool_never_contradicts_accepts_host_id_from(self):

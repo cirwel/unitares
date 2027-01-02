@@ -1,0 +1,1 @@
+- Interface contract 3.17.0: consult accepts per-host model (with pinned host_id), models (with host_ids) within each CLI host's family, and optional timeout_s (5-420s); grok:host-adapter supports the standalone grok CLI in isolated HOME; delegate_inference is deprecated in favour of consult.

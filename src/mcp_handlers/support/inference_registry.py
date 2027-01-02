@@ -581,16 +581,15 @@ def _static_hosts(
             implementation_status="active",
             accepts_host_id_from=["delegate_inference", "consult"],
             notes=(
-                "Agent-callable through consult or delegate_inference. Read-only "
-                "Grok Build (optional `cursor_sdk`, default `grok-4.7`, xai "
+                "Agent-callable through consult (or legacy delegate_inference). Read-only "
+                "Grok Build (standalone `grok` CLI in isolated HOME with deny-all tool "
+                "rules, or optional `cursor_sdk` fallback; default `grok-4.7`, xai "
                 "family) runs with no tools in an empty temporary workspace via "
                 "the agent-orchestrator (or, under the `unitares` command, by "
                 "this server itself). Requires UNITARES_HOST_ADAPTER_ENABLED=1, "
-                "the Grok Build SDK importable by the interpreter that runs "
-                "Grok (the server Python, or UNITARES_GROK_CLI; profile mode "
-                "requires UNITARES_GROK_CLI), a saved "
-                "Grok Build login, and AGENT_ORCHESTRATOR_BEARER_TOKEN "
-                "where the orchestrator runs it."
+                "an authenticated `grok` CLI (PATH, ~/.local/bin/grok, ~/.grok/bin/grok, "
+                "or UNITARES_GROK_CLI) or a `cursor_sdk` Python interpreter, "
+                "and AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it."
             ),
         ),
         InferenceHost(

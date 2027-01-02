@@ -300,6 +300,18 @@ def _python_imports_cursor_sdk(python: str) -> bool:
         return False
 
 
+def _is_standalone_grok_name(path: str) -> bool:
+    """Whether ``path`` names a standalone ``grok`` CLI binary rather than a Python SDK interpreter."""
+    base = os.path.basename(path).lower()
+    if base == "grok":
+        return True
+    return (
+        base.startswith(("grok-", "grok_", "grok."))
+        and "python" not in base
+        and "pypy" not in base
+    )
+
+
 def find_cli(name: str, override: str, home: str, *, hermes_home: str = "") -> str | None:
     """The CLI's own path (a symlink stays a symlink), or None."""
     if override:
@@ -314,6 +326,8 @@ def find_cli(name: str, override: str, home: str, *, hermes_home: str = "") -> s
             if hh.is_absolute():
                 search_dirs.append(hh / "hermes-agent" / ".hermes" / "bin")
         search_dirs.append(Path(home) / ".hermes" / "hermes-agent" / ".hermes" / "bin")
+    elif name == "grok":
+        search_dirs.append(Path(home) / ".grok" / "bin")
     search_dirs.extend((Path(home) / ".local" / "bin", Path("/opt/homebrew/bin"),
                         Path("/usr/local/bin"), Path("/usr/bin")))
     for directory in search_dirs:
@@ -411,16 +425,19 @@ def opencode_profile(*, repo_root: str, python: str, cli: str, user: str,
 
 
 def grok_profile(*, repo_root: str, python: str, cli: str, user: str,
-                 default_model: str | None = None) -> dict[str, Any]:
-    # Grok consult uses cursor_sdk in the interpreter named by cli, which may
-    # differ from the shared profile Python. The client is launched with -I,
-    # so discovery must probe that same interpreter with -I. CURSOR_API_KEY is
-    # not inherited; a saved Grok Build login is enough when the SDK can see it.
-    fixed: dict[str, str] = {}
+                 default_model: str | None = None,
+                 use_sdk: bool | None = None) -> dict[str, Any]:
+    # Grok consult runs the standalone `grok` CLI via the shared Python client
+    # (preferred), or falls back to cursor_sdk when `cli` is a Python
+    # interpreter or SDK wrapper (which may differ from the shared profile Python).
+    # CURSOR_API_KEY / XAI_API_KEY are not inherited.
+    sdk_mode = (not _is_standalone_grok_name(cli)) if use_sdk is None else use_sdk
+    fixed: dict[str, str] = {"HA_GROK_TRANSPORT": "sdk" if sdk_mode else "cli"}
     if default_model:
         fixed["HA_DEFAULT_MODEL"] = default_model
+    runner_python = cli if sdk_mode else python
     return host_profile(
-        repo_root=repo_root, python=cli, client=GROK_CLIENT, cli=cli, user=user,
+        repo_root=repo_root, python=runner_python, client=GROK_CLIENT, cli=cli, user=user,
         inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"],
         fixed=fixed, prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
 
@@ -648,6 +665,7 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
                    muse_model: str | None = None,
                    grok_cli: str | None = None,
                    grok_model: str | None = None,
+                   grok_use_sdk: bool | None = None,
                    opencode_cli: str | None = None,
                    opencode_model: str | None = None,
                    codex_app_server: bool = True,
@@ -695,7 +713,7 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
             cli=muse_cli, default_model=muse_model, **common)
     if grok_cli:
         profiles["host.grok"] = grok_profile(
-            cli=grok_cli, default_model=grok_model, **common)
+            cli=grok_cli, default_model=grok_model, use_sdk=grok_use_sdk, **common)
     if opencode_cli:
         profiles["host.opencode"] = opencode_profile(
             cli=opencode_cli, default_model=opencode_model, **common)
@@ -899,24 +917,39 @@ def main(argv: list[str] | None = None) -> int:
             print(f"orchestrator-profiles: no {name} CLI found; host.{host} omitted",
                   file=sys.stderr)
     grok_override = settings.get("UNITARES_GROK_CLI", "").strip()
+    grok_use_sdk: bool | None = None
     if grok_override:
         grok_candidate = Path(os.path.expanduser(grok_override))
         if not grok_candidate.is_absolute():
             raise SystemExit(f"the grok CLI override must be an absolute path: {grok_override}")
-        grok_python = os.path.abspath(grok_candidate)
+        grok_path = os.path.abspath(grok_candidate)
+        if not _executable(Path(grok_path)):
+            found["grok"] = None
+        elif _is_standalone_grok_name(grok_path):
+            found["grok"] = grok_path
+            grok_use_sdk = False
+        else:
+            found["grok"] = grok_path if _python_imports_cursor_sdk(grok_path) else None
+            grok_use_sdk = True
     else:
-        grok_python = python
-    found["grok"] = grok_python if _python_imports_cursor_sdk(grok_python) else None
+        standalone_grok = find_cli("grok", "", account.pw_dir)
+        if standalone_grok is not None:
+            found["grok"] = standalone_grok
+            grok_use_sdk = False
+        elif _python_imports_cursor_sdk(python):
+            found["grok"] = python
+            grok_use_sdk = True
+            print(
+                "orchestrator-profiles: host.grok uses "
+                f"{python}; set UNITARES_GROK_CLI to that interpreter "
+                "before enabling launch profiles",
+                file=sys.stderr,
+            )
+        else:
+            found["grok"] = None
     if found["grok"] is None:
-        print("orchestrator-profiles: cursor_sdk not importable; host.grok omitted",
-              file=sys.stderr)
-    elif not grok_override:
-        print(
-            "orchestrator-profiles: host.grok uses "
-            f"{grok_python}; set UNITARES_GROK_CLI to that interpreter "
-            "before enabling launch profiles",
-            file=sys.stderr,
-        )
+        print("orchestrator-profiles: no grok CLI found and cursor_sdk not importable; "
+              "host.grok omitted", file=sys.stderr)
 
     roots = council_roots(args.council_root, account.pw_dir)
     if not roots:
@@ -981,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
         muse_model=settings.get("UNITARES_MUSE_MODEL", "").strip() or None,
         grok_cli=found.get("grok"),
         grok_model=settings.get("UNITARES_GROK_MODEL", "").strip() or None,
+        grok_use_sdk=grok_use_sdk,
         opencode_cli=found.get("opencode"),
         opencode_model=settings.get("UNITARES_OPENCODE_MODEL", "").strip() or None,
         codex_app_server=flag_on(settings.get("UNITARES_CODEX_APP_SERVER_INSTRUMENTATION")),

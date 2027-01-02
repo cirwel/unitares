@@ -63,6 +63,16 @@ def test_grok_profile_runs_the_sdk_interpreter_not_the_shared_python():
     assert grok["args"][:1] == ["-I"]
 
 
+def test_grok_profile_runs_shared_python_for_standalone_grok_cli():
+    grok = gen.grok_profile(
+        repo_root="/srv/unitares", python="/usr/bin/python3",
+        cli="/usr/local/bin/grok", user="operator",
+    )
+    assert grok["cmd"] == "/usr/bin/python3"
+    assert grok["env"]["set"]["HA_CLI"] == "/usr/local/bin/grok"
+    assert grok["args"][:1] == ["-I"]
+
+
 def test_write_capable_is_an_attribute_of_the_lanes_that_change_files():
     profiles = placeholder_document()["profiles"]
     marked = sorted(name for name, profile in profiles.items() if "write_capable" in profile)
