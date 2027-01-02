@@ -363,7 +363,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 3.17.0 (2027-01-01): consult accepts per-host model (with pinned host_id) and models (with host_ids) within each CLI host's family, grok:host-adapter supports the standalone grok CLI in isolated HOME, and delegate_inference is deprecated in favour of consult.
 # 3.18.0 (2027-01-02): Fix /mcp/full/ server/discover instructions and alias timeouts, add dialectic record_external_verdict and search_shared_memory discovery_id details lookup, separate progressive membership from tier, and deprecate verified-equivalent admin/config wrappers.
 # 4.0.0 (2027-01-02): Prune two duplicate public tool spellings: search_knowledge_graph (use search_shared_memory or knowledge(action='search')) and call_model (use consult). Both names stop dispatching; their handler functions remain internal. No surviving capability changes schema or behavior.
-INTERFACE_CONTRACT_VERSION = "4.0.0"
+# 4.1.0 (2027-01-02): process_agent_update and sync_state add opt-in include_assessment_result for receipt_only lookups, and P3 adds fenced lease-expired assessment reclaim with commit-before-monitor-mutation.
+INTERFACE_CONTRACT_VERSION = "4.1.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (
