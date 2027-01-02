@@ -1279,3 +1279,32 @@ def test_tool_descriptions_say_what_a_no_assessor_server_returns(tool):
     text = alias.migration_note if alias is not None else TOOL_DESCRIPTIONS[tool]
     first_paragraph = text.split("\n\n", 1)[0]
     assert "UNITARES_CHECKIN_ASSESSOR=none" in first_paragraph, tool
+
+
+@pytest.mark.legacy_identity_defaults
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assessor", ["eisv", "none"])
+async def test_sync_state_with_observed_at_succeeds(
+    assessor, durable_checkpoint_backend, monkeypatch,
+):
+    from src.mcp_handlers import dispatch_tool
+
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", assessor)
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
+
+    result = await dispatch_tool("sync_state", {
+        "complexity": 0.3,
+        "response_text": "Check-in carrying observed_at timestamp.",
+        "recent_tool_results": [{
+            "tool": "pytest",
+            "summary": "all passed",
+            "is_bad": False,
+            "observed_at": "2027-01-02T18:00:00Z",
+        }],
+    })
+    data = json.loads(result[0].text)
+
+    assert data["success"] is True
+    assert data.get("error_code") is None
+    assert data["checkpoint"]["status"] == "accepted"
+    assert data["checkpoint"]["seq"] == 1

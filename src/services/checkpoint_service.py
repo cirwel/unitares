@@ -8,6 +8,7 @@ the same transaction and claims no assessment.
 
 from __future__ import annotations
 
+from datetime import date
 import json
 import re
 from uuid import uuid4
@@ -80,6 +81,8 @@ def _scrub(value):
     # ciphertext and opaque blobs distinct for conflict detection.
     if isinstance(value, str):
         return scrub_credentials(value, scrub_opaque_blobs=False)
+    if isinstance(value, date):
+        return value.isoformat()
     if isinstance(value, dict):
         return {
             str(key): "[REDACTED]" if _SECRET_KEY.search(str(key)) else _scrub(item)

@@ -1,0 +1,1 @@
+- **Check-in checkpoint serialization for `observed_at`.** `capture_checkpoint_request` (`_scrub`) now encodes `datetime` and `date` values with `.isoformat()`, fixing `UNEXPECTED_ERROR` when validated `sync_state` / `process_agent_update` requests include `recent_tool_results[].observed_at`.
