@@ -24,12 +24,12 @@
 #    ff is empty and a pre-ff comparison would skip the restart from then on.
 #    --force overrides.
 #
-# 2. Plist-aware restart via deploy_lib_restart_service. When the plist hash
-#    sidecar is unchanged, kickstart -k restarts the process cleanly without
-#    unloading the job. When the plist changed (or --force is passed, or the
-#    service is unloaded), it performs a waited bootout -> label-gone poll ->
-#    retried bootstrap with stderr diagnostics so plist edits actually load
-#    without tripping launchd's unwaited-bootout I/O race.
+# 2. Plist-aware restart via deploy_lib_restart_service. When a recorded plist
+#    hash sidecar matches, kickstart -k restarts the process cleanly without
+#    unloading the job. When no baseline exists yet, the plist changed, --force
+#    is passed, or the service is unloaded, it performs a waited bootout ->
+#    label-gone poll -> retried bootstrap with stderr diagnostics so plist edits
+#    actually load without tripping launchd's unwaited-bootout I/O race.
 #
 # 3. /health is bearer-gated, so an unauthenticated 401 IS the success signal.
 #    Verifying with `curl -f` would report a healthy service as broken. The
@@ -264,6 +264,14 @@ if [ "$FORCE" = 1 ]; then
   # --force is the documented recipe after editing env/config (see idempotency
   # warning below), so force a full plist reload rather than a kickstart.
   DEPLOY_LIB_FORCE_RELOAD=1
+else
+  # With no recorded baseline sidecar yet, force an initial reload so an
+  # unapplied pre-existing plist edit cannot be permanently adopted by kickstart.
+  plist_baseline="${UNITARES_DEPLOY_STATE_DIR:-$HOME/.unitares/deploy-state}/$LABEL.plist.sha256"
+  if [ ! -s "$plist_baseline" ]; then
+    echo "[$TAG] No orchestrator plist baseline — forcing an initial reload so the baseline matches launchd."
+    DEPLOY_LIB_FORCE_RELOAD=1
+  fi
 fi
 if ! deploy_lib_restart_service "$TAG" "gui/$UID_NUM" "$LABEL" "$PLIST"; then
   echo "[$TAG] FAILED — orchestrator restart did not complete (see above)." >&2

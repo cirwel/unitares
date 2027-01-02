@@ -36,8 +36,13 @@ deploy_lib_ff_worktree() {
 }
 deploy_lib_restart_service() {
   local force="${DEPLOY_LIB_FORCE_RELOAD:-0}"
+  local sidecar="${UNITARES_DEPLOY_STATE_DIR:-$HOME/.unitares/deploy-state}/$3.plist.sha256"
   unset DEPLOY_LIB_FORCE_RELOAD
   echo "restart:force=$force:$2/$3" >> "$TEST_TRACE"
+  if [ "${TEST_RESTART_RC:-0}" = 0 ]; then
+    mkdir -p "$(dirname "$sidecar")"
+    printf 'baseline-hash\n' > "$sidecar"
+  fi
   return "${TEST_RESTART_RC:-0}"
 }
 _deploy_lib_with_tree_lock() {
@@ -99,7 +104,7 @@ head_rev() { git -C "$DEP" rev-parse HEAD; }
 
 run 0 401
 [ "$rc" = 0 ] && restarted || fail 'no record did not restart'
-grep -q '^restart:force=0:' "$TEST_TRACE" || fail 'normal restart unexpectedly forced reload'
+grep -q '^restart:force=1:' "$TEST_TRACE" || fail 'missing plist baseline did not force initial reload'
 ! grep -q '^raw-launchctl:' "$TEST_TRACE" || fail 'restart bypassed deploy_lib_restart_service'
 grep -q "lock:$(cd "$DEP" && pwd -P):mix:deps.get" "$TEST_TRACE" || fail 'mix deps.get did not use tree-lock wrapper'
 grep -q "lock:$(cd "$DEP" && pwd -P):mix:compile" "$TEST_TRACE" || fail 'mix compile did not use tree-lock wrapper'
@@ -107,7 +112,7 @@ grep -q "lock:$(cd "$DEP" && pwd -P):mix:test" "$TEST_TRACE" || fail 'mix test d
 [[ "$out" == *'tests OK (Result: 283 passed)'* ]] || fail 'passing test summary missing'
 [[ "$out" != *'Finished in 0.5 seconds'* ]] || fail 'passing mix test dumped raw output'
 [ "$(cat "$REV_FILE")" = "$(head_rev)" ] || fail 'healthy restart was not recorded'
-ok 'with no recorded revision it restarts once via deploy_lib_restart_service, summarizes tests, and records it'
+ok 'with no recorded baseline it forces an initial reload via deploy_lib_restart_service, summarizes tests, and records it'
 
 run 0 401
 [ "$rc" = 0 ] && ! restarted || fail 'unchanged code restarted'
@@ -125,7 +130,8 @@ run 1 401
 [ "$(head_rev)" = "$(git -C "$REPO" rev-parse master)" ] || fail 'fixture did not fast-forward'
 run 0 401
 [ "$rc" = 0 ] && restarted || fail 'the run after a failure skipped the restart'
-ok 'a run stopped after the fast-forward dumps test errors and is retried by the next run'
+grep -q '^restart:force=0:' "$TEST_TRACE" || fail 'normal restart with existing baseline unexpectedly forced reload'
+ok 'a run stopped after the fast-forward dumps test errors and retries via kickstart when baseline exists'
 
 commit elixir/agent_orchestrator/app.ex unhealthy
 run 0 000
