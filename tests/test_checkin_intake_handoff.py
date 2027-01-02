@@ -375,7 +375,7 @@ async def test_deadline_elapsed_returns_section_4_5_receipt_and_late_delivery_en
         (503, {"ok": False, "error": "intake_draining", "queue_has_pending": False}, None),
         (503, {"ok": False, "error": "intake_full", "queue_has_pending": False}, None),
         (503, {"ok": False, "error": "intake_fenced", "queue_has_pending": False}, None),
-        (503, {"ok": False, "error": "intake_not_running"}, None),
+        (413, {"ok": False, "error": "arguments_too_large", "queue_has_pending": False}, None),
         (404, {"ok": False, "error": "not_found"}, None),
         # Astra invariant: 202 without stored=true is NOT durable ack!
         (202, {"ok": True, "stored": False, "intake_id": "k-bad"}, None),
@@ -2007,7 +2007,16 @@ async def test_header_derived_mcp_and_x_session_with_model_type_falls_back_to_pr
 
     monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
 
-    # 1. Mcp-Session-Id + model_type="claude-sonnet-4" -> falls back honestly (returns None).
+    # 1. Header-only Mcp-Session-Id ALWAYS routes directly (returns None) so
+    #    subagent Mcp-Session-Id is never promoted from server_inferred to caller_asserted.
+    res_mcp_only = await resolve_caller_without_pg(
+        {},
+        signals=SessionSignals(
+            transport="mcp", mcp_session_id="session1", user_agent="Claude-Desktop/1.0"
+        ),
+    )
+    assert res_mcp_only is None
+
     res_mcp_mt = await resolve_caller_without_pg(
         {"model_type": "claude-sonnet-4"},
         signals=SessionSignals(transport="mcp", mcp_session_id="session1"),
@@ -2021,14 +2030,14 @@ async def test_header_derived_mcp_and_x_session_with_model_type_falls_back_to_pr
     )
     assert res_x_mt is None
 
-    # 3. Mcp-Session-Id WITHOUT model_type (even with Claude UA, scrubbed during delivery identity) -> eligible!
-    res_mcp_ok = await resolve_caller_without_pg(
+    # 3. X-Session-ID (non-agent) WITHOUT model_type -> eligible!
+    res_x_ok = await resolve_caller_without_pg(
         {},
         signals=SessionSignals(
-            transport="mcp", mcp_session_id="session1", user_agent="Claude-Desktop/1.0"
+            transport="rest", x_session_id="custom-sess-1", user_agent="Claude-Desktop/1.0"
         ),
     )
-    assert res_mcp_ok == ("uuid-hdr-1", "session_cache", "mcp:session1")
+    assert res_x_ok == ("uuid-hdr-1", "session_cache", "custom-sess-1")
 
     # 4. X-Session-ID starting with "agent-" + model_type -> never scoped by session.py -> eligible!
     res_x_agent = await resolve_caller_without_pg(
@@ -2092,8 +2101,10 @@ async def test_ambiguous_fenced_and_pending_queue_failures_never_overtake_queued
         (None, None, "ConnectionRefusedError"),
         (None, None, "TimeoutError"),
         (503, {"ok": False, "error": "intake_unavailable"}, None),
+        (503, {"ok": False, "error": "intake_not_running"}, None),
         (503, {"ok": False, "error": "intake_fenced", "queue_has_pending": True}, None),
         (503, {"ok": False, "error": "intake_fenced"}, None),
+        (413, {"ok": False, "error": "arguments_too_large", "queue_has_pending": True}, None),
         (202, {"ok": True, "stored": False, "intake_id": "k-bad"}, None),
     ]:
         res_b = await maybe_handoff_checkin(
@@ -2118,6 +2129,7 @@ async def test_ambiguous_fenced_and_pending_queue_failures_never_overtake_queued
     for ambiguous_resp in [
         (None, None, "TimeoutError"),
         (503, {"ok": False, "error": "intake_unavailable"}, None),
+        (503, {"ok": False, "error": "intake_not_running"}, None),
         (503, {"ok": False, "error": "intake_fenced"}, None),
     ]:
         res_c = await maybe_handoff_checkin(
@@ -2153,6 +2165,281 @@ async def test_ambiguous_fenced_and_pending_queue_failures_never_overtake_queued
     )
     assert direct_called is True
     assert json.loads(res_d[0].text)["checkpoint"]["checkpoint_id"] == "cp-direct-after-clear"
+
+
+@pytest.mark.asyncio
+async def test_pre_submit_fallbacks_and_kwargs_block_when_identity_has_pending_item(monkeypatch):
+    """Regressions for Codex P1 & Grok-5 P2: kwargs-wrapped writes, label agent_id,
+    and mangled S22 provenance fallbacks must not overtake a queued report for the same identity."""
+    env = _base_env(deadline_ms=60)
+
+    async def _hit(_csid: str):
+        return "uuid-pre-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+    get_delivery_registry().mark_pending("uuid-pre-1", "k-pending-A")
+
+    direct_called = False
+
+    async def _direct():
+        nonlocal direct_called
+        direct_called = True
+        return _ok_reply("cp-direct")
+
+    # 1. kwargs-wrapped write blocked while report A is pending.
+    r_kw = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={"kwargs": {"response_text": "wrapped B", "client_session_id": "agent-pre-1"}},
+        direct_execute=_direct,
+        environ=env,
+    )
+    assert json.loads(r_kw[0].text)["error_code"] == "CHECKIN_INTAKE_BACKPRESSURE"
+
+    # 2. Explicit label agent_id blocked while report A is pending.
+    r_lbl = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={
+            "response_text": "label B",
+            "agent_id": "my-human-label",
+            "client_session_id": "agent-pre-1",
+        },
+        direct_execute=_direct,
+        environ=env,
+    )
+    assert json.loads(r_lbl[0].text)["error_code"] == "CHECKIN_INTAKE_BACKPRESSURE"
+
+    # 3. Mangled S22 provenance fallback blocked while report A is pending.
+    r_s22 = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={
+            "response_text": "s22 B",
+            "client_session_id": "agent-pre-1",
+            "recent_tool_results": [{"tool": "pytest", "summary": "ok", "harness_type": "codex"}],
+        },
+        direct_execute=_direct,
+        environ=env,
+    )
+    assert json.loads(r_s22[0].text)["error_code"] == "CHECKIN_INTAKE_BACKPRESSURE"
+    assert direct_called is False
+
+    # 4. kwargs-wrapped receipt_only=True lookup IS still allowed directly!
+    r_ro = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={
+            "kwargs": {
+                "response_text": "lookup",
+                "receipt_only": True,
+                "client_session_id": "agent-pre-1",
+            }
+        },
+        direct_execute=_direct,
+        environ=env,
+    )
+    assert direct_called is True
+    assert json.loads(r_ro[0].text)["checkpoint"]["checkpoint_id"] == "cp-direct"
+
+
+@pytest.mark.asyncio
+async def test_resubmitted_parked_item_ignores_stale_cached_refusal_and_waits_for_fresh_delivery(
+    monkeypatch,
+):
+    """Regression for Grok-5 P2 #3: resubmitted=True with duplicate=True must not
+    return a cached refusal from the prior parked attempt."""
+    env = _base_env(deadline_ms=1000)
+
+    async def _hit(_csid: str):
+        return "uuid-resub-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+    loop = asyncio.get_running_loop()
+
+    args = {
+        "response_text": "retry after unpause",
+        "complexity": 0.4,
+        "client_session_id": "agent-resub-1",
+        "idempotency_key": "k-resub-1",
+    }
+    _, stale_claims = mint_delivery_grant(
+        agent_uuid="uuid-resub-1",
+        queue_key="uuid-resub-1",
+        idempotency_key="k-resub-1",
+        arguments=args,
+        proof_origin="session_cache",
+        csid_transport_injected=False,
+        environ=env,
+    )
+    # Seed a stale cached refusal from <30 s ago.
+    get_delivery_registry().complete(
+        "uuid-resub-1",
+        "k-resub-1",
+        stale_claims.content_digest,
+        handoff.make_grant_error_reply("paused", error_code="AGENT_PAUSED"),
+    )
+
+    def _submit_resub(**kwargs):
+        d_args = dict(kwargs["arguments"])
+        d_args["delivery_grant"] = kwargs["delivery_grant"]
+
+        def _deliver_fresh():
+            ctx, err = prepare_authenticated_intake_delivery(
+                tool_name="process_agent_update", arguments=d_args, environ=env
+            )
+            assert err is None and ctx is not None
+            finalize_intake_delivery_reply(
+                _ok_reply("cp-resub-fresh"),
+                delivery_ctx=ctx,
+                resolved_agent_id="uuid-resub-1",
+                idempotency_key="k-resub-1",
+                environ=env,
+            )
+
+        loop.call_soon_threadsafe(_deliver_fresh)
+        return (
+            202,
+            {
+                "ok": True,
+                "stored": True,
+                "intake_id": "k-resub-1-id",
+                "idempotency_key": "k-resub-1",
+                "received_at": kwargs["received_at"],
+                "duplicate": True,
+                "resubmitted": True,
+                "already_settled": False,
+            },
+            None,
+        )
+
+    res = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments=dict(args),
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("direct")),
+        submit_fn=_submit_resub,
+        environ=env,
+    )
+    body = json.loads(res[0].text)
+    assert body["checkpoint"]["checkpoint_id"] == "cp-resub-fresh"
+
+
+@pytest.mark.asyncio
+async def test_refusal_waits_for_beam_lookup_and_sync_state_receipt_advertises_sync_state(
+    monkeypatch,
+):
+    """Regressions for Grok-5 P2 #6, #7, #9, #11:
+    - Refusals defer waiter resolution until BEAM's §4.4 receipt_only lookup settles.
+    - If lookup finds an accepted checkpoint, caller gets the checkpoint (not the refusal).
+    - sync_state pending receipt advertises sync_state; lite='false' keeps receipt default.
+    - 422 schema_invalid returns non-retryable INVALID_PARAM (not BACKPRESSURE)."""
+    env = _base_env(deadline_ms=100)
+
+    async def _hit(_csid: str):
+        return "uuid-ref-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+
+    args = {
+        "response_text": "check refusal lookup",
+        "complexity": 0.4,
+        "client_session_id": "agent-ref-1",
+        "idempotency_key": "k-ref-1",
+    }
+    grant, claims = mint_delivery_grant(
+        agent_uuid="uuid-ref-1",
+        queue_key="uuid-ref-1",
+        idempotency_key="k-ref-1",
+        arguments=args,
+        proof_origin="session_cache",
+        csid_transport_injected=False,
+        environ=env,
+    )
+    reg = get_delivery_registry()
+    reg.mark_pending("uuid-ref-1", "k-ref-1")
+    waiter = reg.register("uuid-ref-1", "k-ref-1", claims.content_digest)
+
+    # Delivery returns AGENT_PAUSED -> must NOT wake waiter or clear pending before lookup!
+    finalize_intake_delivery_reply(
+        handoff.make_grant_error_reply("paused", error_code="AGENT_PAUSED"),
+        delivery_ctx=IntakeDeliveryContext(claims=claims, receipt_only=False),
+        resolved_agent_id="uuid-ref-1",
+        idempotency_key="k-ref-1",
+        environ=env,
+    )
+    assert waiter.done() is False
+    assert reg.has_other_pending("uuid-ref-1") is True
+
+    # Follow-up BEAM lookup finds the checkpoint actually landed earlier -> waiter wakes with checkpoint!
+    finalize_intake_delivery_reply(
+        _ok_reply("cp-landed-earlier", extra={"receipt_only": True}),
+        delivery_ctx=IntakeDeliveryContext(claims=claims, receipt_only=True),
+        resolved_agent_id="uuid-ref-1",
+        idempotency_key="k-ref-1",
+        environ=env,
+    )
+    assert waiter.done() is True
+    assert json.loads(waiter.result()[0].text)["checkpoint"]["checkpoint_id"] == "cp-landed-earlier"
+    assert reg.has_other_pending("uuid-ref-1") is False
+
+    # sync_state pending receipt advertises tool='sync_state' and lite='false' keeps receipt default.
+    captured_sync = {}
+
+    def _submit_sync_timeout(**kw):
+        captured_sync.update(kw)
+        return (
+            202,
+            {
+                "ok": True,
+                "stored": True,
+                "intake_id": "k-sync-pend",
+                "idempotency_key": kw["arguments"]["idempotency_key"],
+                "received_at": kw["received_at"],
+                "duplicate": False,
+                "already_settled": False,
+            },
+            None,
+        )
+
+    res_pend = await maybe_handoff_checkin(
+        tool_name="sync_state",
+        arguments={
+            "response_text": "sync pending",
+            "complexity": "medium",
+            "lite": "false",
+            "client_session_id": "agent-ref-1",
+            "idempotency_key": "k-sync-pend-1",
+        },
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("direct")),
+        submit_fn=_submit_sync_timeout,
+        environ=_base_env(deadline_ms=50),
+    )
+    pend_body = json.loads(res_pend[0].text)
+    assert pend_body["status"] == "accepted_pending"
+    assert pend_body["next_action"]["tool"] == "sync_state"
+    assert "sync_state(receipt_only=True" in pend_body["message"]
+    from src.services.checkin_delivery_grant import verify_delivery_grant
+
+    v_sync = verify_delivery_grant(
+        captured_sync["delivery_grant"], arguments=captured_sync["arguments"], environ=env
+    )
+    assert v_sync.ok and v_sync.claims is not None
+    assert v_sync.claims.sync_state_alias is True
+    assert v_sync.claims.alias_response_mode == "receipt"
+
+    # 422 schema_invalid returns non-retryable INVALID_PARAM (not CHECKIN_INTAKE_BACKPRESSURE).
+    reg.clear()
+    res_422 = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={
+            "response_text": "bad schema",
+            "client_session_id": "agent-ref-1",
+            "idempotency_key": "k-422",
+        },
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("direct")),
+        submit_fn=lambda **_kw: (422, {"ok": False, "error": "schema_invalid", "detail": "bad"}, None),
+        environ=env,
+    )
+    body_422 = json.loads(res_422[0].text)
+    assert body_422["error_code"] == "INVALID_PARAM"
+    assert body_422["error_category"] == "validation_error"
+
 
 
 

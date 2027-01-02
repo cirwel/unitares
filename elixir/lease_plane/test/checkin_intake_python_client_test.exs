@@ -224,6 +224,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
       assert lookup_sent["arguments"]["receipt_only"] == true
       assert lookup_hdrs.intake == ["1"]
       assert lookup_hdrs.intake_bearer == ["intake-secret-123"]
+
+      # Stage 0 items without delivery_grant MUST NOT send intake headers even when
+      # intake_token is configured, preserving Stage 0 and flag-off compatibility.
+      stage0_item = item(%{"response_text" => "stage0 plain"})
+      reply(%{"result" => %{"ok" => true}})
+      assert {:ok, 200, _} = PythonClient.deliver(stage0_item, opts_with_intake)
+      assert {"/v1/tools/call", ["Bearer stub-token"], s0_sent, s0_hdrs} = request_with_headers()
+      refute Map.has_key?(s0_sent["arguments"], "delivery_grant")
+      assert s0_hdrs.intake == []
+      assert s0_hdrs.intake_bearer == []
+      assert s0_hdrs.received_at == []
     end
 
     test "slow deliveries do not queue behind each other", %{opts: opts} do

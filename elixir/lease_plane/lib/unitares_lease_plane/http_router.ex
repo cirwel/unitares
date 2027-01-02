@@ -730,6 +730,13 @@ defmodule UnitaresLeasePlane.HTTPRouter do
         {:error, {:invalid, detail}} ->
           json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
 
+        {:error, {:too_large, queue_has_pending}} ->
+          json(conn, 413, %{
+            ok: false,
+            error: "arguments_too_large",
+            queue_has_pending: queue_has_pending
+          })
+
         {:error, :too_large} ->
           json(conn, 413, %{ok: false, error: "arguments_too_large"})
 

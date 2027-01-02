@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2027-01-02T15:15:42Z",
+  "verified_at": "2027-01-02T21:17:31Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: verified governance-lifecycle claims unaffected by Stage 2 intake handoff (off by default, delivery-only alias_response_mode restore)",
+  "verifier": "gemini-4-neon-xhigh: verified governance-lifecycle unaffected by Stage 2 sync_state_alias delivery restore (off by default)",
   "source_digests": {
     "unitares/commands/closeout.md": "5eb82f6e8b71f6ef",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "865ea384dac4ebca",
@@ -19,7 +19,7 @@
     "unitares/src/governance_monitor.py": "eae9fc65b4d317a9",
     "unitares/src/interface_contract.py": "5a48217ea7342ab2",
     "unitares/src/mcp_handlers/admin/handlers.py": "faf282d6cd5ff1b4",
-    "unitares/src/mcp_handlers/core.py": "72d1c9c9962ef261",
+    "unitares/src/mcp_handlers/core.py": "597d8c99c98d3655",
     "unitares/src/mcp_handlers/dialectic/handlers.py": "ea9e105273100b0f",
     "unitares/src/mcp_handlers/identity/handlers.py": "0374b13241ac6228",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "ace57250db5ba27e",

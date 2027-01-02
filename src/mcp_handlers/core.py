@@ -786,20 +786,20 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
     from src.services.checkin_intake_handoff import get_active_intake_delivery
 
     active_delivery = get_active_intake_delivery()
-    if (
-        active_delivery is not None
-        and active_delivery.claims is not None
-        and active_delivery.claims.alias_response_mode
-    ):
+    if active_delivery is not None and active_delivery.claims is not None:
         from src.mcp_handlers.support.param_normalization import (
             ALIAS_RESPONSE_MODE_KEY,
             SYNC_STATE_ALIAS_KEY,
         )
 
-        arguments.setdefault(
-            ALIAS_RESPONSE_MODE_KEY, active_delivery.claims.alias_response_mode
-        )
-        if active_delivery.claims.alias_response_mode == "receipt":
+        if active_delivery.claims.alias_response_mode:
+            arguments.setdefault(
+                ALIAS_RESPONSE_MODE_KEY, active_delivery.claims.alias_response_mode
+            )
+        if (
+            active_delivery.claims.sync_state_alias
+            or active_delivery.claims.alias_response_mode == "receipt"
+        ):
             arguments.setdefault(SYNC_STATE_ALIAS_KEY, True)
 
     # Repair LLM-facing MCP payloads that placed S22 provenance metadata inside

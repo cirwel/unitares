@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2027-01-02T15:15:42Z",
+  "verified_at": "2027-01-02T21:17:32Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: verified unitares-governance claims unaffected by Stage 2 intake handoff (off by default) and normalize_pin_model_type public alias",
+  "verifier": "gemini-4-neon-xhigh: verified unitares-governance unaffected by Stage 2 sync_state_alias delivery restore (off by default)",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "3eb1181e38ae3d10",
     "unitares/skills/dialectic-reasoning/SKILL.md": "08c619fbb54c39f4",
@@ -15,7 +15,7 @@
     "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
     "unitares/src/eisv/adapter.py": "61003cb6567575f2",
     "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
-    "unitares/src/mcp_handlers/core.py": "72d1c9c9962ef261",
+    "unitares/src/mcp_handlers/core.py": "597d8c99c98d3655",
     "unitares/src/mcp_handlers/identity/handlers.py": "0374b13241ac6228",
     "unitares/src/mcp_handlers/identity/session.py": "41ef78b2a33bf55b",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "ace57250db5ba27e",

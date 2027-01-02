@@ -379,11 +379,21 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
     [{~c"connection", ~c"close"} | auth]
   end
 
+  defp has_delivery_grant?(%{payload: %{"delivery_grant" => grant}})
+       when is_binary(grant) and grant != "",
+       do: true
+
+  defp has_delivery_grant?(_item), do: false
+
+  # Only Stage 2 items carrying a Python-signed `delivery_grant` send internal
+  # intake delivery headers; Stage 0 items without a grant keep the original
+  # plain `/v1/tools/call` contract so Stage 0 rigs and flag-off servers never
+  # fail with 403 DELIVERY_GRANT_FORBIDDEN.
   defp intake_headers(item, opts) do
     intake_token =
       Keyword.get(opts, :intake_token) || Application.get_env(:lease_plane, :bearer_token)
 
-    if is_binary(intake_token) and intake_token != "" do
+    if has_delivery_grant?(item) and is_binary(intake_token) and intake_token != "" do
       base = [
         {~c"x-unitares-checkin-intake", ~c"1"},
         {~c"x-unitares-intake-bearer", String.to_charlist(intake_token)}

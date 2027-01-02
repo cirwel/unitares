@@ -233,11 +233,59 @@ class DeliveryWaiterRegistry:
         self._early_results: OrderedDict[tuple[str, str, str], tuple[Any, float]] = OrderedDict()
         self._timings: OrderedDict[tuple[str, str], DeliveryTiming] = OrderedDict()
         self._pending_by_agent: OrderedDict[str, dict[str, float]] = OrderedDict()
+        self._pending_refusals: OrderedDict[tuple[str, str, str], tuple[Any, float]] = OrderedDict()
+        self._retryable_failures: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._max_completed = max_completed
         self._completed_ttl_s = completed_ttl_s
         self._early_result_ttl_s = early_result_ttl_s
         self._max_pending_agents = max_pending_agents
         self._pending_ttl_s = pending_ttl_s
+
+    def mark_retryable_failure(self, agent_uuid: str, idempotency_key: str) -> None:
+        key = (agent_uuid, idempotency_key)
+        now = time.monotonic()
+        self._retryable_failures[key] = now
+        self._retryable_failures.move_to_end(key)
+        while len(self._retryable_failures) > self._max_completed:
+            self._retryable_failures.popitem(last=False)
+
+    def had_retryable_failure(self, agent_uuid: str, idempotency_key: str) -> bool:
+        key = (agent_uuid, idempotency_key)
+        ts = self._retryable_failures.get(key)
+        if ts is None:
+            return False
+        if time.monotonic() - ts > self._pending_ttl_s:
+            self._retryable_failures.pop(key, None)
+            return False
+        return True
+
+    def record_pending_refusal(
+        self, agent_uuid: str, idempotency_key: str, content_digest: str, result: Any
+    ) -> None:
+        key = (agent_uuid, idempotency_key, content_digest)
+        now = time.monotonic()
+        self._pending_refusals[key] = (_normalize_waiter_result(result), now)
+        self._pending_refusals.move_to_end(key)
+        while len(self._pending_refusals) > self._max_completed:
+            self._pending_refusals.popitem(last=False)
+
+    def pop_pending_refusal(
+        self, agent_uuid: str, idempotency_key: str, content_digest: str
+    ) -> Any | None:
+        entry = self._pending_refusals.pop((agent_uuid, idempotency_key, content_digest), None)
+        if entry is None:
+            return None
+        res, ts = entry
+        if time.monotonic() - ts > self._completed_ttl_s:
+            return None
+        return res
+
+    def invalidate_early_result(
+        self, agent_uuid: str, idempotency_key: str, content_digest: str
+    ) -> None:
+        self._early_results.pop((agent_uuid, idempotency_key, content_digest), None)
+        self._pending_refusals.pop((agent_uuid, idempotency_key, content_digest), None)
+        self._retryable_failures.pop((agent_uuid, idempotency_key), None)
 
     def mark_pending(self, agent_uuid: str, idempotency_key: str) -> None:
         now = time.monotonic()
@@ -316,6 +364,8 @@ class DeliveryWaiterRegistry:
         """Resolve all waiting callers for ``(agent_uuid, idempotency_key, content_digest)``."""
         key = (agent_uuid, idempotency_key, content_digest)
         self.clear_pending(agent_uuid, idempotency_key)
+        self._pending_refusals.pop(key, None)
+        self._retryable_failures.pop((agent_uuid, idempotency_key), None)
         normalized = _normalize_waiter_result(result)
         now = time.monotonic()
         self._early_results[key] = (normalized, now)
@@ -404,6 +454,8 @@ class DeliveryWaiterRegistry:
         self._early_results.clear()
         self._timings.clear()
         self._pending_by_agent.clear()
+        self._pending_refusals.clear()
+        self._retryable_failures.clear()
 
 
 _registry = DeliveryWaiterRegistry()
@@ -547,12 +599,10 @@ def prepare_authenticated_intake_delivery(
             reason=verification.reason,
         )
         if verification.claims is not None and not receipt_only:
-            if verification.error_code == "DELIVERY_GRANT_EXPIRED":
-                _registry.clear_pending(
-                    verification.claims.agent_uuid,
-                    verification.claims.idempotency_key,
-                )
-            _registry.complete(
+            # Record pending refusal without waking waiter or clearing pending yet:
+            # BEAM Forwarder runs §4.4 receipt_only lookup first to check whether
+            # an earlier in-time attempt already landed before parking.
+            _registry.record_pending_refusal(
                 verification.claims.agent_uuid,
                 verification.claims.idempotency_key,
                 verification.claims.content_digest,
@@ -595,6 +645,7 @@ async def verify_live_pg_agent_lifecycle(
     agent_uuid: str,
     *,
     arguments: Mapping[str, Any] | None = None,
+    receipt_only: bool = False,
 ) -> list[TextContent] | None:
     """Mandatory live PostgreSQL re-validation at delivery time.
 
@@ -606,15 +657,20 @@ async def verify_live_pg_agent_lifecycle(
     deletion, session revocation, or substrate enrollment mid-outage is always
     enforced, and a PG outage returns retryable ``REGISTRY_UNAVAILABLE`` so
     BEAM retries instead of assessing on grant signature alone.
+
+    On ``receipt_only=True`` lookups, pause/archive/substrate refusals are
+    skipped (so paused/archived agents can still confirm an already-accepted
+    checkpoint), while non-keyed session revocation still returns
+    ``AUTHENTICATION_FAILED`` matching delivery so BEAM parks cleanly.
     """
     try:
         from src.db import get_db
         from src.substrate.verification import fetch_substrate_claim
 
         db = get_db()
-        substrate_claim = await fetch_substrate_claim(agent_uuid)
-        identity = await db.get_identity(agent_uuid)
-        agent_row = await db.get_agent(agent_uuid)
+        substrate_claim = None if receipt_only else await fetch_substrate_claim(agent_uuid)
+        identity = None if receipt_only else await db.get_identity(agent_uuid)
+        agent_row = None if receipt_only else await db.get_agent(agent_uuid)
 
         session_rec = None
         check_non_keyed_session = False
@@ -650,63 +706,106 @@ async def verify_live_pg_agent_lifecycle(
             reason="live_pg_lifecycle_unavailable",
         )
 
-    if identity is None and agent_row is None:
-        return make_grant_error_reply(
-            "Agent identity no longer exists in PostgreSQL",
-            error_code="AGENT_DELETED",
-            error_category="state_error",
-            reason="agent_deleted",
-        )
-
-    if substrate_claim is not None:
-        return make_grant_error_reply(
-            "UDS substrate-claimed residents are excluded from check-in intake delivery in v0",
-            error_code="DELIVERY_GRANT_SUBSTRATE_EXCLUDED",
-            error_category="authorization_error",
-            reason="substrate_resident_excluded",
-        )
-
-    statuses = {
-        str(val).lower()
-        for val in (
-            getattr(identity, "status", None) if identity is not None else None,
-            agent_row.get("status") if isinstance(agent_row, dict) else None,
-        )
-        if val
-    }
-    if "deleted" in statuses:
-        return make_grant_error_reply(
-            "Agent is deleted in PostgreSQL; queued check-in refused at delivery",
-            error_code="AGENT_DELETED",
-            error_category="state_error",
-            reason="agent_deleted",
-        )
-    if "archived" in statuses:
-        return make_grant_error_reply(
-            "Agent is archived in PostgreSQL; queued check-in refused at delivery",
-            error_code="AGENT_ARCHIVED",
-            error_category="state_error",
-            reason="agent_archived",
-        )
-    if "paused" in statuses:
-        # Maintain parity with direct path: auto-expire stale pauses before refusing.
-        auto_expired = False
-        try:
-            from src.agent_metadata_persistence import load_agent_metadata_from_postgres
-            from src.mcp_handlers.support.pause_ttl import maybe_auto_expire_pause_async
-
-            meta = await load_agent_metadata_from_postgres(agent_uuid)
-            if meta is not None:
-                auto_expired = await maybe_auto_expire_pause_async(agent_uuid, meta)
-        except Exception as exc:
-            logger.debug("Delivery pause auto-expire check skipped: %s", type(exc).__name__)
-        if not auto_expired:
+    if not receipt_only:
+        if identity is None and agent_row is None:
             return make_grant_error_reply(
-                "Agent is paused in PostgreSQL; queued check-in refused at delivery",
-                error_code="AGENT_PAUSED",
+                "Agent identity no longer exists in PostgreSQL",
+                error_code="AGENT_DELETED",
                 error_category="state_error",
-                reason="agent_paused",
+                reason="agent_deleted",
             )
+
+        if substrate_claim is not None:
+            return make_grant_error_reply(
+                "UDS substrate-claimed residents are excluded from check-in intake delivery in v0",
+                error_code="DELIVERY_GRANT_SUBSTRATE_EXCLUDED",
+                error_category="authorization_error",
+                reason="substrate_resident_excluded",
+            )
+
+        statuses = {
+            str(val).lower()
+            for val in (
+                getattr(identity, "status", None) if identity is not None else None,
+                agent_row.get("status") if isinstance(agent_row, dict) else None,
+            )
+            if val
+        }
+        if "deleted" in statuses:
+            return make_grant_error_reply(
+                "Agent is deleted in PostgreSQL; queued check-in refused at delivery",
+                error_code="AGENT_DELETED",
+                error_category="state_error",
+                reason="agent_deleted",
+            )
+        if "archived" in statuses:
+            from src.mcp_handlers.utils import error_response
+
+            return [
+                error_response(
+                    "Agent is archived in PostgreSQL; queued check-in refused at delivery",
+                    error_code="AGENT_ARCHIVED",
+                    error_category="state_error",
+                    details={
+                        "agent_id": agent_uuid[:12],
+                        "status": "archived",
+                        "reason": "agent_archived",
+                    },
+                    recovery={
+                        "action": "Resume the agent identity or start a new session before checking in.",
+                        "related_tools": ["identity", "onboard", "start_session"],
+                    },
+                )
+            ]
+        if "paused" in statuses:
+            # Maintain parity with direct path (phases.py:478-496): auto-expire stale
+            # pauses, record paused refusal, and emit full recovery guidance.
+            auto_expired = False
+            meta = None
+            try:
+                from src.agent_metadata_persistence import load_agent_metadata_from_postgres
+                from src.mcp_handlers.support.pause_ttl import maybe_auto_expire_pause_async
+
+                meta = await load_agent_metadata_from_postgres(agent_uuid)
+                if meta is not None:
+                    auto_expired = await maybe_auto_expire_pause_async(agent_uuid, meta)
+            except Exception as exc:
+                logger.debug("Delivery pause auto-expire check skipped: %s", type(exc).__name__)
+            if not auto_expired:
+                from src.mcp_handlers.utils import error_response
+
+                recovery = None
+                paused_at = None
+                if meta is not None:
+                    try:
+                        from src.mcp_handlers.support.pause_ttl import (
+                            paused_refusal_recovery,
+                            record_paused_refusal,
+                        )
+
+                        record_paused_refusal(agent_uuid, meta, "check_in")
+                        paused_at = getattr(meta, "paused_at", None)
+                        recovery = paused_refusal_recovery(meta, agent_uuid)
+                    except Exception:
+                        recovery = None
+                return [
+                    error_response(
+                        "Agent is paused - check-ins and new shared-memory entries are refused",
+                        error_code="AGENT_PAUSED",
+                        error_category="state_error",
+                        details={
+                            "agent_id": agent_uuid[:12],
+                            "paused_at": paused_at,
+                            "status": "paused",
+                            "reason": "agent_paused",
+                        },
+                        recovery=recovery
+                        or {
+                            "action": "Resolve the pause via self_recovery or dialectic review before retrying.",
+                            "related_tools": ["self_recovery", "dialectic", "identity"],
+                        },
+                    )
+                ]
 
     if check_non_keyed_session:
         now_utc = datetime.now(timezone.utc)
@@ -847,11 +946,60 @@ def finalize_intake_delivery_reply(
     """Annotate a delivered check-in reply per §7.1 and wake any waiting caller."""
     claims = delivery_ctx.claims
     if delivery_ctx.receipt_only:
-        return enrich_receipt_only_reply(
+        enriched = enrich_receipt_only_reply(
             result,
             agent_uuid=resolved_agent_id or (claims.agent_uuid if claims else None),
             idempotency_key=idempotency_key or (claims.idempotency_key if claims else None),
         )
+        # §4.4: BEAM Forwarder follows any refusal with a receipt_only lookup.
+        # Resolve the waiting caller and clear pending tracking ONLY once this
+        # lookup settles whether an earlier attempt already landed.
+        if claims is not None:
+            l_payload, _ = _extract_reply_dict(enriched)
+            if isinstance(l_payload, dict):
+                l_ckpt = l_payload.get("checkpoint")
+                l_found = (
+                    l_payload.get("receipt_only") is True
+                    and l_payload.get("success") is True
+                    and isinstance(l_ckpt, dict)
+                    and l_ckpt.get("status") == "accepted"
+                    and bool(l_ckpt.get("checkpoint_id"))
+                )
+                l_code = l_payload.get("error_code")
+                if l_found:
+                    _registry.complete(
+                        claims.agent_uuid,
+                        claims.idempotency_key,
+                        claims.content_digest,
+                        enriched,
+                    )
+                elif l_payload.get("receipt_only") is True and l_code == "CHECKPOINT_KEY_CONFLICT":
+                    _registry.complete(
+                        claims.agent_uuid,
+                        claims.idempotency_key,
+                        claims.content_digest,
+                        enriched,
+                    )
+                elif (
+                    l_payload.get("receipt_only") is True
+                    and l_code == "CHECKPOINT_NOT_FOUND"
+                    and not _registry.had_retryable_failure(
+                        claims.agent_uuid, claims.idempotency_key
+                    )
+                ):
+                    pending_refusal = _registry.pop_pending_refusal(
+                        claims.agent_uuid,
+                        claims.idempotency_key,
+                        claims.content_digest,
+                    )
+                    if pending_refusal is not None:
+                        _registry.complete(
+                            claims.agent_uuid,
+                            claims.idempotency_key,
+                            claims.content_digest,
+                            pending_refusal,
+                        )
+        return enriched
 
     if claims is None:
         return result
@@ -867,6 +1015,7 @@ def finalize_intake_delivery_reply(
 
     payload, kind = _extract_reply_dict(result)
     annotated = result
+    accepted = False
     if payload is not None:
         checkpoint = payload.get("checkpoint")
         accepted = (
@@ -889,13 +1038,25 @@ def finalize_intake_delivery_reply(
                     late=is_late,
                 )
 
-    if is_terminal_delivery_reply(annotated):
+    if accepted:
         _registry.complete(
             claims.agent_uuid,
             claims.idempotency_key,
             claims.content_digest,
             annotated,
         )
+    elif is_terminal_delivery_reply(annotated):
+        # Hold refusal until BEAM Forwarder finishes its §4.4 receipt_only lookup
+        # so an earlier landed attempt is never masked by a later refusal, and
+        # pending queue tracking stays armed while Forwarder may still retry.
+        _registry.record_pending_refusal(
+            claims.agent_uuid,
+            claims.idempotency_key,
+            claims.content_digest,
+            annotated,
+        )
+    else:
+        _registry.mark_retryable_failure(claims.agent_uuid, claims.idempotency_key)
 
     return annotated
 
@@ -1131,15 +1292,16 @@ async def resolve_caller_without_pg(
                     return None
             canonical_csid = explicit_csid
     elif signals is not None:
-        # Match derive_session_key precedence: mcp_session_id (`mcp:<id>`) BEFORE x_session_id.
+        # Only caller-asserted X-Session-ID is eligible without explicit
+        # client_session_id / continuity_token. Header-only Mcp-Session-Id is
+        # shared by subagents and marked `server_inferred` by strict identity
+        # middleware (identity_step.py:891), so it MUST route directly instead
+        # of being promoted into an explicit client_session_id on delivery.
         mcp_sid = getattr(signals, "mcp_session_id", None)
         x_sid = getattr(signals, "x_session_id", None)
         if isinstance(mcp_sid, str) and mcp_sid.strip():
-            canonical_csid = (
-                mcp_sid.strip()
-                if mcp_sid.strip().startswith("mcp:")
-                else f"mcp:{mcp_sid.strip()}"
-            )
+            if not token_uuid:
+                return None
         elif isinstance(x_sid, str) and x_sid.strip():
             norm_x = normalize_client_session_id(x_sid)
             if (
@@ -1150,11 +1312,10 @@ async def resolve_caller_without_pg(
             ):
                 canonical_csid = norm_x
 
-        # Converting a header-derived non-agent session key (`mcp:*` or
-        # `X-Session-ID`) into an explicit `client_session_id` on BEAM replay
-        # would cause `derive_session_key` (session.py:1261) to append
-        # `:{model_family}` whenever `model_type` is present in arguments.
-        # Route directly so original header derivation semantics hold.
+        # Converting a header-derived non-agent X-Session-ID into an explicit
+        # `client_session_id` on BEAM replay would cause `derive_session_key`
+        # (session.py:1261) to append `:{model_family}` whenever `model_type` is
+        # present in arguments. Route directly so original derivation holds.
         if canonical_csid and not canonical_csid.startswith("agent-"):
             arg_model = normalize_pin_model_type(arguments.get("model_type"), None)
             if arg_model and not canonical_csid.endswith(f":{arg_model}"):
@@ -1249,8 +1410,10 @@ def build_accepted_pending_receipt(
     idempotency_key: str,
     received_at: str,
     deadline_ms: int,
+    tool_name: str = "process_agent_update",
 ) -> list[TextContent]:
     """Build the explicit §4.5 pending receipt returned after durable BEAM sync."""
+    poll_tool = tool_name if is_checkin_tool(tool_name) else "process_agent_update"
     payload = {
         "success": True,
         "status": "accepted_pending",
@@ -1267,7 +1430,7 @@ def build_accepted_pending_receipt(
             f"Check-in stored durably in intake; assessment did not finish within "
             f"{deadline_ms} ms. Identity and admission checks may still refuse it, "
             "and no verdict, risk_score, or prediction_id exists yet. Poll with "
-            "process_agent_update(receipt_only=True, idempotency_key=..., plus "
+            f"{poll_tool}(receipt_only=True, idempotency_key=..., plus "
             "the original submitted check-in fields) to inspect the recorded outcome."
         ),
         "receipt_notices": [
@@ -1276,12 +1439,15 @@ def build_accepted_pending_receipt(
             "No verdict, risk_score, or prediction_id exists yet.",
         ],
         "next_action": {
-            "tool": "process_agent_update",
+            "tool": poll_tool,
             "arguments": {
                 "receipt_only": True,
                 "idempotency_key": idempotency_key,
             },
-            "note": "Include the original submitted check-in fields alongside idempotency_key when polling receipt_only=True.",
+            "note": (
+                f"Poll with {poll_tool} including the original submitted check-in "
+                "fields alongside idempotency_key when polling receipt_only=True."
+            ),
         },
     }
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
@@ -1292,7 +1458,7 @@ def _validate_caller_idempotency_key(arguments: Mapping[str, Any]) -> tuple[bool
     if "idempotency_key" not in arguments or arguments["idempotency_key"] is None:
         return True, None
     key = arguments["idempotency_key"]
-    if not isinstance(key, str) or not key.strip() or len(key) > 200:
+    if not isinstance(key, str) or not key.strip() or len(key.encode("utf-8")) > 200:
         return False, None
     return True, key
 
@@ -1375,6 +1541,13 @@ def _normalize_handoff_arguments(
             for k in model.model_fields_set
             if k in dumped and k in normalized
         }
+        # If Pydantic's lite validator promoted lite=true/"yes" into
+        # response_mode="compact", preserve that coerced mode for delivery.
+        if (
+            "response_mode" not in normalized
+            and dumped.get("response_mode") == "compact"
+        ):
+            coerced["response_mode"] = "compact"
         merged = dict(normalized)
         merged.update(coerced)
         normalized = merged
@@ -1458,11 +1631,41 @@ async def maybe_handoff_checkin(
 
     handoff_token = _in_handoff.set(True)
     try:
+        if "kwargs" in arguments:
+            # Unwrapped kwargs calls bypass hand-off normalization, EXCEPT we must
+            # still prevent a wrapped check-in write from overtaking an earlier
+            # pending report for the same identity (§4.4).
+            try:
+                from src.mcp_handlers.middleware.params_step import unwrapped_view
+
+                unwrapped = unwrapped_view(dict(arguments))
+            except Exception:
+                unwrapped = dict(arguments)
+            unwrapped_ro = unwrapped.get("receipt_only")
+            if unwrapped_ro is None or unwrapped_ro is False:
+                wrapped_resolved = await resolve_caller_without_pg(
+                    unwrapped,
+                    signals=signals,
+                    csid_transport_injected=csid_transport_injected,
+                    csid_injected_source=csid_injected_source,
+                    agent_scope=agent_scope,
+                )
+                if wrapped_resolved is not None and _registry.has_other_pending(
+                    wrapped_resolved[0]
+                ):
+                    return make_grant_error_reply(
+                        (
+                            "Check-in intake has an earlier pending report for this identity; "
+                            "retry after pending check-ins settle to preserve check-in order."
+                        ),
+                        error_code="CHECKIN_INTAKE_BACKPRESSURE",
+                        error_category="dependency_error",
+                        reason="pending_queue_kwargs_bypass_blocked",
+                    )
+            return await direct_execute()
+
         receipt_only = arguments.get("receipt_only")
-        if (
-            "kwargs" in arguments
-            or (receipt_only is not None and receipt_only is not False)
-        ):
+        if receipt_only is not None and receipt_only is not False:
             return await direct_execute()
 
         if not uses_pydantic_validation:
@@ -1497,16 +1700,30 @@ async def maybe_handoff_checkin(
             return await direct_execute()
         agent_uuid, proof_origin, canonical_csid = resolved
 
+        async def _direct_or_backpressure(reason: str) -> Any:
+            if _registry.has_other_pending(agent_uuid):
+                return make_grant_error_reply(
+                    (
+                        "Check-in intake has an earlier pending report for this identity; "
+                        "retry after pending check-ins settle to preserve check-in order."
+                    ),
+                    error_code="CHECKIN_INTAKE_BACKPRESSURE",
+                    error_category="dependency_error",
+                    reason=reason,
+                )
+            return await direct_execute()
+
         # If the caller supplied an explicit agent_id that differs from the
         # resolved UUID (label alias or cross-agent attempt), fall back so
-        # inject_identity / handler validation enforces alias & impersonation rules.
+        # inject_identity / handler validation enforces alias & impersonation rules
+        # (unless an earlier report for this identity is already pending in BEAM).
         explicit_agent_id = arguments.get("agent_id")
         if (
             explicit_agent_id is not None
             and str(explicit_agent_id).strip()
             and str(explicit_agent_id).strip() != agent_uuid
         ):
-            return await direct_execute()
+            return await _direct_or_backpressure("pending_queue_explicit_agent_id")
 
         handoff_args = dict(arguments)
         # BEAM rejects any arguments containing the `receipt_only` key even when False;
@@ -1516,21 +1733,7 @@ async def maybe_handoff_checkin(
             if canonical_csid:
                 handoff_args["client_session_id"] = canonical_csid
             else:
-                return await direct_execute()
-
-        # Carry sync_state's alias default ("receipt") inside the Python-signed
-        # delivery grant rather than writing arguments["response_mode"], so
-        # formatter precedence (caller > agent verbosity pref > env var > alias
-        # default > auto) matches direct execution identically.
-        alias_response_mode = (
-            "receipt"
-            if (
-                tool_name == "sync_state"
-                and not handoff_args.get("response_mode")
-                and not handoff_args.get("lite")
-            )
-            else None
-        )
+                return await _direct_or_backpressure("pending_queue_missing_proof")
 
         norm_ok, handoff_args = _normalize_handoff_arguments(
             tool_name,
@@ -1538,7 +1741,29 @@ async def maybe_handoff_checkin(
             uses_pydantic_validation=uses_pydantic_validation,
         )
         if not norm_ok:
-            return await direct_execute()
+            return await _direct_or_backpressure("pending_queue_normalization_fallback")
+
+        # Compute sync_state alias default AFTER Pydantic normalization so coerced
+        # `lite="false"` stays False (preserving receipt default) and coerced
+        # `lite="yes"` becomes True (taking compact mode via core.py).
+        raw_lite = handoff_args.get("lite")
+        lite_requested = (
+            raw_lite is True
+            or raw_lite == 1
+            or (
+                isinstance(raw_lite, str)
+                and raw_lite.strip().lower() in ("true", "yes", "1")
+            )
+        )
+        alias_response_mode = (
+            "receipt"
+            if (
+                tool_name == "sync_state"
+                and not handoff_args.get("response_mode")
+                and not lite_requested
+            )
+            else None
+        )
 
         effective_key = caller_key or f"intake-{secrets.token_hex(16)}"
         handoff_args["idempotency_key"] = effective_key
@@ -1575,6 +1800,7 @@ async def maybe_handoff_checkin(
                     getattr(signals, "ip_ua_fingerprint", None) if signals is not None else None
                 ),
                 alias_response_mode=alias_response_mode,
+                sync_state_alias=(tool_name == "sync_state"),
                 transport_provenance=transport_provenance,
                 environ=environ,
             )
@@ -1583,10 +1809,10 @@ async def maybe_handoff_checkin(
                 "checkin intake handoff cannot mint delivery grant (%s); falling back to direct execution",
                 exc,
             )
-            return await direct_execute()
+            return await _direct_or_backpressure("pending_queue_grant_config_error")
         except Exception as exc:
             logger.debug("checkin intake handoff grant mint failed (%s); using direct path", exc)
-            return await direct_execute()
+            return await _direct_or_backpressure("pending_queue_grant_mint_error")
 
         # Preserve MCP / dispatch_tool per-identity rate limiting before handing
         # off to BEAM (which delivers via direct REST). Released on direct
@@ -1675,24 +1901,29 @@ async def maybe_handoff_checkin(
                 # §4.4 FIFO ordering invariant: only fail open to direct execution
                 # when we have affirmative evidence that no earlier report for this
                 # identity remains queued in BEAM:
-                # 1. BEAM intake is off / not running (404 or intake_not_running).
+                # 1. BEAM intake is explicitly disabled (HTTP 404). NOTE: HTTP 503
+                #    `intake_not_running` happens during startup/journal restarts
+                #    while durable items may still exist on disk, so it stays
+                #    backpressured (never cleared or bypassed).
                 # 2. BEAM explicitly proved queue_has_pending == False on
-                #    intake_draining / intake_full / intake_fenced.
-                # 3. BEAM is unreachable (ConnectionRefused) or returned 202
-                #    stored=False AND this process has no earlier pending item for
-                #    this identity.
-                # All other failures (queue_has_pending != False, intake_unavailable,
-                # 5xx, transport timeouts, or any failure while an earlier report
-                # for this identity is pending) refuse direct bypass with retryable
-                # CHECKIN_INTAKE_BACKPRESSURE so later reports never overtake earlier ones.
-                intake_off = (status == 404) or (
-                    status == 503 and beam_error == "intake_not_running"
-                )
+                #    intake_draining / intake_full / intake_fenced / 413 too_large.
+                # 3. BEAM TCP port refuses connection (fail-open availability when
+                #    BEAM is down; Exit Check 6 requires draining before orderly stop)
+                #    or returned 202 stored=False AND this process has no earlier
+                #    pending item for this identity.
+                # 4. Permanent HTTP 422 schema rejection returns a non-retryable
+                #    validation error rather than retryable backpressure.
+                intake_off = status == 404
                 beam_proved_empty = (
-                    status == 503
-                    and beam_error in ("intake_draining", "intake_full", "intake_fenced")
-                    and isinstance(body, dict)
+                    isinstance(body, dict)
                     and body.get("queue_has_pending") is False
+                    and (
+                        (
+                            status == 503
+                            and beam_error in ("intake_draining", "intake_full", "intake_fenced")
+                        )
+                        or status == 413
+                    )
                 )
                 conn_refused = err is not None and "ConnectionRefused" in err
                 explicit_not_stored = (
@@ -1705,10 +1936,23 @@ async def maybe_handoff_checkin(
                     _registry.clear_agent_pending(agent_uuid)
                     _release_rate_charge()
                     _rate_limited_warning(
-                        "checkin intake is off/not running (HTTP %s); falling back to direct execution",
-                        status,
+                        "checkin intake is disabled (HTTP 404); falling back to direct execution",
                     )
                     return await direct_execute()
+
+                if status == 422:
+                    _registry.clear_pending(agent_uuid, effective_key)
+                    detail = (
+                        body.get("detail")
+                        if isinstance(body, dict) and isinstance(body.get("detail"), str)
+                        else "invalid check-in intake arguments"
+                    )
+                    return make_grant_error_reply(
+                        f"Check-in arguments rejected by intake validation ({detail})",
+                        error_code="INVALID_PARAM",
+                        error_category="validation_error",
+                        reason="intake_schema_invalid",
+                    )
 
                 if beam_proved_empty or ((conn_refused or explicit_not_stored) and not has_other_pending):
                     _registry.clear_pending(agent_uuid, effective_key)
@@ -1730,7 +1974,7 @@ async def maybe_handoff_checkin(
                 # Keep effective_key marked pending only if the failure was ambiguous
                 # (BEAM may have persisted it); clear if BEAM definitely refused it.
                 definite_refusal = (
-                    beam_error in ("intake_draining", "intake_full", "intake_fenced")
+                    beam_error in ("intake_draining", "intake_full", "intake_fenced", "intake_not_running")
                     or explicit_not_stored
                     or conn_refused
                     or (status is not None and 400 <= status < 500)
@@ -1757,9 +2001,13 @@ async def maybe_handoff_checkin(
                     reason=reason_code,
                 )
 
-            # Duplicate key already settled (or just completed in Python before BEAM's
-            # Journal.settle finished): return immediately without waiting 5 s.
-            if body.get("duplicate") is True:
+            # A resubmitted parked item is queued for fresh delivery; invalidate any
+            # cached refusal from the prior parked attempt and wait for the new outcome.
+            if body.get("resubmitted") is True:
+                _registry.invalidate_early_result(agent_uuid, effective_key, content_digest)
+            elif body.get("duplicate") is True:
+                # Duplicate key already settled (or just completed in Python before BEAM's
+                # Journal.settle finished): return immediately without waiting 5 s.
                 recent = _registry.get_recent_result(agent_uuid, effective_key, content_digest)
                 if recent is not None:
                     _registry.clear_pending(agent_uuid, effective_key)
@@ -1814,6 +2062,7 @@ async def maybe_handoff_checkin(
                     idempotency_key=effective_key,
                     received_at=receipt_received_at,
                     deadline_ms=deadline_ms,
+                    tool_name=tool_name,
                 )
         finally:
             _registry.unregister(agent_uuid, effective_key, content_digest, waiter)

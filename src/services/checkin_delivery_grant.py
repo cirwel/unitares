@@ -184,6 +184,7 @@ class DeliveryGrantClaims:
     received_at: str
     client_fingerprint: str | None = None
     alias_response_mode: str | None = None
+    sync_state_alias: bool = False
     transport_provenance: dict[str, str] | None = None
 
 
@@ -343,6 +344,7 @@ def mint_delivery_grant(
     received_at: str | None = None,
     client_fingerprint: str | None = None,
     alias_response_mode: str | None = None,
+    sync_state_alias: bool = False,
     transport_provenance: Mapping[str, Any] | None = None,
     ttl_seconds: int | None = None,
     now: float | None = None,
@@ -367,8 +369,8 @@ def mint_delivery_grant(
     ):
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"{label} must be a non-empty string")
-    if len(idempotency_key) > 200:
-        raise ValueError("idempotency_key must be at most 200 characters")
+    if len(idempotency_key.encode("utf-8")) > 200:
+        raise ValueError("idempotency_key must be at most 200 UTF-8 bytes")
 
     ttl = delivery_grant_ttl_seconds(environ) if ttl_seconds is None else int(ttl_seconds)
     if ttl < MIN_GRANT_TTL_SECONDS or ttl > MAX_GRANT_TTL_SECONDS:
@@ -413,6 +415,7 @@ def mint_delivery_grant(
         received_at=received_iso,
         client_fingerprint=clean_fingerprint,
         alias_response_mode=clean_alias_mode,
+        sync_state_alias=bool(sync_state_alias),
         transport_provenance=clean_tp,
     )
     payload_dict: dict[str, Any] = {
@@ -433,6 +436,8 @@ def mint_delivery_grant(
         payload_dict["client_fingerprint"] = clean_fingerprint
     if clean_alias_mode is not None:
         payload_dict["alias_response_mode"] = clean_alias_mode
+    if claims.sync_state_alias:
+        payload_dict["sync_state_alias"] = True
     if clean_tp is not None:
         payload_dict["transport_provenance"] = clean_tp
     payload_bytes = json.dumps(
@@ -523,12 +528,14 @@ def verify_delivery_grant(
     received_at = payload.get("received_at")
     client_fingerprint = payload.get("client_fingerprint")
     alias_response_mode = payload.get("alias_response_mode")
+    sync_state_alias_raw = payload.get("sync_state_alias", False)
     tp_ok, parsed_tp = _validate_transport_provenance_claim(
         payload.get("transport_provenance")
     )
 
     if (
         not tp_ok
+        or not isinstance(sync_state_alias_raw, bool)
         or not isinstance(jti, str)
         or not jti.strip()
         or isinstance(iat, bool)
@@ -543,7 +550,7 @@ def verify_delivery_grant(
         or not queue_key.strip()
         or not isinstance(idempotency_key, str)
         or not idempotency_key.strip()
-        or len(idempotency_key) > 200
+        or len(idempotency_key.encode("utf-8")) > 200
         or not isinstance(content_digest, str)
         or len(content_digest) != 64
         or not isinstance(proof_origin, str)
@@ -610,6 +617,7 @@ def verify_delivery_grant(
         alias_response_mode=(
             alias_response_mode.strip() if alias_response_mode is not None else None
         ),
+        sync_state_alias=sync_state_alias_raw,
         transport_provenance=parsed_tp,
     )
 

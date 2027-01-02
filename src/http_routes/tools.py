@@ -398,23 +398,27 @@ async def _execute_http_tool_in_context(
             # outage always returns retryable REGISTRY_UNAVAILABLE (even for
             # continuity_token / keyed sessions) and pauses/archives/revoked
             # non-keyed sessions/substrate claims are always enforced live.
-            if not active_delivery.receipt_only:
-                lifecycle_refusal = await verify_live_pg_agent_lifecycle(
-                    active_delivery.claims.agent_uuid,
-                    arguments=arguments,
+            # On receipt_only lookups, pause/archive/substrate are skipped (so a
+            # paused agent can still confirm an already-accepted checkpoint), while
+            # non-keyed session revocation returns the same AUTHENTICATION_FAILED
+            # as delivery so BEAM Forwarder parks cleanly at max_refusals.
+            lifecycle_refusal = await verify_live_pg_agent_lifecycle(
+                active_delivery.claims.agent_uuid,
+                arguments=arguments,
+                receipt_only=active_delivery.receipt_only,
+            )
+            if lifecycle_refusal is not None:
+                return finalize_intake_delivery_reply(
+                    lifecycle_refusal,
+                    delivery_ctx=active_delivery,
+                    resolved_agent_id=active_delivery.claims.agent_uuid,
+                    idempotency_key=arguments.get("idempotency_key"),
                 )
-                if lifecycle_refusal is not None:
-                    return finalize_intake_delivery_reply(
-                        lifecycle_refusal,
-                        delivery_ctx=active_delivery,
-                        resolved_agent_id=active_delivery.claims.agent_uuid,
-                        idempotency_key=arguments.get("idempotency_key"),
-                    )
 
         await access._resolve_http_bound_agent(tool_name, arguments, signals)
         resolved = get_context_resolved_agent_id()
         if active_delivery is not None and active_delivery.claims is not None:
-            if resolved is None and not active_delivery.receipt_only:
+            if resolved is None:
                 from src.mcp_handlers.identity_bootstrap import unbound_cause
 
                 unbound = get_unbound_resolution()

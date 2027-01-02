@@ -426,7 +426,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   @spec submit(map()) :: {:ok, map()} | {:error, term()}
   def submit(params) do
     case submit_with_queue_status(params) do
-      {:error, {reason, _queue_has_pending}} when reason in [:draining, :full, :fenced] ->
+      {:error, {reason, _queue_has_pending}} when reason in [:draining, :full, :fenced, :too_large] ->
         {:error, reason}
 
       other ->
@@ -435,8 +435,8 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   end
 
   @doc """
-  Same as `submit/1`, except `:draining`, `:full`, and `:fenced` refusals return
-  `{:error, {:draining | :full | :fenced, queue_has_pending}}` so Stage 2 callers know
+  Same as `submit/1`, except `:draining`, `:full`, `:fenced`, and `:too_large` refusals return
+  `{:error, {:draining | :full | :fenced | :too_large, queue_has_pending}}` so Stage 2 callers know
   whether the queue partition still holds pending items before deciding
   whether direct fallback would violate §4.4 per-identity FIFO order.
   """
@@ -453,7 +453,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
            {:ok, key, origin} <- effective_key(arguments),
            :ok <- check_draining_for_origin(origin, queue_key),
            {:ok, canonical} <- canonical(arguments),
-           :ok <- check_size(canonical),
+           :ok <- check_size_for_queue(canonical, queue_key),
            {:ok, content} <- canonical(Map.drop(arguments, @not_content)) do
         id =
           case origin do
@@ -507,6 +507,23 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   end
 
   defp check_draining_for_origin(:caller, _queue_key), do: :ok
+
+  defp check_size_for_queue(canonical, queue_key) do
+    case check_size(canonical) do
+      :ok ->
+        :ok
+
+      {:error, :too_large} ->
+        has_pending =
+          try do
+            Journal.queue_has_pending?(@journal, queue_key)
+          catch
+            :exit, _ -> true
+          end
+
+        {:error, {:too_large, has_pending}}
+    end
+  end
 
   defp append(attrs, origin, retry? \\ true) do
     case Journal.submit_append(@journal, attrs) do

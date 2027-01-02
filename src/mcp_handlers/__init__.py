@@ -233,7 +233,7 @@ async def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]]) -> Seque
         )
 
     async def _answer():
-        if handoff_enabled() and isinstance(arguments, dict) and "kwargs" not in arguments:
+        if handoff_enabled() and isinstance(arguments, dict):
             return await maybe_handoff_checkin(
                 tool_name=name,
                 arguments=arguments,
