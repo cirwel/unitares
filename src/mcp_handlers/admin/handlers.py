@@ -798,7 +798,12 @@ async def handle_cleanup_stale_locks(arguments: Dict[str, Any]) -> Sequence[Text
     except Exception as e:
         return [error_response(f"Error cleaning stale locks: {str(e)}")]
 
-@mcp_tool("get_workspace_health", timeout=20.0)
+@mcp_tool(
+    "get_workspace_health",
+    timeout=20.0,
+    deprecated=True,
+    superseded_by="admin",
+)
 async def handle_get_workspace_health(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Handle get_workspace_health tool - comprehensive workspace health status"""
     from src.workspace_health import get_workspace_health

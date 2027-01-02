@@ -2373,32 +2373,40 @@ def _attach_response_size(
         current = _mode_in_effect(friendly_name, arguments, payload)
         reduce_with = None
         if friendly_name == "search_shared_memory":
-            # Name only levers that shrink this response. Outside full mode
-            # normalize_compact_search_details already forces
-            # include_details=false, so it can matter only in full.
-            open_one = (
-                "open one discovery with knowledge(action='details', "
-                "discovery_id='...')"
-            )
-            if current == "full":
-                # Name include_details=false only when details are actually
-                # inline in this response, whether the caller asked for them
-                # or the handler auto-included them for 1-3 results
-                # (_resolve_detail_inclusion).
-                discoveries = (payload or {}).get("discoveries") or []
-                details_inline = any(
-                    isinstance(d, dict) and d.get("details") for d in discoveries
-                )
-                levers = (
-                    "include_details=false, response_mode='lean' or a lower limit"
-                    if details_inline
-                    else "response_mode='lean' or a lower limit"
-                )
-                reduce_with = f"Use {levers}; {open_one}."
-            elif current == "compact":
-                reduce_with = f"Use response_mode='lean'; {open_one}."
+            if isinstance((payload or {}).get("discovery"), dict):
+                # Single-finding detail lookup: never suggest lowering search
+                # `limit` or re-opening one discovery. Only full mode duplicates
+                # the record under raw_governance.
+                if current == "full":
+                    reduce_with = (
+                        "Use response_mode='lean' to omit the duplicate raw_governance copy."
+                    )
             else:
-                reduce_with = f"{open_one[0].upper()}{open_one[1:]}."
+                # Name only levers that shrink this response. Outside full mode
+                # normalize_compact_search_details already forces
+                # include_details=false, so it can matter only in full.
+                open_one = (
+                    "open one discovery with search_shared_memory(discovery_id='...')"
+                )
+                if current == "full":
+                    # Name include_details=false only when details are actually
+                    # inline in this response, whether the caller asked for them
+                    # or the handler auto-included them for 1-3 results
+                    # (_resolve_detail_inclusion).
+                    discoveries = (payload or {}).get("discoveries") or []
+                    details_inline = any(
+                        isinstance(d, dict) and d.get("details") for d in discoveries
+                    )
+                    levers = (
+                        "include_details=false, response_mode='lean' or a lower limit"
+                        if details_inline
+                        else "response_mode='lean' or a lower limit"
+                    )
+                    reduce_with = f"Use {levers}; {open_one}."
+                elif current == "compact":
+                    reduce_with = f"Use response_mode='lean'; {open_one}."
+                else:
+                    reduce_with = f"{open_one[0].upper()}{open_one[1:]}."
         elif friendly_name == "sync_state" and current == "full":
             reduce_with = (
                 "Use response_mode='compact' for routine check-ins or 'mirror' "

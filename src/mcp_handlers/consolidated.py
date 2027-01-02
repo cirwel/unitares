@@ -450,6 +450,7 @@ handle_dialectic = action_router(
         "thesis": handle_submit_thesis,
         "antithesis": handle_submit_antithesis,
         "synthesis": handle_submit_synthesis,
+        "record_external_verdict": handle_submit_consult,
         "consult": handle_submit_consult,
         "reassign": handle_reassign_reviewer,
         "reconcile_effect": handle_reconcile_resolution_effect,
@@ -473,7 +474,7 @@ handle_dialectic = action_router(
         "dialectic(action='request', issue_description='Agent stuck in loop')",
         "dialectic(action='thesis', session_id='abc123', root_cause='...', proposed_conditions=[...])",
         "dialectic(action='synthesis', session_id='abc123', agrees=True, reasoning='...', proposed_conditions=[...])",
-        "dialectic(action='consult', session_id='abc123', reasoning='...', agrees=False, reviewer_provenance={'backend': 'codex-cli', 'consult_source': '...'})",
+        "dialectic(action='record_external_verdict', session_id='abc123', reasoning='...', agrees=False, reviewer_provenance={'backend': 'codex-cli', 'consult_source': '...'})",
         "dialectic(action='reconcile_effect', session_id='abc123')",
     ],
     # The flat schema takes all 31 parameters on every action, so a call can
