@@ -1567,5 +1567,36 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
                  "response_text" => "idle report"
                })
     end
+
+    test "503 intake_fenced reports queue_has_pending per queue_key", %{parent: parent, dir: dir} do
+      on(dir)
+      start(parent, deliver: fn _ -> {:error, :failed_connect} end)
+
+      # Queue one pending item for agent-fenced-busy, then fence the journal.
+      assert {202, _} =
+               submit("agent-fenced-busy", %{
+                 "client_session_id" => "s-fb",
+                 "idempotency_key" => "k-fb-1",
+                 "response_text" => "held behind fence"
+               })
+
+      CheckinIntake.stop_under(parent)
+      File.write!(Path.join(dir, "checkin-intake.fenced"), "gap")
+      capture_log(fn -> start(parent, deliver: fn _ -> {:error, :failed_connect} end) end)
+
+      assert {503, %{"error" => "intake_fenced", "queue_has_pending" => true}} =
+               submit("agent-fenced-busy", %{
+                 "client_session_id" => "s-fb",
+                 "idempotency_key" => "k-fb-2",
+                 "response_text" => "blocked behind held item"
+               })
+
+      assert {503, %{"error" => "intake_fenced", "queue_has_pending" => false}} =
+               submit("agent-fenced-idle", %{
+                 "client_session_id" => "s-fi",
+                 "idempotency_key" => "k-fi-1",
+                 "response_text" => "idle queue while fenced"
+               })
+    end
   end
 end

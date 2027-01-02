@@ -426,7 +426,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   @spec submit(map()) :: {:ok, map()} | {:error, term()}
   def submit(params) do
     case submit_with_queue_status(params) do
-      {:error, {reason, _queue_has_pending}} when reason in [:draining, :full] ->
+      {:error, {reason, _queue_has_pending}} when reason in [:draining, :full, :fenced] ->
         {:error, reason}
 
       other ->
@@ -435,8 +435,8 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   end
 
   @doc """
-  Same as `submit/1`, except `:draining` and `:full` refusals return
-  `{:error, {:draining | :full, queue_has_pending}}` so Stage 2 callers know
+  Same as `submit/1`, except `:draining`, `:full`, and `:fenced` refusals return
+  `{:error, {:draining | :full | :fenced, queue_has_pending}}` so Stage 2 callers know
   whether the queue partition still holds pending items before deciding
   whether direct fallback would violate §4.4 per-identity FIFO order.
   """
@@ -551,8 +551,11 @@ defmodule UnitaresLeasePlane.CheckinIntake do
           do: append(attrs, origin, false),
           else: {:error, {:full, true}}
 
+      {:error, {:integrity, has_pending}} ->
+        {:error, {:fenced, has_pending}}
+
       {:error, :integrity} ->
-        {:error, :fenced}
+        {:error, {:fenced, true}}
 
       {:error, _reason} ->
         {:error, :unavailable}

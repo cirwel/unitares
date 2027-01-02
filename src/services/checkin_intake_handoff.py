@@ -226,13 +226,62 @@ class DeliveryWaiterRegistry:
         max_completed: int = 2000,
         completed_ttl_s: float = 900.0,
         early_result_ttl_s: float = 30.0,
+        max_pending_agents: int = 4096,
+        pending_ttl_s: float = 14400.0,
     ) -> None:
         self._waiters: dict[tuple[str, str, str], list[asyncio.Future[Any]]] = {}
         self._early_results: OrderedDict[tuple[str, str, str], tuple[Any, float]] = OrderedDict()
         self._timings: OrderedDict[tuple[str, str], DeliveryTiming] = OrderedDict()
+        self._pending_by_agent: OrderedDict[str, dict[str, float]] = OrderedDict()
         self._max_completed = max_completed
         self._completed_ttl_s = completed_ttl_s
         self._early_result_ttl_s = early_result_ttl_s
+        self._max_pending_agents = max_pending_agents
+        self._pending_ttl_s = pending_ttl_s
+
+    def mark_pending(self, agent_uuid: str, idempotency_key: str) -> None:
+        now = time.monotonic()
+        keys = self._pending_by_agent.get(agent_uuid)
+        if keys is None:
+            keys = {}
+            self._pending_by_agent[agent_uuid] = keys
+        keys[idempotency_key] = now
+        self._pending_by_agent.move_to_end(agent_uuid)
+        self._prune_pending(now)
+
+    def clear_pending(self, agent_uuid: str, idempotency_key: str) -> None:
+        keys = self._pending_by_agent.get(agent_uuid)
+        if not keys:
+            return
+        keys.pop(idempotency_key, None)
+        if not keys:
+            self._pending_by_agent.pop(agent_uuid, None)
+
+    def clear_agent_pending(self, agent_uuid: str) -> None:
+        self._pending_by_agent.pop(agent_uuid, None)
+
+    def has_other_pending(
+        self, agent_uuid: str, *, exclude_key: str | None = None
+    ) -> bool:
+        now = time.monotonic()
+        self._prune_pending(now)
+        keys = self._pending_by_agent.get(agent_uuid)
+        if not keys:
+            return False
+        return any(k != exclude_key for k in keys)
+
+    def _prune_pending(self, now: float) -> None:
+        stale_agents: list[str] = []
+        for aid, keys in self._pending_by_agent.items():
+            expired = [k for k, ts in keys.items() if now - ts > self._pending_ttl_s]
+            for k in expired:
+                keys.pop(k, None)
+            if not keys:
+                stale_agents.append(aid)
+        for aid in stale_agents:
+            self._pending_by_agent.pop(aid, None)
+        while len(self._pending_by_agent) > self._max_pending_agents:
+            self._pending_by_agent.popitem(last=False)
 
     def register(
         self, agent_uuid: str, idempotency_key: str, content_digest: str
@@ -266,6 +315,7 @@ class DeliveryWaiterRegistry:
     ) -> int:
         """Resolve all waiting callers for ``(agent_uuid, idempotency_key, content_digest)``."""
         key = (agent_uuid, idempotency_key, content_digest)
+        self.clear_pending(agent_uuid, idempotency_key)
         normalized = _normalize_waiter_result(result)
         now = time.monotonic()
         self._early_results[key] = (normalized, now)
@@ -353,6 +403,7 @@ class DeliveryWaiterRegistry:
         self._waiters.clear()
         self._early_results.clear()
         self._timings.clear()
+        self._pending_by_agent.clear()
 
 
 _registry = DeliveryWaiterRegistry()
@@ -496,6 +547,11 @@ def prepare_authenticated_intake_delivery(
             reason=verification.reason,
         )
         if verification.claims is not None and not receipt_only:
+            if verification.error_code == "DELIVERY_GRANT_EXPIRED":
+                _registry.clear_pending(
+                    verification.claims.agent_uuid,
+                    verification.claims.idempotency_key,
+                )
             _registry.complete(
                 verification.claims.agent_uuid,
                 verification.claims.idempotency_key,
@@ -1094,6 +1150,16 @@ async def resolve_caller_without_pg(
             ):
                 canonical_csid = norm_x
 
+        # Converting a header-derived non-agent session key (`mcp:*` or
+        # `X-Session-ID`) into an explicit `client_session_id` on BEAM replay
+        # would cause `derive_session_key` (session.py:1261) to append
+        # `:{model_family}` whenever `model_type` is present in arguments.
+        # Route directly so original header derivation semantics hold.
+        if canonical_csid and not canonical_csid.startswith("agent-"):
+            arg_model = normalize_pin_model_type(arguments.get("model_type"), None)
+            if arg_model and not canonical_csid.endswith(f":{arg_model}"):
+                return None
+
     if canonical_csid:
         session_uuid = await _lookup_session_cache_without_pg(canonical_csid)
 
@@ -1559,6 +1625,7 @@ async def maybe_handoff_checkin(
         started = time.monotonic()
 
         waiter = _registry.register(agent_uuid, effective_key, content_digest)
+        _registry.mark_pending(agent_uuid, effective_key)
         try:
             status, body, err = await asyncio.to_thread(
                 submit_fn,
@@ -1572,6 +1639,7 @@ async def maybe_handoff_checkin(
             # Explicit content conflict MUST take precedence over any waiter state
             # so a concurrent conflicting submission never inherits another report's reply.
             if status == 409 and isinstance(body, dict) and body.get("error") == "key_conflict":
+                _registry.clear_pending(agent_uuid, effective_key)
                 _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
                 return make_grant_error_reply(
                     "This idempotency key is already bound to different submitted check-in content.",
@@ -1590,32 +1658,6 @@ async def maybe_handoff_checkin(
                     alias_response_mode=alias_response_mode,
                 )
 
-            # §4.4 FIFO ordering invariant: when BEAM is draining or full and this
-            # identity still has pending items in the journal (or queue_has_pending
-            # is not explicitly False), never jump ahead via direct execution.
-            if (
-                status == 503
-                and isinstance(body, dict)
-                and body.get("error") in ("intake_draining", "intake_full")
-                and body.get("queue_has_pending") is not False
-            ):
-                _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
-                _rate_limited_warning(
-                    "checkin intake backpressured (%s) while queue has pending items; "
-                    "refusing out-of-order direct bypass",
-                    body.get("error"),
-                )
-                return make_grant_error_reply(
-                    (
-                        "Check-in intake is backpressured while an earlier check-in for this "
-                        "identity is still pending; retry after the pending check-in settles "
-                        "to preserve check-in order."
-                    ),
-                    error_code="CHECKIN_INTAKE_BACKPRESSURE",
-                    error_category="dependency_error",
-                    reason=str(body.get("error")),
-                )
-
             # Require BEAM's durable 202 sync ack BEFORE returning any pending receipt.
             if (
                 status != 202
@@ -1625,29 +1667,102 @@ async def maybe_handoff_checkin(
                 or not body["intake_id"]
             ):
                 _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
-                _release_rate_charge()
-                # On any ambiguous failure (transport error, 5xx including
-                # 503 intake_unavailable, or malformed 202), keep the fixed key so
-                # PG deduplicates if BEAM actually wrote the record to disk_log.
-                if err is not None or status == 202 or (status is not None and status >= 500):
-                    arguments["idempotency_key"] = effective_key
-                if err is not None:
+                beam_error = body.get("error") if isinstance(body, dict) else None
+                has_other_pending = _registry.has_other_pending(
+                    agent_uuid, exclude_key=effective_key
+                )
+
+                # §4.4 FIFO ordering invariant: only fail open to direct execution
+                # when we have affirmative evidence that no earlier report for this
+                # identity remains queued in BEAM:
+                # 1. BEAM intake is off / not running (404 or intake_not_running).
+                # 2. BEAM explicitly proved queue_has_pending == False on
+                #    intake_draining / intake_full / intake_fenced.
+                # 3. BEAM is unreachable (ConnectionRefused) or returned 202
+                #    stored=False AND this process has no earlier pending item for
+                #    this identity.
+                # All other failures (queue_has_pending != False, intake_unavailable,
+                # 5xx, transport timeouts, or any failure while an earlier report
+                # for this identity is pending) refuse direct bypass with retryable
+                # CHECKIN_INTAKE_BACKPRESSURE so later reports never overtake earlier ones.
+                intake_off = (status == 404) or (
+                    status == 503 and beam_error == "intake_not_running"
+                )
+                beam_proved_empty = (
+                    status == 503
+                    and beam_error in ("intake_draining", "intake_full", "intake_fenced")
+                    and isinstance(body, dict)
+                    and body.get("queue_has_pending") is False
+                )
+                conn_refused = err is not None and "ConnectionRefused" in err
+                explicit_not_stored = (
+                    status == 202
+                    and isinstance(body, dict)
+                    and body.get("stored") is False
+                )
+
+                if intake_off:
+                    _registry.clear_agent_pending(agent_uuid)
+                    _release_rate_charge()
                     _rate_limited_warning(
-                        "checkin intake submit failed (%s); falling back to direct execution",
-                        err,
-                    )
-                else:
-                    _rate_limited_warning(
-                        "checkin intake submit refused (HTTP %s); falling back to direct execution",
+                        "checkin intake is off/not running (HTTP %s); falling back to direct execution",
                         status,
                     )
-                return await direct_execute()
+                    return await direct_execute()
+
+                if beam_proved_empty or ((conn_refused or explicit_not_stored) and not has_other_pending):
+                    _registry.clear_pending(agent_uuid, effective_key)
+                    _release_rate_charge()
+                    if err is not None:
+                        _rate_limited_warning(
+                            "checkin intake submit failed (%s); falling back to direct execution",
+                            err,
+                        )
+                    else:
+                        _rate_limited_warning(
+                            "checkin intake submit refused (HTTP %s, %s); falling back to direct execution",
+                            status,
+                            beam_error or "not_stored",
+                        )
+                    return await direct_execute()
+
+                # Do NOT bypass directly to PG; preserve §4.4 per-identity FIFO order.
+                # Keep effective_key marked pending only if the failure was ambiguous
+                # (BEAM may have persisted it); clear if BEAM definitely refused it.
+                definite_refusal = (
+                    beam_error in ("intake_draining", "intake_full", "intake_fenced")
+                    or explicit_not_stored
+                    or conn_refused
+                    or (status is not None and 400 <= status < 500)
+                )
+                if definite_refusal:
+                    _registry.clear_pending(agent_uuid, effective_key)
+                reason_code = (
+                    str(beam_error)
+                    if isinstance(beam_error, str) and beam_error
+                    else ("intake_transport_error" if err is not None else f"intake_http_{status}")
+                )
+                _rate_limited_warning(
+                    "checkin intake backpressured/ambiguous (%s); refusing out-of-order direct bypass",
+                    reason_code,
+                )
+                return make_grant_error_reply(
+                    (
+                        "Check-in intake cannot guarantee an empty queue for this identity "
+                        "after a backpressured or ambiguous submit; retry after pending "
+                        "check-ins settle to preserve check-in order."
+                    ),
+                    error_code="CHECKIN_INTAKE_BACKPRESSURE",
+                    error_category="dependency_error",
+                    reason=reason_code,
+                )
 
             # Duplicate key already settled (or just completed in Python before BEAM's
             # Journal.settle finished): return immediately without waiting 5 s.
             if body.get("duplicate") is True:
                 recent = _registry.get_recent_result(agent_uuid, effective_key, content_digest)
                 if recent is not None:
+                    _registry.clear_pending(agent_uuid, effective_key)
                     _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
                     return await _maybe_wrap_sync_state_reply(
                         tool_name,
@@ -1656,6 +1771,7 @@ async def maybe_handoff_checkin(
                         alias_response_mode=alias_response_mode,
                     )
                 if body.get("already_settled") is True:
+                    _registry.clear_pending(agent_uuid, effective_key)
                     _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
                     _release_rate_charge()
                     arguments["idempotency_key"] = effective_key

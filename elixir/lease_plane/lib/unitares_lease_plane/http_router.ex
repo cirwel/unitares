@@ -736,7 +736,7 @@ defmodule UnitaresLeasePlane.HTTPRouter do
         {:error, :key_conflict} ->
           json(conn, 409, %{ok: false, error: "key_conflict"})
 
-        {:error, {reason, queue_has_pending}} when reason in [:draining, :full] ->
+        {:error, {reason, queue_has_pending}} when reason in [:draining, :full, :fenced] ->
           json(conn, 503, %{
             ok: false,
             error: "intake_" <> Atom.to_string(reason),

@@ -678,6 +678,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
         {:reply, reply, state}
 
+      {:error, :integrity} ->
+        reply =
+          if with_meta?,
+            do: {:error, {:integrity, pending_for_queue?(state, attrs.queue_key)}},
+            else: {:error, :integrity}
+
+        {:reply, reply, state}
+
       {:error, _} = err ->
         {:reply, err, state}
     end
@@ -721,8 +729,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
         {:reply, reply, state}
 
-      {:error, _} = err ->
-        {:reply, err, state}
+      {:error, :integrity} ->
+        reply =
+          if with_meta?,
+            do: {:error, {:integrity, pending_for_queue?(state, attrs.queue_key)}},
+            else: {:error, :integrity}
+
+        {:reply, reply, state}
     end
   end
 

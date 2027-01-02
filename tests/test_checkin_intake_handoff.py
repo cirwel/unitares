@@ -374,7 +374,8 @@ async def test_deadline_elapsed_returns_section_4_5_receipt_and_late_delivery_en
         (None, None, "ConnectionRefusedError"),
         (503, {"ok": False, "error": "intake_draining", "queue_has_pending": False}, None),
         (503, {"ok": False, "error": "intake_full", "queue_has_pending": False}, None),
-        (503, {"ok": False, "error": "intake_fenced"}, None),
+        (503, {"ok": False, "error": "intake_fenced", "queue_has_pending": False}, None),
+        (503, {"ok": False, "error": "intake_not_running"}, None),
         (404, {"ok": False, "error": "not_found"}, None),
         # Astra invariant: 202 without stored=true is NOT durable ack!
         (202, {"ok": True, "stored": False, "intake_id": "k-bad"}, None),
@@ -1992,6 +1993,167 @@ def test_delivery_restores_original_caller_transport_provenance_for_s22_without_
             transport_provenance={"diagnostic_reader": "true"},
         )
     assert verify_delivery_grant(grant, arguments=args).ok is True
+
+
+@pytest.mark.asyncio
+async def test_header_derived_mcp_and_x_session_with_model_type_falls_back_to_prevent_delivery_rescoping(
+    monkeypatch,
+):
+    """Regression for Codex P1: header-derived non-agent session keys (Mcp-Session-Id,
+    X-Session-ID) must not be converted into explicit client_session_id when model_type
+    would cause derive_session_key (session.py:1261) to append ':{model}' on delivery."""
+    async def _hit(_csid: str):
+        return "uuid-hdr-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+
+    # 1. Mcp-Session-Id + model_type="claude-sonnet-4" -> falls back honestly (returns None).
+    res_mcp_mt = await resolve_caller_without_pg(
+        {"model_type": "claude-sonnet-4"},
+        signals=SessionSignals(transport="mcp", mcp_session_id="session1"),
+    )
+    assert res_mcp_mt is None
+
+    # 2. X-Session-ID (non-agent) + model_type="claude-sonnet-4" -> falls back honestly.
+    res_x_mt = await resolve_caller_without_pg(
+        {"model_type": "claude-sonnet-4"},
+        signals=SessionSignals(transport="rest", x_session_id="custom-sess-1"),
+    )
+    assert res_x_mt is None
+
+    # 3. Mcp-Session-Id WITHOUT model_type (even with Claude UA, scrubbed during delivery identity) -> eligible!
+    res_mcp_ok = await resolve_caller_without_pg(
+        {},
+        signals=SessionSignals(
+            transport="mcp", mcp_session_id="session1", user_agent="Claude-Desktop/1.0"
+        ),
+    )
+    assert res_mcp_ok == ("uuid-hdr-1", "session_cache", "mcp:session1")
+
+    # 4. X-Session-ID starting with "agent-" + model_type -> never scoped by session.py -> eligible!
+    res_x_agent = await resolve_caller_without_pg(
+        {"model_type": "claude-sonnet-4"},
+        signals=SessionSignals(transport="rest", x_session_id="agent-hdr-1234"),
+    )
+    assert res_x_agent == ("uuid-hdr-1", "session_cache", "agent-hdr-1234")
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_fenced_and_pending_queue_failures_never_overtake_queued_report(
+    monkeypatch,
+):
+    """Regression for Codex P1 (§4.4): transport timeout, intake_unavailable, intake_fenced
+    with queue_has_pending!=False, and any failure while report A is pending must refuse
+    direct bypass (CHECKIN_INTAKE_BACKPRESSURE) instead of overtaking report A."""
+    env = _base_env(deadline_ms=60)
+
+    async def _hit(_csid: str):
+        return "uuid-fifo-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+
+    # 1. Queue report A -> 202 stored=True, times out to accepted_pending (stays pending).
+    res_a = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={
+            "response_text": "report A",
+            "client_session_id": "agent-fifo-1",
+            "idempotency_key": "k-fifo-A",
+        },
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("should-not-bypass")),
+        submit_fn=lambda **kw: (
+            202,
+            {
+                "ok": True,
+                "stored": True,
+                "intake_id": "k-fifo-A-id",
+                "idempotency_key": "k-fifo-A",
+                "received_at": kw["received_at"],
+                "duplicate": False,
+                "already_settled": False,
+            },
+            None,
+        ),
+        environ=env,
+    )
+    assert json.loads(res_a[0].text)["status"] == "accepted_pending"
+
+    # 2. While report A is pending, report B hitting ConnectionRefused, timeout,
+    #    intake_unavailable, intake_fenced(queue_has_pending=True), or 202 stored=False
+    #    MUST NOT bypass directly to PG!
+    direct_called = False
+
+    async def _direct():
+        nonlocal direct_called
+        direct_called = True
+        return _ok_reply("cp-direct-after-clear")
+
+    for bad_resp in [
+        (None, None, "ConnectionRefusedError"),
+        (None, None, "TimeoutError"),
+        (503, {"ok": False, "error": "intake_unavailable"}, None),
+        (503, {"ok": False, "error": "intake_fenced", "queue_has_pending": True}, None),
+        (503, {"ok": False, "error": "intake_fenced"}, None),
+        (202, {"ok": True, "stored": False, "intake_id": "k-bad"}, None),
+    ]:
+        res_b = await maybe_handoff_checkin(
+            tool_name="process_agent_update",
+            arguments={
+                "response_text": "report B",
+                "client_session_id": "agent-fifo-1",
+                "idempotency_key": "k-fifo-B",
+            },
+            direct_execute=_direct,
+            submit_fn=lambda **_kw: bad_resp,
+            environ=env,
+        )
+        body_b = json.loads(res_b[0].text)
+        assert body_b["error_code"] == "CHECKIN_INTAKE_BACKPRESSURE", bad_resp
+        assert body_b["error_category"] == "dependency_error"
+    assert direct_called is False
+
+    # 3. Even with an empty local registry, ambiguous TimeoutError or intake_unavailable
+    #    refuses direct bypass (BEAM may still hold a pre-restart report!).
+    get_delivery_registry().clear()
+    for ambiguous_resp in [
+        (None, None, "TimeoutError"),
+        (503, {"ok": False, "error": "intake_unavailable"}, None),
+        (503, {"ok": False, "error": "intake_fenced"}, None),
+    ]:
+        res_c = await maybe_handoff_checkin(
+            tool_name="process_agent_update",
+            arguments={
+                "response_text": "report C",
+                "client_session_id": "agent-fifo-1",
+                "idempotency_key": "k-fifo-C",
+            },
+            direct_execute=_direct,
+            submit_fn=lambda **_kw: ambiguous_resp,
+            environ=env,
+        )
+        assert json.loads(res_c[0].text)["error_code"] == "CHECKIN_INTAKE_BACKPRESSURE"
+    assert direct_called is False
+
+    # 4. Once BEAM affirmatively confirms queue_has_pending=False on intake_fenced,
+    #    direct fallback succeeds cleanly!
+    res_d = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={
+            "response_text": "report D",
+            "client_session_id": "agent-fifo-1",
+            "idempotency_key": "k-fifo-D",
+        },
+        direct_execute=_direct,
+        submit_fn=lambda **_kw: (
+            503,
+            {"ok": False, "error": "intake_fenced", "queue_has_pending": False},
+            None,
+        ),
+        environ=env,
+    )
+    assert direct_called is True
+    assert json.loads(res_d[0].text)["checkpoint"]["checkpoint_id"] == "cp-direct-after-clear"
+
 
 
 
