@@ -297,6 +297,7 @@ ordinary install does not need them.
 | `UNITARES_SEQUENTIAL_CALIBRATION_STATE` | `None (no reader fallback)` | — | src/sequential_calibration.py |
 | `UNITARES_SERVER_LOCK_FILE` | `'.mcp_server.lock'` | Resolve the server PID/lock path or use the repo-local data path | src/process_management.py |
 | `UNITARES_SERVER_PID_FILE` | `'.mcp_server.pid'` | Resolve the server PID/lock path or use the repo-local data path | src/process_management.py |
+| `UNITARES_SERVER_URL` | `''` | Base URL of an external or remote UNITARES server for diagnostics | src/local_install.py |
 | `UNITARES_SESSION_FINGERPRINT_CHECK` | varies: `'log'` (config/governance_config.py:1717); `SESSION_FINGERPRINT_CHECK_MODE` (config/governance_config.py:1728) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_SESSION_MIRROR_APPLY` | `''` | Whether the resolver READS the PostgreSQL session mirror as a source of truth (UNITARES_SESSION_MIRROR_APPLY) | config/governance_config.py |
 | `UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT` | `'1'` | Return True when a caller-stated confidence is kept out of the estimator | src/confidence.py |

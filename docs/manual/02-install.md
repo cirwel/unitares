@@ -21,8 +21,9 @@ this machine on port 8767, however it was installed, agents join that one. If it
 runs on another port, set `UNITARES_LOCAL_PORT` to that port in each agent's
 entry; otherwise they start a second server with its own data.
 
-Use `uvx unitares status` to find your settings and dashboard while the server
-is running. `uvx unitares stop` stops the local server and keeps your data.
+Use `uvx unitares status` for settings and dashboard, `uvx unitares stop` to
+stop without losing data, or `uvx --from . unitares doctor` for read-only
+diagnostics.
 
 ### What your version supports
 

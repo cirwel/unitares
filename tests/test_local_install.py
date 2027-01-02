@@ -883,9 +883,10 @@ def test_help_lists_the_commands_a_user_can_type(capsys):
 
     assert exit_info.value.code == 0
     text = capsys.readouterr().out
-    assert "{status,stop,connect}" in text
+    assert "{status,stop,connect,doctor}" in text
     assert "stop the server and keep your data" in " ".join(text.split())
     assert "detect installed agents" in " ".join(text.split())
+    assert "registration, reachability, auth, trust, enforcement" in " ".join(text.split())
     assert "serve" not in text.replace(",", " ").replace("{", " ").replace("}", " ").split()
 
 
@@ -1193,6 +1194,9 @@ def _fake_tools(tmp_path, monkeypatch, listings: dict[str, str]) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path / "user"))  # So _home(tmp_path) is the default data folder.
     monkeypatch.delenv("UNITARES_LOCAL_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("LEASE_PLANE_BEARER_TOKEN", raising=False)
     monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
     return calls
 
@@ -1765,6 +1769,997 @@ def test_connect_non_tty_and_unhealthy_status_never_consume_first_welcome(tmp_pa
     out = capsys.readouterr().out
     assert "To set up by hand:" in out
     assert "opencode mcp add --global unitares --" in out
+
+    # Interactive connect that attempts `mcp add` and fails (or OpenCode no-ops) MUST exit 1.
+    fail_dir = tmp_path / "connect_fail"
+    fail_dir.mkdir()
+    fail_calls = _fake_tools(fail_dir, monkeypatch, {"opencode": json.dumps([])})
+    (fail_dir / "bin" / "opencode").write_text(
+        f'#!/bin/sh\necho "opencode $*" >> "{fail_calls}"\n'
+        'if [ "$2" = config ]; then echo "[]"; fi\nexit 0\n'
+    )
+    (fail_dir / "bin" / "opencode").chmod(0o755)
+    _answers(monkeypatch, "y")
+    monkeypatch.setattr(local_install.sys.stdin, "isatty", lambda: True)
+    assert local_install.cli_main(["connect"]) == 1
+    assert "OpenCode: could not confirm the unitares launch command. Check opencode.json." in capsys.readouterr().out
+
+
+def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_plugin_healthy(
+    tmp_path, monkeypatch, capsys
+):
+    # Healthy verified Claude plugin + standard user-scoped manual `unitares` ->
+    # captures exact original command/env via `mcp get`, removes on consent,
+    # re-checks, and prints the exact restore command.
+    state = tmp_path / "removed"
+    calls = tmp_path / "calls"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    orig_uvx = str(bin_dir / "uvx")
+    orig_home = _home(tmp_path).resolve()
+    (bin_dir / "uvx").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "uvx").chmod(0o755)
+    (bin_dir / "claude").write_text(
+        f'#!/bin/sh\necho "claude $*" >> "{calls}"\n'
+        'if [ "$2" = get ]; then\n'
+        '  printf "unitares:\\n"\n'
+        '  printf "  Scope: User config (available in all your projects)\\n"\n'
+        '  printf "  Type: stdio\\n"\n'
+        f'  printf "  Command: {orig_uvx}\\n"\n'
+        '  printf "  Args: unitares\\n"\n'
+        '  printf "  Environment:\\n"\n'
+        '  printf "    UNITARES_LOCAL_PORT=8767\\n"\n'
+        f'  printf "    UNITARES_LOCAL_HOME={orig_home}\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$2" = remove ]; then\n'
+        f'  : > "{state}"\n'
+        '  exit 0\n'
+        'fi\n'
+        f'if [ -f "{state}" ]; then\n'
+        '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        'else\n'
+        '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        f'  printf "unitares: {orig_uvx} unitares - - Not checked\\n"\n'
+        'fi\n'
+    )
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
+    # Pressing Enter on `[y/N]` MUST default to No and leave the manual entry intact.
+    asked_default = _answers(monkeypatch, "")
+    local_install._welcome(orig_home, 8767, offer_missing=True, interactive=True, record_welcome=False)
+    assert asked_default == ["Remove the duplicate manual `unitares` entry from Claude Code? [y/N]"]
+    assert not state.exists()
+    assert "To remove duplicate entries by hand" in capsys.readouterr().out
+
+    asked = _answers(monkeypatch, "y")
+
+    local_install._welcome(orig_home, 8767, offer_missing=True, interactive=True, record_welcome=False)
+
+    out = capsys.readouterr().out
+    assert asked == ["Remove the duplicate manual `unitares` entry from Claude Code? [y/N]"]
+    assert "duplicate entries (plugin:unitares-governance:unitares, unitares)" in out
+    assert "does not start UNITARES after a reboot" in out
+    assert "removed duplicate manual entry" in out
+    # Restore command preserves the original entry's port and home!
+    assert (
+        f"To restore it: claude mcp add unitares --scope user -e UNITARES_LOCAL_PORT=8767 "
+        f"-e UNITARES_LOCAL_HOME={orig_home} -- {orig_uvx} unitares"
+    ) in out
+    assert any("claude mcp remove unitares -s user" in line for line in _calls(calls))
+
+    # Manual entry pointing to a DIFFERENT port (18767 vs plugin 8767) MUST NOT be auto-removed.
+    diff_port_dir = tmp_path / "diff_port"
+    diff_port_dir.mkdir()
+    diff_calls = _fake_tools(diff_port_dir, monkeypatch, {"claude": ""})
+    (diff_port_dir / "bin" / "claude").write_text(
+        f'#!/bin/sh\necho "claude $*" >> "{diff_calls}"\n'
+        'if [ "$2" = get ]; then\n'
+        '  printf "unitares:\\n  Scope: User config\\n  Type: stdio\\n'
+        f'  Command: {orig_uvx}\\n  Args: unitares\\n  Environment:\\n    UNITARES_LOCAL_PORT=18767\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        f'printf "unitares: {orig_uvx} unitares - - Not checked\\n"\n'
+    )
+    (diff_port_dir / "bin" / "claude").chmod(0o755)
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(diff_port_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    assert "different server/store" in capsys.readouterr().out
+    assert not any("remove" in line for line in _calls(diff_calls))
+
+    # Custom manual entry (e.g. HTTP URL or custom auth env) MUST NOT be auto-removed.
+    custom_dir = tmp_path / "custom_manual"
+    custom_dir.mkdir()
+    custom_calls = _fake_tools(custom_dir, monkeypatch, {
+        "claude": (
+            "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\n"
+            "unitares: https://custom.example/mcp/ (HTTP) - ✔ Connected\n"
+        ),
+    })
+    (custom_dir / "bin" / "claude").write_text(
+        f'#!/bin/sh\necho "claude $*" >> "{custom_calls}"\n'
+        'if [ "$2" = get ]; then\n'
+        '  printf "unitares:\\n  Scope: User config\\n  Type: http\\n  URL: https://custom.example/mcp/\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        'printf "unitares: https://custom.example/mcp/ (HTTP) - ✔ Connected\\n"\n'
+    )
+    (custom_dir / "bin" / "claude").chmod(0o755)
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(custom_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    assert "custom or unreadable settings" in capsys.readouterr().out
+    assert not any("remove" in line for line in _calls(custom_calls))
+
+    # Codex duplicate has no positive reachability proof from `codex mcp list --json` ->
+    # MUST NOT offer automatic removal (only advises verifying plugin first).
+    codex_dir = tmp_path / "codex_dup"
+    codex_dir.mkdir()
+    codex_calls = _fake_tools(codex_dir, monkeypatch, {
+        "codex": json.dumps([
+            {"name": "unitares-governance", "enabled": True, "transport": {"type": "streamable_http", "url": "http://localhost:8767/mcp/"}},
+            {"name": "unitares", "enabled": True, "transport": {"type": "stdio", "command": "uvx", "args": ["unitares"]}},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(codex_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    codex_out = capsys.readouterr().out
+    assert "keep the working manual entry until the plugin entry is verified reachable" in codex_out
+    assert "codex mcp remove unitares" in codex_out
+    assert not any("remove" in line for line in _calls(codex_calls))
+
+    # Unchecked Claude plugin + working manual entry also MUST NOT offer removal.
+    unchecked_dir = tmp_path / "unchecked_plugin"
+    unchecked_dir.mkdir()
+    unchecked_calls = _fake_tools(unchecked_dir, monkeypatch, {
+        "claude": (
+            "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - - Not checked\n"
+            "unitares: uvx unitares - ✔ Connected\n"
+        ),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(unchecked_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    assert "keep the working manual entry until the plugin entry is verified reachable" in capsys.readouterr().out
+    assert not any("remove" in line for line in _calls(unchecked_calls))
+
+    # Failing plugin + working manual `unitares` -> MUST NOT offer removal.
+    bad_dir = tmp_path / "bad_plugin"
+    bad_dir.mkdir()
+    bad_calls = _fake_tools(bad_dir, monkeypatch, {
+        "claude": (
+            "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✘ Failed to connect\n"
+            "unitares: uvx unitares - ✔ Connected\n"
+        ),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(bad_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    bad_out = capsys.readouterr().out
+    assert "keep the working manual entry until the plugin entry is verified reachable" in bad_out
+    assert not any("remove" in line for line in _calls(bad_calls))
+
+
+@pytest.mark.parametrize("mutation", ["remote_manual", "plugin_port"])
+def test_duplicate_removal_revalidates_targets_and_snapshot_after_prompt(
+    tmp_path, monkeypatch, capsys, mutation
+):
+    race_dir = tmp_path / mutation
+    race_dir.mkdir()
+    bin_dir = race_dir / "bin"
+    bin_dir.mkdir()
+    calls = race_dir / "calls"
+    mutated = race_dir / "mutated"
+    orig_uvx = str(bin_dir / "uvx")
+    orig_home = _home(race_dir).resolve()
+    (bin_dir / "uvx").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "uvx").chmod(0o755)
+    if mutation == "remote_manual":
+        mutated_get = (
+            '  printf "unitares:\\n  Scope: User config\\n  Type: http\\n'
+            '  URL: https://remote.example/mcp/\\n"\n'
+        )
+        mutated_list = (
+            '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+            '  printf "unitares: https://remote.example/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        )
+    else:
+        mutated_get = (
+            '  printf "unitares:\\n  Scope: User config\\n  Type: stdio\\n'
+            f'  Command: {orig_uvx}\\n  Args: unitares\\n  Environment:\\n'
+            f'    UNITARES_LOCAL_PORT=8767\\n    UNITARES_LOCAL_HOME={orig_home}\\n"\n'
+        )
+        mutated_list = (
+            '  printf "plugin:unitares-governance:unitares: http://localhost:9767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+            f'  printf "unitares: {orig_uvx} unitares - - Not checked\\n"\n'
+        )
+    (bin_dir / "claude").write_text(
+        f'#!/bin/sh\necho "claude $*" >> "{calls}"\n'
+        'if [ "$2" = get ]; then\n'
+        f'  if [ -f "{mutated}" ]; then\n'
+        f'{mutated_get}'
+        '  else\n'
+        '    printf "unitares:\\n  Scope: User config\\n  Type: stdio\\n'
+        f'    Command: {orig_uvx}\\n  Args: unitares\\n  Environment:\\n'
+        f'    UNITARES_LOCAL_PORT=8767\\n    UNITARES_LOCAL_HOME={orig_home}\\n"\n'
+        '  fi\n'
+        '  exit 0\n'
+        'fi\n'
+        f'if [ -f "{mutated}" ]; then\n'
+        f'{mutated_list}'
+        'else\n'
+        '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        f'  printf "unitares: {orig_uvx} unitares - - Not checked\\n"\n'
+        'fi\n'
+    )
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
+
+    def answer(_question):
+        mutated.write_text("changed\n")
+        return "y"
+
+    monkeypatch.setattr(local_install, "_ask", answer)
+    assert local_install._welcome(orig_home, 8767, offer_missing=True, interactive=True, record_welcome=False) is True
+    out = capsys.readouterr().out
+    assert "skipped duplicate removal" in out
+    assert not any("remove" in line for line in _calls(calls))
+
+
+def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
+    tmp_path, monkeypatch, capsys, answering_server
+):
+    port = answering_server({
+        "status": "ok",
+        "version": "5.2.0",
+        "build_sha": "abc123",
+        "database": {"status": "connected"},
+        "auth": {"enabled": True, "mcp_bearer_required": False},
+        "onboarding": {"harness": "agent_only"},
+        "transports": {"streamable_http": "/mcp"},
+    })
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+    monkeypatch.delenv("LEASE_PLANE_BASE_URL", raising=False)
+    monkeypatch.delenv("UNITARES_MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN", raising=False)
+
+    # Set up realistic user home with Claude (trusted + plugin manifest on disk),
+    # Codex (plugin -> enforcement unknown), Antigravity (hooks -> enforcement unknown),
+    # and OpenCode (always advisory, never enforced).
+    user_home = tmp_path / "user"
+    plugin_root = user_home / ".claude" / "plugins" / "cache" / "unitares-governance"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / ".mcp.json").write_text(json.dumps({
+        "mcpServers": {
+            "unitares": {"type": "http", "url": f"http://localhost:{port}/mcp/"},
+        },
+    }))
+    (user_home / ".claude" / "plugins" / "installed_plugins.json").write_text(json.dumps({
+        "version": 2,
+        "plugins": {
+            "unitares-governance@unitares-governance": [{"installPath": str(plugin_root)}],
+        },
+    }))
+    (user_home / ".claude" / "settings.json").write_text(json.dumps({
+        "enabledPlugins": {"unitares-governance@unitares-governance": True},
+        "permissions": {"allow": ["mcp__plugin_unitares-governance_unitares__*"]},
+    }))
+    (user_home / ".codex").mkdir(parents=True)
+    (user_home / ".codex" / "config.toml").write_text('[plugins."unitares-governance@unitares-governance"]\nenabled = true\n')
+    (user_home / ".gemini" / "config").mkdir(parents=True)
+    (user_home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({
+        "unitares-governance": {
+            "SessionStart": [{"command": "hook"}],
+            "PreToolUse": [{"command": "hook"}],
+            "Stop": [{"command": "hook"}],
+        }
+    }))
+
+    claude_invoked = tmp_path / "claude_invoked"
+    _fake_tools(tmp_path, monkeypatch, {
+        "claude": "",
+        "codex": json.dumps([{
+            "name": "unitares-governance",
+            "enabled": True,
+            "transport": {"type": "streamable_http", "url": f"http://localhost:{port}/mcp/"},
+            "auth_status": "unknown",
+        }]),
+        "agy": f"NAME      TYPE  STATUS   COMMAND/URL\nunitares  http  enabled  http://localhost:{port}/mcp/\n",
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": f"http://localhost:{port}/mcp/"}}},
+            }},
+        ]),
+    })
+    # Replace fake `claude` with a trap: `doctor()` MUST read Claude config files
+    # directly and NEVER execute `claude mcp list` (which spawns stdio servers).
+    (tmp_path / "bin" / "claude").write_text(
+        f'#!/bin/sh\necho "invoked" > "{claude_invoked}"\nexit 99\n'
+    )
+    (tmp_path / "bin" / "claude").chmod(0o755)
+    fake_py = tmp_path / "python3"
+    fake_py.write_text("#!/bin/sh\nexit 0\n")
+    fake_py.chmod(0o755)
+    monkeypatch.setattr(local_install, "_HOOK_PYTHON", fake_py)
+    probed_urls: list[str] = []
+    monkeypatch.setattr(
+        local_install,
+        "_probe_mcp_endpoint",
+        lambda base_url, timeout=5.0: probed_urls.append(base_url) or None,
+    )
+
+    # Non-existent server home must NOT be created by doctor, and `claude` CLI MUST NOT run.
+    missing_home = tmp_path / "nonexistent-server-home"
+    report = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+    assert not missing_home.exists()
+    assert not claude_invoked.exists()
+    assert report["schema"] == "unitares.doctor.v1"
+    assert report["ok"] is True
+    assert report["probe"]["status"] == "ok"
+    assert report["probe"]["endpoint"] == f"http://127.0.0.1:{port}/mcp/"
+    assert probed_urls == [f"http://127.0.0.1:{port}"]
+    by_host = {c["host"]: c for c in report["clients"]}
+    assert by_host["claude"]["registration"] == "configured"
+    assert by_host["claude"]["reachability"] == "unknown"  # Config-only inspection never spawns stdio health checks.
+    assert by_host["claude"]["auth"] == "not_required"
+    assert by_host["claude"]["trust"] == "trusted"
+    assert by_host["claude"]["hooks_installed"] is True
+    assert by_host["claude"]["enforcement"] == "unknown"  # Installed hooks alone do not prove fail-closed enforcement.
+    assert by_host["codex"]["reachability"] == "unknown"
+    assert by_host["codex"]["trust"] == "unknown"
+    assert by_host["codex"]["hooks_installed"] is True
+    assert by_host["codex"]["enforcement"] == "unknown"
+    assert by_host["agy"]["hooks_installed"] is True
+    assert by_host["agy"]["enforcement"] == "unknown"
+    assert by_host["opencode"]["hooks_installed"] is False
+    assert by_host["opencode"]["enforcement"] == "advisory"
+
+    # Profile mismatch: remote UNITARES_SERVER_URL with unset LEASE_PLANE_BASE_URL,
+    # loopback client entries, OR differing remote host/port MUST be flagged.
+    monkeypatch.setattr(local_install, "_health_at_url", lambda url, timeout=2.0: None)
+    monkeypatch.setenv("UNITARES_SERVER_URL", "https://expected.example")
+    bad_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+    assert bad_report["ok"] is False
+    assert bad_report["probe"]["status"] == "skipped"
+    assert any("LEASE_PLANE_BASE_URL is unset or loopback" in i for i in bad_report["issues"])
+    assert any("targets loopback" in i for i in bad_report["issues"])
+
+    # Different remote host/port vs UNITARES_SERVER_URL MUST also be flagged,
+    # and empty Antigravity hook dicts MUST NOT report `enforced`.
+    remote_dir = tmp_path / "remote_mismatch"
+    remote_dir.mkdir()
+    _fake_tools(remote_dir, monkeypatch, {
+        "agy": "NAME      TYPE  STATUS   COMMAND/URL\nunitares  http  enabled  https://other.example:9443/mcp/\n",
+    })
+    (user_home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({
+        "unitares-governance": {"SessionStart": [{}], "PreToolUse": [{"hooks": []}], "Stop": [{}]},
+    }))
+    remote_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+    agy_remote = remote_report["clients"][0]
+    assert agy_remote["enforcement"] == "none"
+    assert (
+        "Antigravity: entry 'unitares' targets https://other.example:9443, "
+        "but UNITARES_SERVER_URL points to https://expected.example:443"
+    ) in agy_remote["issues"]
+
+    # Remote-only deployment: doctor queries UNITARES_SERVER_URL instead of reporting
+    # stopped, skips the local stdio probe, and validates MCP Bearer auth headers
+    # (non-Bearer headers like X-Client or X-API-Key MUST NOT satisfy mcp_bearer_required=True).
+    remote_only_dir = tmp_path / "remote_only"
+    remote_only_dir.mkdir()
+    _fake_tools(remote_only_dir, monkeypatch, {
+        "codex": json.dumps([{
+            "name": "unitares",
+            "enabled": True,
+            "transport": {
+                "type": "streamable_http",
+                "url": "https://expected.example/mcp/",
+                "http_headers": {"X-Client": "unitares", "X-API-Key": "ignored-by-mcp"},
+            },
+            "auth_status": "unknown",
+        }]),
+    })
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", 1)  # No local server running.
+    monkeypatch.setattr(
+        local_install,
+        "_health_at_url",
+        lambda url, timeout=2.0: {
+            "status": "ok",
+            "version": "5.2.0",
+            "database": {"status": "connected"},
+            "auth": {"enabled": True, "mcp_bearer_required": True},
+            "onboarding": {"harness": "agent_only"},
+            "transports": {"streamable_http": "/mcp"},
+        },
+    )
+    monkeypatch.setattr(
+        local_install,
+        "_inspect_lease_plane",
+        lambda: {"configured": True, "url": "https://leases.example", "status": "ok"},
+    )
+    monkeypatch.setenv("UNITARES_SERVER_URL", "https://expected.example")
+    probed_urls.clear()
+    remote_only = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+    assert remote_only["server"]["running"] is True
+    assert remote_only["server"]["mode"] == "remote"
+    assert remote_only["probe"]["status"] == "ok"
+    assert remote_only["probe"]["endpoint"] == "https://expected.example/mcp/"
+    assert probed_urls == ["https://expected.example"]
+    assert "uvx unitares" not in remote_only["next_actions"]
+    assert remote_only["clients"][0]["auth"] == "missing"
+    assert remote_only["ok"] is False
+
+    # Local stdio `uvx unitares` launcher under a remote UNITARES_SERVER_URL MUST be flagged.
+    remote_stdio_dir = tmp_path / "remote_stdio"
+    remote_stdio_dir.mkdir()
+    _fake_tools(remote_stdio_dir, monkeypatch, {
+        "codex": json.dumps([{
+            "name": "unitares",
+            "enabled": True,
+            "transport": {"type": "stdio", "command": "/usr/local/bin/uvx", "args": ["unitares"]},
+            "auth_status": "unsupported",
+        }]),
+    })
+    monkeypatch.setenv("UNITARES_SERVER_URL", "https://expected.example")
+    remote_stdio = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+    assert remote_stdio["ok"] is False
+    assert any("local stdio launcher" in i and "expected.example" in i for i in remote_stdio["issues"])
+
+    # Doctor MUST NEVER spawn the stdio launcher (`_entry_answers`) even on loopback URLs.
+    monkeypatch.setenv("UNITARES_SERVER_URL", "http://localhost:9876")
+    spawn_called = []
+    probed_urls.clear()
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: spawn_called.append(entry) or None)
+    loopback_env = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+    assert loopback_env["probe"]["status"] == "ok"
+    assert loopback_env["probe"]["endpoint"] == "http://localhost:9876/mcp/"
+    assert probed_urls == ["http://localhost:9876"]
+    assert not spawn_called
+
+    # OpenCode v1 deep-merge preserves headers overlays in both orders.
+    oc_tool = next(t for t in local_install._TOOLS if t.program == "opencode")
+    hdr_after = local_install._servers(oc_tool, json.dumps([
+        {"info": {"mcp": {"unitares": {"type": "remote", "url": "https://expected.example/mcp/"}}}},
+        {"info": {"mcp": {"unitares": {"headers": {"Authorization": "Bearer synthetic-token"}}}}},
+    ]))
+    assert hdr_after is not None and hdr_after[0].auth_configured is True
+    url_after = local_install._servers(oc_tool, json.dumps([
+        {"info": {"mcp": {"unitares": {"type": "remote", "url": "https://a.example/mcp/", "headers": {"Authorization": "Bearer synthetic-token"}}}}},
+        {"info": {"mcp": {"unitares": {"url": "https://b.example/mcp/"}}}},
+    ]))
+    assert url_after is not None and url_after[0].auth_configured is True and url_after[0].target == "https://b.example/mcp/"
+
+    # Local stdio entry targeting a DIFFERENT local port (`env UNITARES_LOCAL_PORT=18767 uvx unitares`
+    # or Codex transport.env) MUST be flagged against a diagnosed local server on another port,
+    # and doctor MUST NEVER recommend raw `claude mcp remove` for a duplicate pointing at another store.
+    stdio_mismatch_dir = tmp_path / "stdio_mismatch"
+    stdio_mismatch_dir.mkdir()
+    (user_home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {
+            "unitares": {"type": "http", "url": "https://separate-store.example/mcp/"},
+        },
+    }))
+    _fake_tools(stdio_mismatch_dir, monkeypatch, {
+        "claude": "",
+        "codex": json.dumps([{
+            "name": "unitares",
+            "enabled": True,
+            "transport": {
+                "type": "stdio",
+                "command": "env",
+                "args": ["UNITARES_LOCAL_PORT=18767", "uvx", "unitares"],
+            },
+            "auth_status": "unsupported",
+        }]),
+    })
+    monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    mismatch_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+    assert mismatch_report["ok"] is False
+    assert not any("mcp remove" in a for a in mismatch_report["next_actions"])
+    by_m = {c["host"]: c for c in mismatch_report["clients"]}
+    assert by_m["claude"]["registration"] == "duplicate"
+    assert any("UNITARES_LOCAL_PORT=18767" in i for i in by_m["codex"]["issues"])
+    (user_home / ".claude.json").unlink()
+
+    # Plain `uvx unitares` without env overrides MUST be flagged when diagnosing a
+    # custom local home on a non-default port.
+    default_fallback_dir = tmp_path / "default_fallback"
+    default_fallback_dir.mkdir()
+    _fake_tools(default_fallback_dir, monkeypatch, {
+        "codex": json.dumps([{
+            "name": "unitares",
+            "enabled": True,
+            "transport": {"type": "stdio", "command": "uvx", "args": ["unitares"]},
+            "auth_status": "unsupported",
+        }]),
+    })
+    custom_home = tmp_path / "custom-local-home"
+    custom_home.mkdir()
+    (custom_home / "server.json").write_text(json.dumps({"port": port}))
+    with local_install._only_server(custom_home):
+        monkeypatch.setattr(local_install, "DEFAULT_PORT", 8767)
+        fb_report = local_install.doctor(custom_home, user_home=user_home, run_probe=False)
+    assert fb_report["ok"] is False
+    codex_fb_issues = fb_report["clients"][0]["issues"]
+    assert any("differs from diagnosed server home" in i for i in codex_fb_issues)
+    assert any("omits UNITARES_LOCAL_PORT" in i for i in codex_fb_issues)
+
+    # OpenCode stdio entry setting XDG_DATA_HOME matches `<XDG_DATA_HOME>/unitares/server` cleanly.
+    xdg_data = tmp_path / "xdg-data"
+    xdg_home = xdg_data / "unitares" / "server"
+    xdg_home.mkdir(parents=True)
+    (xdg_home / "server.json").write_text(json.dumps({"port": port}))
+    xdg_dir = tmp_path / "xdg_match"
+    xdg_dir.mkdir()
+    _fake_tools(xdg_dir, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {
+                    "type": "local",
+                    "command": ["uvx", "unitares"],
+                    "environment": {"XDG_DATA_HOME": str(xdg_data)},
+                }}},
+            }},
+        ]),
+    })
+    with local_install._only_server(xdg_home):
+        monkeypatch.setattr(local_install, "DEFAULT_PORT", 8767)
+        xdg_report = local_install.doctor(xdg_home, user_home=user_home, run_probe=False)
+    assert xdg_report["ok"] is True
+    assert xdg_report["clients"][0]["issues"] == []
+
+    # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    monkeypatch.setattr(local_install, "_inspect_lease_plane", lambda: {"configured": False, "url": None, "status": "not_configured"})
+    cli_dir = tmp_path / "cli_ok"
+    cli_dir.mkdir()
+    _fake_tools(cli_dir, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": f"http://localhost:{port}/mcp/"}}},
+            }},
+        ]),
+    })
+    monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+    monkeypatch.setattr(local_install, "server_home", lambda: missing_home)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
+    assert local_install.cli_main(["doctor", "--json", "--no-probe"]) == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["schema"] == "unitares.doctor.v1"
+    assert cli_payload["probe"]["status"] == "skipped"
+    # Without a live unauthenticated probe, doctor MUST NOT overclaim auth="not_required".
+    assert cli_payload["clients"][0]["auth"] == "unknown"
+    assert local_install.cli_main(["status", "--json"]) == 1
+    assert "only supported with `unitares doctor`" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    ("✔ Connected", True),
+    ("✓ Connected", True),
+    ("Connected", True),
+    ("✔ Connected (5 tools)", True),
+    ("Not connected", False),
+    ("Disconnected", False),
+    ("✔ Not connected", False),
+    ("! Connected", False),
+    ("- Not checked", False),
+    ("✘ Failed to connect", False),
+])
+def test_reported_connected_rejects_negative_and_ambiguous_statuses(status, expected):
+    assert local_install._reported_connected(status) is expected
+
+
+def test_doctor_redacts_secrets_validates_origins_honors_inherited_xdg_and_verifies_auth(
+    tmp_path, monkeypatch
+):
+    user_home = tmp_path / "user"
+    user_home.mkdir()
+    missing_home = tmp_path / "nonexistent-server-home"
+    fake_py = tmp_path / "python3"
+    fake_py.write_text("#!/bin/sh\nexit 0\n")
+    fake_py.chmod(0o755)
+    monkeypatch.setattr(local_install, "_HOOK_PYTHON", fake_py)
+    monkeypatch.delenv("LEASE_PLANE_BASE_URL", raising=False)
+    monkeypatch.delenv("UNITARES_MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN", raising=False)
+
+    # 1. Live end-to-end HTTP probe inside doctor() + credential redaction in JSON and issues.
+    class LiveHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = json.dumps({
+                "status": "ok",
+                "version": "6.0.0",
+                "database": {"status": "connected"},
+                "auth": {"enabled": True, "mcp_bearer_required": False},
+                "onboarding": {"harness": "agent_only"},
+                "transports": {"streamable_http": "/mcp"},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            body = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"serverInfo": {"name": "unitares", "version": "6.0.0"}},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    live = HTTPServer(("127.0.0.1", 0), LiveHandler)
+    threading.Thread(target=live.serve_forever, daemon=True).start()
+    try:
+        live_port = live.server_port
+        monkeypatch.setattr(local_install, "DEFAULT_PORT", live_port)
+        monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+
+        redact_dir = tmp_path / "redact"
+        redact_dir.mkdir()
+        _fake_tools(redact_dir, monkeypatch, {
+            "codex": json.dumps([
+                {
+                    "name": "unitares",
+                    "enabled": True,
+                    "transport": {
+                        "type": "stdio",
+                        "command": "env",
+                        "args": ["UNITARES_MCP_BEARER_TOKEN=secret-stdio-tok", "uvx", "unitares"],
+                    },
+                },
+                {
+                    "name": "unitares-governance",
+                    "enabled": True,
+                    "transport": {
+                        "type": "streamable_http",
+                        "url": f"https://alice:secret-url-pass@other.example/mcp/?token=secret-query#frag",
+                    },
+                },
+            ]),
+            "agy": f"NAME TYPE STATUS COMMAND/URL\nbad;rm http disabled http://localhost:{live_port}/mcp/\n",
+        })
+        report = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+        serialized = json.dumps(report)
+        assert report["probe"]["status"] == "ok"
+        assert "secret-stdio-tok" not in serialized
+        assert "secret-url-pass" not in serialized
+        assert "secret-query" not in serialized
+        by_host = {c["host"]: c for c in report["clients"]}
+        codex_entries = {e["name"]: e["target"] for e in by_host["codex"]["entries"]}
+        assert codex_entries["unitares"] == "uvx unitares"
+        assert codex_entries["unitares-governance"] == "https://other.example/mcp/"
+        # Unsafe entry name `bad;rm` is recognized as disabled but MUST NOT be interpolated into next_actions.
+        assert by_host["agy"]["registration"] == "disabled"
+        assert not any("bad;rm" in action for action in report["next_actions"])
+
+        # 2. Strict origin validation: path `/mcp` or embedded credentials in UNITARES_SERVER_URL are rejected.
+        monkeypatch.setenv("UNITARES_SERVER_URL", "https://gov.example.test/mcp")
+        path_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        assert path_report["server"]["mode"] == "invalid"
+        assert any("without a path" in i for i in path_report["issues"])
+
+        monkeypatch.setenv("UNITARES_SERVER_URL", "https://user:secret-env-pw@gov.example.test")
+        cred_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        assert cred_report["server"]["mode"] == "invalid"
+        assert "secret-env-pw" not in json.dumps(cred_report)
+
+        # 3. Inherited XDG_DATA_HOME is honored for stdio clients without entry-level overrides.
+        monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+        inherited_xdg = tmp_path / "inherited-xdg"
+        inherited_home = inherited_xdg / "unitares" / "server"
+        inherited_home.mkdir(parents=True)
+        (inherited_home / "server.json").write_text(json.dumps({"port": live_port}))
+        inh_dir = tmp_path / "inh"
+        inh_dir.mkdir()
+        _fake_tools(inh_dir, monkeypatch, {
+            "codex": json.dumps([{
+                "name": "unitares",
+                "enabled": True,
+                "transport": {"type": "stdio", "command": "uvx", "args": ["unitares"]},
+            }]),
+        })
+        monkeypatch.setenv("XDG_DATA_HOME", str(inherited_xdg))
+        with local_install._only_server(inherited_home):
+            inh_report = local_install.doctor(inherited_home, user_home=user_home, run_probe=False)
+        assert inh_report["ok"] is True
+        assert inh_report["clients"][0]["issues"] == []
+
+        # 4. mcp_bearer_required=True: unset Codex bearer_token_env_var and Agy unknown auth fail ok.
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+        monkeypatch.delenv("CUSTOM_CODEX_BEARER", raising=False)
+        auth_dir = tmp_path / "auth_check"
+        auth_dir.mkdir()
+        _fake_tools(auth_dir, monkeypatch, {
+            "codex": json.dumps([{
+                "name": "unitares",
+                "enabled": True,
+                "transport": {
+                    "type": "streamable_http",
+                    "url": "https://expected.example/mcp/",
+                    "bearer_token_env_var": "CUSTOM_CODEX_BEARER",
+                },
+            }]),
+            "agy": "NAME TYPE STATUS COMMAND/URL\nunitares http enabled https://expected.example/mcp/\n",
+        })
+        monkeypatch.setenv("UNITARES_SERVER_URL", "https://expected.example")
+        monkeypatch.setattr(
+            local_install,
+            "_health_at_url",
+            lambda url, timeout=2.0: {
+                "status": "ok",
+                "version": "6.0.0",
+                "database": {"status": "connected"},
+                "auth": {"enabled": True, "mcp_bearer_required": True},
+                "onboarding": {"harness": "agent_only"},
+                "transports": {"streamable_http": "/mcp"},
+            },
+        )
+        monkeypatch.setattr(
+            local_install,
+            "_inspect_lease_plane",
+            lambda: {"configured": True, "url": "https://leases.example", "status": "ok"},
+        )
+        unverified_auth = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        by_auth = {c["host"]: c for c in unverified_auth["clients"]}
+        assert by_auth["codex"]["auth"] == "unknown"
+        assert by_auth["agy"]["auth"] == "unknown"
+        assert any("could not be verified" in i for i in by_auth["codex"]["issues"])
+        assert any("could not be verified" in i for i in by_auth["agy"]["issues"])
+        assert unverified_auth["ok"] is False
+
+        monkeypatch.setenv("CUSTOM_CODEX_BEARER", "synthetic-present-token")
+        verified_codex = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        by_auth2 = {c["host"]: c for c in verified_codex["clients"]}
+        assert by_auth2["codex"]["auth"] == "configured"
+        assert by_auth2["codex"]["issues"] == []
+
+        # 5. Client HTTP entry with wrong MCP path (e.g. /not-mcp) MUST be flagged;
+        # stdio launcher carrying UNITARES_MCP_BEARER_TOKEN MUST satisfy mcp_bearer_required=True;
+        # duplicate entries where only ONE carries bearer auth MUST still flag auth="missing".
+        path_auth_dir = tmp_path / "path_auth"
+        path_auth_dir.mkdir()
+        _fake_tools(path_auth_dir, monkeypatch, {
+            "opencode": json.dumps([
+                {"type": "document", "path": "/x/opencode.json", "info": {
+                    "mcp": {"servers": {"unitares": {"type": "remote", "url": f"http://localhost:{live_port}/not-mcp"}}},
+                }},
+            ]),
+            "codex": json.dumps([
+                {
+                    "name": "unitares",
+                    "enabled": True,
+                    "transport": {
+                        "type": "stdio",
+                        "command": "uvx",
+                        "args": ["unitares"],
+                        "env": {"UNITARES_MCP_BEARER_TOKEN": "synthetic-stdio-token"},
+                    },
+                },
+            ]),
+        })
+        monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+        monkeypatch.setattr(
+            local_install,
+            "_health",
+            lambda p, timeout=1.0: {
+                "status": "ok",
+                "version": "6.0.0",
+                "database": {"status": "connected"},
+                "auth": {"enabled": True, "mcp_bearer_required": True},
+                "onboarding": {"harness": "agent_only"},
+                "transports": {"streamable_http": "/mcp"},
+            },
+        )
+        monkeypatch.setattr(local_install, "_inspect_lease_plane", lambda: {"configured": False, "url": None, "status": "not_configured"})
+        pa_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        by_pa = {c["host"]: c for c in pa_report["clients"]}
+        assert any("unsupported MCP path '/not-mcp'" in i for i in by_pa["opencode"]["issues"])
+        assert by_pa["codex"]["auth"] == "configured"
+        assert by_pa["codex"]["issues"] == []
+
+        # Duplicate pair where one HTTP entry has Bearer auth and the other does NOT -> auth="missing".
+        dup_auth_dir = tmp_path / "dup_auth"
+        dup_auth_dir.mkdir()
+        _fake_tools(dup_auth_dir, monkeypatch, {
+            "codex": json.dumps([
+                {
+                    "name": "unitares-governance",
+                    "enabled": True,
+                    "transport": {
+                        "type": "streamable_http",
+                        "url": f"http://localhost:{live_port}/mcp/",
+                        "http_headers": {"Authorization": "Bearer synthetic-token"},
+                    },
+                },
+                {
+                    "name": "unitares",
+                    "enabled": True,
+                    "transport": {"type": "streamable_http", "url": f"http://localhost:{live_port}/mcp/"},
+                },
+            ]),
+        })
+        dup_auth_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        assert dup_auth_report["clients"][0]["auth"] == "missing"
+
+        # 6. CLAUDE_CONFIG_DIR and CODEX_HOME overrides are honored by on-disk doctor inspection.
+        custom_claude = tmp_path / "custom-claude"
+        custom_claude.mkdir()
+        (custom_claude / ".claude.json").write_text(json.dumps({
+            "mcpServers": {
+                "unitares": {
+                    "type": "http",
+                    "url": f"http://localhost:{live_port}/mcp/",
+                    "headers": {"Authorization": "Bearer synthetic-claude-tok"},
+                },
+            },
+        }))
+        (custom_claude / "settings.json").write_text(json.dumps({
+            "permissions": {"allow": ["mcp__unitares__*"]},
+        }))
+        custom_codex = tmp_path / "custom-codex"
+        custom_codex.mkdir()
+        (custom_codex / "config.toml").write_text('[plugins."unitares-governance@unitares-governance"]\nenabled = true\n')
+        cfg_dir = tmp_path / "cfg_env"
+        cfg_dir.mkdir()
+        _fake_tools(cfg_dir, monkeypatch, {
+            "claude": "",
+            "codex": json.dumps([{
+                "name": "unitares",
+                "enabled": True,
+                "transport": {
+                    "type": "streamable_http",
+                    "url": f"http://localhost:{live_port}/mcp/",
+                    "http_headers": {"Authorization": "Bearer synthetic-codex-tok"},
+                },
+            }]),
+        })
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom_claude))
+        monkeypatch.setenv("CODEX_HOME", str(custom_codex))
+        cfg_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        by_cfg = {c["host"]: c for c in cfg_report["clients"]}
+        assert by_cfg["claude"]["registration"] == "configured"
+        assert by_cfg["claude"]["trust"] == "trusted"
+        assert by_cfg["claude"]["auth"] == "configured"
+        assert by_cfg["codex"]["hooks_installed"] is True
+        assert by_cfg["codex"]["enforcement"] == "unknown"
+    finally:
+        live.shutdown()
+        live.server_close()
+
+
+def test_inspect_lease_plane_supports_python_v1_health_and_auth_required(monkeypatch):
+    class PyLeaseHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path != "/v1/health":
+                self.send_response(404)
+                self.end_headers()
+                return
+            auth = self.headers.get("Authorization", "")
+            if auth == "Bearer unitares-local-lease-plane":
+                body = json.dumps({"ok": True, "status": "ok", "protocol_version": "v1.0"}).encode()
+                self.send_response(200)
+            else:
+                body = json.dumps({"ok": False, "error": "permission_denied", "protocol_version": "v1.0"}).encode()
+                self.send_response(401)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), PyLeaseHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("LEASE_PLANE_BASE_URL", f"http://127.0.0.1:{srv.server_port}")
+        monkeypatch.delenv("LEASE_PLANE_BEARER_TOKEN", raising=False)
+        assert local_install._inspect_lease_plane()["status"] == "ok"
+
+        monkeypatch.setenv("LEASE_PLANE_BEARER_TOKEN", "wrong-token")
+        assert local_install._inspect_lease_plane()["status"] == "auth_required"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_bare_interactive_start_propagates_welcome_failure_and_keeps_unwelcomed(tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    fail_dir = tmp_path / "bare_fail"
+    fail_dir.mkdir()
+    fail_calls = _fake_tools(fail_dir, monkeypatch, {"opencode": json.dumps([])})
+    (fail_dir / "bin" / "opencode").write_text(
+        f'#!/bin/sh\necho "opencode $*" >> "{fail_calls}"\n'
+        'if [ "$2" = config ]; then echo "[]"; fi\nexit 0\n'
+    )
+    (fail_dir / "bin" / "opencode").chmod(0o755)
+    _answers(monkeypatch, "y")
+    monkeypatch.setattr(local_install, "server_home", lambda: home)
+    monkeypatch.setattr(local_install, "ensure_running", lambda announce=False: 7)
+    monkeypatch.setattr(local_install, "_show_status", lambda h: 0)
+    monkeypatch.setattr(local_install.sys.stdin, "isatty", lambda: True)
+    assert local_install.cli_main([]) == 1
+    assert not (home / "welcomed").exists()
+
+
+def test_health_at_url_refuses_redirects_and_never_leaks_bearer_token(monkeypatch):
+    seen_target_auth: list[str | None] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen_target_auth.append(self.headers.get("Authorization"))
+            body = json.dumps({"status": "ok", "server_version": "5.2.0"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):  # noqa: N802
+            seen_target_auth.append(self.headers.get("Authorization"))
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            body = (
+                'event: message\n'
+                'data: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"unitares","version":"5.2.0"}}}\n\n'
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    target = HTTPServer(("127.0.0.1", 0), TargetHandler)
+    threading.Thread(target=target.serve_forever, daemon=True).start()
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/health")
+            self.end_headers()
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/mcp/")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    redirect = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+    threading.Thread(target=redirect.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("UNITARES_MCP_BEARER_TOKEN", "synthetic-secret-token")
+        assert local_install._health(redirect.server_port) is None
+        assert local_install._health_at_url(f"http://127.0.0.1:{redirect.server_port}") is None
+        assert local_install._probe_mcp_endpoint(f"http://127.0.0.1:{redirect.server_port}") == "unexpected HTTP 307 redirect"
+        assert seen_target_auth == []
+        # Direct SSE initialize succeeds on the target endpoint without redirecting.
+        assert local_install._probe_mcp_endpoint(f"http://127.0.0.1:{target.server_port}") is None
+        assert seen_target_auth == ["Bearer synthetic-secret-token"]
+    finally:
+        redirect.shutdown()
+        redirect.server_close()
+        target.shutdown()
+        target.server_close()
 
 
 def test_choose_only_one_missing_client_and_rescan(tmp_path, monkeypatch, capsys):
