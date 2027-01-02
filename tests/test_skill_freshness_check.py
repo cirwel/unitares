@@ -1257,3 +1257,224 @@ def test_merged_with_fails_closed_when_ref_unresolvable(tmp_path: Path, monkeypa
     rc = mod.check_merged_skills(str(tmp_path), str(tmp_path), "origin/typo-ref")
     assert rc == 2
     assert "could not be resolved" in capsys.readouterr().err
+
+
+def _init_attestation_repo(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    repo = tmp_path / "unitares"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("a = 1\n")
+    skill_dir = repo / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: demo\n"
+        f'last_verified: "{_day(1)}"\n'
+        "freshness_days: 30\n"
+        "source_files:\n"
+        "  - unitares/src/a.py\n"
+        "---\n"
+        "# Demo\n"
+    )
+    git = lambda *args: subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    )
+    git("init", "-b", "master")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    env = {**os.environ, "SKILL_ATTESTATION_VERIFIER": "test-setup"}
+    subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--stamp", "demo"],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    git("add", ".")
+    git("commit", "-m", "initial")
+    return repo, skill_dir, env
+
+
+def test_merged_with_blocks_deleted_vouching_base_attestation(tmp_path: Path):
+    """Reproduces #3894: replacing a merged attestation instead of appending must fail pre-merge."""
+    repo, _, env = _init_attestation_repo(tmp_path)
+    git = lambda *args: subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    )
+    adir = repo / "skills" / ".attestations" / "demo"
+    [base_att] = sorted(adir.glob("*.json"))
+
+    # Branch modifies cited source, deletes master's attestation, and re-stamps
+    # (same SKILL.md digest, different source digest): local check is FRESH,
+    # yet plugin mirror sync would refuse because master's record carried a=1.
+    git("checkout", "-b", "feat")
+    (repo / "src" / "a.py").write_text("a = 2\n")
+    base_att.unlink()
+    subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--stamp", "demo"],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    git("add", "-A")
+    git("commit", "-m", "replace base attestation")
+
+    local = subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path)],
+        capture_output=True, text=True,
+    )
+    assert local.returncode == 0, local.stdout
+
+    # Even though master is an ancestor of feat (tree_oid == HEAD^{tree}),
+    # --merged-with master must catch the base attestation deletion.
+    merged = subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--merged-with", "master"],
+        capture_output=True, text=True,
+    )
+    assert merged.returncode == 1
+    assert "Attestation regression against master" in merged.stdout
+    assert base_att.name in merged.stdout
+    assert f"git checkout master -- skills/.attestations/demo/{base_att.name}" in merged.stdout
+
+    # Restoring the deleted base record clears the check.
+    git("checkout", "master", "--", f"skills/.attestations/demo/{base_att.name}")
+    git("commit", "-m", "restore base attestation")
+    restored = subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--merged-with", "master"],
+        capture_output=True, text=True,
+    )
+    assert restored.returncode == 0, restored.stdout + restored.stderr
+
+
+def test_merged_with_blocks_in_place_edit_of_base_attestation(tmp_path: Path):
+    repo, _, _ = _init_attestation_repo(tmp_path)
+    git = lambda *args: subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    )
+    adir = repo / "skills" / ".attestations" / "demo"
+    [base_att] = sorted(adir.glob("*.json"))
+
+    git("checkout", "-b", "feat")
+    (repo / "src" / "a.py").write_text("a = 2\n")
+    data = json.loads(base_att.read_text(encoding="utf-8"))
+    data["source_digests"]["unitares/src/a.py"] = _digest("a = 2\n")
+    base_att.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-m", "edit base attestation in place")
+
+    merged = subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--merged-with", "master"],
+        capture_output=True, text=True,
+    )
+    assert merged.returncode == 1
+    assert base_att.name in merged.stdout
+
+
+def test_merged_with_allows_branch_only_cleanup_and_safe_prune(tmp_path: Path):
+    repo, _, env = _init_attestation_repo(tmp_path)
+    git = lambda *args: subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    )
+    adir = repo / "skills" / ".attestations" / "demo"
+
+    # Add a redundant duplicate record on master so --prune has a safe target.
+    subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--stamp", "demo"],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    git("add", "-A")
+    git("commit", "-m", "redundant master stamp")
+
+    # Branch creates two stamps of its own, drops the first branch-only stamp,
+    # and runs --prune 1: neither regresses base attestations.
+    git("checkout", "-b", "feat")
+    (repo / "src" / "a.py").write_text("a = 2\n")
+    subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--stamp", "demo"],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    before_second = set(adir.glob("*.json"))
+    (repo / "src" / "a.py").write_text("a = 3\n")
+    subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--stamp", "demo"],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    # Delete the branch-only a=2 stamp (never on master).
+    base_names = {
+        Path(p).name
+        for p in git("ls-tree", "-r", "--name-only", "master", "skills/.attestations/demo").stdout.splitlines()
+    }
+    for p in before_second:
+        if p.name not in base_names:
+            p.unlink()
+    # Safe prune on master's redundant identical stamp.
+    subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--prune", "1"],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    git("add", "-A")
+    git("commit", "-m", "branch cleanup and safe prune")
+
+    merged = subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--merged-with", "master"],
+        capture_output=True, text=True,
+    )
+    assert merged.returncode == 0, merged.stdout + merged.stderr
+
+
+def test_merged_with_head_parent_works_in_shallow_depth2_merge_checkout(tmp_path: Path):
+    """Simulates GitHub Actions smoke job (`fetch-depth: 2` on refs/pull/N/merge)."""
+    repo, _, env = _init_attestation_repo(tmp_path)
+    git = lambda r, *args: subprocess.run(
+        ["git", "-C", str(r), *args], check=True, capture_output=True, text=True
+    )
+    adir = repo / "skills" / ".attestations" / "demo"
+    [base_att] = sorted(adir.glob("*.json"))
+
+    # Branch deletes master's attestation and re-stamps; create a synthetic PR merge commit.
+    git(repo, "checkout", "-b", "pr-head")
+    (repo / "src" / "a.py").write_text("a = 2\n")
+    base_att.unlink()
+    subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--stamp", "demo"],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "pr deletes base attestation")
+
+    git(repo, "checkout", "master")
+    git(repo, "merge", "--no-ff", "--no-edit", "pr-head")
+
+    # Shallow clone of depth 2 containing only the merge commit and its parents.
+    shallow_parent = tmp_path / "ci"
+    shallow_parent.mkdir()
+    shallow = shallow_parent / "unitares"
+    subprocess.run(
+        ["git", "clone", "--depth", "2", f"file://{repo}", str(shallow)],
+        check=True, capture_output=True, text=True,
+    )
+    assert git(shallow, "rev-parse", "--verify", "HEAD^1").returncode == 0
+
+    res = subprocess.run(
+        ["python3", str(CHECKER), str(shallow), str(shallow_parent), "--merged-with", "HEAD^1"],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 1
+    assert "Attestation regression against HEAD^1" in res.stdout
+    assert base_att.name in res.stdout
+    # CI HEAD^1 hint points developers to origin/master rather than local HEAD^1.
+    assert f"git checkout origin/master -- skills/.attestations/demo/{base_att.name}" in res.stdout
+
+
+def test_merged_with_allows_removing_an_entire_skill(tmp_path: Path):
+    repo, skill_dir, _ = _init_attestation_repo(tmp_path)
+    git = lambda *args: subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    )
+    git("checkout", "-b", "remove-skill")
+    import shutil
+    shutil.rmtree(skill_dir)
+    shutil.rmtree(repo / "skills" / ".attestations" / "demo")
+    git("add", "-A")
+    git("commit", "-m", "remove demo skill")
+
+    merged = subprocess.run(
+        ["python3", str(CHECKER), str(repo), str(tmp_path), "--merged-with", "master"],
+        capture_output=True, text=True,
+    )
+    assert merged.returncode == 0, merged.stdout + merged.stderr

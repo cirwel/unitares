@@ -56,6 +56,10 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
+        # Depth 2 provides HEAD^1 (the merged base on pull_request and the
+        # previous trunk commit on merge_group/push) so skill freshness can
+        # refuse base attestation deletions before merge.
+        fetch-depth: 2
         # Don't persist GITHUB_TOKEN as a git credential, otherwise pip's
         # `git clone` of unitares-core (or any other public repo) sends it
         # as a 401-eliciting auth header and falls back to a no-TTY prompt.
@@ -112,7 +116,10 @@ jobs:
       # filesystem mtime, which a checkout rewrites; five skills sat stale
       # behind a green gate. SKILL_FRESHNESS_AGE_ONLY=1 restores that gate.
       run: |
-        bash scripts/client/check-skill-freshness.sh
+        # Fail closed: `smoke` checks out with `fetch-depth: 2` so HEAD^1 is
+        # always present (merged base on pull_request, previous trunk commit on
+        # merge_group/push); omitting depth would exit 2 rather than skip.
+        bash scripts/client/check-skill-freshness.sh --merged-with HEAD^1
 
     - name: Validate complete catalog and legacy configuration compatibility
       # DB-free: confirms TOOL_CATEGORIES matches the tool schema (alias-aware),
