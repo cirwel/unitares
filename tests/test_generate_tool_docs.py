@@ -624,7 +624,7 @@ def test_a_dependency_missing_after_the_registry_loads_is_cannot_look(tmp_path):
 
 # --- the committed file carries shipped defaults ---------------------------------
 
-OVERRIDES = {"UNITARES_DIALECTIC_REVIEW_BUDGET": "70", "UNITARES_CALL_MODEL_TIMEOUT": "999"}
+OVERRIDES = {"UNITARES_DIALECTIC_REVIEW_BUDGET": "70"}
 
 
 def _render_in_subprocess(env, *, pin):

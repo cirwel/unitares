@@ -20,7 +20,7 @@ wired). See
 [`dormant-capability-registry.md`](../operations/dormant-capability-registry.md)
 for the false-positive history this avoids.
 
-**45 registered tools · 10 consolidated (63 actions) · 9 aliases.**
+**43 registered tools · 10 consolidated (63 actions) · 9 aliases.**
 
 ## Content-addressed snapshots
 
@@ -48,11 +48,11 @@ removal authority.
 | Mode | Declared | Advertised | Declared only | Advertised only |
 |---|---:|---:|---|---|
 | `progressive` | 14 | 14 | — | — |
-| `minimal` | 53 | 53 | — | — |
-| `lite` | 53 | 53 | — | — |
-| `operator_readonly` | 53 | 53 | — | — |
-| `operator_recovery` | 53 | 53 | — | — |
-| `full` | 53 | 53 | — | — |
+| `minimal` | 51 | 51 | — | — |
+| `lite` | 51 | 51 | — | — |
+| `operator_readonly` | 51 | 51 | — | — |
+| `operator_recovery` | 51 | 51 | — | — |
+| `full` | 51 | 51 | — | — |
 
 ### Workflow alias views
 
@@ -100,7 +100,6 @@ edits that changed no edge.
 | `archive_orphan_agents` | `src/mcp_handlers/lifecycle/operations.py handle_archive_orphan_agents` | `src/mcp_handlers/schemas/lifecycle.py ArchiveOrphanAgentsParams` | 30s | — |
 | `bind_session` | `src/mcp_handlers/identity/handlers.py handle_bind_session` | `src/mcp_handlers/schemas/identity.py BindSessionParams` | 5s | identity=pre_onboard |
 | `calibration` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/calibration.py CalibrationParams` | 60s | — |
-| `call_model` | `src/mcp_handlers/support/model_inference.py handle_call_model` | `src/mcp_handlers/schemas/core.py CallModelParams` | 240s | deprecated→`consult` |
 | `cirs_protocol` | `src/mcp_handlers/cirs/protocol.py handle_cirs_protocol` | `src/mcp_handlers/schemas/core.py CirsProtocolParams` | 15s | — |
 | `config` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/admin.py ConfigParams` | 15s | — |
 | `consult` | `src/mcp_handlers/support/consultation.py handle_consult` | `src/mcp_handlers/schemas/core.py ConsultParams` | 480s | — |
@@ -131,7 +130,6 @@ edits that changed no edge.
 | `outcome_event` | `src/mcp_handlers/observability/outcome_events.py handle_outcome_event` | `src/mcp_handlers/schemas/core.py OutcomeEventParams` | 15s | — |
 | `process_agent_update` | `src/mcp_handlers/core.py handle_process_agent_update` | `src/mcp_handlers/schemas/core.py ProcessAgentUpdateParams` | 60s | — |
 | `record_progress_pulse` | `src/mcp_handlers/resident_progress.py handle_record_progress_pulse` | `src/mcp_handlers/schemas/progress_flat.py RecordProgressPulseParams` | 5s | — |
-| `search_knowledge_graph` | `src/mcp_handlers/knowledge/handlers.py handle_search_knowledge_graph` | `src/mcp_handlers/schemas/knowledge.py SearchKnowledgeGraphParams` | 15s | identity=pre_onboard |
 | `self_recovery` | `src/mcp_handlers/lifecycle/self_recovery.py handle_self_recovery` | `src/mcp_handlers/schemas/lifecycle.py SelfRecoveryParams` | 15s | — |
 | `set_thresholds` | `src/mcp_handlers/admin/config.py handle_set_thresholds` | `src/mcp_handlers/schemas/admin.py SetThresholdsParams` | 15s | deprecated→`config` |
 | `simulate_update` | `src/mcp_handlers/core.py handle_simulate_update` | `src/mcp_handlers/schemas/core.py SimulateUpdateParams` | 30s | — |
@@ -279,7 +277,7 @@ the caller had passed it.
 
 ## Coverage
 
-- Schema models defined but bound to no registered tool: **48**.
+- Schema models defined but bound to no registered tool: **50**.
   Expected — `_load_pydantic_schemas` collects every `*Params` class in the
   schema modules, including nested and per-action models that never carry a
   tool's own name.

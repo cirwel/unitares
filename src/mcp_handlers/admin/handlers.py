@@ -1001,7 +1001,7 @@ async def handle_validate_file_path(arguments: Dict[str, Any]) -> Sequence[TextC
             "file_path": file_path,
             "recommendation": "Consider using knowledge(action='store') for insights/discoveries, or consolidate into existing approved docs",
             "guidance": guidance,
-            "related_tools": ["knowledge", "search_knowledge_graph"],
+            "related_tools": ["knowledge", "search_shared_memory"],
             "quick_action": "For insights/discoveries, use: knowledge(action='store', discovery_type='insight', summary='...', tags=[...])"
         })
     

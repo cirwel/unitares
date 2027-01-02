@@ -74,7 +74,6 @@ def test_summary_detail_split_preserves_policy_history_in_describe_tool(
     for name, expected_detail_marker in (
         ("onboard", "2026-05-23"),
         ("identity", "2026-04-18"),
-        ("call_model", "2026-10-16"),
     ):
         assert checker.check_description(name, TOOL_SUMMARIES[name]) == []
         assert expected_detail_marker in TOOL_DETAILS[name]

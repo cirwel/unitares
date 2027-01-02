@@ -129,7 +129,7 @@ def no_sessions_found_recovery() -> Dict[str, Any]:
     """Recovery payload when an agent has no dialectic sessions."""
     return {
         "action": "No dialectic sessions found for that agent.",
-        "related_tools": ["get_governance_metrics", "search_knowledge_graph"],
+        "related_tools": ["get_governance_metrics", "search_shared_memory"],
         "note": "Use get_governance_metrics for live state and dialectic(action='request') only when a review is actually needed.",
     }
 
