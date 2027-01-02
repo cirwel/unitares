@@ -479,6 +479,20 @@ def test_an_older_mirror_only_record_fully_covered_by_canonical_does_not_block(p
     assert regressions(src, dst) == []
 
 
+def test_in_place_edit_of_same_named_attestation_dropping_digest_blocks(pair):
+    src, dst = pair
+    _skill(src, "a", date="2026-09-01", body="same")
+    _skill(dst, "a", date="2026-09-01", body="same")
+    md = src / "a" / "SKILL.md"
+    _record(dst, "a", "20260920T000000000000Z-aaaaaaaa.json", skill_md=md,
+            digests={"unitares/x.py": "1111", "elsewhere/bot.py": "2222"})
+    _record(src, "a", "20260920T000000000000Z-aaaaaaaa.json", skill_md=md,
+            digests={"unitares/x.py": "1111"})
+    [reason] = regressions(src, dst)
+    assert "20260920T000000000000Z-aaaaaaaa.json" in reason
+    assert "only record of elsewhere/bot.py" in reason
+
+
 def _ref(root: Path, skill: str, name: str, body: str) -> Path:
     rdir = root / skill / "references"
     rdir.mkdir(parents=True, exist_ok=True)

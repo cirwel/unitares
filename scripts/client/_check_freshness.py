@@ -186,6 +186,7 @@ from src.skill_attestations import (  # noqa: E402
     ATTESTATIONS_DIR,
     DIGEST_HEX,  # hex chars of sha256 per digest: change detection, not authentication
     certified_attestations,
+    find_attestation_regressions,
     load_attestations,
     skill_text_digest,
     vouching_attestations,
@@ -984,13 +985,106 @@ def _git_bytes(root: str, *args: str) -> bytes | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _attestation_tree_blobs(root: str, tree_or_ref: str) -> dict[str, str]:
+    """Map ``skills/.attestations/<skill>/<file>.json`` -> git blob OID."""
+    raw = _git_bytes(root, "ls-tree", "-r", tree_or_ref, "--", f"skills/{ATTESTATIONS_DIR}")
+    if not raw:
+        return {}
+    blobs: dict[str, str] = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if "\t" not in line:
+            continue
+        meta, rel = line.split("\t", 1)
+        if not rel.endswith(".json"):
+            continue
+        parts = meta.split()
+        if len(parts) >= 3 and parts[1] == "blob":
+            blobs[rel] = parts[2]
+    return blobs
+
+
+def _check_base_attestation_regressions(root: str, base_ref: str, tree_oid: str) -> int:
+    """Fail when merging ``HEAD`` with ``base_ref`` would drop or weaken a
+    vouching attestation that ``base_ref`` (and therefore the plugin mirror)
+    already holds.
+
+    Reuses the exact ``find_attestation_regressions`` invariant enforced by
+    ``scripts/dev/skills_direction_guard.py``. Fast-paths without extracting
+    blobs when every base attestation blob is unchanged in ``tree_oid``.
+    """
+    base_blobs = _attestation_tree_blobs(root, base_ref)
+    if not base_blobs:
+        return 0
+    merged_blobs = _attestation_tree_blobs(root, tree_oid)
+    if all(merged_blobs.get(rel) == oid for rel, oid in base_blobs.items()):
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="unitares-attest-regress-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        merged_skills = tmp_root / "merged" / "skills"
+        base_skills = tmp_root / "base" / "skills"
+        merged_skills.mkdir(parents=True)
+        base_skills.mkdir(parents=True)
+
+        for rel in base_blobs:
+            blob = _git_bytes(root, "show", f"{base_ref}:{rel}")
+            if blob is None:
+                continue
+            dest = tmp_root / "base" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(blob)
+
+        merged_paths_raw = _git_bytes(root, "ls-tree", "-r", "--name-only", tree_oid, "--", "skills")
+        if merged_paths_raw:
+            att_prefix = f"skills/{ATTESTATIONS_DIR}/"
+            for rel in merged_paths_raw.decode("utf-8", "replace").splitlines():
+                rel = rel.strip()
+                if not rel or not (rel.endswith("/SKILL.md") or rel.startswith(att_prefix)):
+                    continue
+                blob = _git_bytes(root, "show", f"{tree_oid}:{rel}")
+                if blob is None:
+                    continue
+                dest = tmp_root / "merged" / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(blob)
+
+        regressions = find_attestation_regressions(
+            merged_skills,
+            base_skills,
+            dst_label=f"base ({base_ref})",
+            src_label="merged",
+        )
+        if not regressions:
+            return 0
+
+        offending = sorted({
+            f"skills/{ATTESTATIONS_DIR}/{skill}/{filename}"
+            for skill, filename, _ in regressions
+        })
+        print(
+            f"  [{RED}FAIL{NC}] Attestation regression against {base_ref} "
+            "(would block plugin mirror sync):"
+        )
+        for _, _, reason in regressions:
+            print(f"    {reason}")
+        print()
+        print(
+            "  Restore the deleted/modified base attestation(s) instead of hand-editing "
+            "merged records (use `--prune` to prune safely):"
+        )
+        print(f"    git checkout {base_ref} -- {' '.join(offending)}")
+        return 1
+
+
 def check_merged_skills(root: str, projects_root: str, base_ref: str) -> int:
-    """Check working-tree freshness, then simulate merging ``base_ref`` into HEAD.
+    """Check working-tree freshness, base attestation retention, and merged freshness.
 
     CI evaluates skill freshness on the PR merge commit (``refs/pull/N/merge``),
     so a branch that passes locally can still fail CI when ``base_ref`` also
-    edited a cited source file. Uses read-only ``git merge-tree --write-tree``
-    without touching the working tree or index.
+    edited a cited source file, and deleting a vouching attestation from
+    ``base_ref`` would break post-merge plugin mirror sync. Uses read-only
+    ``git merge-tree --write-tree`` (or ``HEAD^{tree}`` when ``base_ref`` is
+    already an ancestor of ``HEAD``) without touching the working tree or index.
     """
     rc = check_skills(root, projects_root)
     if rc != 0:
@@ -1004,23 +1098,35 @@ def check_merged_skills(root: str, projects_root: str, base_ref: str) -> int:
         return 2
 
     head_tree_bytes = _git_bytes(root, "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
-    merge_proc = subprocess.run(
-        ["git", "-C", root, "merge-tree", "--write-tree", base_ref, "HEAD"],
-        capture_output=True, text=True, check=False,
-    )
-    if merge_proc.returncode != 0:
-        if merge_proc.returncode == 1:
-            print(f"  [{YELLOW}WARN{NC}] merged freshness check skipped: HEAD conflicts with {base_ref}")
-            return 0
-        print(
-            f"  [{RED}ERROR{NC}] merged freshness check unavailable "
-            f"(git merge-tree exit {merge_proc.returncode}; needs git 2.38+)",
-            file=sys.stderr,
+    is_ancestor = subprocess.run(
+        ["git", "-C", root, "merge-base", "--is-ancestor", base_ref, "HEAD"],
+        capture_output=True, check=False,
+    ).returncode == 0
+    if is_ancestor and head_tree_bytes is not None:
+        tree_oid = head_tree_bytes.decode("ascii", "replace").strip()
+    else:
+        merge_proc = subprocess.run(
+            ["git", "-C", root, "merge-tree", "--write-tree", base_ref, "HEAD"],
+            capture_output=True, text=True, check=False,
         )
-        return 2
-    tree_oid = merge_proc.stdout.splitlines()[0].strip() if merge_proc.stdout else ""
+        if merge_proc.returncode != 0:
+            if merge_proc.returncode == 1:
+                print(f"  [{YELLOW}WARN{NC}] merged freshness check skipped: HEAD conflicts with {base_ref}")
+                return 0
+            print(
+                f"  [{RED}ERROR{NC}] merged freshness check unavailable "
+                f"(git merge-tree exit {merge_proc.returncode}; needs git 2.38+)",
+                file=sys.stderr,
+            )
+            return 2
+        tree_oid = merge_proc.stdout.splitlines()[0].strip() if merge_proc.stdout else ""
     if not tree_oid:
         return 0
+
+    regress_rc = _check_base_attestation_regressions(root, base_ref, tree_oid)
+    if regress_rc != 0:
+        return regress_rc
+
     if head_tree_bytes is not None and head_tree_bytes.decode("ascii", "replace").strip() == tree_oid:
         return 0
 

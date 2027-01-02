@@ -843,3 +843,53 @@ def test_preflight_skill_freshness_respects_unitares_projects_root(temp_git_repo
     monkeypatch.setenv("UNITARES_PROJECTS_ROOT", str(ext_root))
     assert pf.main(["--repo", str(repo)]) == 1
     assert "[skill-freshness]" in capsys.readouterr().err
+
+
+def test_preflight_catches_deleted_vouching_base_attestation(temp_git_repo, capsys):
+    repo, _ = temp_git_repo
+    (repo / "scripts" / "client").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "client" / "_check_freshness.py", repo / "scripts" / "client" / "_check_freshness.py")
+    shutil.copy2(ROOT / "src" / "skill_attestations.py", repo / "src" / "skill_attestations.py")
+    (repo / "src" / "__init__.py").write_text("")
+    skill_dir = repo / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: demo\n"
+        f'last_verified: "{today}"\n'
+        "freshness_days: 14\n"
+        "source_files:\n"
+        "  - unitares/src/app.py\n"
+        "---\n\n# Demo v1\n"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "seed demo skill")
+
+    stamp_env = {**os.environ, "SKILL_ATTESTATION_VERIFIER": "test-verifier"}
+    checker = repo / "scripts" / "client" / "_check_freshness.py"
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "skills/.attestations")
+    _git(repo, "commit", "-q", "-m", "stamp demo v1")
+    _git(repo, "update-ref", "refs/remotes/origin/master", _git(repo, "rev-parse", "HEAD"))
+
+    adir = repo / "skills" / ".attestations" / "demo"
+    [base_att] = sorted(adir.glob("*.json"))
+
+    _git(repo, "checkout", "-q", "-b", "feat/replace-attestation")
+    (repo / "src" / "app.py").write_text("def real_helper():\n    return 2\n")
+    base_att.unlink()
+    subprocess.run(
+        [sys.executable, str(checker), str(repo), str(repo.parent), "--stamp", "demo"],
+        env=stamp_env, check=True, capture_output=True, text=True,
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "replace base attestation")
+
+    assert pf.main(["--repo", str(repo)]) == 1
+    err = capsys.readouterr().err
+    assert "[skill-freshness]" in err
+    assert base_att.name in err
