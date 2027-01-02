@@ -524,6 +524,15 @@ def run_doc_checks(root: Path, diff: DiffResolution) -> list[str]:
                         current_contract,
                     )
                 )
+            history_doc = root / getattr(dcv, "_CONTRACT_HISTORY", "docs/INTERFACE_CHANGELOG.md")
+            if history_doc.is_file() and hasattr(dcv, "contract_history_failures"):
+                version_failures.extend(
+                    dcv.contract_history_failures(
+                        "docs/INTERFACE_CHANGELOG.md",
+                        history_doc.read_text(encoding="utf-8", errors="replace"),
+                        current_contract,
+                    )
+                )
             if version_failures:
                 errors.append(
                     "[doc-contract-versions] stale release or interface-contract version in docs:\n  "

@@ -608,7 +608,9 @@ async def _call_local_tool(
     try:
         from src.mcp_handlers import dispatch_tool
         from src.mcp_handlers.context import (
+            reset_local_stdio_call,
             reset_nested_tool_invoker,
+            set_local_stdio_call,
             set_nested_tool_invoker,
         )
 
@@ -628,9 +630,13 @@ async def _call_local_tool(
             return await _call_local_tool(target_name, nested)
 
         invoker_token = set_nested_tool_invoker(_nested_invoker)
+        # This process serves the call itself, so its caller is the local
+        # process on the other end of the stdio pipe (agent_mail reads this).
+        stdio_token = set_local_stdio_call(True)
         try:
             result = await dispatch_tool(name, arguments)
         finally:
+            reset_local_stdio_call(stdio_token)
             reset_nested_tool_invoker(invoker_token)
         latency_ms = int((time.monotonic() - t0) * 1000)
         caller_id = resolve_dispatch_bound_agent_id(arguments) or resolve_audit_agent_id(None)

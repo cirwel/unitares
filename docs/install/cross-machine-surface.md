@@ -83,7 +83,7 @@ Beyond per-line edits, two structural issues will prevent a fresh install:
    - `db/postgres/README.md:30` (instructional, but no Intel alternative shown)
 
    On an Intel Mac the prefix is `/usr/local/opt/postgresql@17/bin`. **Fix:** replace each with `PG_BIN="$(brew --prefix postgresql@17)/bin"`. The `chronicler.plist.template:48` PATH already covers both prefixes — pattern to follow.
-3. **Apache AGE has no Homebrew formula.** `db/postgres/README.md` walks through `git clone apache/age && make && make install` against `pg_config`. Real failure modes: Xcode CLT missing; `bison`/`flex` versions mismatch; AGE tag not pinned to a known-good against PG 17. The install playbook needs to pin AGE 1.7.0 explicitly and surface build failures with a link to the AGE issue tracker.
+3. ~~**Apache AGE has no Homebrew formula.**~~ ✅ **Resolved (AGE retired).** Plain PostgreSQL 17 with standard contrib extensions (`pgcrypto`, `pg_trgm`; optional `pgvector` for `bge-m3`/HNSW) is the sole canonical knowledge graph backend, storing edges in `knowledge.discovery_edges`. Apache AGE is retired and no longer required to build or run UNITARES (see [PLAYBOOK.md](PLAYBOOK.md)).
 
 ---
 

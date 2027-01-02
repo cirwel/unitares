@@ -38,7 +38,9 @@ readout, not the product.
 
 `social-preview.png` (1280×640) is the card GitHub shows when the repo is linked
 on X, LinkedIn, Slack, or Discord. **It is a repository setting, not part of the
-README**: Settings → General → Social preview → Edit → Upload an image. It
+README**: Settings → General → Social preview → Edit → Upload an image. It is
+dark: the public site's dark colours, the tagline in the wordmark's face and
+the summary in a plain sans. It
 carries the mark, the README's current tagline, the plain-language summary, the
 repo URL, the one-command install (`uvx unitares`), and the site URL. It
 carries no counts, because a count on a card is wrong the day after it is
@@ -54,9 +56,10 @@ python3 render_dashboard_preview.py                                  # light/dar
 
 `glyphs.py` downloads Bodoni Moda from the google/fonts repository on first use
 into the gitignored `fonts/` directory, licence alongside. The renderer builds the card page around
-`unitares-lockup.svg`, needs Google Chrome and Pillow, and is a maintainer tool,
+`unitares-lockup-dark.svg`, needs Google Chrome and Pillow, and is a maintainer tool,
 not part of any install path. The tagline it prints is a constant at the top of
-`render_social_preview.py`; change it there when the README's changes.
+`render_social_preview.py`, with the summary line under it; change both there
+when the README's change.
 
 ## Asset inventory
 

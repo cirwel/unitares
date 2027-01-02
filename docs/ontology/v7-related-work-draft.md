@@ -100,7 +100,7 @@ failure modes head-on, because they bound our claims: behavioral signatures are
 *honest over-claims, not adversaries*; and static templates suffer **concept
 drift / template aging** (Maciejewski et al., 2020) — the open risk our
 genesis-immutability rule must answer (see
-`../proposals/archive/genesis-baseline-aging-v0.md`).
+[`archive/genesis-baseline-aging-v0.md`](https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/genesis-baseline-aging-v0.md)).
 
 ## 10.5 Runtime AI governance (the head-on neighbor)
 

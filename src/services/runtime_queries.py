@@ -442,7 +442,7 @@ async def _no_assessor_metrics_data(agent_id: str, server) -> Dict[str, Any]:
     # The raw payload carries the gate as write_gate; check_working_state's
     # envelope lifts it into action_summary, as on the default server. Both
     # carry writes_held.
-    data["next_action"] = (
+    data["next_action"] = data["write_gate"]["note"] if data.get("status") == "waiting_input" else (
         "Record work with sync_state and outcomes with record_result; "
         "writes_held says whether a lifecycle hold applies."
     )
@@ -533,6 +533,7 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
     from src.mcp_handlers.support.pause_ttl import describe_write_gate
     write_gate = describe_write_gate(meta)
     standardized_metrics["write_gate"] = write_gate
+    waiting = getattr(meta, "status", None) == "waiting_input"
     # `agent_id` carries the public structured handle, never the claimed label.
     # A label is caller-asserted and has no uniqueness constraint, so feeding it
     # back as a target selector resolves through find_agent_by_label(), which
@@ -747,6 +748,8 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
         standard_metrics["_note"] = (
             "Use verbosity='full' for diagnostics; verbosity='minimal' is the default"
         )
+        if waiting:
+            standard_metrics["guidance"] = standard_metrics["next_action"] = write_gate["note"]
         return standard_metrics
 
     standardized_metrics["_debug_lite_received"] = lite
@@ -903,6 +906,10 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
         from src.governance_glossary import EISV_INLINE_SUMMARY
         lite_metrics["eisv_contract"] = EISV_INLINE_SUMMARY
         lite_metrics["_note"] = "Use verbosity='standard' for interpreted state, or verbosity='full' for diagnostics"
+        if waiting:
+            lite_metrics["next_action"] = write_gate["note"]
+            if is_uninitialized:
+                lite_metrics["guidance"] = write_gate["note"]
         return lite_metrics
 
     # The full read keeps the raw verdict string (its contract), so the decision
@@ -926,6 +933,8 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
     except Exception as e:
         logger.debug(f"Could not gather circuit breaker telemetry: {e}")
 
+    if waiting:
+        standardized_metrics["next_action"] = write_gate["note"]
     return standardized_metrics
 
 

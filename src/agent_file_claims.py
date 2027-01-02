@@ -16,6 +16,7 @@ MAX_PATHS = 50
 # A longer value would not fit an entry of the unique index.
 MAX_PATH_BYTES = 2000
 MAX_LISTED = 200
+MAX_RELATED = 3
 
 _OPEN = """
     c.path, c.holder_id, a.label AS holder_name, c.session_hash, c.reason, c.work,
@@ -66,16 +67,21 @@ def session_hash(client_session_id: str | None) -> str | None:
     return hashlib.sha256(client_session_id.encode("utf-8")).hexdigest()
 
 
-async def _lock(conn: Any, paths: Iterable[str]) -> Any:
+async def _lock(conn: Any, paths: Iterable[str], work: str | None = None) -> Any:
     """Serialize writers of the same paths; return the time once locked.
 
     One statement per lock keeps the order certain. ``now()`` would give the
     start of the transaction, which is before any wait for these locks.
     """
     await conn.execute("SET LOCAL lock_timeout = '3s'")
+    # Include the label in the same ordered lock set so simultaneous claims
+    # in separate checkouts cannot both miss each other. It has no owner.
+    names = ["file_claim:" + path for path in paths]
+    if work:
+        names.append("file_claim_work:" + work)
     keys = await conn.fetch(
-        "SELECT DISTINCT hashtextextended('file_claim:' || p, 0) AS key FROM unnest($1::text[]) p ORDER BY key",
-        list(paths),
+        "SELECT DISTINCT hashtextextended(p, 0) AS key FROM unnest($1::text[]) p ORDER BY key",
+        names,
     )
     for row in keys:
         await conn.execute("SELECT pg_advisory_xact_lock($1)", row["key"])
@@ -88,7 +94,7 @@ async def claim(
 ) -> dict[str, Any]:
     """Claim every path, or none of them. ``paths`` come from normalize_paths."""
     async with conn.transaction():
-        now = await _lock(conn, paths)
+        now = await _lock(conn, paths, work)
         await conn.execute(
             """UPDATE core.file_claims SET released_at = $2, release_reason = 'expired'
                WHERE path = ANY($1::text[]) AND released_at IS NULL AND expires_at <= $2""",
@@ -123,8 +129,22 @@ async def claim(
         if len(rows) != len(paths):
             # Unreachable while every writer takes _lock; roll back if one does not.
             raise RuntimeError("a file claim changed hands during the call")
+        # One example per *other* agent. A matching label is only advice,
+        # even if override was requested for an exact path.
+        related = []
+        if work:
+            related = await conn.fetch(
+                f"""SELECT * FROM (
+                        SELECT DISTINCT ON (c.holder_id) {_OPEN}
+                        AND c.expires_at > clock_timestamp() AND c.work = $1 AND c.holder_id <> $2
+                        ORDER BY c.holder_id, c.claimed_at DESC, c.path
+                    ) matches ORDER BY claimed_at DESC, path LIMIT $3""",
+                work, holder, MAX_RELATED + 1,
+            )
         return {
             "claimed": True,
+            "related": [dict(row) for row in related[:MAX_RELATED]],
+            "more_related": len(related) > MAX_RELATED,
             "expires_at": rows[0]["expires_at"],
             "overridden": [dict(row) for row in others],
         }

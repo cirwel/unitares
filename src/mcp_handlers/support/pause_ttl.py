@@ -439,6 +439,12 @@ def _pause_expires_at(paused_raw: Any) -> Optional[str]:
         return None
 
 
+WAITING_INPUT_GUIDANCE = (
+    "Call agent(action='resume') before the next sync_state. If agent is hidden, "
+    "call use_tool(tool_name='agent', arguments={'action': 'resume'}) with the same session."
+)
+
+
 def describe_write_gate(meta: Any) -> dict:
     """Whether this agent's governed writes would be refused right now.
 
@@ -463,6 +469,9 @@ def describe_write_gate(meta: Any) -> dict:
     completed resume.
     """
     status = getattr(meta, "status", None) if meta is not None else None
+    if status == "waiting_input":
+        # Shared memory stays available. Only a new checkpoint needs a resume.
+        return {"paused": False, "writes_held": False, "note": WAITING_INPUT_GUIDANCE}
     if status == "paused":
         paused_at = getattr(meta, "paused_at", None)
         if _pause_is_stale(paused_at):

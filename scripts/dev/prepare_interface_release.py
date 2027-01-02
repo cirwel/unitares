@@ -15,6 +15,13 @@ from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+HISTORY_HEADER = (
+    "# UNITARES interface contract: version history\n\n"
+    "Dated release entries for `unitares.interface-contract.v1`, oldest first. The\n"
+    "[contract](INTERFACE_CONTRACT.md) states what the current version guarantees;\n"
+    "`scripts/dev/prepare_interface_release.py` appends the entry for each bump, and\n"
+    "the last entry must be the current version.\n"
+)
 VERSION = re.compile(r'^INTERFACE_CONTRACT_VERSION = "(\d+\.\d+\.\d+)"$', re.M)
 
 
@@ -58,9 +65,11 @@ def prepare(root: Path, version: str, summary: str, slug: str, day: str,
         raise ValueError("summary must not be empty")
     source = root / "src/interface_contract.py"
     guide = root / "docs/INTERFACE_CONTRACT.md"
+    history = root / "docs/INTERFACE_CHANGELOG.md"
     artifact = root / "docs/interface-contract.v1.json"
     fragment = root / f"docs/changelog.d/changed-{slug}.md"
     old_source, old_guide = source.read_text(), guide.read_text()
+    old_history = history.read_text() if history.exists() else HISTORY_HEADER
     matches = list(VERSION.finditer(old_source))
     if len(matches) != 1:
         raise ValueError("expected exactly one interface version declaration")
@@ -77,8 +86,8 @@ def prepare(root: Path, version: str, summary: str, slug: str, day: str,
     entry = (f"\n## {version} ({day})\n\n{summary}\n\n"
              "<!-- Complete before readiness: affected outputs/descriptions, compatibility,\n"
              "     changed schema digests (or why none move), and client action. -->\n")
-    new_guide = old_guide.replace(current, f"version `{version}`", 1) + entry
-    writes = {source: new_source, guide: new_guide,
+    new_guide = old_guide.replace(current, f"version `{version}`", 1)
+    writes = {source: new_source, guide: new_guide, history: old_history + entry,
               fragment: f"- Interface contract {version}: {summary}\n"}
     all_sources = sources | {str(p.relative_to(root)) for p in (*writes, artifact)}
     result = {"from_version": old, "version": version,

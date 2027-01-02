@@ -55,7 +55,13 @@ async def database(live_postgres_backend, monkeypatch):
     async with live_postgres_backend.acquire() as conn:
         await conn.execute("TRUNCATE core.file_claims")
     monkeypatch.setattr("src.db.get_db", lambda: live_postgres_backend)
-    return live_postgres_backend
+    existing = asyncio.all_tasks()
+    yield live_postgres_backend
+    # HTTP dispatch schedules audit.tool_usage writes on this test's loop.
+    # Let them commit before backend teardown, or the next fixture's
+    # TRUNCATE can block on a connection left holding a row-exclusive lock.
+    await asyncio.gather(*(task for task in asyncio.all_tasks() - existing
+                           if task.get_name() == "persist_tool_usage"))
 
 
 @pytest.fixture
@@ -92,6 +98,45 @@ async def test_others_see_who_has_a_file_and_why(database, call):
     assert (await call("check", AMY))["claims"][0]["yours"] is True
     assert len((await call("check", BO, work="#12"))["claims"]) == 1
     assert (await call("check", BO, work="#13"))["claims"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["demo/project#42", "demo/project//login.py"])
+async def test_other_checkout_is_advisory_and_never_overridden(database, call, work):
+    third = "/checkout-b/login.py"
+    assert (await _claim(call, paths=[FILE, OTHER], work=work))["claimed"]
+    assert (await call("check", BO, paths=[third]))["claims"] == []
+    related = await _claim(call, BO, [third], work=work, override=True)
+    assert related["claimed"] and related["overridden"] == []
+    assert not related["has_more_related"]
+    match, = related["related_claims"]
+    assert match["holder"]["uuid"] == AMY and not match["yours"]
+    assert match["work"] == work and match["reason"] == "fixing login"
+    assert len((await call("check", BO, work=work))["claims"]) == 3
+    assert "related_claims" not in await _claim(call, BO, [third], work="different/project#42")
+    await _expire(database, FILE)
+    await call("release", AMY, paths=[OTHER])
+    assert "related_claims" not in await _claim(call, BO, [third], work=work)
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_work_label_claims_both_succeed_and_one_sees_the_other(database):
+    async def attempt(agent, path):
+        async with database.acquire() as conn:
+            return await claims.claim(conn, paths=[path], holder=agent, session=None, reason="r",
+                                      work="demo/project#42", ttl_minutes=30, override=False)
+
+    results = await asyncio.gather(attempt(AMY, FILE), attempt(BO, OTHER))
+    assert all(r["claimed"] for r in results)
+    assert sorted(len(r["related"]) for r in results) == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_advice_is_bounded_and_exact_check_can_expand_it(database, call):
+    for i in range(5):
+        result = await _claim(call, str(uuid.UUID(int=100+i)), [f"/{i}/file"], work="demo/project#42")
+    assert len(result["related_claims"]) == 3 and result["has_more_related"]
+    assert len((await call("check", AMY, work="demo/project#42"))["claims"]) == 5
 
 
 @pytest.mark.asyncio
@@ -264,6 +309,39 @@ SESSION = {"client_session_id": "agent-00000000-000"}
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("first_party_tool_surface")
+async def test_two_mcp_clients_discover_work_before_editing(send, monkeypatch):
+    from tests.test_mcp_full_mount import _mounted_mcp_app, _open_mcp_session
+
+    async def resolve(key, **kwargs):
+        return {"agent_uuid": BO if "second" in key else AMY, "created": False,
+                "persisted": False, "source": "session_binding"}
+
+    monkeypatch.setattr("src.mcp_handlers.identity.handlers.resolve_session_identity", resolve)
+    monkeypatch.delenv("UNITARES_MCP_BEARER_TOKENS", raising=False)
+    async with _mounted_mcp_app() as app, _open_mcp_session(app, "/mcp/") as a, _open_mcp_session(app, "/mcp/") as b:
+        await a.initialize()
+        await b.initialize()
+        listed = {t.name: t for t in (await b.list_tools()).tools}
+        assert "without paths" in listed["file_claim"].description
+
+        async def invoke(client, **args):
+            sid = "agent-second-002" if client is b else "agent-first-001"
+            reply = await client.call_tool("file_claim", {"client_session_id": sid, **args})
+            return json.loads(reply.content[0].text)
+
+        assert (await invoke(a, action="claim", paths=[FILE], reason="fix login"))["claimed"]
+        assert not (await invoke(b, paths=["/elsewhere/login.py"]))["claims"]
+        match, = (await invoke(b))["claims"]
+        assert not match["yours"] and match["reason"] == "fix login"
+        label = "demo/project//login.py"
+        await invoke(a, action="claim", paths=[FILE], reason="fix login", work=label)
+        reply = await invoke(b, action="claim", paths=["/elsewhere/login.py"], reason="test login", work=label)
+        assert reply["claimed"] and reply["related_claims"][0]["path"] == FILE
+        assert (await invoke(a, action="release", all=True))["released"] == [FILE]
+
+
+@pytest.mark.asyncio
 async def test_dispatch_holder_is_the_proven_agent(send):
     made = await send({"action": "claim", "paths": [FILE], "reason": "r", "ttl_minutes": "45", **SESSION})
     assert made["success"] is True and made["claimed"] is True, made
@@ -361,6 +439,52 @@ async def _bo_claims(database):
     async with database.acquire() as conn:
         await claims.claim(conn, paths=[FILE], holder=BO, session=None, reason="fixing login",
                            work=None, ttl_minutes=30, override=False)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_counts_and_protected_details(database, monkeypatch):
+    from starlette.requests import Request
+    from src.http_routes import access, file_claims
+
+    async def get():
+        response = await file_claims.http_active_file_claims(request)
+        assert response.headers["cache-control"] == "no-store"
+        return json.loads(response.body)
+
+    await _bo_claims(database)
+    request = Request({"type": "http", "method": "GET", "headers": []})
+    monkeypatch.setattr(access, "_check_http_auth", lambda *a, **k: False)
+    assert (await file_claims.http_active_file_claims(request)).status_code == 401
+    monkeypatch.setattr(access, "_check_http_auth", lambda *a, **k: True)
+    assert await get() == {"totals": {"files": 1, "holders": 1}}
+    monkeypatch.setenv("UNITARES_OPERATOR_TOKENS", "test-operator")
+    request = Request({**request.scope, "headers": [(b"x-unitares-operator", b"invalid")]})
+    assert await get() == {"totals": {"files": 1, "holders": 1}}
+    request = Request({**request.scope, "headers": [(b"x-unitares-operator", b"test-operator")]})
+    details = await get()
+    assert details["has_more"] is False
+    row, = details["claims"]
+    assert set(row) == {"holder", "path", "reason", "work", "expires_at"}
+    assert row["holder"] == BO and row["path"] == FILE
+    request = Request({"type": "http", "method": "GET", "headers": []})
+    request.state.dashboard_session = {"session_hash": b"test"}
+    assert await get() == details
+    async with database.acquire() as conn:
+        rows, _ = await claims.active(conn)
+
+    async def same_name(_conn):
+        return [dict(rows[0], holder_name="Dev", holder_id=f"{prefix}-0000-4000-8000-000000000000")
+                for prefix in ("aaaaaaaa", "bbbbbbbb")], True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(claims, "active", same_name)
+        page = await get()
+        assert page["has_more"] is True
+        assert [r["holder"] for r in page["claims"]] == ["Dev (aaaaaaaa)", "Dev (bbbbbbbb)"]
+    await _expire(database, FILE)
+    assert (await get())["claims"] == []
+    monkeypatch.setattr("src.db.get_db", lambda: _Broken(OSError("outage")))
+    assert (await file_claims.http_active_file_claims(request)).status_code == 503
 
 
 @pytest.mark.asyncio

@@ -54,7 +54,7 @@ def _dcr_client(client_id="dcr-1"):
     )
 
 
-async def _sign_in(provider, client):
+async def _sign_in(provider, client, resource=None):
     code_url = await provider.authorize(
         client,
         AuthorizationParams(
@@ -63,6 +63,7 @@ async def _sign_in(provider, client):
             code_challenge="c",
             redirect_uri="https://claude.ai/api/mcp/auth_callback",
             redirect_uri_provided_explicitly=True,
+            resource=resource,
         ),
     )
     code = code_url.split("code=")[1].split("&")[0]
@@ -167,17 +168,54 @@ async def test_refresh_works_after_a_restart_and_is_single_use():
     before = GovernanceOAuthProvider(store=store)
     client = _dcr_client()
     await before.register_client(client)
-    tokens = await _sign_in(before, client)
+    resource = "https://server.example/mcp"
+    tokens = await _sign_in(before, client, resource=resource)
 
     after = GovernanceOAuthProvider(store=store)
     rt = await after.load_refresh_token(client, tokens.refresh_token)
     assert rt is not None
     rotated = await after.exchange_refresh_token(client, rt, [])
-    assert await after.load_access_token(rotated.access_token) is not None
+    assert (await after.load_access_token(rotated.access_token)).resource == resource
 
     again = GovernanceOAuthProvider(store=store)
     assert await again.load_refresh_token(client, tokens.refresh_token) is None
     assert await again.load_refresh_token(client, rotated.refresh_token) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", [None, "https://server.example/mcp"])
+async def test_resource_survives_restart_and_repeated_rotation(requested):
+    store = _DictStore()
+    url = "https://server.example/mcp"
+    client = _dcr_client()
+    provider = GovernanceOAuthProvider(store=store, resource_url=url)
+    await provider.register_client(client)
+    tokens = await _sign_in(provider, client, resource=requested)
+    for _ in range(2):
+        provider = GovernanceOAuthProvider(store=store, resource_url=url)
+        assert (await provider.load_access_token(tokens.access_token)).resource == url
+        refresh = await provider.load_refresh_token(client, tokens.refresh_token)
+        assert refresh.resource == url
+        tokens = await provider.exchange_refresh_token(client, refresh, [])
+        assert (await provider.load_access_token(tokens.access_token)).resource == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old", [None, "https://server.example/mcp/"])
+async def test_configured_resource_rejects_unbound_or_different_stored_grants(old):
+    store = _DictStore()
+    client = _dcr_client()
+    before = GovernanceOAuthProvider(store=store, resource_url=old)
+    await before.register_client(client)
+    tokens = await _sign_in(before, client)
+    if old is None:  # Pre-upgrade refresh records have no resource key.
+        key = "rt:" + _digest(tokens.refresh_token)
+        row = json.loads(store.data[key])
+        row.pop("resource", None)
+        store.data[key] = json.dumps(row)
+    after = GovernanceOAuthProvider(store=store, resource_url="https://server.example/mcp")
+    assert await after.load_access_token(tokens.access_token) is None
+    assert await after.load_refresh_token(client, tokens.refresh_token) is None
 
 
 @pytest.mark.asyncio

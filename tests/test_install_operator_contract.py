@@ -343,7 +343,6 @@ def test_operator_surfaces_reflect_postgres_primary_optional_redis() -> None:
     must not claim Redis is required or the de-facto primary session store."""
     surfaces = [
         "docs/manual/06-operating.md",
-        "docs/dev/DRIFT_LEDGER.md",
         "docs/operations/database_architecture.md",
         "requirements/full.txt",
         "src/services/runtime_queries.py",

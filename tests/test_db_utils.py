@@ -375,6 +375,7 @@ TRUNCATE_TABLES = [
     "core.identity_anchors",
     "core.oauth_state",
     "core.provider_cooldowns",
+    "core.registry_versions",
     "core.sessions",
     "core.identities",
     "core.agents",

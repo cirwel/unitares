@@ -4,7 +4,7 @@ description: >
   Use when an agent needs to understand UNITARES governance concepts — EISV state vectors,
   basins, policy actions, coherence, calibration. Reference material for interpreting
   governance metrics as proprioceptive state estimation, not outcome judgment.
-last_verified: "2026-11-29"
+last_verified: "2026-12-30"
 freshness_days: 21
 source_files:
   - unitares/config/governance_config.py
@@ -53,9 +53,9 @@ the operator turns the assessor off (the core profile); see the [computation con
 
 | Dimension | Range | What the current computation records |
 |-----------|-------|---------|
-| **E** (Energy) | [0, 1] | Weighted observations: complexity divergence, recent outcome success, and available continuity and tool features (controller decision and coherence-level self-loops neutralized by default) |
-| **I** (Information Integrity) | [0, 1] | Eligible per-agent calibration accuracy and non-echo outcome consistency (or uncalibrated base fallback when neither gate is met), plus available continuity and tool-variety features (controller coherence-trend and fleet-strategic self-loops neutralized by default) |
-| **S** (Entropy) | [0, 1] | Drift, complexity divergence, and available continuity and tool features (controller regime-instability self-loop neutralized by default) |
+| **E** (Energy) | [0, 1] | Weighted observations: complexity divergence, non-echo outcome success, and caller-bound actor work-tool error rate (`continuity_E_input` excluded; controller decision and coherence-level self-loops neutralized by default under `SH1`/`SN1`) |
+| **I** (Information Integrity) | [0, 1] | Eligible per-agent tactical calibration accuracy, non-echo outcome-score consistency, and `continuity_I_input` (or held unread under `HU1` when neither gate is met; `unique_tools_ratio` excluded; controller coherence-trend and fleet-strategic self-loops neutralized by default under `SH1`/`SN1`) |
+| **S** (Entropy) | [0, 1] | Agent-local drift, complexity divergence, `continuity_S_input`, and caller-bound work-tool call velocity (controller regime-instability self-loop and shared fleet drift neutralized by default under `SN1`/`SD1`) |
 | **V** (Valence) | [-1, 1] | Separately EMA-smoothed gap between raw E and I observations |
 
 These are weighted indices with historical names, not thermodynamic quantities.
@@ -127,7 +127,7 @@ When `policy_basin` disagrees with `basin`, `risk_score_source` differs from
 `current_risk`, `unmeasurable_edges` is non-empty, or you are interpreting
 `recovery.margin.v2` or `mirror` mode filtering, read
 `references/verdicts-and-margin.md`
-(remote MCP: `skills(name="governance-fundamentals", reference="verdicts-and-margin.md")`).
+(remote MCP — wrap in `use_tool` on progressive surface: `skills(name="governance-fundamentals", reference="verdicts-and-margin.md")`).
 
 ## Coherence
 
@@ -177,14 +177,14 @@ provenance.
 When `record_result` returns `claim_only`, `corroboration_hint`,
 `calibration_admission: not_admitted`, or `PREDICTION_REUSE_CONFLICT`, or when inspecting calibration ledger delivery and
 simulation rules, read `references/eisv-and-calibration.md`
-(remote MCP: `skills(name="governance-fundamentals", reference="eisv-and-calibration.md")`).
+(remote MCP — wrap in `use_tool` on progressive surface: `skills(name="governance-fundamentals", reference="eisv-and-calibration.md")`).
 
 ## Diagnostics
 
 When numbers look surprising, do not guess first:
 
 - `identity(client_session_id=...)` — verify runtime identity; trust only when `identity_assurance.caller_proven` is true (never call with no arguments: it mints a fresh identity)
-- `health_check(client_session_id=...)` shows component health. Without proof you get a summary.
+- `use_tool(tool_name="health_check", arguments={"client_session_id": "..."})` shows component health (omitted from the default 14-tool progressive surface). Without proof you get a summary.
 - `check_working_state(client_session_id=..., verbosity="standard")` — read interpreted EISV state, coherence, and risk provenance (without proof it answers `unbound`; the default minimal tier returns operational verdict and risk only); canonical `get_governance_metrics()` also returns compatibility thresholds
 
 ## What NOT to Do

@@ -35,14 +35,35 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
     blocks = [part.split("```", 1)[0].strip() for part in install.split("```bash\n")[1:]]
     assert blocks == [
         "uvx unitares",
-        "agy mcp add unitares -- uvx unitares",
-        "claude mcp add unitares -- uvx unitares",
+        "agy mcp add unitares uvx unitares",
+        "claude mcp add unitares --scope user -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
-        "hermes plugins install cirwel/unitares-host-adapter",
+        "hermes mcp add unitares --command uvx --args unitares",
+        "opencode mcp add --global unitares -- uvx unitares",
     ]
     pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
     assert pypi_blocks == blocks
     assert "## Try it" not in README
+    # Warn plugin users before interactive uvx registration and manual claude/codex mcp add.
+    for surface in (install, PYPI_README):
+        lower = surface.lower()
+        assert "without hooks" in lower and "http://localhost:8767/mcp/" in lower
+        assert "clients by number" in lower and "`1,3`" in lower
+        assert "type `all`, or press enter to skip" in lower
+        assert "enter accepts every client named" in lower and "answer `n` to skip" in lower
+        assert "hermes plugins install" not in lower
+        assert "install_agy_hooks" not in lower and "install_codex_hooks" not in lower
+        assert lower.index("leave that client unselected") < lower.index("```bash\nuvx unitares")
+        assert lower.index("skip `claude mcp add`") < lower.index("claude mcp add unitares --scope user -- uvx unitares")
+    assert "Try it in two sessions:" in install
+
+
+def test_install_pages_explain_which_file_checks_are_automatic() -> None:
+    for page in (README, PYPI_README):
+        assert "02-install.md#what-your-version-supports" in page
+        assert "offers edit leases by default" in page or "offers leases by default" in page
+        assert "optional client hooks" in page or "[Edit hooks]" in page
+        assert "On a server that lists `file_claim`" in page or "On [servers with `file_claim`]" in page
 
 
 def test_definition_and_instrument_live_on_the_product_page() -> None:

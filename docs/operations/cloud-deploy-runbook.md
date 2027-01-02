@@ -66,6 +66,129 @@ compared with full-text search alone:
   running the Compose stack remains the simplest default when you want Redis,
   the BEAM lease plane, and Postgres colocated on one loopback bridge.
 
+## Deploy a fresh server with automatic HTTPS
+
+### Deploy to Azure
+
+[Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fcirwel%2Funitares%2Fmaster%2Fdeploy%2Fazure%2Fazuredeploy.json)
+
+This [template](../../deploy/azure/azuredeploy.json) creates **billable resources**.
+Review the price of the VM, 64 GB disk, public IPv4 address and network
+traffic before confirming. Use an empty resource group. Choose Standard_B2s_v2
+or Standard_D2s_v5 based on availability and price in the selected region.
+Enter your **public** SSH key and your current public IPv4 address, with or
+without `/32`. Only that address can reach SSH. Update the Admin rule
+if your address changes. The only other inbound ports are TCP 80 and 443.
+
+The Ubuntu VM builds the current `master` source at first boot. Use the manual
+path below for a pinned checkout. The deployment uses Azure's DNS name for
+the dashboard, passkeys and OAuth. Caddy obtains and renews its certificate.
+The VM generates credentials locally and stores them in a root-only
+`/opt/unitares/.env`. No tunnel token or custom domain is required.
+
+1. Copy **ssh** from the deployment outputs. Connect and run
+   `cloud-init status --wait`. Azure can report success before the build finishes.
+   If startup fails, inspect `sudo journalctl -u cloud-final` and
+   `cd /opt/unitares && sudo docker compose ps`.
+2. From a client with the updated CLI, run `unitares doctor --remote URL`
+   using **serverURL** from the outputs, including `/mcp`. Allow time for
+   DNS and certificate issuance. Discovery alone returns exit 2 on success.
+3. [Enroll your first passkey](#bootstrap-the-first-dashboard-passkey) using
+   the operator token from the VM's private file. Back up that file privately.
+   Then [create credentials](../integration/REMOTE_CONNECTORS.md#add-a-connector-without-restarting)
+   for each client. Use **serverURL** exactly as printed.
+4. For a disposable trial, remove the dedicated resource group when finished.
+   This destroys the VM and its data. Take [backups](#off-site-backups) first
+   if you need to retain them.
+
+### Use an existing Linux host with Caddy
+
+Start with an empty host, Docker Compose, the checkout and Python dependencies.
+Point a DNS A record directly at the machine's public IPv4 address and open
+TCP 80 and 443. This overlay publishes IPv4 only. Leave out the AAAA record
+and any upstream proxy so Caddy sees each client's address for sign-in limits.
+
+From the checkout root, run the preview, then create the private configuration
+and start the stack.
+
+```bash
+python3 -m unitares connect --remote gov.example.org --caddy
+python3 -m unitares connect --remote gov.example.org --caddy --apply
+docker compose up -d --wait --build
+python3 -m unitares doctor --remote https://gov.example.org/mcp
+```
+
+The [Caddy overlay](../../docker-compose.caddy.yml) proxies the private
+main listener, which accepts OAuth and the generated MCP bearer. Compose
+checks for OAuth metadata and a direct 401 on `/mcp` before starting Caddy.
+The proxy stores certificates in a named volume. Caddy and MCP restart
+independently. They share a dedicated bridge on `172.30.254.0/29`. The main
+listener accepts forwarded client addresses from loopback and Caddy's fixed
+address (`UNITARES_MCP_PROXY_IP`) so dashboard sign-in limits apply per client.
+Keep this bridge exclusive to the two services. If the subnet conflicts
+with an existing network, change the subnet and both addresses together in
+the overlay before startup. Use a private IPv4 subnet and keep the proxy IP
+reserved for Caddy. Leave all other published ports on loopback.
+
+These instructions cover fresh installations. Keep an existing tunnel's
+Compose files, profile, public listener and credentials together. Adding the
+Caddy overlay to its `.env` would disable the tunnel's listener on port 8772.
+
+### Verify a hosted connector
+
+For each of Claude.ai and ChatGPT, authorize its own registered callback,
+list the tools and call a read-only tool such as `list_tools`. On a disposable
+deployment, restart the MCP service, let the access token expire and repeat
+the call. Check that the client refreshes without asking for consent again.
+A `doctor --with-token` initialization does not exercise hosted OAuth renewal.
+
+## Guided setup for a new Cloudflare Tunnel deployment
+
+Use this path on a new Linux VPS or an always-on machine with Docker
+Compose, a fresh UNITARES checkout, empty volumes and a named Cloudflare
+tunnel. If the machine sleeps, remote clients lose access until it wakes.
+For a running stack, keep its secrets and use the manual steps below.
+
+From the checkout root, preview the hostname and ingress rule. These are
+the Python package commands. With Python 3.14 and the package dependencies
+installed, `python3 -m unitares` runs the checked-out code.
+
+```bash
+python3 -m unitares connect --remote gov.example.org
+python3 -m unitares connect --remote gov.example.org --apply
+```
+
+The second command prompts privately for the tunnel token or reads one line
+from standard input. Use a clean shell so exported variables cannot override
+the file. It creates a new mode-0600 `.env` in this directory, refuses to
+replace one, and leaves services untouched. Back it up privately. The file
+selects the cloud overlay and tunnel profile, generates independent credentials
+and configures the issuer, resource, Host, Origin and dashboard passkey domain
+from the hostname. Dynamic registration and automatic approval stay off.
+
+1. In Cloudflare, route the hostname to `http://127.0.0.1:8772` with a final
+   `http_status:404` rule. Keep interactive browser challenges off the
+   machine-facing routes (`/mcp`, `/mcp/`, `/token` and `/.well-known/*`).
+   Check edge logs before changing a rule and keep any exception specific
+   to this host and affected paths. Cloudflare's
+   [Bot Fight Mode](https://developers.cloudflare.com/bots/get-started/bot-fight-mode/)
+   cannot be skipped with a custom WAF rule.
+2. Run `docker compose up -d --wait --build` from the checkout.
+3. Run `python3 -m unitares doctor --remote https://gov.example.org/mcp`.
+   It checks TLS on 443, the direct 401 challenge, the exact advertised
+   resource, the built-in issuer and S256 discovery. It follows no redirects
+   and reads no local MCP credentials. Discovery alone returns **partial**
+   (exit 2). A failed check exits 1.
+4. To verify Streamable HTTP too, repeat with `--with-token` and enter an
+   MCP bearer for this deployment at the private prompt or through stdin.
+   Only the exact URL you entered receives it, after discovery succeeds.
+   A valid initialize response exits 0. Add `--json` for machine-readable
+   results. A static bearer verifies transport only. Test OAuth sign-in and
+   renewal in the hosted client.
+5. [Enroll the first dashboard passkey](#bootstrap-the-first-dashboard-passkey),
+   then [create credentials for each connector](../integration/REMOTE_CONNECTORS.md#add-a-connector-without-restarting).
+   Copy the exact server URL and callback URL shown during setup.
+
 ## Deploy
 
 1. Provision the host; install Docker Engine with the Compose plugin.
@@ -265,7 +388,7 @@ When Core moves to a VPS while coding harnesses (`claude`, `codex`,
 
 ### Bootstrap the first dashboard passkey
 
-After the tunnel is live, use one exact member of `UNITARES_OPERATOR_TOKENS`
+After HTTPS is live, use one exact member of `UNITARES_OPERATOR_TOKENS`
 to mint the initial 10-minute, single-use enrollment code. Keep the token out
 of URLs and shell history; the placeholder below should come from a secret
 manager or a non-logged interactive shell:

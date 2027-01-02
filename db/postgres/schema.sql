@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS core.agents (
     api_key             TEXT NOT NULL,
     label               TEXT,                               -- Display name; cosmetic only (name-claim identity recovery removed 2026-04-17, identity-invariant #4)
     status              TEXT DEFAULT 'active'
-                        CHECK (status IN ('active', 'paused', 'archived')),
+                        CHECK (status IN ('active', 'paused', 'archived', 'waiting_input')),
     purpose             TEXT,
     notes               TEXT,
     tags                TEXT[],

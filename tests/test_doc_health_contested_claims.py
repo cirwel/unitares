@@ -364,6 +364,27 @@ def test_allows_the_canonical_sentence_and_the_paper_title(
     assert warnings == []
 
 
+@pytest.mark.parametrize("claim", [
+    "Plugin that stops two agents editing the same file",
+    "Their UNITARES plugin asks before each edit.",
+    "Semantic search needs embeddings, which only `uvx unitares` sets up by itself.",
+    "Claude Code loads edit hooks with the plugin.",
+    "The optional plugin can block simultaneous edits with short leases.",
+    "[Connect the governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle),\n"
+    "to add automatic edit leases for supported tools.",
+])
+def test_package_readme_reports_each_stale_hook_claim_once(tmp_path, monkeypatch, doc_health, claim):
+    monkeypatch.setattr(doc_health, "REPO_ROOT", tmp_path)
+    doc = tmp_path / "unitares" / "README.md"
+    doc.parent.mkdir()
+    doc.write_text(claim)
+
+    warnings = doc_health.check_contested_claims(doc_health.collect_md_files())
+
+    assert len(warnings) == 1
+    assert "unitares/README.md:1:" in warnings[0]
+
+
 def test_non_markdown_surfaces_are_scanned(tmp_path, monkeypatch, doc_health):
     """CITATION.cff is not .md, so collect_md_files() never reaches it.
 
@@ -591,3 +612,37 @@ def test_json_loop_cooldown_claim_is_flagged(tmp_path, monkeypatch, doc_health):
                                  "controls and remain enforced in both postures.",
     })
     assert any("#3436" in w for w in warnings), warnings
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "`supersede` links require the AGE backend.",
+        "prefer a linked correction or `supersede` (which needs the AGE backend)",
+    ],
+)
+def test_flags_plural_and_needs_age_backend_claims(
+    tmp_path, monkeypatch, doc_health, claim
+):
+    warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
+    assert any("Apache AGE is retired" in w for w in warnings), warnings
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "The live check-in handler uses lifetime fleet strategic bins.",
+        "The handler's calibration input is lifetime fleet strategic error.",
+        "the agent-scoped candidate is measurement-only.",
+        "Its deployed calibration input is a lifetime fleet strategic aggregate.",
+    ],
+)
+def test_flags_retired_fleet_strategic_i_calibration_claims(
+    tmp_path, monkeypatch, doc_health, claim
+):
+    warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
+    assert any("UNITARES_PER_AGENT_I_CALIBRATION=1" in w for w in warnings), warnings
+
+
+def test_governance_glossary_is_a_contested_surface(doc_health):
+    assert "src/governance_glossary.py" in doc_health._CONTESTED_EXTRA_SURFACES

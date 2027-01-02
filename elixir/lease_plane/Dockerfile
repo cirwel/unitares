@@ -1,7 +1,7 @@
 # Pinned to the multi-arch index digest (not one platform's manifest, which
 # would break the linux/arm64 release build), so a moved tag cannot change what
 # a release builds on. Dependabot's docker ecosystem proposes digest bumps.
-FROM elixir:1.20-slim@sha256:88ed0635dc7159f4429349e4b941f06df01deb3e998d75f30386594f2ec19d3b
+FROM elixir:1.20-slim@sha256:ab1405bf5e3d6402d2bb76e60ebb923118f00538fcb3570320d0743f3bc4ec90
 
 # The image carries no .git, so the runtime `git rev-parse` in
 # UnitaresLeasePlane.BuildInfo cannot resolve anything and /health would publish
