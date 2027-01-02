@@ -1373,9 +1373,11 @@ import json, os, shlex, sys
 DEFAULT_PGDATA = "/var/lib/postgresql/18/docker"
 DATA_DIR_KEYS = ("data_directory", "data-directory")
 SHELL_NAMES = ("sh", "bash", "dash", "ash", "zsh")
-IMAGE_DEFAULT_PGDATA_TOKEN = "__UNITARES_IMAGE_DEFAULT_PGDATA__"
+SHELL_MUTATORS = ("env", "export", "unset", "eval", ".", "source", "command", "builtin")
 SQUOTE = "\x27"
 BQUOTE = "\x60"
+CONTROL_CHARS = (";", "|", "&", "\n", "\r", "(", ")", "<", ">")
+UNQUOTED_UNSAFE_VAL_CHARS = ("*", "?", "[", "]", "\"", SQUOTE, "\\", ";", "|", "&", "<", ">", "(", ")", "~")
 
 def parse_env_map(raw_env):
     out = {}
@@ -1397,111 +1399,133 @@ def _is_ident_start(ch: str) -> bool:
 def _is_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
-def _fmt_shell_val(val: str, in_double: bool) -> str:
-    if in_double:
-        return val.replace("\\", "\\\\").replace("\"", "\\\"")
-    return val
-
-def _resolve_var_expr(name: str, op, default_expr: str, env_map: dict, in_double: bool, depth: int):
-    val = env_map.get(name)
-    has_key = name in env_map
-    non_empty = val is not None and val != ""
-    if op is None:
-        if non_empty:
-            return _fmt_shell_val(val, in_double)
-        if name == "PGDATA" and not (has_key and val == ""):
-            return IMAGE_DEFAULT_PGDATA_TOKEN
-        if has_key and val == "":
-            return ""
-        return None
-    if op == ":-":
-        if non_empty:
-            return _fmt_shell_val(val, in_double)
-        return expand_shell_script(default_expr, env_map, depth + 1, in_double)
-    if op == "-":
-        if has_key:
-            return _fmt_shell_val(val if val is not None else "", in_double)
-        return expand_shell_script(default_expr, env_map, depth + 1, in_double)
-    return None
-
-def expand_shell_script(script: str, env_map, depth: int = 0, start_in_double: bool = False) -> str:
-    if not script or env_map is None or depth > 4:
-        return script
-    out = []
+def _is_pure_simple_shell_script(script: str) -> bool:
+    if not script or not script.strip():
+        return False
     n = len(script)
     i = 0
     in_single = False
-    in_double = start_in_double
+    in_double = False
     while i < n:
         ch = script[i]
         if ch == "\\" and not in_single:
-            if i + 1 < n:
-                out.append(ch)
-                out.append(script[i + 1])
-                i += 2
-                continue
-            out.append(ch)
-            i += 1
+            if i + 1 >= n:
+                return False
+            i += 2
             continue
-        if not start_in_double and ch == SQUOTE and not in_double:
+        if ch == SQUOTE and not in_double:
             in_single = not in_single
-            out.append(ch)
             i += 1
             continue
-        if not start_in_double and ch == "\"" and not in_single:
+        if ch == "\"" and not in_single:
             in_double = not in_double
-            out.append(ch)
             i += 1
             continue
-        if ch == "$" and not in_single and i + 1 < n:
+        if not in_single and not in_double and ch in CONTROL_CHARS:
+            return False
+        if not in_single and ch == BQUOTE:
+            return False
+        if not in_single and ch == "$":
+            if i + 1 >= n:
+                return False
             nxt = script[i + 1]
             if _is_ident_start(nxt):
                 j = i + 2
                 while j < n and _is_ident_char(script[j]):
                     j += 1
-                name = script[i + 1:j]
-                rep = _resolve_var_expr(name, None, "", env_map, in_double, depth)
-                if rep is not None:
-                    out.append(rep)
-                else:
-                    out.append(script[i:j])
                 i = j
                 continue
             if nxt == "{":
-                depth_brace = 1
-                j = i + 2
-                while j < n and depth_brace > 0:
-                    if script[j] == "\\" and j + 1 < n:
-                        j += 2
-                        continue
-                    if script[j] == "{":
-                        depth_brace += 1
-                    elif script[j] == "}":
-                        depth_brace -= 1
-                    j += 1
-                if depth_brace == 0:
-                    inner = script[i + 2:j - 1]
-                    k = 0
-                    if inner and _is_ident_start(inner[0]):
-                        k = 1
-                        while k < len(inner) and _is_ident_char(inner[k]):
-                            k += 1
-                        name = inner[:k]
-                        rest = inner[k:]
-                        rep = None
-                        if rest == "":
-                            rep = _resolve_var_expr(name, None, "", env_map, in_double, depth)
-                        elif rest.startswith(":-"):
-                            rep = _resolve_var_expr(name, ":-", rest[2:], env_map, in_double, depth)
-                        elif rest.startswith("-"):
-                            rep = _resolve_var_expr(name, "-", rest[1:], env_map, in_double, depth)
-                        if rep is not None:
-                            out.append(rep)
-                            i = j
-                            continue
-                out.append(script[i:j])
-                i = j
+                close = script.find("}", i + 2)
+                if close == -1 or close == i + 2:
+                    return False
+                inner = script[i + 2:close]
+                if not _is_ident_start(inner[0]) or not all(_is_ident_char(c) for c in inner[1:]):
+                    return False
+                i = close + 1
                 continue
+            return False
+        i += 1
+    if in_single or in_double:
+        return False
+    try:
+        words = shlex.split(script)
+    except ValueError:
+        return False
+    if not words:
+        return False
+    if words[0] == "exec":
+        words = words[1:]
+        while words and words[0].startswith("-") and words[0] != "--":
+            if words[0] in ("-a",):
+                words = words[2:]
+            else:
+                words = words[1:]
+        if words and words[0] == "--":
+            words = words[1:]
+    if not words:
+        return False
+    cmd0 = words[0]
+    if "=" in cmd0:
+        return False
+    base0 = os.path.basename(cmd0)
+    if base0 in SHELL_MUTATORS or base0 in SHELL_NAMES:
+        return False
+    return True
+
+def _lookup_safe_var(name: str, env_map: dict, in_double: bool):
+    val = env_map.get(name)
+    if val is None or val == "" or "$" in val or BQUOTE in val:
+        return None
+    if in_double:
+        return val.replace("\\", "\\\\").replace("\"", "\\\"")
+    if any(c.isspace() or c in UNQUOTED_UNSAFE_VAL_CHARS for c in val):
+        return None
+    return val
+
+def expand_shell_script(script: str, env_map) -> str:
+    if not script or env_map is None or not _is_pure_simple_shell_script(script):
+        return script
+    out = []
+    n = len(script)
+    i = 0
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = script[i]
+        if ch == "\\" and not in_single:
+            out.append(ch)
+            out.append(script[i + 1])
+            i += 2
+            continue
+        if ch == SQUOTE and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\"" and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$" and not in_single:
+            if script[i + 1] == "{":
+                close = script.find("}", i + 2)
+                name = script[i + 2:close]
+                end_idx = close + 1
+            else:
+                j = i + 2
+                while j < n and _is_ident_char(script[j]):
+                    j += 1
+                name = script[i + 1:j]
+                end_idx = j
+            rep = _lookup_safe_var(name, env_map, in_double)
+            if rep is not None:
+                out.append(rep)
+            else:
+                out.append(script[i:end_idx])
+            i = end_idx
+            continue
         out.append(ch)
         i += 1
     return "".join(out)
@@ -1530,11 +1554,6 @@ def kv_data_dir(expr: str):
         return cleaned if cleaned else None
     return None
 
-def _record_pgdata_candidate(cand: str, prev):
-    if cand == IMAGE_DEFAULT_PGDATA_TOKEN:
-        return None
-    return cand
-
 def args_data_dir(raw_cmd, env_map=None):
     tokens = tokenize_cmd(raw_cmd)
     if not tokens:
@@ -1548,50 +1567,47 @@ def args_data_dir(raw_cmd, env_map=None):
             saw_shell = True
         if tok == "-D":
             if i + 1 < len(tokens) and tokens[i + 1].strip():
-                found = _record_pgdata_candidate(tokens[i + 1].strip(), found)
+                found = tokens[i + 1].strip()
             i += 2
             continue
         if tok.startswith("-D") and len(tok) > 2:
-            found = _record_pgdata_candidate(tok[2:].strip(), found)
+            found = tok[2:].strip()
         elif tok == "-c":
-            if i + 1 < len(tokens):
-                nxt = tokens[i + 1]
-                dd = kv_data_dir(nxt)
-                if dd:
-                    found = _record_pgdata_candidate(dd, found)
-                elif saw_shell:
-                    nested_src = expand_shell_script(nxt, env_map) if env_map is not None else nxt
-                    nested = args_data_dir(nested_src, env_map)
-                    if nested is not None:
-                        found = nested
-                    elif IMAGE_DEFAULT_PGDATA_TOKEN in nested_src:
-                        found = None
-            i += 2
-            continue
-        elif saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
-            if i + 1 < len(tokens):
-                nxt = tokens[i + 1]
-                nested_src = expand_shell_script(nxt, env_map) if env_map is not None else nxt
+            if saw_shell:
+                if i + 1 >= len(tokens) or not _is_pure_simple_shell_script(tokens[i + 1]):
+                    sys.exit(2)
+                nested_src = expand_shell_script(tokens[i + 1], env_map) if env_map is not None else tokens[i + 1]
                 nested = args_data_dir(nested_src, env_map)
                 if nested is not None:
                     found = nested
-                elif IMAGE_DEFAULT_PGDATA_TOKEN in nested_src:
-                    found = None
+                break
+            if i + 1 < len(tokens):
+                dd = kv_data_dir(tokens[i + 1])
+                if dd:
+                    found = dd
             i += 2
             continue
+        elif saw_shell and tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and len(tok) > 2:
+            if i + 1 >= len(tokens) or not _is_pure_simple_shell_script(tokens[i + 1]):
+                sys.exit(2)
+            nested_src = expand_shell_script(tokens[i + 1], env_map) if env_map is not None else tokens[i + 1]
+            nested = args_data_dir(nested_src, env_map)
+            if nested is not None:
+                found = nested
+            break
         elif tok.startswith("-c") and len(tok) > 2:
             dd = kv_data_dir(tok[2:])
             if dd:
-                found = _record_pgdata_candidate(dd, found)
+                found = dd
         elif tok.startswith("--"):
             body = tok[2:]
             if "=" in body:
                 dd = kv_data_dir(body)
                 if dd:
-                    found = _record_pgdata_candidate(dd, found)
+                    found = dd
             elif body.strip().lower() in DATA_DIR_KEYS:
                 if i + 1 < len(tokens) and tokens[i + 1].strip():
-                    found = _record_pgdata_candidate(tokens[i + 1].strip(" \t\r\n\"\x27"), found)
+                    found = tokens[i + 1].strip(" \t\r\n\"\x27")
                 i += 2
                 continue
         i += 1
@@ -1615,7 +1631,6 @@ def resolve_pgdata(cmd, entrypoint, env):
         if (
             "$" in raw_pgdata
             or BQUOTE in raw_pgdata
-            or IMAGE_DEFAULT_PGDATA_TOKEN in raw_pgdata
             or not raw_pgdata.startswith("/")
         ):
             sys.exit(2)
@@ -1681,12 +1696,20 @@ PRELOAD_KEYS = (
 )
 
 def list_has_age_token(raw: str) -> bool:
+    if BQUOTE in raw:
+        sys.exit(2)
     strip_chars = " \t\r\n\"\x27"
     val = raw.strip(strip_chars)
+    saw_unexpanded_var = False
     for part in val.split(","):
         tok = part.strip(strip_chars).lower()
         if tok in ("age", "age.so", "age.dylib") or tok.endswith(("/age", "/age.so", "/age.dylib")):
             return True
+        probe = tok[len("$libdir/"):] if tok.startswith("$libdir/") else tok
+        if "$" in probe:
+            saw_unexpanded_var = True
+    if saw_unexpanded_var:
+        sys.exit(2)
     return False
 
 def kv_has_age_preload(expr: str) -> bool:
@@ -1706,24 +1729,20 @@ def args_have_age_preload(raw_cmd, env_map=None) -> bool:
         if os.path.basename(tok) in SHELL_NAMES:
             saw_shell = True
         if tok == "-c":
-            if i + 1 < len(tokens):
-                nxt = tokens[i + 1]
-                if kv_has_age_preload(nxt):
-                    return True
-                if saw_shell:
-                    nested_src = expand_shell_script(nxt, env_map) if env_map is not None else nxt
-                    if args_have_age_preload(nested_src, env_map):
-                        return True
+            if saw_shell:
+                if i + 1 >= len(tokens) or not _is_pure_simple_shell_script(tokens[i + 1]):
+                    sys.exit(2)
+                nested_src = expand_shell_script(tokens[i + 1], env_map) if env_map is not None else tokens[i + 1]
+                return args_have_age_preload(nested_src, env_map)
+            if i + 1 < len(tokens) and kv_has_age_preload(tokens[i + 1]):
+                return True
             i += 2
             continue
-        if saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
-            if i + 1 < len(tokens):
-                nxt = tokens[i + 1]
-                nested_src = expand_shell_script(nxt, env_map) if env_map is not None else nxt
-                if args_have_age_preload(nested_src, env_map):
-                    return True
-            i += 2
-            continue
+        if saw_shell and tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and len(tok) > 2:
+            if i + 1 >= len(tokens) or not _is_pure_simple_shell_script(tokens[i + 1]):
+                sys.exit(2)
+            nested_src = expand_shell_script(tokens[i + 1], env_map) if env_map is not None else tokens[i + 1]
+            return args_have_age_preload(nested_src, env_map)
         if tok.startswith("-c") and len(tok) > 2:
             if kv_has_age_preload(tok[2:]):
                 return True

@@ -4782,7 +4782,7 @@ def test_harness_isolates_ambient_state_and_session_vars_and_fails_fast_on_sourc
 @pytest.mark.parametrize(
     ("cmd", "entrypoint", "compose_env", "container_env", "expected_pgdata", "expected_match"),
     [
-        # Codex [P1] regression: split shell wrapper referencing "$PGDATA" with PGDATA in env
+        # Codex Round-1 [P1]: split shell wrapper referencing "$PGDATA" with explicit PGDATA in env
         (
             ['exec postgres -D "$PGDATA"'],
             ["/bin/sh", "-c"],
@@ -4791,25 +4791,16 @@ def test_harness_isolates_ambient_state_and_session_vars_and_fails_fast_on_sourc
             "/pgdata/custom dir",
             "/pgdata/custom dir",
         ),
-        # Split shell wrapper referencing ${PGDATA:-/pgdata/fallback} when PGDATA unset
+        # Unquoted $PGDATA with safe path (no spaces/globs) and explicit PGDATA in env
         (
-            ['exec postgres -D "${PGDATA:-/pgdata/fallback}"'],
+            ["exec docker-entrypoint.sh postgres -D $PGDATA"],
             ["/bin/sh", "-c"],
-            {},
-            [],
-            "/pgdata/fallback",
-            "/pgdata/fallback",
+            {"PGDATA": "/pgdata/simple"},
+            ["PGDATA=/pgdata/simple"],
+            "/pgdata/simple",
+            "/pgdata/simple",
         ),
-        # Split shell wrapper referencing "$PGDATA" when Compose omits PGDATA (image default ENV)
-        (
-            ['exec docker-entrypoint.sh postgres -D "$PGDATA"'],
-            ["/bin/sh", "-c"],
-            {},
-            ["PGDATA=/var/lib/postgresql/18/docker"],
-            "/var/lib/postgresql/18/docker",
-            "/var/lib/postgresql",
-        ),
-        # Custom non-PGDATA env var expanded inside double-quoted shell command
+        # Braced ${CUSTOM_PG_ROOT} expanded inside double-quoted pure simple command
         (
             ['exec postgres --data-directory="${CUSTOM_PG_ROOT}/cluster"'],
             ["bash", "-lc"],
@@ -4823,9 +4814,9 @@ def test_harness_isolates_ambient_state_and_session_vars_and_fails_fast_on_sourc
 def test_shell_wrapper_expands_pgdata_env_refs_and_fails_closed_on_unknown(
     tmp_path, cmd, entrypoint, compose_env, container_env, expected_pgdata, expected_match
 ):
-    """Split and single-field shell wrappers using $PGDATA / ${PGDATA:-...} must
-    expand known environment variables outside single quotes and still fail closed
-    (rc=2) on unexpanded/unknown variable references or single-quoted '$PGDATA'."""
+    """Pure simple-command shell wrappers referencing explicitly declared $VAR / ${VAR}
+    expand safely outside single quotes, while unset/image-dependent defaults, compound
+    assignments, and unknown variables fail closed (rc=2)."""
     vol_target = "/var/lib/postgresql" if expected_match == "/var/lib/postgresql" else "/pgdata"
     cfg_json = json.dumps(
         {
@@ -4888,6 +4879,58 @@ def test_shell_wrapper_expands_pgdata_env_refs_and_fails_closed_on_unknown(
 @pytest.mark.parametrize(
     ("bad_cmd", "bad_entrypoint", "bad_env"),
     [
+        # Codex Round-2 [P1] #1: ${PGDATA:-...} when Compose omits PGDATA (image ENV unknown) -> fail closed
+        (['exec postgres -D "${PGDATA:-/pgdata/fallback}"'], ["/bin/sh", "-c"], {}),
+        # $PGDATA when Compose omits PGDATA (image ENV could be custom) -> fail closed
+        (['exec docker-entrypoint.sh postgres -D "$PGDATA"'], ["/bin/sh", "-c"], {}),
+        # Codex Round-2 [P1] #2: shell assignment before command mutates PGDATA -> fail closed
+        (
+            ['export PGDATA=/pgdata/new; exec postgres -D "$PGDATA"'],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/old"},
+        ),
+        # Shell assignment mutating PGDATA without -D flag -> fail closed
+        (
+            ["export PGDATA=/pgdata/new; exec postgres"],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/old"},
+        ),
+        # Compound multi-statement shell script -> fail closed
+        (
+            ["echo starting; exec postgres -D /pgdata/literal"],
+            ["/bin/sh", "-c"],
+            {},
+        ),
+        # Missing -c script operand -> fail closed
+        (
+            [],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/custom"},
+        ),
+        # Inline simple-command assignment prefix PGDATA=/new postgres -D "$PGDATA" -> fail closed
+        (
+            ['PGDATA=/pgdata/new postgres -D "$PGDATA"'],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/old"},
+        ),
+        # env mutator command prefix -> fail closed
+        (
+            ['env PGDATA=/pgdata/new postgres -D "$PGDATA"'],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/old"},
+        ),
+        # Unquoted $PGDATA whose value contains spaces (POSIX IFS word-splitting mismatch) -> fail closed
+        (
+            ["exec postgres -D $PGDATA"],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/custom dir"},
+        ),
+        # Dynamic/compound preload variable -> fail closed (rc=2) instead of false compose_age_preload=0
+        (
+            ['export LIBS=age; exec postgres -D /pgdata/db -c shared_preload_libraries="$LIBS"'],
+            ["/bin/sh", "-c"],
+            {},
+        ),
         # Unknown variable in shell wrapper must fail closed (rc=2)
         (['exec postgres -D "$UNKNOWN_PG_DIR"'], ["/bin/sh", "-c"], {}),
         # Mid-path unknown variable must fail closed even though path starts with '/'
