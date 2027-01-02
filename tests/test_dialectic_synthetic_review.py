@@ -40,10 +40,11 @@ _DIALECTIC_SUBMODULES = {
     "_commit_converged_resolution": ("resolution_helpers", "llm_assisted"),
     "_apply_durable_resolution_effect": ("resolution_helpers", "llm_assisted"),
     "_run_synthetic_review": ("phase_submission",),
-    "beam_create_session": ("phase_submission",),
+    "beam_create_session": ("phase_submission", "llm_assisted"),
+    "dialectic_identity_enforced": ("phase_submission", "llm_assisted", "handlers"),
     "check_reviewer_stuck": ("phase_submission", "resolution_helpers"),
     "get_session_lock": ("phase_submission",),
-    "is_agent_in_active_session": ("phase_submission",),
+    "is_agent_in_active_session": ("phase_submission", "reviewer"),
     "list_all_sessions": ("phase_submission",),
     "pg_get_all_sessions_by_agent": ("phase_submission",),
     "_record_operator_resolution_telemetry": ("resolution_helpers",),
@@ -851,6 +852,7 @@ async def test_llm_assisted_terminal_write_refusal_requires_facilitation():
     with _patch_dialectic("mcp_server", server), _patch_dialectic("require_registered_agent",
         return_value=("agent-paused", None),
     ), _patch_dialectic("resolve_agent_uuid", return_value="agent-paused"
+    ), patch("src.mcp_handlers.context.get_context_agent_id", return_value="agent-paused"
     ), patch(
         f"{LLM}.local_endpoint_refusal", return_value=None
     ), patch(
@@ -921,6 +923,7 @@ async def test_llm_assisted_consumes_durable_effect_before_reporting_resolution(
     with _patch_dialectic("mcp_server", server), _patch_dialectic("require_registered_agent",
         return_value=("agent-paused", None),
     ), _patch_dialectic("resolve_agent_uuid", return_value="agent-paused"
+    ), patch("src.mcp_handlers.context.get_context_agent_id", return_value="agent-paused"
     ), patch(
         f"{LLM}.local_endpoint_refusal", return_value=None
     ), patch(
@@ -992,6 +995,7 @@ async def _run_llm_assisted_truthfulness_case(*, hard_limits, commit):
     with _patch_dialectic("mcp_server", server), _patch_dialectic("require_registered_agent",
         return_value=("agent-paused", None),
     ), _patch_dialectic("resolve_agent_uuid", return_value="agent-paused"
+    ), patch("src.mcp_handlers.context.get_context_agent_id", return_value="agent-paused"
     ), patch(
         f"{LLM}.local_endpoint_refusal", return_value=None
     ), patch(
@@ -1857,6 +1861,7 @@ async def _run_llm_path(recommendation: str = "RESUME"):
             _patch_dialectic("mcp_server", server),
             _patch_dialectic("require_registered_agent", return_value=("agent-paused", None)),
             _patch_dialectic("resolve_agent_uuid", return_value="agent-paused"),
+            patch("src.mcp_handlers.context.get_context_agent_id", return_value="agent-paused"),
             patch(f"{LLM}.local_endpoint_refusal", return_value=None),
             patch(f"{LLM}.is_llm_available", new=AsyncMock(return_value=True)),
             patch(f"{LLM}.run_full_dialectic", new=AsyncMock(return_value=verdict)),

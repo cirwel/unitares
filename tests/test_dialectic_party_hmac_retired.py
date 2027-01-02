@@ -441,6 +441,7 @@ async def test_llm_assisted_path_mints_nothing():
             patch(f"{RES}.mcp_server", server),
             patch(f"{LLM_MOD}.require_registered_agent", return_value=("agent-paused", None)),
             patch(f"{LLM_MOD}.resolve_agent_uuid", return_value="agent-paused"),
+            patch("src.mcp_handlers.context.get_context_agent_id", return_value="agent-paused"),
             patch(f"{LLM}.is_llm_available", new=AsyncMock(return_value=True)),
             patch(f"{LLM}.run_full_dialectic", new=AsyncMock(return_value=full_dialectic)),
             patch(f"{LLM_MOD}.pg_create_session", new=AsyncMock()),

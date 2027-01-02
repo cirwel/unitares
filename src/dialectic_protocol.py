@@ -207,6 +207,42 @@ class ResolutionAction(Enum):
 NON_PROTOCOL_PHASES = frozenset({"consult"})
 
 
+class AutomatedTrigger(str):
+    """A ``trigger_source`` that only code in this process can supply.
+
+    ``core.dialectic_sessions.trigger_source`` used to be guessed from
+    substrings of the free-text ``reason``: "auto-recovery" or "auto-triggered"
+    meant ``circuit_breaker``, "loop" meant ``loop_detection``. Both live
+    ``loop_detection`` rows were agents writing "loop" in a review request
+    (56bead4ed32ab6a5, "self-governance loop"; 755fe9368bb1c920, a PR
+    review). Taking the value from an argument instead would not help: the
+    params middleware passes unknown keys through, so any caller could claim
+    to be an automated trigger.
+
+    JSON cannot produce an instance of this class, so a value that arrives
+    through the MCP tool is never one, and ``params_step`` strips
+    ``trigger_source`` from external payloads as defense in depth. An
+    in-process trigger passes ``trigger_source=AutomatedTrigger("circuit_breaker")``;
+    every other request is recorded ``manual``, meaning only that a caller
+    asked through the tool. ``manual`` partitions nothing further: probe and
+    organic traffic both carry it, and they are separated by agent label
+    (``src/dialectic_outcomes.py``).
+
+    Authorization checks use exact-type verification (``type(v) is AutomatedTrigger``)
+    and restrict ownership bypass to ``AUTOMATED_RECOVERY_TRIGGER_SOURCES``.
+    """
+
+
+#: Author identity used on server-generated recovery theses and KG records so
+#: automatic dialectic recovery never impersonates the paused agent.
+SYSTEM_RECOVERY_ACTOR_ID = "system"
+
+#: Narrow allowlist of in-process ``AutomatedTrigger`` values authorized to
+#: initiate automatic recovery on a durably paused agent without a caller
+#: session binding or agent secret.
+AUTOMATED_RECOVERY_TRIGGER_SOURCES = frozenset({"circuit_breaker"})
+
+
 @dataclass
 class DialecticMessage:
     """
@@ -242,7 +278,7 @@ class DialecticMessage:
     agent_id: str
     timestamp: str
     root_cause: Optional[str] = None
-    observed_metrics: Optional[Dict[str, float]] = None
+    observed_metrics: Optional[Dict[str, Any]] = None
     proposed_conditions: Optional[List[str]] = None
     reasoning: Optional[str] = None
     agrees: Optional[bool] = None
@@ -725,15 +761,49 @@ class DialecticSession:
         session_data = f"{self.paused_agent_id}:{self.reviewer_agent_id or 'open'}:{self.created_at.isoformat()}"
         return hashlib.sha256(session_data.encode()).hexdigest()[:16]
 
-    def submit_thesis(self, message: DialecticMessage, api_key: str = "") -> Dict[str, Any]:
+    def submit_thesis(
+        self,
+        message: DialecticMessage,
+        api_key: str = "",
+        *,
+        automated_trigger: Any = None,
+    ) -> Dict[str, Any]:
         """
         Agent A submits thesis: "What I did, what I think happened"
 
         Requires root_cause. Recovery sessions also require at least one
         proposed condition; review/dispute/exploration sessions may begin from
         a position alone and let the reviewer propose conditions if needed.
+
+        When ``automated_trigger`` is an in-process ``AutomatedTrigger`` in
+        ``AUTOMATED_RECOVERY_TRIGGER_SOURCES`` matching ``self.trigger_source``,
+        the thesis must be authored by ``SYSTEM_RECOVERY_ACTOR_ID`` rather than
+        impersonating ``self.paused_agent_id``.
         """
-        if message.agent_id != self.paused_agent_id:
+        if automated_trigger is not None:
+            trigger_value = (
+                str(automated_trigger).strip()
+                if type(automated_trigger) is AutomatedTrigger
+                else ""
+            )
+            if (
+                not trigger_value
+                or trigger_value not in AUTOMATED_RECOVERY_TRIGGER_SOURCES
+                or self.trigger_source != trigger_value
+            ):
+                return {
+                    "success": False,
+                    "error": "Invalid automated trigger for system recovery thesis",
+                }
+            if message.agent_id != SYSTEM_RECOVERY_ACTOR_ID:
+                return {
+                    "success": False,
+                    "error": (
+                        "Automated recovery thesis must be authored by "
+                        f"'{SYSTEM_RECOVERY_ACTOR_ID}', not the paused agent"
+                    ),
+                }
+        elif message.agent_id != self.paused_agent_id:
             return {"success": False, "error": "Only paused agent can submit thesis"}
 
         if self.phase != DialecticPhase.THESIS:

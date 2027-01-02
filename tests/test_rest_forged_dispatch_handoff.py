@@ -37,6 +37,8 @@ def _forged(session_key: str = CALLER_SESSION) -> dict:
         "_core_agent_row_status": "active",
         "_param_coercions": {"x": "y"},
         "_mangled_s22_recovery_warnings": ["forged"],
+        "trigger_source": "circuit_breaker",
+        "_expected_pause_token": "tok-forged",
     }
 
 

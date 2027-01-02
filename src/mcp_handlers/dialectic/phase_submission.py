@@ -3,6 +3,7 @@
 from typing import Dict, Any, Sequence, List
 from mcp.types import TextContent
 import asyncio
+import contextvars
 import json
 from datetime import datetime, timezone
 
@@ -50,7 +51,12 @@ from .session import (
     ACTIVE_SESSIONS,
     get_session_lock,
 )
-from .beam_resolve_client import BeamDialecticPolicyRefusal, beam_create_session
+from .auth import automated_recovery_trigger_source
+from .beam_resolve_client import (
+    BeamDialecticPolicyRefusal,
+    beam_create_session,
+    dialectic_identity_enforced,
+)
 from .reviewer import (
     select_reviewer,
     is_agent_in_active_session,
@@ -72,6 +78,8 @@ from .actionability import (
     _reviewer_authorship_conflict,
     _PAUSE_EVIDENCE_SCHEMA,
     _capture_pause_evidence,
+    SYSTEM_RECOVERY_ACTOR_ID,
+    embed_auto_recovery_initiation,
     _preview_topic,
     SYNTHETIC_REVIEWER_ID,
     _judgment_was_formed,
@@ -89,7 +97,9 @@ from .resolution_helpers import (
     _append_protocol_message,
     _attach_public_resolution_effect,
     _apply_reviewer_reassignment,
+    _beam_auto_recovery_refusal,
     _bind_pause_token,
+    _check_automated_pause_freshness,
     _commit_terminal_resolution,
     _emit_dialectic_event,
     _emit_phase_changed,
@@ -249,6 +259,47 @@ async def _handle_request_dialectic_review(
     also set ``use_brief_as_thesis`` to reuse the issue description as those
     fields; the friendly ``request_review`` alias does this by default.
     """
+    auto_trigger_source = automated_recovery_trigger_source(arguments)
+    if auto_trigger_source:
+        coro = _handle_request_dialectic_review_impl(
+            arguments,
+            auto_trigger_source=auto_trigger_source,
+            llm_assisted_fn=llm_assisted_fn,
+            submit_thesis_fn=submit_thesis_fn,
+        )
+        try:
+            task = contextvars.Context().run(
+                asyncio.get_running_loop().create_task, coro
+            )
+        except Exception:
+            coro.close()
+            raise
+        return await task
+
+    return await _handle_request_dialectic_review_impl(
+        arguments,
+        auto_trigger_source=None,
+        llm_assisted_fn=llm_assisted_fn,
+        submit_thesis_fn=submit_thesis_fn,
+    )
+
+
+async def _handle_request_dialectic_review_impl(
+    arguments: Dict[str, Any],
+    *,
+    auto_trigger_source: Any = None,
+    llm_assisted_fn: Any = None,
+    submit_thesis_fn: Any = None,
+) -> Sequence[TextContent]:
+    requested_agent_id = str(arguments.get("agent_id") or "").strip()
+    if auto_trigger_source and not requested_agent_id:
+        return [error_response(
+            "Automated dialectic recovery requires an explicit target agent_id.",
+            error_code="MISSING_PARAMETER",
+            error_category="validation_error",
+            arguments=arguments,
+        )]
+
     # Require a registered agent and use authoritative UUID for internal IDs
     # (Same pipeline as onboard/identity — dialectic was previously wonky using get_bound_agent_id)
     agent_id, error = require_registered_agent(arguments)
@@ -256,21 +307,34 @@ async def _handle_request_dialectic_review(
         return [error]
 
     agent_uuid = resolve_agent_uuid(arguments, agent_id)
-
-    # SECURITY: Verify ownership via session binding (UUID-based auth, Dec 2025)
-    from ..utils import verify_agent_ownership
-    if not verify_agent_ownership(agent_uuid, arguments):
+    if auto_trigger_source and agent_uuid != requested_agent_id:
         return [error_response(
-            "Authentication required. You can only request recovery for your own agent.",
-            error_code="AUTH_REQUIRED",
-            error_category="auth_error",
-            recovery={
-                "action": "Ensure your session is bound to this agent",
-                "related_tools": ["identity"],
-                "workflow": "Pass client_session_id on this call to bind as yourself. identity(client_session_id=...) reports the binding; a bare identity() mints a new agent instead of reading yours."
-            },
-            arguments=arguments
+            "Automated dialectic recovery requires the exact canonical agent_id "
+            "UUID; alias or context substitution is not permitted.",
+            error_code="AGENT_NOT_FOUND",
+            error_category="validation_error",
+            arguments=arguments,
         )]
+
+    # SECURITY: Verify ownership via session binding (UUID-based auth, Dec 2025).
+    # In-process automated recovery uses an allowlisted AutomatedTrigger (which
+    # JSON/MCP/REST callers can never instantiate and params_step strips) so
+    # server-initiated recovery never impersonates the agent with a plaintext
+    # API key or borrowed request ContextVars.
+    if not auto_trigger_source:
+        from ..utils import verify_agent_ownership
+        if not verify_agent_ownership(agent_uuid, arguments):
+            return [error_response(
+                "Authentication required. You can only request recovery for your own agent.",
+                error_code="AUTH_REQUIRED",
+                error_category="auth_error",
+                recovery={
+                    "action": "Ensure your session is bound to this agent",
+                    "related_tools": ["identity"],
+                    "workflow": "Pass client_session_id on this call to bind as yourself. identity(client_session_id=...) reports the binding; a bare identity() mints a new agent instead of reading yours."
+                },
+                arguments=arguments
+            )]
 
     meta = mcp_server.agent_metadata.get(agent_uuid)
     if not meta:
@@ -360,28 +424,60 @@ async def _handle_request_dialectic_review(
         or arguments.get("issue_description")
         or "Dialectic review requested"
     )
-    session_type = arguments.get("session_type") or "review"
+    session_type = (
+        arguments.get("session_type")
+        or ("recovery" if auto_trigger_source else "review")
+    )
     discovery_id = arguments.get("discovery_id")
     dispute_type = arguments.get("dispute_type")
     topic = arguments.get("topic") or arguments.get("issue_description") or reason
-    reviewer_mode = arguments.get("reviewer_mode", "auto")  # auto|self|llm
+    reviewer_mode = arguments.get("reviewer_mode") or "auto"  # auto|self|llm
     max_synthesis_rounds = arguments.get("max_synthesis_rounds", 5)
     trigger_source = _recorded_trigger_source(arguments)
+
+    if auto_trigger_source:
+        if reviewer_mode == "self":
+            return [error_response(
+                "Automated recovery cannot open a self-review session.",
+                error_code="AUTOMATED_SELF_REVIEW_NOT_ALLOWED",
+                error_category="governance_refusal",
+                arguments=arguments,
+            )]
+        if reviewer_mode != "llm" and (
+            arguments.get("reasoning")
+            or arguments.get("root_cause")
+            or coerce_bool(arguments.get("use_brief_as_thesis"), default=False)
+        ):
+            return [error_response(
+                "Automated peer recovery opens the session in thesis phase only "
+                "and does not accept one-call thesis fields.",
+                error_code="AUTOMATED_ONE_CALL_THESIS_NOT_ALLOWED",
+                error_category="validation_error",
+                arguments=arguments,
+            )]
 
     # LLM-assisted dialectic: delegate to synthetic reviewer
     if reviewer_mode == "llm":
         llm_args = {
-            "root_cause": reason,
-            "proposed_conditions": arguments.get("proposed_conditions", []),
-            "reasoning": arguments.get("reasoning", ""),
+            "root_cause": str(arguments.get("root_cause") or reason).strip(),
+            "proposed_conditions": _as_string_list(
+                _read_proposed_conditions(arguments)
+            ),
+            "reasoning": str(arguments.get("reasoning") or ""),
             # #1414: forward the AUTHORITATIVE UUID. `require_registered_agent`
             # has already rewritten arguments["agent_id"] to the PUBLIC HANDLE,
             # which is not an identity key. This path happens to survive today
             # because the callee re-runs require_registered_agent, but it is the
             # same latent shape as the one-call-review launder below.
             "agent_id": agent_uuid,
+            "session_type": session_type,
         }
-        for key in ("client_session_id", "api_key", "session_type", "trigger_source"):
+        forward_keys = (
+            ("trigger_source", "_expected_pause_token")
+            if auto_trigger_source
+            else ("client_session_id", "api_key", "trigger_source")
+        )
+        for key in forward_keys:
             if key in arguments:
                 llm_args[key] = arguments[key]
         if reviewed_work_authorship.is_declared:
@@ -390,6 +486,12 @@ async def _handle_request_dialectic_review(
             )
         _llm_fn = llm_assisted_fn or _handle_llm_assisted_dialectic
         return await _llm_fn(llm_args)
+
+    # Under enforced BEAM dialectic identity binding, fail closed before
+    # reviewer selection or any durable write: automated server recovery must
+    # neither forge a paused-agent lat.v1 proof nor open a second PG writer.
+    if auto_trigger_source and dialectic_identity_enforced():
+        return _beam_auto_recovery_refusal(arguments)
 
     # Capture the exact decision-time evidence bundle. Never substitute the
     # monitor's bare ODE state: it is diagnostic and not the verdict authority.
@@ -409,26 +511,49 @@ async def _handle_request_dialectic_review(
     paused_agent_state = embed_reviewed_work_authorship(
         paused_agent_state, reviewed_work_authorship
     )
-    try:
-        paused_agent_state = await _bind_pause_token(
-            paused_agent_state, agent_uuid
-        )
-    except Exception as exc:
-        logger.warning(
-            "Could not bind dialectic to authoritative agent state (%s)",
-            type(exc).__name__,
-        )
-        return [error_response(
-            "The agent's authoritative pause state could not be verified, so "
-            "the review was not opened.",
-            error_code="PAUSE_BINDING_UNAVAILABLE",
-            error_category="system_error",
-            recovery={
-                "action": "Retry after the agent and identity status stores agree.",
-                "related_tools": ["identity", "health_check"],
-            },
+    if auto_trigger_source:
+        binding, skip_resp, err_resp = await _check_automated_pause_freshness(
+            agent_uuid,
+            auto_trigger_source,
+            expected_pause_token=arguments.get("_expected_pause_token"),
             arguments=arguments,
-        )]
+        )
+        if err_resp is not None:
+            return err_resp
+        if skip_resp is not None:
+            return skip_resp
+        assert binding is not None
+        paused_agent_state = dict(paused_agent_state)
+        paused_agent_state["pause_effect_required"] = binding["pause_effect_required"]
+        paused_agent_state["pause_token"] = binding["pause_token"]
+    else:
+        try:
+            paused_agent_state = await _bind_pause_token(
+                paused_agent_state, agent_uuid
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not bind dialectic to authoritative agent state (%s)",
+                type(exc).__name__,
+            )
+            return [error_response(
+                "The agent's authoritative pause state could not be verified, so "
+                "the review was not opened.",
+                error_code="PAUSE_BINDING_UNAVAILABLE",
+                error_category="system_error",
+                recovery={
+                    "action": "Retry after the agent and identity status stores agree.",
+                    "related_tools": ["identity", "health_check"],
+                },
+                arguments=arguments,
+            )]
+
+    paused_agent_state = embed_auto_recovery_initiation(
+        paused_agent_state,
+        trigger_source=auto_trigger_source,
+        paused_agent_id=agent_uuid,
+        pause_token=paused_agent_state.get("pause_token"),
+    )
 
     # Reviewer selection
     auto_open_reviewer_slot = False
@@ -561,7 +686,17 @@ async def _handle_request_dialectic_review(
 
     # Cache in-memory for quick access
     ACTIVE_SESSIONS[session.session_id] = session
-    await _emit_dialectic_event("dialectic_opened", session)
+    if auto_trigger_source:
+        await _emit_dialectic_event(
+            "dialectic_opened",
+            session,
+            initiated_by=SYSTEM_RECOVERY_ACTOR_ID,
+            trigger_source=auto_trigger_source,
+            auth_mode="in_process_automated_trigger",
+            agent_credential_used=False,
+        )
+    else:
+        await _emit_dialectic_event("dialectic_opened", session)
 
     # Build response based on reviewer assignment
     if auto_open_reviewer_slot:
@@ -716,7 +851,7 @@ async def _handle_request_dialectic_review(
             )
         return success_response(payload, arguments=arguments)
 
-    return success_response({
+    response_payload: Dict[str, Any] = {
         "success": True,
         "message": "Dialectic session created",
         "session_id": session.session_id,
@@ -729,11 +864,20 @@ async def _handle_request_dialectic_review(
         "trigger_source": session.trigger_source,
         "reviewed_work_authorship": reviewed_work_authorship.as_dict(),
         "note": note,
-        "whose_move": "YOURS — your thesis is owed; the saved brief can be reused",
+        "whose_move": (
+            "the paused agent's — session opened automatically; paused agent's thesis is owed"
+            if auto_trigger_source
+            else "YOURS — your thesis is owed; the saved brief can be reused"
+        ),
         "next_call": _saved_brief_thesis_call(
             session.session_id, session.session_type
         ),
-    })
+    }
+    if auto_trigger_source:
+        response_payload["initiated_by"] = SYSTEM_RECOVERY_ACTOR_ID
+        response_payload["auth_mode"] = "in_process_automated_trigger"
+        response_payload["agent_credential_used"] = False
+    return success_response(response_payload)
 
 async def _handle_get_dialectic_session(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """

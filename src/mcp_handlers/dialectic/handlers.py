@@ -31,7 +31,11 @@ from src.coherence_provenance import coherence_role_for_source  # noqa: F401
 from ..utils import success_response, error_response, require_registered_agent  # noqa: F401
 from ..decorators import mcp_tool
 from ..support.coerce import LimitError, coerce_bool, parse_limit, resolve_agent_uuid  # noqa: F401
-from .auth import resolve_dialectic_agent_id  # noqa: F401
+from .auth import (
+    automated_recovery_trigger_source,  # noqa: F401
+    is_automated_recovery_trigger,  # noqa: F401
+    resolve_dialectic_agent_id,  # noqa: F401
+)
 from .read_projection import compact_session_read  # noqa: F401
 from src.dialectic_session_writes import session_write_via  # noqa: F401
 from .events import (
@@ -127,6 +131,7 @@ from .beam_resolve_client import (
     beam_resolve,  # noqa: F401
     beam_create_session,  # noqa: F401
     beam_update_reviewer,  # noqa: F401 - retained test/rollback patch seam
+    dialectic_identity_enforced,  # noqa: F401
 )
 from .reviewer import select_reviewer, is_agent_in_active_session  # noqa: F401
 
@@ -174,7 +179,14 @@ from .actionability import (
     _reviewer_authorship_conflict,  # noqa: F401
     _PAUSE_EVIDENCE_SCHEMA,  # noqa: F401
     _capture_pause_evidence,  # noqa: F401
+    AUTOMATED_RECOVERY_TRIGGER_SOURCES,  # noqa: F401
     AutomatedTrigger,  # noqa: F401
+    SYSTEM_RECOVERY_ACTOR_ID,  # noqa: F401
+    AUTO_RECOVERY_INITIATION_STATE_KEY,  # noqa: F401
+    AUTO_RECOVERY_INITIATION_SCHEMA,  # noqa: F401
+    build_auto_recovery_initiation,  # noqa: F401
+    embed_auto_recovery_initiation,  # noqa: F401
+    build_automated_thesis_provenance,  # noqa: F401
     LIST_TOPIC_PREVIEW_CHARS,  # noqa: F401
     _preview_topic,  # noqa: F401
     SYNTHETIC_REVIEWER_ID,  # noqa: F401
@@ -219,6 +231,8 @@ from .resolution_helpers import (
     _reviewer_objection_stands_refusal,  # noqa: F401
     _record_operator_resolution_telemetry,  # noqa: F401
     _bind_pause_token,  # noqa: F401
+    _beam_auto_recovery_refusal,  # noqa: F401
+    _check_automated_pause_freshness,  # noqa: F401
     _recorded_trigger_source,  # noqa: F401
     _requested_reviewed_work_authorship,  # noqa: F401
     _commit_converged_resolution,  # noqa: F401

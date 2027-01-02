@@ -16,7 +16,10 @@ from datetime import datetime, timezone
 
 from .wait_assessment import assess_wait, suggests_facilitation
 from src.dialectic_protocol import (
+    AUTOMATED_RECOVERY_TRIGGER_SOURCES,
+    AutomatedTrigger,
     NON_PROTOCOL_PHASES,
+    SYSTEM_RECOVERY_ACTOR_ID,
     DialecticSession,
 )
 from src.dialectic_reviewed_work import (
@@ -1040,26 +1043,67 @@ def _capture_pause_evidence(monitor: Any) -> Dict[str, Any]:
     return evidence
 
 
-class AutomatedTrigger(str):
-    """A ``trigger_source`` that only code in this process can supply.
+AUTO_RECOVERY_INITIATION_STATE_KEY = "auto_recovery_initiation"
+AUTO_RECOVERY_INITIATION_SCHEMA = "dialectic.auto_recovery.v1"
 
-    ``core.dialectic_sessions.trigger_source`` used to be guessed from
-    substrings of the free-text ``reason``: "auto-recovery" or "auto-triggered"
-    meant ``circuit_breaker``, "loop" meant ``loop_detection``. Both live
-    ``loop_detection`` rows were agents writing "loop" in a review request
-    (56bead4ed32ab6a5, "self-governance loop"; 755fe9368bb1c920, a PR
-    review). Taking the value from an argument
-    instead would not help: the params middleware passes unknown keys
-    through, so any caller could claim to be an automated trigger.
 
-    JSON cannot produce an instance of this class, so a value that arrives
-    through the MCP tool is never one. An in-process trigger passes
-    ``trigger_source=AutomatedTrigger("circuit_breaker")``; every other
-    request is recorded ``manual``, meaning only that a caller asked through
-    the tool. ``manual`` partitions nothing further: probe and organic
-    traffic both carry it, and they are separated by agent label
-    (``src/dialectic_outcomes.py``).
-    """
+def build_auto_recovery_initiation(
+    trigger_source: str,
+    paused_agent_id: str,
+    *,
+    pause_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Server-owned metadata recording that recovery was opened in-process."""
+    payload: Dict[str, Any] = {
+        "schema": AUTO_RECOVERY_INITIATION_SCHEMA,
+        "initiated_by": SYSTEM_RECOVERY_ACTOR_ID,
+        "trigger_source": trigger_source,
+        "on_behalf_of_agent_id": paused_agent_id,
+        "auth_mode": "in_process_automated_trigger",
+        "agent_credential_used": False,
+    }
+    if pause_token:
+        payload["pause_token"] = pause_token
+    return payload
+
+
+def embed_auto_recovery_initiation(
+    paused_agent_state: Dict[str, Any],
+    *,
+    trigger_source: Optional[str],
+    paused_agent_id: str,
+    pause_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Overwrite or remove the reserved server-owned auto-recovery block."""
+    updated = dict(paused_agent_state or {})
+    if trigger_source:
+        updated[AUTO_RECOVERY_INITIATION_STATE_KEY] = build_auto_recovery_initiation(
+            trigger_source,
+            paused_agent_id,
+            pause_token=pause_token,
+        )
+    else:
+        updated.pop(AUTO_RECOVERY_INITIATION_STATE_KEY, None)
+    return updated
+
+
+def build_automated_thesis_provenance(
+    trigger_source: str,
+    paused_agent_id: str,
+    *,
+    pause_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Provenance stamp attached to a server-authored automated recovery thesis."""
+    provenance: Dict[str, Any] = {
+        "author_kind": "server_automated_recovery",
+        "authored_by": SYSTEM_RECOVERY_ACTOR_ID,
+        "trigger_source": trigger_source,
+        "on_behalf_of_agent_id": paused_agent_id,
+        "agent_authored": False,
+    }
+    if pause_token:
+        provenance["pause_token"] = pause_token
+    return provenance
 
 
 LIST_TOPIC_PREVIEW_CHARS = 280

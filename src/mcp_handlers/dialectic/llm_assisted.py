@@ -2,6 +2,8 @@
 
 from typing import Dict, Any, Sequence, Optional
 from mcp.types import TextContent
+import asyncio
+import contextvars
 import json
 from datetime import datetime, timezone
 
@@ -30,13 +32,26 @@ from .session import (
     ACTIVE_SESSIONS,
 )
 from .resolution import record_resolution_outcome
+from .auth import automated_recovery_trigger_source
+from .beam_resolve_client import (
+    BeamDialecticPolicyRefusal,
+    beam_create_session,
+    dialectic_identity_enforced,
+)
 from .events import emit_reviewer_abstained
 from src.dialectic_db import (
     create_session_async as pg_create_session,
     add_bounded_message_async as pg_add_bounded_message,
 )
 from .actionability import (
+    AUTOMATED_RECOVERY_TRIGGER_SOURCES,
+    SYSTEM_RECOVERY_ACTOR_ID,
     SYNTHETIC_REVIEWER_ID,
+    _as_string_list,
+    _beam_policy_error_code,
+    _beam_policy_recovery,
+    build_automated_thesis_provenance,
+    embed_auto_recovery_initiation,
     _judgment_was_formed,
     _reviewer_provenance_stamp,
     _synthetic_reviewer_provenance,
@@ -56,10 +71,13 @@ from .actionability import (
 from .resolution_helpers import (
     _append_protocol_message,
     _apply_durable_resolution_effect,
+    _beam_auto_recovery_refusal,
     _bind_pause_token,
+    _check_automated_pause_freshness,
     _commit_converged_resolution,
     _commit_terminal_resolution,
     _emit_dialectic_event,
+    _read_proposed_conditions,
     _recorded_trigger_source,
     _requested_reviewed_work_authorship,
     _resolve_dialectic_agent_id,
@@ -533,9 +551,27 @@ async def _run_synthetic_review(
                                 session, resolution_obj, execution_result
                             )
                         if newly_applied:
-                            await _emit_dialectic_event(
-                                "dialectic_resolved", session, action="resume"
+                            session_auto_trigger = (
+                                session.trigger_source
+                                if isinstance(session.trigger_source, str)
+                                and session.trigger_source
+                                in AUTOMATED_RECOVERY_TRIGGER_SOURCES
+                                else None
                             )
+                            if session_auto_trigger:
+                                await _emit_dialectic_event(
+                                    "dialectic_resolved",
+                                    session,
+                                    action="resume",
+                                    initiated_by=SYSTEM_RECOVERY_ACTOR_ID,
+                                    trigger_source=session_auto_trigger,
+                                    auth_mode="in_process_automated_trigger",
+                                    agent_credential_used=False,
+                                )
+                            else:
+                                await _emit_dialectic_event(
+                                    "dialectic_resolved", session, action="resume"
+                                )
                     else:
                         effect_pending = True
                         logger.warning(
@@ -718,6 +754,32 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
     Returns:
         Complete dialectic result with antithesis, synthesis, and recommendation
     """
+    auto_trigger_source = automated_recovery_trigger_source(arguments)
+    if auto_trigger_source:
+        coro = _handle_llm_assisted_dialectic_impl(
+            arguments,
+            auto_trigger_source=auto_trigger_source,
+        )
+        try:
+            task = contextvars.Context().run(
+                asyncio.get_running_loop().create_task, coro
+            )
+        except Exception:
+            coro.close()
+            raise
+        return await task
+
+    return await _handle_llm_assisted_dialectic_impl(
+        arguments,
+        auto_trigger_source=None,
+    )
+
+
+async def _handle_llm_assisted_dialectic_impl(
+    arguments: Dict[str, Any],
+    *,
+    auto_trigger_source: Optional[str] = None,
+) -> Sequence[TextContent]:
     # Import LLM delegation functions
     from ..support.llm_delegation import (
         is_llm_available,
@@ -726,12 +788,54 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
     )
     from src.local_inference_env import ENDPOINT_NOT_LOCAL
 
+    expected_pause_token = (
+        arguments.get("_expected_pause_token")
+        if auto_trigger_source
+        else None
+    )
+    requested_agent_id = str(arguments.get("agent_id") or "").strip()
+    if auto_trigger_source and not requested_agent_id:
+        return [error_response(
+            "Automated dialectic recovery requires an explicit target agent_id.",
+            error_code="MISSING_PARAMETER",
+            error_category="validation_error",
+            arguments=arguments,
+        )]
+
     # Require registered agent
     agent_id, error = require_registered_agent(arguments)
     if error:
         return [error]
 
     agent_uuid = resolve_agent_uuid(arguments, agent_id)
+    if auto_trigger_source and agent_uuid != requested_agent_id:
+        return [error_response(
+            "Automated dialectic recovery requires the exact canonical agent_id "
+            "UUID; alias or context substitution is not permitted.",
+            error_code="AGENT_NOT_FOUND",
+            error_category="validation_error",
+            arguments=arguments,
+        )]
+
+    if not auto_trigger_source:
+        from ..utils import verify_agent_ownership
+
+        if not verify_agent_ownership(agent_uuid, arguments):
+            return [error_response(
+                "Authentication required. You can only request recovery for your own agent.",
+                error_code="AUTH_REQUIRED",
+                error_category="auth_error",
+                recovery={
+                    "action": "Ensure your session is bound to this agent",
+                    "related_tools": ["identity"],
+                },
+                arguments=arguments,
+            )]
+    elif dialectic_identity_enforced():
+        # Fail closed BEFORE running the local model or opening a PG session:
+        # automated server recovery must neither forge an agent lat.v1 proof
+        # nor bypass an identity-enforcing BEAM plane.
+        return _beam_auto_recovery_refusal(arguments)
 
     reviewed_work_authorship, authorship_error = (
         await _requested_reviewed_work_authorship(
@@ -741,6 +845,43 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
     if authorship_error:
         return authorship_error
     assert reviewed_work_authorship is not None
+
+    session_type = (
+        arguments.get("session_type")
+        or ("recovery" if auto_trigger_source else "review")
+    )
+
+    # For automated recovery, validate the durable pause generation before
+    # checking or calling the local LLM so stale background tasks exit early
+    # even when this process's local metadata cache still holds an older pause.
+    pause_evidence: Optional[Dict[str, Any]] = None
+    if auto_trigger_source:
+        binding, skip_resp, err_resp = await _check_automated_pause_freshness(
+            agent_uuid,
+            auto_trigger_source,
+            expected_pause_token=expected_pause_token,
+            arguments=arguments,
+        )
+        if err_resp is not None:
+            return err_resp
+        if skip_resp is not None:
+            return skip_resp
+        assert binding is not None
+        pause_evidence = _capture_pause_evidence(
+            getattr(mcp_server, "monitors", {}).get(agent_uuid)
+        )
+        pause_evidence = embed_reviewed_work_authorship(
+            pause_evidence, reviewed_work_authorship
+        )
+        pause_evidence = dict(pause_evidence)
+        pause_evidence["pause_effect_required"] = binding["pause_effect_required"]
+        pause_evidence["pause_token"] = binding["pause_token"]
+        pause_evidence = embed_auto_recovery_initiation(
+            pause_evidence,
+            trigger_source=auto_trigger_source,
+            paused_agent_id=agent_uuid,
+            pause_token=binding["pause_token"],
+        )
 
     # The thesis goes to the local model, so it is privacy='local' by nature:
     # refused before any request when the endpoint does not classify local.
@@ -769,10 +910,11 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
             recovery=llm_unavailable_recovery(),
         )]
 
-    # Get thesis components from arguments
-    root_cause = arguments.get("root_cause")
-    proposed_conditions = arguments.get("proposed_conditions", [])
-    reasoning = arguments.get("reasoning", "")
+    # Normalize & validate thesis components BEFORE LLM inference or PG writes
+    # so DialecticSession.submit_thesis cannot fail after pg_create_session commits.
+    root_cause = str(arguments.get("root_cause") or "").strip()
+    proposed_conditions = _as_string_list(_read_proposed_conditions(arguments))
+    reasoning = str(arguments.get("reasoning") or "")
 
     if not root_cause:
         return [error_response(
@@ -782,44 +924,66 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
             recovery=llm_missing_root_cause_recovery(),
         )]
 
-    # Ensure proposed_conditions is a list
-    if isinstance(proposed_conditions, str):
-        proposed_conditions = [proposed_conditions]
+    if session_type == "recovery" and not proposed_conditions:
+        return [error_response(
+            "proposed_conditions is required for recovery dialectic sessions",
+            error_code="MISSING_ARGUMENT",
+            error_category="validation_error",
+            recovery={
+                "action": "Provide at least one concrete recovery condition in proposed_conditions.",
+                "related_tools": ["dialectic"],
+            },
+            arguments=arguments,
+        )]
 
-    # Build thesis
-    thesis = {
+    # Build thesis. Automated recovery attributes the thesis honestly to the
+    # server/system actor rather than pretending the paused agent wrote it.
+    thesis_author_id = (
+        SYSTEM_RECOVERY_ACTOR_ID if auto_trigger_source else agent_uuid
+    )
+    thesis: Dict[str, Any] = {
         "root_cause": root_cause,
         "proposed_conditions": proposed_conditions,
         "reasoning": reasoning,
-        "agent_id": agent_uuid,
+        "agent_id": thesis_author_id,
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
+    if auto_trigger_source:
+        thesis["subject_agent_id"] = agent_uuid
+        thesis["authored_by"] = "system_auto_recovery"
+        thesis["trigger_source"] = auto_trigger_source
 
     # Use the same decision-time, behavioral-first evidence projection as the
     # peer/orchestrated reviewer path. The prior code read ``monitor.risk_score``
     # (an attribute the monitor does not define) plus raw ODE state.
-    pause_evidence = _capture_pause_evidence(
-        getattr(mcp_server, "monitors", {}).get(agent_uuid)
-    )
-    pause_evidence = embed_reviewed_work_authorship(
-        pause_evidence, reviewed_work_authorship
-    )
-    try:
-        pause_evidence = await _bind_pause_token(
-            pause_evidence, agent_uuid
+    if pause_evidence is None:
+        pause_evidence = _capture_pause_evidence(
+            getattr(mcp_server, "monitors", {}).get(agent_uuid)
         )
-    except Exception as exc:
-        logger.warning(
-            "Could not bind LLM dialectic to authoritative agent state (%s)",
-            type(exc).__name__,
+        pause_evidence = embed_reviewed_work_authorship(
+            pause_evidence, reviewed_work_authorship
         )
-        return [error_response(
-            "The agent's authoritative pause state could not be verified, so "
-            "the review was not opened.",
-            error_code="PAUSE_BINDING_UNAVAILABLE",
-            error_category="system_error",
-            arguments=arguments,
-        )]
+        try:
+            pause_evidence = await _bind_pause_token(
+                pause_evidence, agent_uuid
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not bind LLM dialectic to authoritative agent state (%s)",
+                type(exc).__name__,
+            )
+            return [error_response(
+                "The agent's authoritative pause state could not be verified, so "
+                "the review was not opened.",
+                error_code="PAUSE_BINDING_UNAVAILABLE",
+                error_category="system_error",
+                arguments=arguments,
+            )]
+        pause_evidence = embed_auto_recovery_initiation(
+            pause_evidence,
+            trigger_source=None,
+            paused_agent_id=agent_uuid,
+        )
     agent_state = _snapshot_agent_state(agent_uuid)
 
     # Run full dialectic
@@ -846,6 +1010,32 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
             recovery=llm_incomplete_recovery(result),
         )]
 
+    # Re-verify authoritative pause generation and active-session uniqueness
+    # after LLM inference: a paused agent may have recovered or opened its own
+    # session while the local model ran.
+    if auto_trigger_source:
+        recheck_token = expected_pause_token or pause_evidence.get("pause_token")
+        _, recheck_skip, recheck_err = await _check_automated_pause_freshness(
+            agent_uuid,
+            auto_trigger_source,
+            expected_pause_token=recheck_token,
+            changed_reason="pause_changed_during_llm",
+            arguments=arguments,
+        )
+        if recheck_err is not None:
+            return recheck_err
+        if recheck_skip is not None:
+            return recheck_skip
+        from .reviewer import is_agent_in_active_session
+
+        if await is_agent_in_active_session(agent_uuid):
+            return [error_response(
+                "Agent already has an active dialectic session.",
+                error_code="SESSION_EXISTS",
+                error_category="validation_error",
+                arguments=arguments,
+            )]
+
     # Format successful response
     recommendation = result.get("recommendation", "ESCALATE")
     synthesis = result.get("synthesis", {})
@@ -863,13 +1053,14 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
     governance_blocked = False
     hard_limit_violation: Optional[str] = None
     approval_withheld: Optional[Dict[str, str]] = None
+    session_persisted = False
     try:
         from src.dialectic_protocol import DialecticSession, DialecticMessage as DMsg
         trigger_source = _recorded_trigger_source(arguments)
         session = DialecticSession(
             paused_agent_id=agent_uuid,
             reviewer_agent_id="llm-synthetic-reviewer",
-            session_type=arguments.get("session_type", "review"),
+            session_type=session_type,
             topic=root_cause[:200],
             max_synthesis_rounds=2,
             reason=root_cause,
@@ -878,46 +1069,130 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
         )
         session_id = session.session_id
 
-        await pg_create_session(
-            session_id=session_id,
-            paused_agent_id=agent_uuid,
-            reviewer_agent_id="llm-synthetic-reviewer",
-            reason=root_cause,
-            session_type=arguments.get("session_type", "review"),
-            topic=root_cause[:200],
-            max_synthesis_rounds=2,
-            synthesis_round=0,
-            paused_agent_state=pause_evidence,
-            trigger_source=trigger_source,
-        )
+        # Route automated creation through BEAM first when BEAM resolution is
+        # enabled so remote policy refusals (e.g. rollout env skew) fail closed
+        # before any PG row or transcript message is written.
+        beam_created = None
+        if auto_trigger_source:
+            beam_detail: Dict[str, Any] = {}
+            beam_created = await beam_create_session(
+                session_id=session_id,
+                paused_agent_id=agent_uuid,
+                fields={
+                    "reviewer_agent_id": "llm-synthetic-reviewer",
+                    "reason": root_cause,
+                    "session_type": session_type,
+                    "topic": root_cause[:200],
+                    "max_synthesis_rounds": 2,
+                    "synthesis_round": 0,
+                    "paused_agent_state": pause_evidence,
+                    "trigger_source": trigger_source,
+                },
+                detail=beam_detail,
+            )
+            if beam_created is None and beam_detail.get("commit_unknown"):
+                return [error_response(
+                    "The session-creation outcome is unknown; do not open another "
+                    "session until this session ID is reconciled.",
+                    error_code="DIALECTIC_SESSION_CREATE_COMMIT_UNKNOWN",
+                    error_category="system_error",
+                    details={"session_id": session_id, "commit_unknown": True},
+                    arguments=arguments,
+                )]
+            if isinstance(beam_created, dict) and beam_created.get("created") is False:
+                return [error_response(
+                    "Dialectic session already exists.",
+                    error_code="SESSION_EXISTS",
+                    error_category="validation_error",
+                    details={"session_id": session_id},
+                    arguments=arguments,
+                )]
+
+        if beam_created is None:
+            created = await pg_create_session(
+                session_id=session_id,
+                paused_agent_id=agent_uuid,
+                reviewer_agent_id="llm-synthetic-reviewer",
+                reason=root_cause,
+                session_type=session_type,
+                topic=root_cause[:200],
+                max_synthesis_rounds=2,
+                synthesis_round=0,
+                paused_agent_state=pause_evidence,
+                trigger_source=trigger_source,
+            )
+            if isinstance(created, dict) and created.get("created") is False:
+                return [error_response(
+                    "Dialectic session already exists.",
+                    error_code="SESSION_EXISTS",
+                    error_category="validation_error",
+                    details={"session_id": session_id},
+                    arguments=arguments,
+                )]
+        session_persisted = True
+
+        if auto_trigger_source:
+            await _emit_dialectic_event(
+                "dialectic_opened",
+                session,
+                initiated_by=SYSTEM_RECOVERY_ACTOR_ID,
+                trigger_source=auto_trigger_source,
+                auth_mode="in_process_automated_trigger",
+                agent_credential_used=False,
+            )
 
         now = datetime.now(timezone.utc).isoformat()
 
-        # 1. Submit thesis through protocol
+        # 1. Submit thesis through protocol. Automated recovery authors the
+        # thesis as SYSTEM_RECOVERY_ACTOR_ID under the in-process trigger with
+        # explicit provenance rather than impersonating the paused agent.
+        thesis_observed_metrics = (
+            {
+                "thesis_provenance": build_automated_thesis_provenance(
+                    auto_trigger_source,
+                    agent_uuid,
+                    pause_token=pause_evidence.get("pause_token"),
+                )
+            }
+            if auto_trigger_source
+            else None
+        )
         thesis_msg = DMsg(
             phase="thesis",
-            agent_id=agent_uuid,
+            agent_id=thesis_author_id,
             timestamp=now,
             root_cause=root_cause,
+            observed_metrics=thesis_observed_metrics,
             proposed_conditions=proposed_conditions,
             reasoning=reasoning,
         )
         thesis_phase = session.phase.value
         thesis_revision = int(session.transcript_revision)
-        session.submit_thesis(thesis_msg)
-        await _append_protocol_message(
-            session,
-            expected_phase=thesis_phase,
-            expected_reviewer=session.reviewer_agent_id,
-            expected_transcript_revision=thesis_revision,
-            next_phase=session.phase.value,
-            next_synthesis_round=session.synthesis_round,
-            agent_id=agent_uuid,
-            message_type="thesis",
-            root_cause=root_cause,
-            proposed_conditions=proposed_conditions,
-            reasoning=reasoning,
+        thesis_submit = session.submit_thesis(
+            thesis_msg,
+            automated_trigger=(
+                arguments.get("trigger_source") if auto_trigger_source else None
+            ),
         )
+        if not thesis_submit.get("success"):
+            raise RuntimeError(
+                thesis_submit.get("error") or "Protocol rejected thesis submission"
+            )
+        thesis_append_kwargs: Dict[str, Any] = {
+            "expected_phase": thesis_phase,
+            "expected_reviewer": session.reviewer_agent_id,
+            "expected_transcript_revision": thesis_revision,
+            "next_phase": session.phase.value,
+            "next_synthesis_round": session.synthesis_round,
+            "agent_id": thesis_author_id,
+            "message_type": "thesis",
+            "root_cause": root_cause,
+            "proposed_conditions": proposed_conditions,
+            "reasoning": reasoning,
+        }
+        if thesis_observed_metrics is not None:
+            thesis_append_kwargs["observed_metrics"] = thesis_observed_metrics
+        await _append_protocol_message(session, **thesis_append_kwargs)
         # 2. Submit antithesis through protocol
         # concerns is now a list[str] from the structured reviewer; tolerate the
         # legacy single-string shape for safety.
@@ -934,7 +1209,11 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
         )
         antithesis_phase = session.phase.value
         antithesis_revision = int(session.transcript_revision)
-        session.submit_antithesis(anti_msg)
+        anti_submit = session.submit_antithesis(anti_msg)
+        if not anti_submit.get("success"):
+            raise RuntimeError(
+                anti_submit.get("error") or "Protocol rejected antithesis submission"
+            )
         await _append_protocol_message(
             session,
             expected_phase=antithesis_phase,
@@ -985,7 +1264,11 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
         )
         synthesis_phase = session.phase.value
         synthesis_revision = int(session.transcript_revision)
-        session.submit_synthesis(synth_msg)
+        synth_submit = session.submit_synthesis(synth_msg)
+        if not synth_submit.get("success"):
+            raise RuntimeError(
+                synth_submit.get("error") or "Protocol rejected synthesis submission"
+            )
         await _append_protocol_message(
             session,
             expected_phase=synthesis_phase,
@@ -1065,9 +1348,27 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
                                 session, resolution_obj, execution_result
                             )
                         if newly_applied:
-                            await _emit_dialectic_event(
-                                "dialectic_resolved", session, action="resume"
+                            session_auto_trigger = (
+                                session.trigger_source
+                                if isinstance(session.trigger_source, str)
+                                and session.trigger_source
+                                in AUTOMATED_RECOVERY_TRIGGER_SOURCES
+                                else None
                             )
+                            if session_auto_trigger:
+                                await _emit_dialectic_event(
+                                    "dialectic_resolved",
+                                    session,
+                                    action="resume",
+                                    initiated_by=SYSTEM_RECOVERY_ACTOR_ID,
+                                    trigger_source=session_auto_trigger,
+                                    auth_mode="in_process_automated_trigger",
+                                    agent_credential_used=False,
+                                )
+                            else:
+                                await _emit_dialectic_event(
+                                    "dialectic_resolved", session, action="resume"
+                                )
                     else:
                         effect_pending = True
                         logger.warning(
@@ -1128,6 +1429,33 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
             )
         # Store in ACTIVE_SESSIONS regardless so the verdict is recorded.
         ACTIVE_SESSIONS[session_id] = session
+    except BeamDialecticPolicyRefusal as e:
+        discard_receipt_unless_written(
+            getattr(session, "resolution", None), written=False, had_receipt=False
+        )
+        if session_persisted and session is not None:
+            session.phase = DialecticPhase.SYNTHESIS
+            session.resolution = None
+            try:
+                await _set_awaiting_facilitation(
+                    session, True, reason=f"beam_policy_refusal:{e.error_code}"
+                )
+            except Exception:
+                logger.warning(
+                    "Could not mark session %s awaiting facilitation after BEAM policy refusal (%s)",
+                    session_id,
+                    e.error_code,
+                )
+        if session_id:
+            ACTIVE_SESSIONS.pop(session_id, None)
+        return [error_response(
+            str(e),
+            error_code=_beam_policy_error_code(e),
+            error_category="governance_refusal",
+            details={"session_id": session_id} if session_persisted and session_id else None,
+            recovery=_beam_policy_recovery(e),
+            arguments=arguments,
+        )]
     except Exception as e:
         discard_receipt_unless_written(getattr(session, "resolution", None), written=False, had_receipt=False)
         logger.warning(f"Could not persist LLM dialectic session: {e}")
@@ -1198,6 +1526,7 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
         "hard_limit_violation": hard_limit_violation,
         "reviewed_work_authorship": reviewed_work_authorship.as_dict(),
         "thesis": {
+            "agent_id": thesis_author_id,
             "root_cause": thesis["root_cause"],
             "proposed_conditions": thesis["proposed_conditions"]
         },
@@ -1217,6 +1546,13 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
 
     if approval_withheld:
         response_data["approval_withheld"] = approval_withheld
+    if auto_trigger_source:
+        response_data["initiated_by"] = SYSTEM_RECOVERY_ACTOR_ID
+        response_data["trigger_source"] = auto_trigger_source
+        response_data["auth_mode"] = "in_process_automated_trigger"
+        response_data["agent_credential_used"] = False
+        response_data["thesis_author"] = thesis_author_id
+        response_data["subject_agent_id"] = agent_uuid
 
     # Store as discovery in knowledge graph for learning
     try:
@@ -1248,36 +1584,66 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
             "llm-assisted",
             discovery_outcome,
         ]
+        if auto_trigger_source:
+            discovery_tags.append("auto-recovery")
         if persisted_resolution:
             discovery_tags.extend(["recovery", recommendation.lower()])
         else:
             discovery_tags.append("non-authorizing")
 
+        discovery_agent_id = (
+            SYSTEM_RECOVERY_ACTOR_ID if auto_trigger_source else agent_uuid
+        )
+        discovery_summary = (
+            f"Auto-recovery LLM dialectic for {agent_uuid[:8]}: "
+            f"{root_cause[:80]}... → {discovery_outcome}"
+            if auto_trigger_source
+            else f"LLM dialectic: {root_cause[:80]}... → {discovery_outcome}"
+        )
+        discovery_details: Dict[str, Any] = {
+            "thesis": thesis,
+            "antithesis": result.get("antithesis"),
+            "synthesis": synthesis,
+            "recommendation": recommendation,
+            "outcome": discovery_outcome,
+            "success": response_data["success"],
+            "resolved": persisted_resolution,
+            "terminal_committed": response_data["terminal_committed"],
+            "hard_limit_blocked": governance_blocked,
+            "commit_unknown": commit_unknown,
+            "effect_pending": effect_pending,
+            "resolution_effect_state": resolution_effect_state,
+        }
+        discovery_provenance_base: Optional[Dict[str, Any]] = None
+        if auto_trigger_source:
+            discovery_details["subject_agent_id"] = agent_uuid
+            discovery_details["initiated_by"] = SYSTEM_RECOVERY_ACTOR_ID
+            discovery_details["trigger_source"] = auto_trigger_source
+            discovery_details["thesis_author"] = thesis_author_id
+            discovery_provenance_base = {
+                "subject_agent_id": agent_uuid,
+                "initiated_by": SYSTEM_RECOVERY_ACTOR_ID,
+                "trigger_source": auto_trigger_source,
+            }
+
         discovery = DiscoveryNode(
             id=_dt.now().isoformat(),
-            agent_id=agent_uuid,
-            summary=f"LLM dialectic: {root_cause[:80]}... → {discovery_outcome}",
+            agent_id=discovery_agent_id,
+            summary=discovery_summary,
             type="dialectic_synthesis",
             tags=discovery_tags,
-            details=json.dumps({
-                "thesis": thesis,
-                "antithesis": result.get("antithesis"),
-                "synthesis": synthesis,
-                "recommendation": recommendation,
-                "outcome": discovery_outcome,
-                "success": response_data["success"],
-                "resolved": persisted_resolution,
-                "terminal_committed": response_data["terminal_committed"],
-                "hard_limit_blocked": governance_blocked,
-                "commit_unknown": commit_unknown,
-                "effect_pending": effect_pending,
-                "resolution_effect_state": resolution_effect_state,
-            }, indent=2),
-            provenance=tag_provenance_source(None, "dialectic_synthesis"),
+            details=json.dumps(discovery_details, indent=2),
+            provenance=tag_provenance_source(
+                discovery_provenance_base, "dialectic_synthesis"
+            ),
         )
         await graph.add_discovery(discovery, must_be_new=True)
         response_data["discovery_stored"] = True
     except Exception as e:
         logger.debug(f"Could not store dialectic discovery: {e}")
 
-    return success_response(response_data, agent_id=agent_uuid, arguments=arguments)
+    return success_response(
+        response_data,
+        agent_id=(None if auto_trigger_source else agent_uuid),
+        arguments=arguments,
+    )

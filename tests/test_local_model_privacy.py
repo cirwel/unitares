@@ -306,6 +306,7 @@ async def test_llm_assisted_dialectic_is_refused_by_name(external_endpoint, monk
 
     monkeypatch.setattr(llm_assisted, "require_registered_agent", lambda args: ("agent-paused", None))
     monkeypatch.setattr(llm_assisted, "resolve_agent_uuid", lambda args, agent_id: "agent-paused")
+    monkeypatch.setattr("src.mcp_handlers.context.get_context_agent_id", lambda: "agent-paused")
     monkeypatch.setattr(
         llm_delegation, "run_full_dialectic", AsyncMock(side_effect=AssertionError("model asked"))
     )

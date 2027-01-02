@@ -148,13 +148,19 @@ def dialectic_identity_enforced() -> bool:
     """Whether identity is enforced for the BEAM-routed dialectic controls."""
     raw_mode = os.getenv("UNITARES_LEASE_IDENTITY_BINDING")
     # A BEAM-enabled native worker may not share the lease-plane process's
-    # environment. Missing mode is therefore uncertainty, not evidence that
-    # the remote verifier is off: fail closed until the worker explicitly
-    # receives `off` or `log` too.
+    # environment. Missing, blank, or unrecognized modes are therefore
+    # uncertainty, not evidence that the remote verifier is off: fail closed
+    # whenever BEAM routing is enabled until the worker explicitly receives
+    # `off` or `log` too. Explicit `enforce` also stays fail-closed even when
+    # `UNITARES_DIALECTIC_BEAM_RESOLUTION` is off so a disabled route never
+    # falls back to an unverified legacy PostgreSQL writer.
     if raw_mode is None:
         return beam_resolution_enabled()
-    if raw_mode.strip().lower() != "enforce":
+    mode = raw_mode.strip().lower()
+    if mode in {"off", "log"}:
         return False
+    if mode != "enforce":
+        return beam_resolution_enabled()
     raw_kinds = os.getenv("UNITARES_LEASE_IDENTITY_BOUND_SURFACE_KINDS")
     if raw_kinds is None or not raw_kinds.strip():
         return True
@@ -666,11 +672,16 @@ async def beam_resolve(
             if hasattr(expected_updated_at, "isoformat")
             else str(expected_updated_at)
         )
+    fallback_actor = (
+        reviewer_agent_id
+        if reviewer_agent_id == "llm-synthetic-reviewer"
+        else paused_agent_id
+    )
     bound_request = _identity_bound_request(
         "/v2/dialectic/resolve-with-effect",
         payload,
         include_actor=True,
-        fallback_actor_id=paused_agent_id,
+        fallback_actor_id=fallback_actor,
     )
     if bound_request is None:
         return _fallback_or_refuse("resolve_session")

@@ -9,8 +9,36 @@ from __future__ import annotations
 import uuid as _uuid
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+from src.dialectic_protocol import (
+    AUTOMATED_RECOVERY_TRIGGER_SOURCES,
+    AutomatedTrigger,
+)
 from ..utils import error_response, require_registered_agent
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+
+
+def automated_recovery_trigger_source(arguments: Dict[str, Any]) -> Optional[str]:
+    """Return the authorized in-process recovery trigger source, or ``None``.
+
+    Requires the exact ``AutomatedTrigger`` class (never a plain ``str`` from
+    JSON/MCP/REST and never a subclass) AND membership in the narrow
+    ``AUTOMATED_RECOVERY_TRIGGER_SOURCES`` allowlist.  External callers can
+    never satisfy this check; ``params_step`` also strips ``trigger_source``
+    at the transport boundary as defense in depth.
+    """
+    if not isinstance(arguments, dict):
+        return None
+    supplied = arguments.get("trigger_source")
+    if type(supplied) is AutomatedTrigger:
+        source = str(supplied).strip()
+        if source in AUTOMATED_RECOVERY_TRIGGER_SOURCES:
+            return source
+    return None
+
+
+def is_automated_recovery_trigger(arguments: Dict[str, Any]) -> bool:
+    """True only for an allowlisted in-process ``AutomatedTrigger``."""
+    return automated_recovery_trigger_source(arguments) is not None
 
 
 def _looks_like_uuid(value: str) -> bool:
