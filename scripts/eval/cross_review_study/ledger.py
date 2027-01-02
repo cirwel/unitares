@@ -330,8 +330,7 @@ def recover_interrupted(store: CallStore, specs: Mapping[str, CallSpec], clock: 
         spawn = call_dir / "spawn.json"
         if process.exists():
             info = load_json_file(process)
-            lanes.terminate_group(info)
-            if lanes.owned_group_alive(info):
+            if not lanes.terminate_group(info):
                 raise StudyError(f"owned process for {call_id} is still running", path=process)
         elif spawn.exists():
             sandbox = Path(load_json_file(spawn)["sandbox"])
