@@ -253,13 +253,17 @@ def verify_agent_ownership(agent_id: str, api_key: str, session_bound: bool = Fa
 def _matches_stored_hash(api_key: str, stored_hash: str) -> bool:
     """Match every stored credential format the registry holds.
 
-    ``agent_storage`` writes a SHA-256 hex digest of a system-generated
-    256-bit token (not a human-chosen password). Older rows hold its base64
-    form or the token itself, as the live ``core.verify_api_key`` accepts.
-    ``core.hash_api_key`` (schema.sql) writes bcrypt; that form is checked
-    with the ``bcrypt`` package when it is importable and refused otherwise,
-    so an unverifiable hash never reads as a match.
+    Canonical format: lowercase SHA-256 hex digest of a system-generated
+    256-bit token (not a human-chosen password), written by both
+    ``agent_storage`` and ``core.hash_api_key``. Older rows hold its base64
+    form or the token itself, as ``core.verify_api_key`` accepts.
+    Historical rows produced by earlier ``schema.sql`` revisions of
+    ``core.hash_api_key`` may hold bcrypt; that form is checked in-process
+    with the ``bcrypt`` package when importable and refused otherwise (and
+    refused in SQL), so an unverifiable hash never reads as a match.
     """
+    if not api_key or not stored_hash:
+        return False
     provided = api_key.encode()
     stored = stored_hash.encode()
     if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):

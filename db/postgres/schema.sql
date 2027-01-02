@@ -11,7 +11,7 @@
 -- EXTENSIONS
 -- =============================================================================
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;      -- gen_random_uuid(), crypt()
+CREATE EXTENSION IF NOT EXISTS pgcrypto;      -- Required contrib extension (retained in stack contract; API keys use built-in sha256())
 CREATE EXTENSION IF NOT EXISTS pg_trgm;       -- Trigram similarity for FTS
 -- Optional extensions (enabled conditionally by init-extensions.sql / embeddings_schema.sql):
 --   vector  - pgvector for HNSW / bge-m3 similarity search
@@ -67,7 +67,7 @@ CREATE TRIGGER trg_agents_updated_at
 CREATE TABLE IF NOT EXISTS core.identities (
     identity_id         BIGSERIAL PRIMARY KEY,
     agent_id            TEXT NOT NULL UNIQUE REFERENCES core.agents(id) ON DELETE CASCADE,
-    api_key_hash        TEXT NOT NULL,                    -- bcrypt hash, never raw
+    api_key_hash        TEXT NOT NULL,                    -- SHA-256 hex digest ('' when keyless)
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     disabled_at         TIMESTAMPTZ NULL,
@@ -490,21 +490,53 @@ CREATE TABLE IF NOT EXISTS audit.tool_usage (
 -- HELPER FUNCTIONS
 -- =============================================================================
 
--- Hash API key for storage
+-- Hash API key for storage (canonical SHA-256 lowercase hex; matches src/agent_storage.py)
 CREATE OR REPLACE FUNCTION core.hash_api_key(raw_key TEXT)
 RETURNS TEXT AS $$
 BEGIN
-    RETURN crypt(raw_key, gen_salt('bf', 8));
+    IF raw_key IS NULL THEN
+        RETURN NULL;
+    END IF;
+    IF raw_key = '' THEN
+        RETURN '';
+    END IF;
+    RETURN pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(raw_key, 'UTF8')), 'hex');
 END;
-$$ LANGUAGE plpgsql IMMUTABLE;
+$$ LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog;
 
--- Verify API key
+-- Verify API key against canonical SHA-256 hex, legacy SHA-256 base64, or
+-- legacy non-digest raw tokens (blocking empty inputs, pass-the-hash, and
+-- historical bcrypt hashes; uses built-in sha256() with zero extension deps).
 CREATE OR REPLACE FUNCTION core.verify_api_key(raw_key TEXT, stored_hash TEXT)
 RETURNS BOOLEAN AS $$
+DECLARE
+    v_digest BYTEA;
 BEGIN
-    RETURN stored_hash = crypt(raw_key, stored_hash);
+    IF raw_key IS NULL OR raw_key = '' OR stored_hash IS NULL OR stored_hash = '' THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Historical bcrypt rows fail closed here (no pgcrypto dependency and no pass-the-hash).
+    IF pg_catalog.left(stored_hash, 4) IN ('$2a$', '$2b$', '$2y$') THEN
+        RETURN FALSE;
+    END IF;
+
+    v_digest := pg_catalog.sha256(pg_catalog.convert_to(raw_key, 'UTF8'));
+    IF pg_catalog.encode(v_digest, 'hex') = stored_hash
+        OR pg_catalog.encode(v_digest, 'base64') = stored_hash THEN
+        RETURN TRUE;
+    END IF;
+
+    -- Legacy rows holding a raw token verify by exact match, except when the
+    -- stored value has a digest's shape (preventing pass-the-hash).
+    IF (pg_catalog.length(stored_hash) = 64 AND stored_hash ~ '^[0-9a-fA-F]{64}$')
+        OR (pg_catalog.length(stored_hash) = 44 AND stored_hash ~ '^[A-Za-z0-9+/]{43}=$') THEN
+        RETURN FALSE;
+    END IF;
+
+    RETURN raw_key = stored_hash;
 END;
-$$ LANGUAGE plpgsql IMMUTABLE;
+$$ LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog;
 
 -- Get or create identity (for migration)
 CREATE OR REPLACE FUNCTION core.upsert_identity(

@@ -166,8 +166,23 @@ def test_bcrypt_hash_is_refused_without_the_library(reloaded, monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", no_bcrypt)
-    reloaded("$2b$04$" + "a" * 53)
+    bcrypt_hash = "$2b$04$" + "a" * 53
+    reloaded(bcrypt_hash)
     assert agent_identity_auth.verify_agent_ownership("owner-test-agent", KEY)[0] is False
+    assert agent_identity_auth.verify_agent_ownership("owner-test-agent", bcrypt_hash)[0] is False
+
+
+@pytest.mark.parametrize(
+    ("api_key", "stored_hash"),
+    [
+        ("", ""),
+        (KEY, ""),
+        ("", hashlib.sha256(KEY.encode()).hexdigest()),
+        ("$2b$04$" + "a" * 53, "$2b$04$" + "a" * 53),
+    ],
+)
+def test_matches_stored_hash_rejects_empty_and_bcrypt_pass_the_hash(api_key, stored_hash):
+    assert agent_identity_auth._matches_stored_hash(api_key, stored_hash) is False
 
 
 @pytest.mark.parametrize("stored_plain", [False, True])
