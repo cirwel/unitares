@@ -881,6 +881,9 @@ PINNED_PARSER_RELPATH = "scripts/dev/check_detection_record.py"
 #: The registered snapshot of the pinned repository (Section 4), independent of the
 #: snapshot a fixture screens.
 PINNED_SNAPSHOT = SNAPSHOT
+#: Exact SHA-256 of ``PINNED_PARSER_RELPATH`` at ``PINNED_SNAPSHOT``. Checked always,
+#: including in shallow checkouts where ``PINNED_SNAPSHOT`` is absent from local history.
+PINNED_PARSER_SHA256 = "4b225e9375655a4d2e3cad233726cad091211cdde49f4201b84dd61c7f5c81f4"
 
 
 def check_pinned_parser(runner_repo: Path = REPO_ROOT) -> dict[str, Any]:
@@ -890,13 +893,21 @@ def check_pinned_parser(runner_repo: Path = REPO_ROOT) -> dict[str, Any]:
     to the parser at the registered snapshot of the pinned repository.
     """
     path = runner_repo / PINNED_PARSER_RELPATH
-    current = path.read_bytes()
-    pinned = gitsrc.git(str(runner_repo), "show", f"{PINNED_SNAPSHOT}:{PINNED_PARSER_RELPATH}")
-    if current != pinned:
+    try:
+        current = path.read_bytes()
+    except OSError as exc:
+        raise StudyError(f"cannot read detection_fields parser: {exc}", path=path) from exc
+    digest = sha256_bytes(current)
+    if digest != PINNED_PARSER_SHA256:
         raise StudyError(f"detection_fields parser differs from the pinned copy at {PINNED_SNAPSHOT}",
                          path=path)
+    if gitsrc.git_ok(str(runner_repo), "cat-file", "-e", f"{PINNED_SNAPSHOT}^{{commit}}"):
+        pinned = gitsrc.git(str(runner_repo), "show", f"{PINNED_SNAPSHOT}:{PINNED_PARSER_RELPATH}")
+        if current != pinned:
+            raise StudyError(f"detection_fields parser differs from the pinned copy at {PINNED_SNAPSHOT}",
+                             path=path)
     return {"path": PINNED_PARSER_RELPATH, "snapshot": PINNED_SNAPSHOT, "bytes": len(current),
-            "sha256": sha256_bytes(current)}
+            "sha256": digest}
 
 
 def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: Path,
