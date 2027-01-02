@@ -124,7 +124,14 @@ def test_only_agent_branches_are_read(monkeypatch, doctor):
         {"number": 1, "headRefName": "dependabot/pip/x", "body": ""},
         {"number": 2, "headRefName": "auto/plugin-skill-sync", "body": ""},
         {"number": 3, "headRefName": "claude/e", "body": ""},
+        {"number": 4, "headRefName": "muse-tools/test", "body": ""},
+        {"number": 5, "headRefName": "muse", "body": ""},
+        {"number": 6, "headRefName": "somebody/muse/change", "body": ""},
     ]
+    prefixes = doctor._AGENT_BRANCH_PREFIXES.read_text().splitlines()
+    assert {"claude", "codex", "muse", "grok", "gemini", "hermes", "opencode", "t3"} <= set(prefixes)
+    payload.extend({"number": n, "headRefName": f"{prefix}/auto/test", "body": ""}
+                   for n, prefix in enumerate(prefixes, start=7))
 
     class Done:
         def __init__(self, stdout):
@@ -134,7 +141,12 @@ def test_only_agent_branches_are_read(monkeypatch, doctor):
                   Done(__import__("json").dumps(payload))])
     monkeypatch.setattr(doctor.subprocess, "run", lambda *_a, **_k: next(calls))
     prs = doctor._open_agent_prs("/bin/runner", REPO_ROOT)
-    assert [p["number"] for p in prs] == [3]
+    assert [p["number"] for p in prs] == [3, *range(7, 7 + len(prefixes))]
+
+
+def test_missing_prefix_registry_cannot_report_a_clean_audit(monkeypatch, doctor, tmp_path):
+    monkeypatch.setattr(doctor, "_AGENT_BRANCH_PREFIXES", tmp_path / "missing")
+    assert doctor._open_agent_prs("/bin/runner", REPO_ROOT) is None
 
 
 def test_registered_as_an_operator_check(doctor):

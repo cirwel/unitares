@@ -132,7 +132,7 @@ jobs:
 
     - name: Dead-code gate (unused imports)
       run: |
-        pip install "ruff>=0.15"
+        uv pip install --system "ruff>=0.15"
         ruff check .
 
     - name: Lint Dockerfiles for floating image tags
@@ -670,9 +670,9 @@ jobs:
 
     - name: Build and install the server package
       run: |
-        python -m pip install --upgrade pip build
+        python -m pip install uv build
         python -m build
-        pip install dist/unitares-*.whl -c constraints.txt
+        uv pip install --system dist/unitares-*.whl -c constraints.txt
         cd /tmp && echo "SERVER_ROOT=$(python -c 'from unitares.cli import server_root; print(server_root())')" >> "$GITHUB_ENV"
 
     - name: Verify installed package layout and metadata
@@ -861,8 +861,8 @@ jobs:
         UNITARES_RESIDENTS: client-release-check
       run: |
         trap 'cd /tmp && unitares stop || true' EXIT
-        python -m venv /tmp/clients
-        /tmp/clients/bin/pip install -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@0907e1f7172f872c952ffe35092c92ffba3df9d5"
+        uv venv --python "$(command -v python)" /tmp/clients
+        uv pip install --python /tmp/clients/bin/python -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@0907e1f7172f872c952ffe35092c92ffba3df9d5"
         check() {
           sed -i "s/^check_in_scores = .*/check_in_scores = $1/" "$UNITARES_LOCAL_HOME/settings.toml"
           grep -qx "check_in_scores = $1" "$UNITARES_LOCAL_HOME/settings.toml"
@@ -933,9 +933,8 @@ jobs:
       # Non-editable on purpose: an editable install would put the source tree
       # back on the path and this job would prove nothing.
       run: |
-        python -m pip install --upgrade pip
-        pip install ./agents/sdk -c constraints.txt
-        pip install pytest pytest-asyncio
+        python -m pip install uv
+        uv pip install --system ./agents/sdk -c constraints.txt pytest pytest-asyncio
 
     - name: Import it with the repo off the path
       run: |
@@ -997,8 +996,8 @@ jobs:
       # hardcode a copy of the range and non-eagerly re-resolve on top of it —
       # producing a dep combination no real install has.
       run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements/full.txt
+        python -m pip install uv
+        uv pip install --system -r requirements/full.txt
         python -c "import importlib.metadata as m; print('resolved mcp', m.version('mcp'))"
 
     - name: Run the mcp dependency canary under the newest resolution
@@ -1143,7 +1142,14 @@ jobs:
                     skills/*|dashboard/*)
                       server_pkg_isolated=false
                       ;;
-                    docs/*|formal/*|commands/*|elixir/agent_orchestrator/*|elixir/dialectic_live/*|elixir/portal/*|elixir/sentinel/*|elixir/wave3a_handlers/*|elixir/unitares_sdk/*)
+                    scripts/dev/apply_migrations.py|scripts/dev/unitares_doctor.py|scripts/dev/ports_catalog.py|scripts/ops/mcp_agent.py|scripts/ops/dialectic_canary.py|scripts/dev/calibration_harness/client_mcp.py|tests/test_mcp_dependency_canary.py|tests/test_consultation.py|tests/test_mcp_text_compact.py|tests/conftest.py|tests/__init__.py|tests/env_leak_guard.py|tests/test_db_utils.py|tests/helpers/*|tests/vectors/*)
+                      # Exercised by native-bootstrap (apply_migrations.py and its
+                      # scripts/dev imports), sdk-package (tests/vectors fixtures),
+                      # or mcp-newest (dependency canary call sites and test closure),
+                      # but not packaged into the server wheel (setup.py).
+                      sidecars_isolated=false
+                      ;;
+                    docs/*|formal/*|commands/*|scripts/ops/*|scripts/dev/*|scripts/client/*|scripts/diagnostics/*|tests/*|elixir/agent_orchestrator/*|elixir/dialectic_live/*|elixir/portal/*|elixir/sentinel/*|elixir/wave3a_handlers/*|elixir/unitares_sdk/*)
                       ;;
                     */*)
                       sidecars_isolated=false
