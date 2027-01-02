@@ -84,7 +84,9 @@ start the upgraded PostgreSQL-primary server, and stop/retire Redis:
 ```bash
 # 1. Stop UNITARES server writers first (keep PostgreSQL & Redis running)
 #    e.g. brew services stop unitares && brew services stop unitares-lease-plane  (or launchctl bootout ...)
-# 2. Apply database migrations, then migrate live Redis keys into PostgreSQL:
+# 2. Apply migrations 090 and 091 (idempotent), then migrate live Redis keys into PostgreSQL:
+psql "$DB_POSTGRES_URL" -v ON_ERROR_STOP=1 -f db/postgres/migrations/090_durable_runtime_state.sql
+psql "$DB_POSTGRES_URL" -v ON_ERROR_STOP=1 -f db/postgres/migrations/091_identity_anchors.sql
 python3 scripts/migration/migrate_redis_to_postgres.py \
   --redis-url redis://127.0.0.1:6379/0 \
   --database-url "$DB_POSTGRES_URL" \

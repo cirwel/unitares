@@ -162,21 +162,12 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 | `UNITARES_MCP_BEARER_TOKENS` | Comma-separated bearer tokens (supports overlap rotation on restart) |
 | `UNITARES_OAUTH_ISSUER_URL` | Enable OAuth 2.1 / DCR |
 | `UNITARES_OAUTH_RESOURCE_URL` | Optional OAuth protected-resource URL override (defaults to `<issuer>/mcp`) |
-<<<<<<< HEAD
-| `UNITARES_OAUTH_PUBLIC_PORT` | Confine OAuth to a separate loopback listener, so local non-OAuth clients keep `/mcp` |
-| `UNITARES_OAUTH_DYNAMIC_REGISTRATION` | Open dynamic client registration deliberately (`false` by default) |
-| `UNITARES_OAUTH_AUTO_APPROVE` | Approve newly registered dynamic clients during a bounded enrollment window (`false` by default) |
-| `UNITARES_TRUSTED_NETWORKS` | Extra CIDRs whose callers skip REST auth, added to the built-in loopback and private RFC1918 ranges |
-| `REDIS_URL` | Optional Redis URL (setting it opts into the Redis acceleration cache unless `REDIS_ENABLED=0`; under Compose use `redis://redis:6379/0` together with `--profile redis` / `COMPOSE_PROFILES=redis`, and natively use `redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`) |
-| `UNITARES_TOOL_ADVERTISEMENT` | `progressive` (default, small initial `tools/list`) or `full` |
-=======
 | `UNITARES_OAUTH_PUBLIC_PORT` | Isolate OAuth on a separate loopback listener so local clients keep `/mcp` |
 | `UNITARES_OAUTH_DYNAMIC_REGISTRATION` | Opt in to dynamic client registration (`false` by default) |
 | `UNITARES_OAUTH_AUTO_APPROVE` | Auto-approve newly registered dynamic clients during bounded enrollment (`false` by default) |
 | `UNITARES_TRUSTED_NETWORKS` | Extra CIDRs skipping REST auth (added to loopback and RFC1918) |
-| `REDIS_URL` | Redis URL (default `redis://localhost:6379/0`) |
+| `REDIS_URL` | Optional Redis URL (setting it opts into the Redis acceleration cache unless `REDIS_ENABLED=0`; under Compose use `redis://redis:6379/0` with `--profile redis` / `COMPOSE_PROFILES=redis`, and natively use `redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`) |
 | `UNITARES_TOOL_ADVERTISEMENT` | `progressive` (default, compact initial `tools/list`) or `full` |
->>>>>>> origin/master
 | `UNITARES_HTTP_API_TOKEN` / `UNITARES_OPERATOR_TOKENS` | Dashboard read / operator-write tokens |
 | `UNITARES_HTTP_AGENT_TOKENS` | Comma-separated per-agent scoped tokens (`<agent_uuid>:sha256:<hex>[:<scope1+scope2>]`) for `/v1/tools/call` and `/api/findings`. Omitted scopes default to `checkin` (`process_agent_update`); optional scopes add `outcome` (`outcome_event`), `knowledge_store` (direct `/v1/tools/call` naming `knowledge` with flat `action="store"` arguments — `use_tool` is excluded by the allowlist — restricted to append-only non-permanent low/medium-severity entries), and `findings` (`POST /api/findings`, stamping server-verified `provenance_verified=true` and `verified_actor_agent_uuid`). Enforces strict argument allowlists on `outcome`/`knowledge_store` and flat top-level arguments with explicit body `client_session_id` (wrapper keys and `X-Session-ID`-only injection are refused); `findings`-only tokens cannot call `/v1/tools/call`. Stores digests only; any malformed entry disables all tokens ([`src/http_agent_tokens.py`](../../src/http_agent_tokens.py)) |
 | `UNITARES_RESIDENTS` | Configured resident agent set |

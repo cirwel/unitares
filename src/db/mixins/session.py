@@ -235,12 +235,11 @@ class SessionMixin:
         )
 
     # ------------------------------------------------------------------
-    # Session-binding mirror (Redis-retirement Phase 1)
+    # Durable session bindings (core.session_bindings)
     #
-    # FK-less durable mirror of the Redis session: payload, keyed by
-    # session_key. INERT — nothing in production calls these yet; the
-    # dual-write/read wiring is a separate flag-gated PR. See
-    # docs/proposals/archive/redis-retirement-phase-1-plan.md.
+    # Primary PostgreSQL store for session_key -> agent_uuid bindings
+    # (default-on under UNITARES_SESSION_MIRROR_SHADOW/APPLY, with optional
+    # Redis acceleration cache).
     # ------------------------------------------------------------------
 
     async def upsert_session_binding(

@@ -271,7 +271,7 @@ def test_diagnostic_stops_at_failure_without_echoing_input(wire, monkeypatch, ca
 def checkout(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for key in list(os.environ):
-        if key.startswith(("UNITARES_", "COMPOSE_", "POSTGRES_", "LEASE_PLANE_", "CLOUDFLARE_")):
+        if key.startswith(("UNITARES_", "COMPOSE_", "POSTGRES_", "LEASE_PLANE_", "CLOUDFLARE_", "REDIS_")):
             monkeypatch.delenv(key)
     for name in ("docker-compose.yml", "docker-compose.cloud.yml"):
         shutil.copyfile(ROOT / name, tmp_path / name)

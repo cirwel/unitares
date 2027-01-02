@@ -4294,3 +4294,177 @@ async def test_live_pg_deferred_redis_readthrough_promotes_and_respects_concurre
             _fallback_cache.clear()
             _observed_pg_rows.clear()
             await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_live_pg_failed_rebind_recovery_deferred_until_fingerprint_and_admission(monkeypatch):
+    """Codex [P1] (8517ecbca, live PostgreSQL):
+    When an armed pg_write_failed rebind fallback (B over prior PG owner A) exists:
+      1. Fingerprint rejection (even with refresh_activity=True) must NOT heal PG;
+      2. resolve_session_identity(..., refresh_activity=False) must stay strictly
+         read-only (PG keeps owner A, fallback remains armed) so refused calls
+         never change durable session ownership;
+      3. Once admitted, refresh_resolved_session_activity(...) executes the
+         exact-row CAS heal into PG and clears _fallback_cache."""
+    from datetime import datetime, timedelta, timezone
+    from src.cache.session_cache import (
+        _fallback_cache,
+        _observed_pg_rows,
+        bind_in_memory_fallback,
+    )
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    sk = f"mcp-def-cas-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            assert await backend.upsert_session_binding(
+                sk, au_a, display_agent_id="OwnerA", expires_at=exp,
+            ) == "inserted"
+            row_a = await backend.get_session_binding(sk)
+            assert row_a is not None and row_a["bound_at"] is not None
+
+            bind_in_memory_fallback(
+                sk,
+                au_b,
+                display_agent_id="RebindB",
+                pg_write_failed=True,
+                prior_pg_agent_uuid=au_a,
+                prior_pg_bound_at=row_a["bound_at"],
+            )
+
+            # 1. Fingerprint hijack check rejects -> ZERO PG writes (A stays intact!)
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch.object(persistence, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_fingerprint_hijack_check", AsyncMock(return_value=True)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                rej = await resolution.resolve_session_identity(
+                    sk, resume=True, persist=False, refresh_activity=True,
+                )
+            assert rej.get("resume_failed") is True
+            still_a = await backend.get_session_binding(sk)
+            assert still_a is not None and still_a["agent_uuid"] == au_a
+            assert sk in _fallback_cache and _fallback_cache[sk]["pg_write_failed"] is True
+
+            # 2. refresh_activity=False (before caller-proof admission) -> ZERO PG writes!
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch.object(persistence, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_fingerprint_hijack_check", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                res = await resolution.resolve_session_identity(
+                    sk, resume=True, persist=False, refresh_activity=False,
+                )
+            assert res["agent_uuid"] == au_b
+            assert res["source"] == "memory_fallback"
+            still_a2 = await backend.get_session_binding(sk)
+            assert still_a2 is not None and still_a2["agent_uuid"] == au_a
+            assert sk in _fallback_cache
+
+            # 3. Caller admitted -> deferred refresh heals B into PG via exact-row CAS!
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch.object(persistence, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(shared, "_session_identities", {}):
+                await resolution.refresh_resolved_session_activity(
+                    sk, agent_uuid=au_b, display_agent_id="RebindB", from_postgres=False,
+                )
+            healed = await backend.get_session_binding(sk)
+            assert healed is not None and healed["agent_uuid"] == au_b
+            assert sk not in _fallback_cache
+        finally:
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_lazy_bind_blocked_under_nx_fail_closed_propagates_retryable_failure(monkeypatch):
+    """Codex [P2] (8517ecbca): under UNITARES_NX_FAIL_CLOSED=1, when PostgreSQL
+    session-binding writes fail on both the transport key and the agent's own
+    stable key, resolve_session_identity(..., persist=False) and handle_identity_v2
+    propagate a retryable failure instead of reporting created=True / bound=True."""
+    from src.cache.session_cache import _fallback_cache, _observed_pg_rows
+    from src.mcp_handlers.identity import handlers, persistence, resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_NX_FAIL_CLOSED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+
+    failing_db = MagicMock()
+    failing_db.upsert_session_binding = AsyncMock(side_effect=ConnectionError("pg down"))
+    failing_db.get_session = AsyncMock(return_value=None)
+
+    sk = f"mcp-nx-lazy-{uuid.uuid4().hex[:8]}"
+    _fallback_cache.clear()
+    _observed_pg_rows.clear()
+    try:
+        with patch.object(resolution, "get_db", return_value=failing_db), \
+             patch.object(persistence, "get_db", return_value=failing_db), \
+             patch("src.db.get_db", return_value=failing_db), \
+             patch.object(shared, "_session_identities", {}):
+            res = await resolution.resolve_session_identity(
+                sk, persist=False, force_new=True,
+            )
+            assert res["created"] is False
+            assert res["persisted"] is False
+            assert res["error"] == "session_bind_unavailable"
+            assert res["retryable"] is True
+            assert "agent_uuid" not in res
+
+            id_res = await handlers.handle_identity_v2(
+                {"force_new": True}, sk,
+            )
+            assert id_res["success"] is False
+            assert id_res["bound"] is False
+            assert id_res["created"] is False
+            assert id_res["error"] == "session_bind_unavailable"
+            assert id_res["retryable"] is True
+    finally:
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+
+
+@pytest.mark.asyncio
+async def test_session_cache_get_redis_only_guards_hung_redis_with_timeout():
+    """Grok [P2] (8517ecbca): SessionCache.get_redis_only bounds both
+    get_redis() and redis.get() with asyncio.wait_for."""
+    import asyncio
+    from src.cache.session_cache import SessionCache
+
+    sc = SessionCache()
+
+    async def _hang_get_redis():
+        await asyncio.sleep(5.0)
+
+    with patch("src.cache.session_cache.get_redis", side_effect=_hang_get_redis):
+        assert await sc.get_redis_only("hung-connect", timeout=0.05) is None
+
+    hung_client = MagicMock()
+
+    async def _hang_get(_key):
+        await asyncio.sleep(5.0)
+
+    hung_client.get = _hang_get
+    with patch("src.cache.session_cache.get_redis", AsyncMock(return_value=hung_client)):
+        assert await sc.get_redis_only("hung-read", timeout=0.05) is None

@@ -41,7 +41,7 @@ def host(tmp_path, monkeypatch):
     Path("docker").mkdir()
     shutil.copy(ROOT / "docker/Caddyfile", "docker")
     for key in list(os.environ):
-        if key.startswith(("UNITARES_", "COMPOSE_", "POSTGRES_", "LEASE_PLANE_", "CLOUDFLARE_")):
+        if key.startswith(("UNITARES_", "COMPOSE_", "POSTGRES_", "LEASE_PLANE_", "CLOUDFLARE_", "REDIS_")):
             monkeypatch.delenv(key)
     monkeypatch.setattr(sys, "stdin", None)
     return tmp_path / ".env"

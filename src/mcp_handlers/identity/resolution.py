@@ -630,16 +630,17 @@ async def _substrate_http_reject(agent_uuid: str, source: str):
 async def _keyed_redis_binding(session_key: str) -> tuple[Optional[str], Optional[str]]:
     """(agent_uuid, bind_ip_ua) of the verified session binding for a keyed id, or Nones.
 
-    Returns ``(None, None)`` immediately when optional Redis is disabled (so
-    default Redis-off installs never degrade on identity-table lookup failure
-    and return ``lookup_unavailable``). Only when optional Redis is enabled is
-    ``SessionCache.get()`` consulted — which under
-    ``UNITARES_SESSION_MIRROR_APPLY=1`` reads PostgreSQL
-    ``core.session_bindings`` first (failing closed on PostgreSQL outage so
-    this path degrades only when identity-table lookup failed while
-    session-binding lookup succeeded) and under
-    ``UNITARES_SESSION_MIRROR_APPLY=0`` rollback degrades to the verified
-    Redis binding.
+    Returns ``(None, None)`` immediately when optional Redis is disabled:
+    ``_resolve_keyed`` already failed against PostgreSQL ``core.identities``,
+    which lives in the same PostgreSQL database as ``core.session_bindings``,
+    so there is no separate store to degrade to unless optional Redis is
+    enabled (default Redis-off installs fail closed with
+    ``lookup_unavailable`` without issuing a redundant second PG query).
+    When optional Redis is enabled, ``SessionCache.get()`` is consulted — under
+    ``UNITARES_SESSION_MIRROR_APPLY=1`` it fails closed on PostgreSQL outage
+    (degrading only if identity-table lookup failed while session-binding
+    lookup succeeded), and under ``UNITARES_SESSION_MIRROR_APPLY=0`` rollback
+    it degrades to the verified Redis binding.
     """
     if not _redis_enabled():
         return None, None
@@ -1306,6 +1307,38 @@ async def refresh_resolved_session_activity(
     mode = candidate.get("mode") if candidate is not None else None
 
     if mode == "noop":
+        return
+
+    if mode == "heal_failed_rebind":
+        try:
+            from src.cache.session_cache import (
+                get_in_memory_fallback,
+                reconcile_pg_binding_with_fallback,
+            )
+
+            live_fb = get_in_memory_fallback(session_key)
+            orig_pg_binding = candidate.get("pg_binding") if candidate else None
+            if (
+                isinstance(live_fb, dict)
+                and live_fb.get("pg_write_failed")
+                and live_fb.get("agent_id")
+                and isinstance(orig_pg_binding, dict)
+            ):
+                fb_uuid, _ = await _decode_stored_identity(
+                    live_fb["agent_id"], live_fb.get("display_agent_id")
+                )
+                if fb_uuid == agent_uuid:
+                    _, healed_source = await reconcile_pg_binding_with_fallback(
+                        session_key,
+                        orig_pg_binding,
+                        heal=True,
+                    )
+                    if healed_source == "postgres":
+                        await _refresh_session_ttl(
+                            session_key, expected_agent_uuid=agent_uuid
+                        )
+        except Exception:
+            pass
         return
 
     if mode == "ttl_only":
@@ -2133,11 +2166,20 @@ async def resolve_session_identity(
                 )
 
             pg_source = "postgres"
+            orig_pg_binding: Optional[Dict[str, Any]] = (
+                dict(pg_binding) if isinstance(pg_binding, dict) else None
+            )
             if pg_binding is not None and not session_key.startswith("oauth:"):
                 try:
                     from src.cache.session_cache import reconcile_pg_binding_with_fallback
+                    # Always inspect read-only first (heal=False) so fingerprint
+                    # checks and caller-proof admission complete BEFORE any
+                    # durable PostgreSQL recovery write runs.
                     reconciled_binding, pg_source = await reconcile_pg_binding_with_fallback(
-                        session_key, pg_binding,
+                        session_key,
+                        pg_binding,
+                        heal=False,
+                        allow_evict_unhealable=refresh_activity,
                     )
                     if pg_source == "pg_lookup_exception":
                         pg_binding = None
@@ -2256,8 +2298,162 @@ async def resolve_session_identity(
                     )
                     if token_agent_uuid and token_agent_uuid == agent_uuid:
                         _stamp_verified_token_proof(token_agent_uuid)
-                    if pg_source == "postgres":
+                    if pg_source == "memory_fallback_pending_heal":
+                        if refresh_activity and orig_pg_binding is not None:
+                            try:
+                                from src.cache.session_cache import reconcile_pg_binding_with_fallback
+
+                                healed_binding, healed_source = await reconcile_pg_binding_with_fallback(
+                                    session_key, orig_pg_binding, heal=True,
+                                )
+                            except Exception as _heal_err:
+                                logger.warning(
+                                    "[PATH2_DB_FAIL] PostgreSQL session heal failed (%s)",
+                                    type(_heal_err).__name__,
+                                )
+                                healed_binding, healed_source = None, "pg_lookup_exception"
+
+                            if healed_source == "pg_lookup_exception":
+                                _audit_session_resolve_miss(
+                                    session_key=session_key,
+                                    reason="pg_lookup_exception",
+                                    resume=resume,
+                                    force_new=force_new,
+                                    token_agent_uuid=token_agent_uuid,
+                                    client_hint=client_hint,
+                                    model_type=model_type,
+                                )
+                                return {
+                                    "resume_failed": True,
+                                    "error": "session_resolve_miss",
+                                    "session_key": session_key,
+                                    "reason": "pg_lookup_exception",
+                                    "message": (
+                                        f"PostgreSQL session reconciliation failed for "
+                                        f"session_key={session_key[:20]}.... Retry once "
+                                        "PostgreSQL is reachable."
+                                    ),
+                                }
+                            if healed_binding is None:
+                                _audit_session_resolve_miss(
+                                    session_key=session_key,
+                                    reason="pg_session_missing",
+                                    resume=resume,
+                                    force_new=force_new,
+                                    token_agent_uuid=token_agent_uuid,
+                                    client_hint=client_hint,
+                                    model_type=model_type,
+                                )
+                                return {
+                                    "resume_failed": True,
+                                    "error": "session_resolve_miss",
+                                    "session_key": session_key,
+                                    "message": (
+                                        f"No active session binding for "
+                                        f"session_key={session_key[:20]}.... Pass "
+                                        f"force_new=true to mint a fresh identity, or "
+                                        f"onboard with declared parent_agent_id."
+                                    ),
+                                }
+                            healed_uuid = str(
+                                healed_binding.get("agent_uuid")
+                                or healed_binding.get("agent_id")
+                                or ""
+                            )
+                            if healed_uuid and healed_uuid != agent_uuid:
+                                # Intervening writer committed concurrent owner C
+                                # in PostgreSQL between initial read and exact-row
+                                # CAS heal. Re-verify C's substrate, token, and
+                                # fingerprint guards before returning C.
+                                c_uuid, c_agent_id = await _decode_stored_identity(
+                                    healed_uuid,
+                                    healed_binding.get("display_agent_id")
+                                    or healed_binding.get("public_agent_id"),
+                                )
+                                _c_sub_reject = await _substrate_http_reject(
+                                    c_uuid, source="path1_prefix_session"
+                                )
+                                if _c_sub_reject is not None:
+                                    return _c_sub_reject
+                                if token_agent_uuid and token_agent_uuid != c_uuid:
+                                    return _promotion_blocked_response(
+                                        session_key=session_key,
+                                        resume=resume,
+                                        force_new=force_new,
+                                        token_agent_uuid=token_agent_uuid,
+                                        client_hint=client_hint,
+                                        model_type=model_type,
+                                        path_label="path1_5_rebind_heal",
+                                    )
+                                if await _fingerprint_hijack_check(
+                                    session_key,
+                                    healed_binding.get("bind_ip_ua"),
+                                    c_uuid,
+                                ):
+                                    return _promotion_blocked_response(
+                                        session_key=session_key,
+                                        resume=resume,
+                                        force_new=force_new,
+                                        token_agent_uuid=token_agent_uuid,
+                                        client_hint=client_hint,
+                                        model_type=model_type,
+                                        path_label="path1_5_rebind_heal",
+                                    )
+                                c_persisted = await _agent_exists_in_postgres(c_uuid)
+                                c_label = (
+                                    (await _get_agent_label(c_uuid) if c_persisted else None)
+                                    or healed_binding.get("agent_label")
+                                )
+                                c_status = (
+                                    await _get_agent_status(c_uuid) if c_persisted else None
+                                )
+                                c_traj = await _soft_verify_trajectory(
+                                    c_uuid, trajectory_signature, "postgres"
+                                )
+                                if token_agent_uuid and token_agent_uuid == c_uuid:
+                                    _stamp_verified_token_proof(token_agent_uuid)
+                                await _refresh_session_ttl(
+                                    session_key, expected_agent_uuid=c_uuid
+                                )
+                                return _resumed_identity_result(
+                                    agent_id=c_agent_id,
+                                    agent_uuid=c_uuid,
+                                    label=c_label,
+                                    persisted=c_persisted,
+                                    is_archived=(c_status == "archived"),
+                                    agent_status=c_status,
+                                    source="postgres",
+                                    traj_result=c_traj,
+                                    session_key=session_key,
+                                )
+                            pg_source = healed_source
+                            if pg_source == "postgres":
+                                await _refresh_session_ttl(
+                                    session_key, expected_agent_uuid=agent_uuid
+                                )
+                        else:
+                            pg_source = "memory_fallback"
+                            if orig_pg_binding is not None:
+                                _deferred_session_renewal_ctx.set({
+                                    "mode": "heal_failed_rebind",
+                                    "session_key": session_key,
+                                    "agent_uuid": agent_uuid,
+                                    "pg_binding": orig_pg_binding,
+                                })
+                    elif pg_source == "postgres":
                         if refresh_activity:
+                            # Record observed PG coordinates / clear stale fallback
+                            # only after fingerprint & token checks passed.
+                            if orig_pg_binding is not None and not session_key.startswith("oauth:"):
+                                try:
+                                    from src.cache.session_cache import (
+                                        reconcile_pg_binding_with_fallback,
+                                    )
+                                    await reconcile_pg_binding_with_fallback(
+                                        session_key, orig_pg_binding, heal=True,
+                                    )
+                                except Exception:
+                                    pass
                             await _refresh_session_ttl(session_key, expected_agent_uuid=agent_uuid)
                         else:
                             _deferred_session_renewal_ctx.set({
@@ -3597,24 +3793,47 @@ async def resolve_session_identity(
         )
         else session_key
     )
-    await _cache_session(
+    _lazy_outcome = await _cache_session(
         _lazy_cache_key, agent_uuid, display_agent_id=agent_id, label=label,
         spawn_reason=spawn_reason,
         mint_guard=True,
     )
+    _retry_outcome: Optional[str] = None
     _cached_after = _session_identities.get(_lazy_cache_key)
     if (
         _lazy_cache_key != _own_lazy_key
         and not (
-            isinstance(_cached_after, dict)
+            _lazy_outcome != "blocked"
+            and isinstance(_cached_after, dict)
             and (_cached_after.get("bound_agent_id") or _cached_after.get("agent_uuid")) == agent_uuid
         )
     ):
-        await _cache_session(
+        _retry_outcome = await _cache_session(
             _own_lazy_key, agent_uuid, display_agent_id=agent_id, label=label,
             spawn_reason=spawn_reason,
             mint_guard=True,
         )
+    if _lazy_outcome == "blocked" and (
+        _lazy_cache_key == _own_lazy_key or _retry_outcome == "blocked"
+    ):
+        logger.warning(
+            "[IDENTITY] Lazy bind refused (blocked) for session_key=%s... — "
+            "propagating retryable failure instead of reporting created=True",
+            session_key[:20],
+        )
+        return {
+            "created": False,
+            "persisted": False,
+            "error": "session_bind_unavailable",
+            "reason": "session_bind_blocked",
+            "retryable": True,
+            "session_key": session_key,
+            "message": (
+                "Could not establish a durable session binding (storage write "
+                "blocked or unavailable under fail-closed guard). Retry once "
+                "PostgreSQL is reachable."
+            ),
+        }
     for _lazy_key in (_lazy_cache_key, _own_lazy_key):
         _mem_lazy = _session_identities.get(_lazy_key)
         if (

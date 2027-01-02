@@ -824,6 +824,20 @@ async def handle_identity_v2(
         model_type=model_type or arguments.get("model_type"),
         force_new=coerce_bool(arguments.get("force_new"), default=False),
     )
+    if identity.get("error") or not identity.get("agent_uuid"):
+        return {
+            "success": False,
+            "bound": False,
+            "created": False,
+            "persisted": False,
+            "error": identity.get("error") or "session_bind_unavailable",
+            "reason": identity.get("reason") or "session_bind_blocked",
+            "retryable": bool(identity.get("retryable", True)),
+            "message": identity.get(
+                "message",
+                "Could not establish a durable session binding. Retry once PostgreSQL is reachable.",
+            ),
+        }
     agent_id = identity.get("agent_id", identity["agent_uuid"])
     agent_uuid = identity["agent_uuid"]
     persisted = identity.get("persisted", False)
@@ -1665,6 +1679,13 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
 
     # Call simplified handler with model_type for agent_id generation
     result = await handle_identity_v2(arguments, session_key, model_type=model_type)
+    if not result.get("success", True) or not result.get("agent_uuid"):
+        return error_response(
+            result.get("message")
+            or "Could not establish a durable session binding. Retry once PostgreSQL is reachable.",
+            error_code=str(result.get("error") or "session_bind_unavailable").upper(),
+            recovery={"action": "retry", "retryable": bool(result.get("retryable", True))},
+        )
     agent_id = result.get("agent_id", result["agent_uuid"])
     agent_uuid = result["agent_uuid"]
     from .shared import make_client_session_id

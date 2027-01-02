@@ -12,16 +12,17 @@ changing this checkout does not change an installed Homebrew keg.
 
 ```bash
 git clone https://github.com/cirwel/unitares.git && cd unitares
-docker compose up -d --wait --build # Postgres + Redis + lease plane + server (pure-NumPy MiniLM; optional pgvector)
+docker compose up -d --wait --build # Postgres + lease plane + server (optional pgvector/Redis)
 make demo                           # 60-second install check (six check-ins)
 ```
 
-Use `--build` on a `master` checkout and after changing source. Compose pins the
-lease plane to the release image named by `VERSION` and pulls it when it is
-missing, so without `--build` you would run that release's lease plane rather
-than the code in your tree. CI's Docker quickstart job always builds from source.
+Use `--build` on `master` or after source edits (upgrades from a pre-cutover
+Redis stack use `./scripts/unitares update`). Compose pins the
+lease plane to the release image named by `VERSION` and pulls it when missing,
+so without `--build` you run that release's lease plane instead of your tree.
+CI's Docker quickstart always builds from source.
 
-If you already have a service on `8767`, either skip Compose when a local UNITARES server is already live, or set `GOVERNANCE_HOST_PORT` and `UNITARES_DEMO_PORT` to an alternate host port. Postgres and Redis aren't published to the host by default (see `docs/DEPLOYMENT_SECURITY.md`), so a `5432`/`6379` collision can't happen on a plain `docker compose up`; `POSTGRES_HOST_PORT`/`REDIS_HOST_PORT` only matter if you're using the opt-in `docker-compose.admin.yml` overlay.
+If you already have a service on `8767`, either skip Compose when a local UNITARES server is already live, or set `GOVERNANCE_HOST_PORT` and `UNITARES_DEMO_PORT` to an alternate host port. Postgres (and opt-in `--profile redis`) aren't published to the host by default (`docs/DEPLOYMENT_SECURITY.md`), so `5432`/`6379` collisions don't happen on a plain `docker compose up`; `POSTGRES_HOST_PORT`/`REDIS_HOST_PORT` apply only with `docker-compose.admin.yml`.
 
 Bare-metal install (Homebrew Postgres + native Python) is in [`docs/install/PLAYBOOK.md`](../docs/install/PLAYBOOK.md). Architecture overview is in [`docs/UNIFIED_ARCHITECTURE.md`](../docs/UNIFIED_ARCHITECTURE.md).
 

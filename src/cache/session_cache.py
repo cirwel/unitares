@@ -597,6 +597,8 @@ async def reconcile_pg_binding_with_fallback(
     pg_binding: Dict[str, Any],
     *,
     timeout: float = _PG_SESSION_OP_TIMEOUT,
+    heal: bool = True,
+    allow_evict_unhealable: bool = True,
 ) -> tuple[Optional[Dict[str, Any]], str]:
     """Reconcile a live PostgreSQL binding against a failed in-process rebind.
 
@@ -605,26 +607,30 @@ async def reconcile_pg_binding_with_fallback(
     before the failed non-mint_guard rebind — invariant to arbitrary await
     delays and cross-host clock skew:
       1. If no armed ``pg_write_failed`` fallback exists (or PG already matches
-         the fallback owner), record the observed PG row coordinates and return
-         ``(pg_binding, "postgres")``.
+         the fallback owner), record the observed PG row coordinates (when
+         ``heal=True``) and return ``(pg_binding, "postgres")``.
       2. If ``pg_write_failed`` is armed for a different owner:
          - If prior PG row coordinates are unknown (cold process failed rebind
            without ever observing the prior PG row), fail closed on this read
-           with ``(None, "pg_lookup_exception")``, evict the un-healable
-           fallback, and record PG's live ``(pg_uuid, pg_bound_at)`` so the
-           next retry cleanly resolves PostgreSQL without a 24h lockout.
+           with ``(None, "pg_lookup_exception")``, evicting the un-healable
+           fallback and recording PG's live ``(pg_uuid, pg_bound_at)`` when
+           ``allow_evict_unhealable=True`` so the next retry cleanly resolves
+           PostgreSQL without a 24h lockout.
          - If PG already differs from ``(prior_pg_agent_uuid, prior_pg_bound_at)``,
            another writer already committed a newer owner C -> clear stale
-           fallback, record C, and return ``(pg_binding, "postgres")``.
-         - If PG still matches ``(prior_pg_agent_uuid, prior_pg_bound_at)``,
-           run exact CAS ``_pg_heal_session_binding``:
-           * ``"written"`` -> clear fallback, return ``(binding, "postgres")``.
-           * ``"rejected"`` -> concurrent writer committed C between read and
-             heal -> reread PG: live row returns ``(fresh_pg, "postgres")``;
-             clean miss returns ``(None, "miss")``; reread error/timeout fails
-             closed with ``(None, "pg_lookup_exception")``.
-           * ``"error"`` -> PG still unavailable -> honor local fallback
-             ``(binding, "memory_fallback")``.
+           fallback (when ``heal=True``), record C, and return ``(pg_binding, "postgres")``.
+         - If PG still matches ``(prior_pg_agent_uuid, prior_pg_bound_at)``:
+           * When ``heal=False``, perform NO PostgreSQL writes and return
+             ``(binding, "memory_fallback_pending_heal")`` so callers can run
+             fingerprint checks and caller-proof admission before mutating PG.
+           * When ``heal=True``, run exact CAS ``_pg_heal_session_binding``:
+             - ``"written"`` -> clear fallback, return ``(binding, "postgres")``.
+             - ``"rejected"`` -> concurrent writer committed C between read and
+               heal -> reread PG: live row returns ``(fresh_pg, "postgres")``;
+               clean miss returns ``(None, "miss")``; reread error/timeout fails
+               closed with ``(None, "pg_lookup_exception")``.
+             - ``"error"`` -> PG still unavailable -> honor local fallback
+               ``(binding, "memory_fallback")``.
     """
     if session_id.startswith("oauth:"):
         return pg_binding, "postgres"
@@ -634,31 +640,38 @@ async def reconcile_pg_binding_with_fallback(
 
     mem = get_in_memory_fallback(session_id)
     if not mem or not mem.get("pg_write_failed"):
-        record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
+        if heal:
+            record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
         return pg_binding, "postgres"
 
     fb_uuid = str(mem.get("agent_id") or "")
     if not fb_uuid or pg_uuid == fb_uuid:
-        _fallback_cache.pop(session_id, None)
-        record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
+        if heal:
+            _fallback_cache.pop(session_id, None)
+            record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
         return pg_binding, "postgres"
 
     prior_uuid = mem.get("prior_pg_agent_uuid")
     prior_bound_at = _parse_utc_timestamp(mem.get("prior_pg_bound_at"))
     if not prior_uuid or prior_bound_at is None:
         # Cold process had a failed rebind without prior PG row coordinates and
-        # PG now holds a different live owner — fail closed on this read, evict
-        # the un-healable fallback, and record PG's live coordinates so the
-        # next retry resolves PG cleanly instead of locking out for SESSION_TTL.
-        _fallback_cache.pop(session_id, None)
-        record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
+        # PG now holds a different live owner — fail closed on this read; evict
+        # the un-healable fallback when allowed so the next retry resolves PG
+        # cleanly instead of locking out for SESSION_TTL.
+        if allow_evict_unhealable:
+            _fallback_cache.pop(session_id, None)
+            record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
         return None, "pg_lookup_exception"
 
     if pg_uuid != str(prior_uuid) or pg_bound_at != prior_bound_at:
         # Intervening writer already committed a newer binding (C) in PG.
-        _fallback_cache.pop(session_id, None)
-        record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
+        if heal:
+            _fallback_cache.pop(session_id, None)
+            record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
         return pg_binding, "postgres"
+
+    if not heal:
+        return _fallback_to_binding_dict(session_id, mem), "memory_fallback_pending_heal"
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, timeout)
@@ -843,19 +856,29 @@ class SessionCache:
         """Pure in-memory fallback lookup (zero Redis/PG I/O), enforcing TTL."""
         return get_in_memory_fallback(session_id)
 
-    async def get_redis_only(self, session_id: str) -> Optional[Dict[str, Any]]:
+    async def get_redis_only(
+        self,
+        session_id: str,
+        *,
+        timeout: float = 2.0,
+    ) -> Optional[Dict[str, Any]]:
         """Read ONLY optional Redis (zero PostgreSQL I/O, never raises PG errors).
 
         Used by callers such as ``resolution.py`` that already confirmed a clean
         non-tombstoned PostgreSQL miss and need transitional Redis read-through
-        without issuing a redundant second PostgreSQL query.
+        without issuing a redundant second PostgreSQL query. Every Redis await
+        is guarded with ``asyncio.wait_for`` (AGENTS.md).
         """
-        redis = await get_redis()
+        try:
+            redis = await asyncio.wait_for(get_redis(), timeout=timeout)
+        except Exception as e:
+            logger.warning(f"Redis get failed ({type(e).__name__})")
+            return None
         if redis is None:
             return None
         try:
             key = f"{SESSION_PREFIX}{session_id}"
-            data = await redis.get(key)
+            data = await asyncio.wait_for(redis.get(key), timeout=timeout)
             if not data:
                 return None
             parsed = json.loads(data)

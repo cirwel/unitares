@@ -759,7 +759,7 @@ async def test_a_keyed_resume_slides_its_binding_ttl(keyed):
         result = await resolution.resolve_session_identity(csid, resume=True)
 
     assert result["agent_uuid"] == VICTIM
-    refresh.assert_awaited_once_with(csid)
+    refresh.assert_awaited_once_with(csid, expected_agent_uuid=VICTIM)
 
 
 @pytest.mark.asyncio
