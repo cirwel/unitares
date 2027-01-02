@@ -333,7 +333,7 @@ def test_discovery_reads_disclose_the_call_gate():
         handle_list_inference_hosts,
     )
 
-    requirement = get_call_identity_requirement("call_model", {})
+    requirement = get_call_identity_requirement("consult", {})
 
     listed = json.loads(asyncio.run(handle_list_inference_hosts({}))[0].text)
     described = json.loads(
@@ -343,7 +343,7 @@ def test_discovery_reads_disclose_the_call_gate():
     for payload, label in ((listed, "list"), (described, "describe")):
         gate = payload.get("invocation")
         assert gate, f"{label} response does not disclose the call gate"
-        assert gate["tool"] == "call_model"
+        assert gate["tool"] == "consult"
         # Derived, not restated — relaxing the gate must not strand old text.
         assert gate["requires_identity"] == requirement
         if requirement == "required":
