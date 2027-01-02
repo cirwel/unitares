@@ -132,7 +132,7 @@ async def startup_kg_lifecycle():
 # ---------------------------------------------------------------------------
 
 async def concept_extraction_background_task(interval_hours: float = 24.0):
-    """Daily concept extraction from tags + embeddings."""
+    """Daily concept extraction from tags + embeddings (unscheduled by default; Stage-1 retirement)."""
     await asyncio.sleep(300)  # 5 min startup delay
     while True:
         try:
@@ -858,7 +858,10 @@ def start_all_background_tasks(set_ready):
     # KG lifecycle temporarily disabled — AGE graph queries deadlock in anyio context
     # _supervised_create_task(startup_kg_lifecycle(), name="kg_lifecycle")
     logger.info("[KG_LIFECYCLE] Disabled — AGE query deadlock under investigation")
-    _supervised_create_task(concept_extraction_background_task(), name="concept_extraction")
+    # ConceptExtractor (#3406) Stage-1 retirement (KG 2027-01-02T18:08:17.719169+00:00):
+    # daily background schedule stopped (zero downstream readers, ~92% corpus
+    # collapse into one mega-cluster); src/concept_extraction.py, this helper,
+    # and the SQL concept tables remain intact for one release before removal.
     # Topic rollups fed by store-time consolidation hints; shadow by default
     # (UNITARES_KG_SYNTHESIS_SCHEDULE, see src/kg_synthesis_schedule.py).
     from src.kg_synthesis_schedule import kg_synthesis_background_task

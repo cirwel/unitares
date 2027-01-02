@@ -2,8 +2,8 @@
 
 Reference companion to `skills/governance-lifecycle/SKILL.md`. Load when
 inspecting `response_shape`, `raw_governance_hint`, `checkpoint`,
-`state_persistence`, `PREDICTION_REUSE_CONFLICT`, `calibration_excluded`, or
-`review_suggested`.
+`state_persistence`, `epistemic_class`, `PREDICTION_REUSE_CONFLICT`,
+`calibration_excluded`, or `review_suggested`.
 
 ## Response Shapes and `raw_governance_hint`
 
@@ -14,8 +14,9 @@ on `check_working_state`, `response_mode="full"` elsewhere, except as noted for
 finding writes):
 
 - **Plain fresh `start_session`**: returns `response_shape: "routine"` and omits
-  the onboard record (pass `response_mode="full"` on the mint to keep it). On a
-  thread earlier sessions occupied, `state_summary` carries
+  the onboard record (pass `response_mode="full"` on the mint to keep it). The
+  envelope lifts `agent_uuid`, `client_session_id`, and `rebind.continuity_token`.
+  On a thread earlier sessions occupied, `state_summary` carries
   `episode_fork_kind: "sibling_locus"` and the earlier node's `predecessor_uuid`,
   and `next_action` notes that co-location is not lineage. A named mint keeps
   its `resident_registration` verdict at top level in compact form (`status`,
@@ -70,6 +71,19 @@ finding writes):
 - **`sync_state` memory suggestions**: `sync_state` does not retrieve shared
   memory unless `include_memory_suggestions=true` is explicit.
 
+## Epistemic Classes (`epistemic_class`)
+
+| class | who wrote it | means |
+|---|---|---|
+| `agent_report` | **you**, deliberately | you are stating something about your own work |
+| `substrate_interpretation` | a hook, from turn/tool shape | the substrate describing what it observed you do |
+| `substrate_observation` | host evidence (tool receipts, liveness) | a process fact; never state estimates, progress, or intent |
+| `prediction` | a forward-looking estimate | not an observation of the present |
+| `synthetic` | lazy onboarding bootstrap | initialization, not a check-in |
+
+Do not echo a hook's `substrate_interpretation` as an `agent_report`; only
+`agent_report` speaks in your voice.
+
 ## Check-in Excerpts, Cold Start, and Typed Refusals
 
 - `sync_state` retains a bounded excerpt of `response_text` (500 characters by
@@ -104,14 +118,27 @@ New servers return `checkpoint` when neutral acceptance is known:
 - To ask without retrying, send the same key and content with
   `receipt_only=true`. It records nothing and answers even when a pause or
   cooldown would refuse the retry. `CHECKPOINT_NOT_FOUND` means not committed
-  yet; a check-in still being handled can be accepted afterwards.
+  yet; a check-in still being handled can be accepted afterwards. Add
+  `include_assessment_result=true` on `receipt_only=true` to attach the
+  persisted read-only `assessment_result` (`verdict`, `action`, `risk_score`,
+  `coherence`, `E`/`I`/`S`/`V`, `regime`, `prediction_id`, `recorded_at`,
+  `checkpoint_id`, `state_id`) once completed, or a `pending` status without
+  any synthetic verdict while the delivery is still `pending` or `started`.
 - Acceptance `status: unconfirmed` may follow a committed record whose
   acknowledgement was lost; without an explicit key, another call can create a
   new record.
-- `checkpoint.assessment.status` reports execution: `completed` means execution
-  returned (not atomic durability of every effect); `failed` may have partial
-  effects; a crash can leave `started` ambiguous. Keyed retries never restart
-  these deliveries, including ones that never started.
+- `checkpoint.assessment.status` reports execution: `completed` means state row
+  and delivery committed atomically (monitor and post-update effects publish
+  only after DB commit); `failed` is terminal; `started` carries fenced
+  `attempt_generation` and `lease_expires_at` (90 s default, above the 60 s
+  handler timeout). Active `started` deliveries never reclaim; once a post-095
+  lease expires, a keyed retry reclaims with bumped `attempt_generation`
+  (reconciling without re-stepping ODE/EMA if `core.agent_state` committed, or
+  running once cleanly otherwise). Pre-095 `NULL`-lease deliveries never
+  reclaim. Later checkpoints cannot overtake unresolved predecessors
+  (`CHECKPOINT_PREDECESSOR_PENDING`); expired keyless and pre-095 predecessors
+  retire on later claims, while post-095 keyed predecessors remain reclaimable
+  by their original `idempotency_key`.
 - On a server with no assessor (`assessor: "none"`, the opt-in core profile)
   the status is `not_requested`, or `not_repeated` on a keyed replay, and no
   `state_persistence` receipt follows: no assessment row is written.

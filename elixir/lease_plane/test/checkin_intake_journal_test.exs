@@ -950,7 +950,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     refute_receive {:checkin_intake_accepted, _}, 50
 
     tasks = for n <- 4..23, do: Task.async(fn -> Journal.append(j, item(n)) end)
-    Task.await_many(tasks, 15_000)
+    # await_many returns results in task order, even if item 4 reaches the journal later.
+    assert [{:ok, item_four_ordinal} | _] = Task.await_many(tasks, 15_000)
 
     announced =
       for _ <- 4..23 do
@@ -961,7 +962,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     assert announced == Enum.to_list(4..23)
 
     # A duplicate is not announced again.
-    assert {:ok, :duplicate, 4} = Journal.append(j, item(4))
+    assert {:ok, :duplicate, ^item_four_ordinal} = Journal.append(j, item(4))
     refute_receive {:checkin_intake_accepted, _}, 50
     stop(j)
   end
@@ -1303,6 +1304,354 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
       :ok = Journal.settle(j, "a", {:parked, "x"})
       assert {:error, :id_conflict} = Journal.append(j, %{report("a", "new") | digest: "e"})
       assert %{parked: 1, pending: 0} = Journal.stats(j)
+    end
+  end
+
+  describe "reserve math, bounds validation, and disk compaction" do
+    test "default reserve_bytes is 4 MiB and default max_bytes is 64 MiB", %{dir: dir} do
+      assert Journal.default_reserve_bytes() == 4 * 1024 * 1024
+      assert Journal.default_max_bytes() == 64 * 1024 * 1024
+
+      j = start(dir)
+      stats = Journal.stats(j)
+      assert stats.reserve_bytes == 4 * 1024 * 1024
+      assert stats.max_bytes == 64 * 1024 * 1024
+      stop(j)
+    end
+
+    test "invalid bounds fail explicitly and never silently lower reserve_bytes", %{dir: dir} do
+      Process.flag(:trap_exit, true)
+
+      for bad_opts <- [
+            [max_bytes: 0, reserve_bytes: 0],
+            [max_bytes: -1, reserve_bytes: 0],
+            [max_bytes: 20_000, reserve_bytes: -1],
+            [max_bytes: 20_000, reserve_bytes: 20_000],
+            [max_bytes: 20_000, reserve_bytes: 19_000],
+            # Small max_bytes with default 4 MiB reserve must fail rather than lowering reserve.
+            [max_bytes: 2 * 1024 * 1024]
+          ] do
+        assert {:error, {:journal_open_failed, {:invalid_bounds, _}}} =
+                 GenServer.start(Journal, [dir: dir] ++ bad_opts)
+      end
+    end
+
+    test "high entry count with worst-case fields and worst-case settlements stays inside max_bytes",
+         %{dir: dir} do
+      # Large enough for many entries with max-length id/key/queue_key/digest,
+      # with reserve_bytes: 0 so per-entry settlement reservation alone must hold.
+      max_bytes = 250_000
+      j = start(dir, max_bytes: max_bytes, reserve_bytes: 0)
+
+      max_item = fn n ->
+        %{
+          id: String.pad_leading("#{n}", 128, "i"),
+          key: String.pad_leading("#{n}", 200, "k"),
+          queue_key: String.pad_leading("#{rem(n, 10)}", 200, "q"),
+          digest: String.pad_leading("#{n}", 128, "d"),
+          payload: %{"n" => n}
+        }
+      end
+
+      accepted =
+        for n <- 1..300,
+            attrs = max_item.(n),
+            match?({:ok, _}, Journal.append(j, attrs)),
+            do: attrs.id
+
+      assert length(accepted) >= 80
+      assert {:error, :full} = Journal.append(j, max_item.(9999))
+
+      park_detail = String.duplicate("p", 256)
+      final_detail = String.duplicate("f", 256)
+
+      # Every held entry gets parked (1st worst-case settlement) and then
+      # finally settled (2nd worst-case settlement).
+      for id <- accepted do
+        assert :ok = Journal.settle(j, id, {:parked, park_detail})
+        assert :ok = Journal.settle(j, id, {:accepted_unassessed, final_detail})
+      end
+
+      stats = Journal.stats(j)
+      actual_size = File.stat!(path(dir)).size
+      assert stats.pending == 0
+      assert stats.parked == 0
+      assert stats.bytes <= max_bytes
+      assert actual_size <= max_bytes
+      assert actual_size == stats.bytes
+      stop(j)
+    end
+
+    test "large records (>= 65,528 bytes) account for 24-byte OTP disk_log framing exactly",
+         %{dir: dir} do
+      max_bytes = 300_000
+      j = start(dir, max_bytes: max_bytes, reserve_bytes: 0)
+      big = %{"response_text" => String.duplicate("a", 70_000)}
+
+      accepted =
+        for n <- 1..10,
+            match?({:ok, _}, Journal.append(j, item(n, %{payload: big}))),
+            do: "id-#{n}"
+
+      assert length(accepted) >= 3
+      assert {:error, :full} = Journal.append(j, item(99, %{payload: big}))
+
+      stats = Journal.stats(j)
+      actual_before_settle = File.stat!(path(dir)).size
+      assert actual_before_settle == stats.bytes
+
+      detail = String.duplicate("r", 256)
+
+      for id <- accepted do
+        assert :ok = Journal.settle(j, id, {:parked, detail})
+        assert :ok = Journal.settle(j, id, {:accepted_unassessed, detail})
+      end
+
+      final_stats = Journal.stats(j)
+      actual_after_settle = File.stat!(path(dir)).size
+      assert actual_after_settle == final_stats.bytes
+      assert actual_after_settle <= max_bytes
+      stop(j)
+    end
+
+    test "compaction physically reclaims disk space across multi-cycle long-running churn",
+         %{dir: dir} do
+      j = start(dir)
+      big_payload = %{"response_text" => String.duplicate("a", 8_192)}
+
+      # Keep one parked item and one pending item across all churn cycles so
+      # compaction must preserve live work while reclaiming settled space.
+      {:ok, 1} = Journal.append(j, item(1, %{payload: %{"keep" => "parked"}}))
+      :ok = Journal.settle(j, "id-1", {:parked, "keep_me"})
+
+      for cycle <- 1..4 do
+        base = cycle * 100
+
+        for i <- 1..30 do
+          n = base + i
+          {:ok, _} = Journal.append(j, item(n, %{payload: big_payload}))
+          :ok = Journal.settle(j, "id-#{n}", {:delivered, "cp-#{n}"})
+        end
+
+        before_disk = File.stat!(path(dir)).size
+        assert before_disk > 200_000
+
+        assert :ok = Journal.compact(j)
+
+        after_disk = File.stat!(path(dir)).size
+        stats = Journal.stats(j)
+        # Settled records are physically removed from disk, not merely ignored.
+        assert after_disk < div(before_disk, 10)
+        assert after_disk == stats.bytes
+        assert stats.settled_held == 0
+        assert stats.parked == 1
+        refute File.exists?(path(dir) <> ".compact")
+      end
+
+      stop(j)
+
+      # Reopening after repeated compactions is completely clean.
+      j = start(dir)
+      stats = Journal.stats(j)
+      assert stats.integrity == :ok
+      assert stats.repaired == false
+      assert stats.parked == 1
+      assert [%{item: %{id: "id-1", payload: %{"keep" => "parked"}}}] = Journal.parked(j)
+      stop(j)
+    end
+  end
+
+  describe "oldest_parked_at, export, and clear_fence" do
+    test "stats track oldest_parked_at across parking, compaction, restart, and resolution",
+         %{dir: dir} do
+      j = start(dir)
+      assert Journal.stats(j).oldest_parked_at == nil
+
+      {:ok, 1} = Journal.append(j, item(1))
+      {:ok, 2} = Journal.append(j, item(2))
+      :ok = Journal.settle(j, "id-1", {:parked, "first"})
+      Process.sleep(15)
+      :ok = Journal.settle(j, "id-2", {:parked, "second"})
+
+      [%{parked_at: t1}, %{parked_at: t2}] = Journal.parked(j)
+      assert DateTime.compare(t1, t2) in [:lt, :eq]
+      assert Journal.stats(j).oldest_parked_at == t1
+
+      :ok = Journal.compact(j)
+      assert Journal.stats(j).oldest_parked_at == t1
+      stop(j)
+
+      j = start(dir)
+      assert Journal.stats(j).oldest_parked_at == t1
+      :ok = Journal.settle(j, "id-1", {:delivered, "cp-1"})
+      assert Journal.stats(j).oldest_parked_at == t2
+      :ok = Journal.release(j, "id-2")
+      assert Journal.stats(j).oldest_parked_at == nil
+      stop(j)
+    end
+
+    test "export returns bounded, cursor-paginated pending and parked entries without mutating",
+         %{dir: dir} do
+      j = start(dir)
+      for n <- 1..5, do: {:ok, _} = Journal.append(j, item(n))
+      :ok = Journal.settle(j, "id-2", {:parked, "AGENT_PAUSED"})
+      :ok = Journal.settle(j, "id-3", {:delivered, "cp-3"})
+      :ok = Journal.settle(j, "id-4", {:parked, "TIMEOUT"})
+
+      page1 = Journal.export(j, limit: 2)
+      assert page1.total_pending == 2
+      assert page1.total_parked == 2
+      assert page1.has_more == true
+      assert page1.next_after_ordinal == 2
+      assert Enum.map(page1.entries, &{&1.item.id, &1.status, &1.reason}) == [
+               {"id-1", :pending, nil},
+               {"id-2", :parked, "AGENT_PAUSED"}
+             ]
+
+      page2 = Journal.export(j, limit: 2, after_ordinal: page1.next_after_ordinal)
+      assert page2.has_more == false
+      assert page2.next_after_ordinal == nil
+      assert Enum.map(page2.entries, &{&1.item.id, &1.status, &1.reason}) == [
+               {"id-4", :parked, "TIMEOUT"},
+               {"id-5", :pending, nil}
+             ]
+
+      parked_only = Journal.export(j, status: :parked)
+      assert Enum.map(parked_only.entries, & &1.item.id) == ["id-2", "id-4"]
+
+      pending_only = Journal.export(j, status: :pending)
+      assert Enum.map(pending_only.entries, & &1.item.id) == ["id-1", "id-5"]
+
+      # Non-mutating: counts and entries are untouched.
+      assert %{pending: 2, parked: 2} = Journal.stats(j)
+      stop(j)
+    end
+
+    test "export enforces per-page byte cap while guaranteeing at least one entry per page",
+         %{dir: dir} do
+      j = start(dir)
+      large = %{"response_text" => String.duplicate("x", 4_000)}
+      for n <- 1..3, do: {:ok, _} = Journal.append(j, item(n, %{payload: large}))
+
+      # Tight byte cap smaller than 2 items forces 1 item per page even with limit: 100.
+      p1 = Journal.export(j, limit: 100, max_bytes: 5_000)
+      assert length(p1.entries) == 1
+      assert p1.has_more == true
+      assert p1.next_after_ordinal == 1
+
+      # Cap smaller than a single item still emits 1 entry so pagination never stalls.
+      p2 = Journal.export(j, limit: 100, max_bytes: 100, after_ordinal: p1.next_after_ordinal)
+      assert Enum.map(p2.entries, & &1.item.id) == ["id-2"]
+      assert p2.has_more == true
+      assert p2.next_after_ordinal == 2
+
+      p3 = Journal.export(j, limit: 100, max_bytes: 100, after_ordinal: p2.next_after_ordinal)
+      assert Enum.map(p3.entries, & &1.item.id) == ["id-3"]
+      assert p3.has_more == false
+      assert p3.next_after_ordinal == nil
+      stop(j)
+    end
+
+    test "set_draining serializes append refusal inside the journal while allowing idempotent duplicates",
+         %{dir: dir} do
+      j = start(dir)
+      {:ok, 1} = Journal.append(j, item(1))
+      {:ok, 2} = Journal.append(j, item(2))
+      :ok = Journal.settle(j, "id-2", {:parked, "AGENT_PAUSED"})
+      assert :ok = Journal.set_draining(j, true)
+      # New items and parked resubmissions are refused while draining.
+      assert {:error, :draining} = Journal.append(j, item(3))
+      assert {:error, :draining} = Journal.append(j, item(2))
+      # Retrying an already-stored item with matching digest returns duplicate,
+      # and mismatched content returns id_conflict, without writing to disk.
+      assert {:ok, :duplicate, 1} = Journal.append(j, item(1))
+      assert {:error, :id_conflict} = Journal.append(j, item(1, %{digest: "other"}))
+      # Settlements and reads still work while draining.
+      assert :ok = Journal.settle(j, "id-1", {:delivered, "cp-1"})
+      assert Journal.pending(j) == []
+      stop(j)
+    end
+
+    @tag capture_log: true
+    test "clear_fence recovers cleanly from corruption, preserves damaged copy and held items, and survives restart",
+         %{dir: dir} do
+      j = start(dir)
+      for n <- 1..25, do: {:ok, _} = Journal.append(j, item(n))
+      :ok = Journal.settle(j, "id-1", {:parked, "keep_parked"})
+      kill(j)
+
+      # Corrupt the middle of the journal to force a genuine gap + damaged copy.
+      file = path(dir)
+      size = File.stat!(file).size
+      {:ok, io} = :file.open(file, [:read, :write, :binary])
+      {:ok, _} = :file.position(io, div(size, 2))
+      :ok = :file.write(io, :binary.copy(<<0>>, 700))
+      :ok = :file.close(io)
+
+      j = start(dir)
+      stats = Journal.stats(j)
+      assert stats.integrity == :gap
+      damaged_copy = stats.damaged_copy
+      assert is_binary(damaged_copy) and File.exists?(damaged_copy)
+      surviving_pending = Enum.map(Journal.pending(j), & &1.id)
+      surviving_parked = Enum.map(Journal.parked(j), & &1.item.id)
+      assert "id-1" in surviving_parked
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok,
+                  %{
+                    cleared: true,
+                    was_fenced: true,
+                    damaged_copy_kept: true
+                  }} = Journal.clear_fence(j, reason: "inspected damaged copy")
+        end)
+
+      assert log =~ "operator cleared fence"
+      assert log =~ "inspected damaged copy"
+      refute File.exists?(Path.join(dir, "checkin-intake.fenced"))
+      # Forensic damaged copy is strictly preserved.
+      assert File.exists?(damaged_copy)
+      assert Journal.stats(j).integrity == :ok
+      assert Enum.map(Journal.pending(j), & &1.id) == surviving_pending
+      assert Enum.map(Journal.parked(j), & &1.item.id) == surviving_parked
+
+      # New appends and compaction work again.
+      assert {:ok, new_ord} = Journal.append(j, item(99))
+      assert :ok = Journal.compact(j)
+      # Idempotent when already clear.
+      assert {:ok, %{cleared: false, was_fenced: false}} = Journal.clear_fence(j)
+      stop(j)
+
+      # Restart-safe: stays clean and does NOT re-fence on reopen.
+      j = start(dir)
+      assert Journal.stats(j).integrity == :ok
+      refute File.exists?(Path.join(dir, "checkin-intake.fenced"))
+      assert File.exists?(damaged_copy)
+      assert Enum.map(Journal.pending(j), & &1.id) == surviving_pending ++ ["id-99"]
+      assert Enum.map(Journal.parked(j), & &1.item.id) == surviving_parked
+      assert Enum.any?(Journal.pending(j), &(&1.ordinal == new_ord))
+      stop(j)
+    end
+
+    @tag capture_log: true
+    test "clear_fence recovers from an unreadable mark file across restart", %{dir: dir} do
+      j = start(dir)
+      {:ok, 1} = Journal.append(j, item(1))
+      stop(j)
+
+      File.write!(Path.join(dir, "checkin-intake.mark"), :binary.copy(<<255>>, 24))
+
+      j = start(dir)
+      assert Journal.stats(j).integrity == :gap
+      assert {:ok, %{cleared: true, was_fenced: true}} = Journal.clear_fence(j)
+      assert Journal.stats(j).integrity == :ok
+      stop(j)
+
+      j = start(dir)
+      assert Journal.stats(j).integrity == :ok
+      assert Enum.map(Journal.pending(j), & &1.id) == ["id-1"]
+      stop(j)
     end
   end
 end

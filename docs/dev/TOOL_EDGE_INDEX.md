@@ -20,7 +20,7 @@ wired). See
 [`dormant-capability-registry.md`](../operations/dormant-capability-registry.md)
 for the false-positive history this avoids.
 
-**44 registered tools · 9 consolidated (60 actions) · 9 aliases.**
+**43 registered tools · 10 consolidated (63 actions) · 9 aliases.**
 
 ## Content-addressed snapshots
 
@@ -48,11 +48,11 @@ removal authority.
 | Mode | Declared | Advertised | Declared only | Advertised only |
 |---|---:|---:|---|---|
 | `progressive` | 14 | 14 | — | — |
-| `minimal` | 52 | 52 | — | — |
-| `lite` | 52 | 52 | — | — |
-| `operator_readonly` | 52 | 52 | — | — |
-| `operator_recovery` | 52 | 52 | — | — |
-| `full` | 52 | 52 | — | — |
+| `minimal` | 51 | 51 | — | — |
+| `lite` | 51 | 51 | — | — |
+| `operator_readonly` | 51 | 51 | — | — |
+| `operator_recovery` | 51 | 51 | — | — |
+| `full` | 51 | 51 | — | — |
 
 ### Workflow alias views
 
@@ -68,10 +68,10 @@ note for why the raw rendering is not.
 | `check_working_state` | `get_governance_metrics` | 5 | — | `sha256:c4a96a4f21b2d1fa00dce07345031c3fc7387fc92a3afb92df87cda046d3091b` |
 | `record_result` | `outcome_event` | 14 | — | `sha256:7108ac4595033c02611b3eb1d61f0cec108d7ba58ce99eb681615cd6baadd59d` |
 | `request_review` | `dialectic` | 10 | — | `sha256:2185ccef6571c592baa0b22ed643a6bb43458a22ce5b7562f7ed3c289ce2e6ac` |
-| `search_shared_memory` | `knowledge` | 25 | — | `sha256:dc157ccf4a395b292fe2a22c53edc8b1e13d0aca350023c2b71d1f9309a09e68` |
+| `search_shared_memory` | `knowledge` | 26 | — | `sha256:7c9308cdb3c0484bfedc8a8c9a7f55c7af7315db083bf508bafa701488cb51a2` |
 | `start_session` | `onboard` | 20 | — | `sha256:55f70a088a2b6f0e6589d0dd8b6a79d953563f1619d82b13037b6f0126603f59` |
 | `store_finding` | `knowledge` | 15 | — | `sha256:2fce6949062ccb4fbe3cfc3cd142aba442f200968957ed930a90d3b13d07b001` |
-| `sync_state` | `process_agent_update` | 25 | — | `sha256:1b391082734114f11215669a886cd9d7a71aa135f32d81940424fe50a44961ae` |
+| `sync_state` | `process_agent_update` | 26 | — | `sha256:6f8ccc875266c31745284ec535288431f83b6fed19cb52c53bcf4e02fede0f1c` |
 | `update_finding` | `knowledge` | 15 | — | `sha256:feeda47699c135f79a6a4f2d10ca0f56a2e868224a2bc7518bac94746c1b3d1e` |
 
 ## Deterministic findings
@@ -95,16 +95,16 @@ edits that changed no edge.
 |---|---|---|---|---|
 | `admin` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/admin.py AdminParams` | 20s | — |
 | `agent` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/lifecycle.py AgentParams` | 20s | — |
+| `agent_mail` | `src/mcp_handlers/support/agent_mail.py action_router` | `src/mcp_handlers/schemas/agent_mail.py AgentMailParams` | 30s | — |
 | `archive_old_test_agents` | `src/mcp_handlers/lifecycle/operations.py handle_archive_old_test_agents` | `src/mcp_handlers/schemas/lifecycle.py ArchiveOldTestAgentsParams` | 20s | — |
 | `archive_orphan_agents` | `src/mcp_handlers/lifecycle/operations.py handle_archive_orphan_agents` | `src/mcp_handlers/schemas/lifecycle.py ArchiveOrphanAgentsParams` | 30s | — |
 | `bind_session` | `src/mcp_handlers/identity/handlers.py handle_bind_session` | `src/mcp_handlers/schemas/identity.py BindSessionParams` | 5s | identity=pre_onboard |
 | `calibration` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/calibration.py CalibrationParams` | 60s | — |
-| `call_model` | `src/mcp_handlers/support/model_inference.py handle_call_model` | `src/mcp_handlers/schemas/core.py CallModelParams` | 240s | deprecated→`consult` |
 | `cirs_protocol` | `src/mcp_handlers/cirs/protocol.py handle_cirs_protocol` | `src/mcp_handlers/schemas/core.py CirsProtocolParams` | 15s | — |
 | `config` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/admin.py ConfigParams` | 15s | — |
 | `consult` | `src/mcp_handlers/support/consultation.py handle_consult` | `src/mcp_handlers/schemas/core.py ConsultParams` | 480s | — |
 | `dashboard` | `src/mcp_handlers/admin/dashboard.py handle_dashboard` | `src/mcp_handlers/schemas/dashboard.py DashboardParams` | 15s | — |
-| `delegate_inference` | `src/mcp_handlers/support/delegated_inference.py handle_delegate_inference` | `src/mcp_handlers/schemas/core.py DelegateInferenceParams` | 480s | — |
+| `delegate_inference` | `src/mcp_handlers/support/delegated_inference.py handle_delegate_inference` | `src/mcp_handlers/schemas/core.py DelegateInferenceParams` | 480s | deprecated→`consult` |
 | `describe_inference_host` | `src/mcp_handlers/support/model_inference.py handle_describe_inference_host` | `src/mcp_handlers/schemas/core.py DescribeInferenceHostParams` | 5s | identity=pre_onboard |
 | `describe_tool` | `src/mcp_handlers/introspection/tool_introspection.py handle_describe_tool` | `src/mcp_handlers/schemas/admin.py DescribeToolParams` | 10s | identity=pre_onboard |
 | `detect_stuck_agents` | `src/mcp_handlers/lifecycle/stuck.py handle_detect_stuck_agents` | `src/mcp_handlers/schemas/lifecycle.py DetectStuckAgentsParams` | 15s | identity=pre_onboard |
@@ -112,9 +112,9 @@ edits that changed no edge.
 | `export` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/export.py ExportParams` | 45s | — |
 | `file_claim` | `src/mcp_handlers/support/file_claim.py action_router` | `src/mcp_handlers/schemas/file_claim.py FileClaimParams` | 15s | — |
 | `get_governance_metrics` | `src/mcp_handlers/core.py handle_get_governance_metrics` | `src/mcp_handlers/schemas/core.py GetGovernanceMetricsParams` | 10s | identity=pre_onboard |
-| `get_thresholds` | `src/mcp_handlers/admin/config.py handle_get_thresholds` | `src/mcp_handlers/schemas/admin.py GetThresholdsParams` | 10s | — |
+| `get_thresholds` | `src/mcp_handlers/admin/config.py handle_get_thresholds` | `src/mcp_handlers/schemas/admin.py GetThresholdsParams` | 10s | deprecated→`config` |
 | `get_trajectory_status` | `src/mcp_handlers/identity/handlers.py handle_get_trajectory_status` | `src/mcp_handlers/schemas/identity.py GetTrajectoryStatusParams` | 10s | — |
-| `get_workspace_health` | `src/mcp_handlers/admin/handlers.py handle_get_workspace_health` | `src/mcp_handlers/schemas/core.py GetWorkspaceHealthParams` | 20s | — |
+| `get_workspace_health` | `src/mcp_handlers/admin/handlers.py handle_get_workspace_health` | `src/mcp_handlers/schemas/core.py GetWorkspaceHealthParams` | 20s | deprecated→`admin` |
 | `health_check` | `src/mcp_handlers/admin/handlers.py handle_health_check` | `src/mcp_handlers/schemas/admin.py HealthCheckParams` | 5s | identity=pre_onboard |
 | `identity` | `src/mcp_handlers/identity/handlers.py handle_identity_adapter` | `src/mcp_handlers/schemas/identity.py IdentityParams` | 10s | identity=pre_onboard |
 | `knowledge` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/knowledge.py KnowledgeParams` | 120s | — |
@@ -130,9 +130,8 @@ edits that changed no edge.
 | `outcome_event` | `src/mcp_handlers/observability/outcome_events.py handle_outcome_event` | `src/mcp_handlers/schemas/core.py OutcomeEventParams` | 15s | — |
 | `process_agent_update` | `src/mcp_handlers/core.py handle_process_agent_update` | `src/mcp_handlers/schemas/core.py ProcessAgentUpdateParams` | 60s | — |
 | `record_progress_pulse` | `src/mcp_handlers/resident_progress.py handle_record_progress_pulse` | `src/mcp_handlers/schemas/progress_flat.py RecordProgressPulseParams` | 5s | — |
-| `search_knowledge_graph` | `src/mcp_handlers/knowledge/handlers.py handle_search_knowledge_graph` | `src/mcp_handlers/schemas/knowledge.py SearchKnowledgeGraphParams` | 15s | identity=pre_onboard |
 | `self_recovery` | `src/mcp_handlers/lifecycle/self_recovery.py handle_self_recovery` | `src/mcp_handlers/schemas/lifecycle.py SelfRecoveryParams` | 15s | — |
-| `set_thresholds` | `src/mcp_handlers/admin/config.py handle_set_thresholds` | `src/mcp_handlers/schemas/admin.py SetThresholdsParams` | 15s | — |
+| `set_thresholds` | `src/mcp_handlers/admin/config.py handle_set_thresholds` | `src/mcp_handlers/schemas/admin.py SetThresholdsParams` | 15s | deprecated→`config` |
 | `simulate_update` | `src/mcp_handlers/core.py handle_simulate_update` | `src/mcp_handlers/schemas/core.py SimulateUpdateParams` | 30s | — |
 | `skills` | `src/mcp_handlers/introspection/skills.py handle_skills` | `src/mcp_handlers/schemas/skills.py SkillsParams` | 10s | identity=pre_onboard |
 | `use_tool` | `src/mcp_handlers/introspection/tool_introspection.py handle_use_tool` | `src/mcp_handlers/schemas/admin.py UseToolParams` | target-defined | identity=pre_onboard |
@@ -171,6 +170,13 @@ runs (`from→to`, filled only when the destination is absent).
 | `resume` | `src/mcp_handlers/lifecycle/operations.py handle_resume_agent` | — |
 | `update` | `src/mcp_handlers/lifecycle/mutation.py handle_update_agent_metadata` | — |
 
+### `agent_mail` · default `list`
+
+| Action | Delegate | Remaps |
+|---|---|---|
+| `list` | `src/mcp_handlers/support/agent_mail.py handle_list_agent_mail` | — |
+| `read` | `src/mcp_handlers/support/agent_mail.py handle_read_agent_mail` | — |
+
 ### `calibration` · default `check`
 
 | Action | Delegate | Remaps |
@@ -198,6 +204,7 @@ runs (`from→to`, filled only when the destination is absent).
 | `quick` | `src/mcp_handlers/dialectic/handlers.py handle_quick_dialectic` | — |
 | `reassign` | `src/mcp_handlers/dialectic/handlers.py handle_reassign_reviewer` | — |
 | `reconcile_effect` | `src/mcp_handlers/dialectic/handlers.py handle_reconcile_resolution_effect` | — |
+| `record_external_verdict` | `src/mcp_handlers/dialectic/handlers.py handle_submit_consult` | — |
 | `request` | `src/mcp_handlers/dialectic/handlers.py handle_request_dialectic_review` | — |
 | `synthesis` | `src/mcp_handlers/dialectic/handlers.py handle_submit_synthesis` | — |
 | `thesis` | `src/mcp_handlers/dialectic/handlers.py handle_submit_thesis` | — |
@@ -270,7 +277,7 @@ the caller had passed it.
 
 ## Coverage
 
-- Schema models defined but bound to no registered tool: **48**.
+- Schema models defined but bound to no registered tool: **50**.
   Expected — `_load_pydantic_schemas` collects every `*Params` class in the
   schema modules, including nested and per-action models that never carry a
   tool's own name.

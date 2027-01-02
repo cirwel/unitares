@@ -108,7 +108,7 @@ dependency (the execution-cost policy in `CLAUDE.md`).
    attribution at creation time, or OCSF ingest, which carries evidence over
    the agent's life?
 2. Does UNITARES's fleet workload-identity proposal
-   (`docs/proposals/archive/fleet-workload-identity-auth-audit-v0.md`) gain
+   ([`archive/fleet-workload-identity-auth-audit-v0.md`](https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/fleet-workload-identity-auth-audit-v0.md)) gain
    anything from OpenShell's gateway-minted, sandbox-scoped JWT design as
    prior art? The proposal deliberately excludes a third-party credential
    runtime; that decision is unchanged here.

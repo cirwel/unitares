@@ -5,7 +5,7 @@ Extracted from admin.py for maintainability.
 """
 
 import json
-from typing import Dict, Any, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 from mcp.types import TextContent
 from src.mcp_compat import get_tool_input_schema
 from ..utils import success_response, error_response
@@ -427,6 +427,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     #     removed (2026-08-29).
     from ..tool_stability import list_all_aliases
     from ..decorators import get_registered_tool_definitions
+    from src.tool_modes import PROGRESSIVE_MODE_TOOLS
     tool_definitions = get_registered_tool_definitions()
     deprecated_aliases = (
         set(list_all_aliases().keys()) - set(AGENT_WORKFLOW_ALIASES)
@@ -434,7 +435,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     deprecated_handlers = {
         name for name, definition in tool_definitions.items()
         if definition.deprecated
-    }
+    } | set(tool_catalog.DEPRECATION_REGISTRY.keys())
     _deprecated = deprecated_aliases | deprecated_handlers
     # ...but never hide a name this deployment exposes in its complete public
     # catalog. list_tools is the negotiation index even when tools/list starts
@@ -511,11 +512,16 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             "advertised": (
                 True if advertised_names is None else tool_name in advertised_names
             ),
+            # Explicit progressive allowlist membership, separate from task
+            # importance (`tier`).
+            "advertised_in_progressive": tool_name in PROGRESSIVE_MODE_TOOLS,
         }
         if tool_name in _deprecated:
             tool_info["deprecated"] = True
             superseded_by = getattr(
                 tool_definitions.get(tool_name), "superseded_by", None
+            ) or (tool_catalog.DEPRECATION_REGISTRY.get(tool_name) or {}).get(
+                "superseded_by"
             )
             if superseded_by:
                 tool_info["superseded_by"] = superseded_by
@@ -581,7 +587,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             {"name": t["name"]}
             for t in tools_list
         ]
-        # Sort by workflow order (onboard first) or usage if progressive enabled
+        # Keep explicit usage ranking when available, otherwise lead with workflow names.
         if progressive and usage_data:
             # Re-order lite tools by usage (they're already filtered from tools_list which was ordered)
             lite_tools_dict = {t["name"]: t for t in lite_tools}
@@ -590,12 +596,11 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         else:
             # Default workflow order
             order = [
-                "start_session", "sync_state", "check_working_state",
-                "search_shared_memory", "record_result", "consult", "request_review",
+                *AGENT_WORKFLOW_ALIASES, "consult",
                 "onboard", "identity", "process_agent_update",
                 "get_governance_metrics", "list_tools", "describe_tool",
                 "agent", "knowledge", "dialectic", "health_check",
-                "search_knowledge_graph", "leave_note",
+                "leave_note",
             ]
             lite_tools.sort(key=lambda x: order.index(x["name"]) if x["name"] in order else 99)
         
@@ -764,12 +769,12 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             "for_new_agents": [
                 {
                     "category": "identity",
-                    "tools": ["onboard", "identity"],
+                    "tools": ["start_session", "identity"],
                     "why": "Create your identity and get started"
                 },
                 {
                     "category": "core",
-                    "tools": ["process_agent_update", "get_governance_metrics"],
+                    "tools": ["sync_state", "check_working_state"],
                     "why": "Share your work and check your state"
                 }
             ],
@@ -1054,6 +1059,7 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     from src.services.tool_usage_recorder import (
         build_tool_usage_payload,
         classify_tool_result,
+        is_inferred_identity_refusal,
         record_tool_usage,
         resolve_audit_agent_id,
         resolve_dispatch_bound_agent_id,
@@ -1100,8 +1106,12 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         )]
 
     success, error_type = classify_tool_result(result)
-    actor = resolve_minted_agent_id(target, nested.get("agent_id"), result)
-    final_caller = resolve_minted_agent_id(target, caller_id, result)
+    if is_inferred_identity_refusal(error_type):
+        actor = None
+        final_caller = None
+    else:
+        actor = resolve_minted_agent_id(target, nested.get("agent_id"), result)
+        final_caller = resolve_minted_agent_id(target, caller_id, result)
     record_tool_usage(
         tool_name=target,
         agent_id=actor,
@@ -1188,6 +1198,21 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                             "related_tools": [router],
                         },
                         context={"tool_name": requested_tool_name, "router": router, "action": action},
+                    )]
+                _RETIRED_TOOL_REPLACEMENTS = {
+                    "call_model": "consult",
+                }
+                replacement = _RETIRED_TOOL_REPLACEMENTS.get(tool_name)
+                if replacement:
+                    return [error_response(
+                        f"Unknown tool: {requested_tool_name}. It was retired in favor of "
+                        f"{replacement}.",
+                        error_code="TOOL_NOT_FOUND",
+                        recovery={
+                            "action": f"Call describe_tool(tool_name='{replacement}')",
+                            "related_tools": [replacement],
+                        },
+                        context={"tool_name": requested_tool_name, "replacement": replacement},
                     )]
         stability = get_tool_stability(tool_name).value
 

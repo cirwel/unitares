@@ -199,48 +199,12 @@ class TestSyncToolMapping:
         client.get_metrics()
         assert calls[-1] == "check_working_state"
 
-    def test_call_model_omits_none_provider(self):
+    def test_call_model_method_is_removed(self):
+        """The SDK method dispatched the pruned server tool; consult() is
+        the surviving advisory lane."""
         client = SyncGovernanceClient(transport="rest")
-        captured_args = []
-
-        def fake_call(tool_name, arguments, **kwargs):
-            captured_args.append(arguments)
-            return {"success": True, "response": "hi"}
-
-        client.call_tool = fake_call
-        with pytest.warns(DeprecationWarning, match="consult"):
-            client.call_model("test prompt")
-        assert "provider" not in captured_args[0]
-        assert "model" not in captured_args[0]
-
-    def test_call_model_passes_host_id_and_parses_provenance(self):
-        client = SyncGovernanceClient(transport="rest")
-        captured_args = []
-
-        def fake_call(tool_name, arguments, **kwargs):
-            captured_args.append(arguments)
-            return {
-                "success": True,
-                "response": "hi",
-                "model_used": "gemma4:latest",
-                "tokens_used": 12,
-                "energy_cost": 0.01,
-                "routed_via": "ollama",
-                "task_type": "reasoning",
-                "inference": {
-                    "schema": "unitares.inference_result.v0",
-                    "host_id": "ollama:local",
-                    "provider_kind": "ollama",
-                },
-            }
-
-        client.call_tool = fake_call
-        with pytest.warns(DeprecationWarning, match="consult"):
-            result = client.call_model("test prompt", host_id="ollama:local")
-        assert captured_args[0]["host_id"] == "ollama:local"
-        assert result.model_used == "gemma4:latest"
-        assert result.inference is not None
-        assert result.inference.host_id == "ollama:local"
+        assert not hasattr(client, "call_model")
+        assert hasattr(client, "consult")
 
     def test_consult_maps_tool_args_and_timeout(self):
         client = SyncGovernanceClient(transport="rest")

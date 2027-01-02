@@ -28,6 +28,9 @@ _ADAPTERS = {
     "claude:host-adapter",
     "antigravity:host-adapter",
     "hermes:host-adapter",
+    "muse:host-adapter",
+    "grok:host-adapter",
+    "opencode:host-adapter",
 }
 
 

@@ -23,12 +23,17 @@ from ..error_helpers import (
 )
 from ..decorators import mcp_tool
 from ..support.coerce import safe_float, resolve_agent_uuid
+from ..support.pause_ttl import WAITING_INPUT_GUIDANCE
 from src.logging_utils import get_logger
 from config.governance_config import GovernanceConfig
 
 from .helpers import (
     _archive_one_agent,
+    _cached_lifecycle,
+    _invalidate_agent_cache,
     _is_test_agent,
+    _recovery_target,
+    _response_lock,
     _resume_with_persistence,
     require_owner_or_operator,
 )
@@ -61,8 +66,6 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
 
     agent_uuid = resolve_agent_uuid(arguments, agent_id)
 
-    # Wave 2 audit: force=True dropped per PR #350 precedent. Pre-mutation
-    # existence + status check; in-memory cache is fresh enough.
     await mcp_server.load_metadata_async()
 
     if agent_uuid not in mcp_server.agent_metadata:
@@ -97,10 +100,15 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
                 recovery=paused_refusal_recovery(meta, agent_uuid),
             )]
 
-    # Allow resuming paused/waiting_input agents AND "unsticking" active agents
-    # Stuck agents are typically still "active" but caught in a timeout/loop
-    is_stuck_unstick = meta.status == "active" and arguments.get("unstick", False)
-    if meta.status not in ("paused", "waiting_input") and not is_stuck_unstick:
+    if meta.status == "paused":
+        target = _recovery_target(meta)
+    elif meta.status == "active" and arguments.get("unstick", False):
+        target = ("unstick", None)
+    elif meta.status in ("active", "waiting_input"):
+        # The cache may predate completion. An ordinary owner resume
+        # still requires a durable wait and can never lift a pause.
+        target = ("resume", None)
+    else:
         return [error_response(
             f"Agent '{agent_id}' is '{meta.status}', not resumable (must be paused or waiting_input)",
             error_code="AGENT_NOT_RESUMABLE",
@@ -114,24 +122,21 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
         )]
 
     reason = arguments.get("reason", "Resumed from dashboard")
-    previous_status = meta.status
-    event_name = "resumed" if not is_stuck_unstick else "unstuck"
-    persist_error = await _resume_with_persistence(
+    event_name = "unstuck" if target[0] == "unstick" else "resumed"
+    previous_status, persist_error = await _resume_with_persistence(
         meta,
         agent_uuid=agent_uuid,
         event_name=event_name,
         reason=reason,
         error_response_id=agent_id,
         error_action="resume",
+        target=target,
         cache_agent_id=agent_id,
         storage_module=agent_storage,
     )
     if persist_error:
         return persist_error
-    logger.debug(
-        "PostgreSQL: %s agent",
-        "Unstuck" if is_stuck_unstick else "Resumed",
-    )
+    logger.debug("PostgreSQL: %s agent", event_name.capitalize())
 
     response_payload = {
         "success": True,
@@ -168,6 +173,8 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
         )
 
     meta = mcp_server.agent_metadata.get(agent_uuid)
+    if meta is None:
+        return agent_not_found_error(agent_id)
     summary = arguments.get("summary", "")
     now_iso = datetime.now(timezone.utc).isoformat()
     event_details = summary if summary else "Response completed, waiting for input"
@@ -177,31 +184,31 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
         "timestamp": now_iso,
     }
 
-    # Persist FIRST so in-memory state can't diverge from DB on persist failure.
-    # Runtime state (last_response_at, response_completed, lifecycle_events)
-    # must be persisted alongside status or it gets clobbered on force-reload.
-    try:
-        await agent_storage.update_agent(agent_uuid, status="waiting_input")
-        await agent_storage.persist_runtime_state(
-            agent_uuid,
-            last_response_at=now_iso,
-            response_completed=True,
-            append_lifecycle_event=event_entry,
-        )
-    except Exception as e:
-        logger.warning(f"PostgreSQL status update failed: {e}", exc_info=True)
-        return [error_response(
-            f"Failed to mark response complete for '{agent_id}': persistence error",
-            error_code="PERSIST_FAILED",
-            error_category="system_error",
-            details={"agent_id": agent_id, "cause": str(e)},
-        )]
+    async with _response_lock(agent_uuid):
+        observed = _cached_lifecycle(meta)
+        try:
+            if not await agent_storage.transition_response_state(
+                agent_uuid, transition="complete", lifecycle_event=event_entry,
+            ):
+                return [error_response(
+                    "Cannot complete a response in the current lifecycle state.",
+                    error_code="AGENT_NOT_COMPLETABLE", error_category="state_error",
+                )]
+        except Exception as e:
+            logger.warning(f"PostgreSQL status update failed: {e}", exc_info=True)
+            return [error_response(
+                f"Failed to mark response complete for '{agent_id}': persistence error",
+                error_code="PERSIST_FAILED",
+                error_category="system_error",
+                details={"agent_id": agent_id, "cause": str(e)},
+            )]
 
-    # Persist succeeded — now mutate in-memory state.
-    meta.status = "waiting_input"
-    meta.last_response_at = now_iso
-    meta.response_completed = True
-    meta.add_lifecycle_event("response_completed", event_details)
+        if _cached_lifecycle(meta) == observed:
+            meta.status = "waiting_input"
+            meta.last_response_at = now_iso
+            meta.response_completed = True
+            meta.add_lifecycle_event("response_completed", event_details)
+    await _invalidate_agent_cache(agent_uuid)
 
     # MAINTENANCE PROMPT: Surface open discoveries from this session
     # Behavioral nudge: Remind agent to resolve discoveries before ending session
@@ -246,8 +253,9 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
         "message": "Response completion marked",
         "agent_id": agent_id,
         "status": "waiting_input",
-        "last_response_at": meta.last_response_at,
-        "response_completed": True
+        "last_response_at": now_iso,
+        "response_completed": True,
+        "next_action": WAITING_INPUT_GUIDANCE,
     }
 
     # Add maintenance prompt if there are open discoveries
@@ -271,7 +279,7 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
             ],
             "related_tools": [
                 "knowledge",
-                "search_knowledge_graph"
+                "search_shared_memory"
             ],
             "tip": "Resolving discoveries helps maintain knowledge graph quality. Use response_to for corrections or additions."
         }
@@ -353,6 +361,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
             recovery={"valid_statuses": list(_REVIEW_RECOVERABLE_STATUSES)},
         )]
 
+    target = _recovery_target(meta)
     # Mark recovery attempt before safety checks so loop detector grants a 120s
     # grace period even if this review attempt fails (agent not yet safe to resume).
     # Persist first — agent_loop_detection reads meta.recovery_attempt_at, and any
@@ -535,38 +544,13 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
             f"Self-recovery ({recovery_basis}): {reflection[:50]}... "
             f"Conditions: {proposed_conditions}"
         )
-        event_entry = {
-            "event": "resumed",
-            "reason": resume_reason,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        # Persist FIRST so in-memory state can't diverge from DB on persist failure.
-        # Runtime state (paused_at, lifecycle_events) must be persisted alongside
-        # status or it gets clobbered on force-reload.
-        try:
-            await agent_storage.update_agent(agent_uuid, status="active")
-            await agent_storage.persist_runtime_state(
-                agent_uuid,
-                paused_at=None,
-                loop_detected_at=None,
-                loop_cooldown_until=None,
-                append_lifecycle_event=event_entry,
-            )
-        except Exception as e:
-            logger.warning(f"PostgreSQL status update failed: {e}", exc_info=True)
-            return [error_response(
-                f"Failed to resume '{agent_id}' after self-recovery: persistence error",
-                error_code="PERSIST_FAILED",
-                error_category="system_error",
-                details={"agent_id": agent_id, "cause": str(e), "reflection_logged": reflection_logged},
-            )]
-
-        # Persist succeeded — now mutate in-memory state.
-        from .self_recovery import clear_loop_detector_state
-        meta.status = "active"
-        meta.paused_at = None
-        clear_loop_detector_state(meta)
-        meta.add_lifecycle_event("resumed", resume_reason)
+        _, persist_error = await _resume_with_persistence(
+            meta, agent_uuid=agent_uuid, event_name="resumed", reason=resume_reason,
+            error_response_id=agent_id, error_action="resume",
+            target=target, reflection_logged=reflection_logged, storage_module=agent_storage,
+        )
+        if persist_error:
+            return persist_error
 
         resumed = {
             "success": True,

@@ -403,8 +403,8 @@ activity_tracker = get_activity_tracker(HEARTBEAT_CONFIG)
 # because dialectic is; the list used to name the pre-consolidation names only.
 _HEARTBEAT_LIGHTWEIGHT_CALLS = call_set(
     "stdio.heartbeat_lightweight",
-    tools={"process_agent_update", "leave_note", "search_knowledge_graph", "dialectic"},
-    actions={("knowledge", "details"), ("knowledge", "get"), ("knowledge", "list")},
+    tools={"process_agent_update", "leave_note", "dialectic"},
+    actions={("knowledge", "details"), ("knowledge", "get"), ("knowledge", "list"), ("knowledge", "search")},
 )
 
 
@@ -555,6 +555,7 @@ async def _call_local_tool(
     )
     from src.mcp_handlers.decorators import resolve_canonical_action_and_source
     from src.services.tool_usage_recorder import (
+        is_inferred_identity_refusal,
         resolve_audit_agent_id,
         resolve_dispatch_bound_agent_id,
     )
@@ -607,7 +608,9 @@ async def _call_local_tool(
     try:
         from src.mcp_handlers import dispatch_tool
         from src.mcp_handlers.context import (
+            reset_local_stdio_call,
             reset_nested_tool_invoker,
+            set_local_stdio_call,
             set_nested_tool_invoker,
         )
 
@@ -627,18 +630,27 @@ async def _call_local_tool(
             return await _call_local_tool(target_name, nested)
 
         invoker_token = set_nested_tool_invoker(_nested_invoker)
+        # This process serves the call itself, so its caller is the local
+        # process on the other end of the stdio pipe (agent_mail reads this).
+        stdio_token = set_local_stdio_call(True)
         try:
             result = await dispatch_tool(name, arguments)
         finally:
+            reset_local_stdio_call(stdio_token)
             reset_nested_tool_invoker(invoker_token)
         latency_ms = int((time.monotonic() - t0) * 1000)
         caller_id = resolve_dispatch_bound_agent_id(arguments) or resolve_audit_agent_id(None)
         if result is not None:
             success, error_type = classify_tool_result(result)
-            final_caller = resolve_minted_agent_id(name, caller_id, result)
+            if is_inferred_identity_refusal(error_type):
+                final_caller = None
+                recorded_agent_id = None
+            else:
+                final_caller = resolve_minted_agent_id(name, caller_id, result)
+                recorded_agent_id = resolve_minted_agent_id(name, agent_id, result)
             if not nested_delegated:
                 record_tool_usage(tool_name=name,
-                                  agent_id=resolve_minted_agent_id(name, agent_id, result),
+                                  agent_id=recorded_agent_id,
                                   success=success,
                                   error_type=error_type, latency_ms=latency_ms,
                                   session_id=session_id, payload=usage_payload,

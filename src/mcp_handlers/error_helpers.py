@@ -120,7 +120,7 @@ RECOVERY_PATTERNS = {
     },
     "resource_not_found": {
         "action": "Verify the resource ID exists",
-        "related_tools": ["agent", "search_knowledge_graph"],
+        "related_tools": ["agent", "search_shared_memory"],
         "workflow": [
             "1. Check if resource exists",
             "2. Verify resource ID format",
@@ -1223,7 +1223,7 @@ def tool_not_found_error(
 
     # Categorize tools for discovery
     common_tools = [t for t in available_tools if t in {
-        'process_agent_update', 'search_knowledge_graph',
+        'process_agent_update', 'search_shared_memory',
         'health_check', 'list_tools', 'describe_tool'
     }]
 

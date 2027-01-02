@@ -88,7 +88,8 @@ for someone running a server.
 | `UNITARES_DASHBOARD_ORIGIN` | `''` | Read the passkey relying party; unset means passkey sign-in is off | src/dashboard_auth.py |
 | `UNITARES_DASHBOARD_RP_ID` | `''` | Read the passkey relying party; unset means passkey sign-in is off | src/dashboard_auth.py |
 | `UNITARES_DIALECTIC_BEAM_RESOLUTION` | `'0'` | True iff the operator has flipped UNITARES_DIALECTIC_BEAM_RESOLUTION on. | src/mcp_handlers/dialectic/beam_resolve_client.py |
-| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:70); `''` (src/embeddings.py:310) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
+| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:70); `''` (src/embeddings.py:310, src/local_embedding_model.py) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py, src/local_embedding_model.py |
+| `UNITARES_EMBEDDING_MODEL_DIR` | `''` | read by model_directory() | src/local_embedding_model.py |
 | `UNITARES_ENABLE_GRAPH_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:79); `False` (src/retrieval.py:89) | True when related-finding expansion should run | src/retrieval.py |
 | `UNITARES_ENABLE_HYBRID` | `False` | True when hybrid RRF retrieval should run | src/retrieval.py |
 | `UNITARES_ENABLE_RELATED_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:77); `False` (src/retrieval.py:78) | True when related-finding expansion should run | src/retrieval.py |
@@ -120,6 +121,7 @@ for someone running a server.
 | `UNITARES_MCP_BEARER_TOKEN` | varies: `None (no reader fallback)` (src/dialectic_reviewer_config.py, src/gateway/client.py, src/mcp_compat.py, src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_server_std.py, agents/sdk/src/unitares_sdk/client.py, agents/sdk/src/unitares_sdk/sync_client.py); `''` (src/local_install.py, agents/common/http_client.py) | (fixed settings, secret bindings) for the reviewer's launch profile | src/dialectic_reviewer_config.py, src/gateway/client.py (+7 more) |
 | `UNITARES_MCP_BEARER_TOKENS` | `[] (via split_csv_env)` | Allowlist of bearer tokens accepted on the ``/mcp`` endpoint | src/mcp_listen_config.py |
 | `UNITARES_MCP_HOST` | `''` | Return the default socket bind address | src/mcp_listen_config.py |
+| `UNITARES_MCP_PROXY_IP` | `''` | Trust forwarded headers from loopback and one optional private proxy on the main listener. | src/services/mcp_transport_service.py |
 | `UNITARES_METRICS_CATALOG_EXTRA` | `''` | Register the metrics declared in a deployment's extra catalog file | src/fleet_metrics/catalog.py |
 | `UNITARES_MODEL_BASE_URL` | `''` | OpenAI-compatible base URL of the local model endpoint, /v1 included; default http://localhost:11434/v1 | src/local_inference_env.py |
 | `UNITARES_MODEL_ID` | `''` | Model id the local model endpoint serves; no default (unset: the local lane refuses with MODEL_NOT_CONFIGURED) | src/local_inference_env.py |
@@ -163,6 +165,9 @@ ordinary install does not need them.
 | `GOVERNANCE_WARMUP_STRUCTURAL_GRACE` | `'true'` | — | config/governance_config.py |
 | `UNITARES_ACTOR_WORK_TOOL_STATS` | `'1'` | Return True when behavioral tool stats read clean actor DB work tools | src/behavioral_sensor.py |
 | `UNITARES_AGENT_LOCK_BACKEND` | `'advisory'` | Select the agent-lock backend: Postgres advisory locks or fcntl file locks | src/state_locking.py |
+| `UNITARES_AGENT_MAIL_CONFIG` | `''` | Path of a unitares-mail config.json (url, token) for agent_mail, used instead of the URL and token variables; owned by the server's user, mode 0600, not a symlink | src/agent_mail.py |
+| `UNITARES_AGENT_MAIL_TOKEN` | `''` | Bearer token agent_mail sends to UNITARES_AGENT_MAIL_URL; set both or neither, and not with UNITARES_AGENT_MAIL_CONFIG | src/agent_mail.py |
+| `UNITARES_AGENT_MAIL_URL` | `''` | Agent mailbox (email-ingress Worker) base URL for agent_mail; https, or http on loopback. Unset, with no UNITARES_AGENT_MAIL_CONFIG, agent_mail is off | src/agent_mail.py |
 | `UNITARES_AIC_SIGNING_KEY` | `None (no reader fallback)` | Load the server signing key (identity attestations and dialectic resolution receipts) from a seed, or from the env var | src/identity/agent_identity_credential.py |
 | `UNITARES_ANCHORS_DIR` | `None (no reader fallback)` | Return the anchors directory path | src/identity/substrate.py, src/resident_progress/registry.py |
 | `UNITARES_AUDIT_LOG` | `None (no reader fallback)` | — | src/audit_log.py |
@@ -170,7 +175,7 @@ ordinary install does not need them.
 | `UNITARES_AUTOMATION_CENSUS_PATH` | `default_path` | GET /api/automations — automation census snapshot for the dashboard | scripts/ops/automation_census_route.py |
 | `UNITARES_AUTOMATION_STATE_DIR` | `None (no reader fallback)` | GET /api/automations — automation census snapshot for the dashboard | scripts/ops/automation_census_route.py |
 | `UNITARES_AUTOSELECT_REVIEWER` | `''` | Gate for reviewer auto-selection | src/mcp_handlers/dialectic/reviewer.py |
-| `UNITARES_AUTO_DIALECTIC_RECOVERY` | `'1'` | Execute assessment and existing effects after internal admission | src/agent_loop_detection.py |
+| `UNITARES_AUTO_DIALECTIC_RECOVERY` | `'1'` | Auto-start a dialectic recovery session when a durable pause is applied. | src/agent_loop_detection.py |
 | `UNITARES_BASELINE_CACHE_MAXLEN` | `'1000'` | — | governance_core/ethical_drift.py |
 | `UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1` | `'0'` | Whether the v1 behavioral sensor defect repairs are active (UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1) | config/governance_config.py |
 | `UNITARES_CALIBRATION_ALLOW_SCRAPED_CONFIDENCE` | `''` | Record a validated outcome and return its canonical acknowledgement | src/outcomes.py |
@@ -189,6 +194,7 @@ ordinary install does not need them.
 | `UNITARES_COHORT_PRIOR_MODE` | `None (no reader fallback)` | Behavior when cohort priors are enabled: 'observe' (default) or 'apply' | src/cohort_prior.py |
 | `UNITARES_CONNECT_RETRIES` | `'1'` | read by __init__() | agents/sdk/src/unitares_sdk/client.py |
 | `UNITARES_CONNECT_TIMEOUT` | `'10'` | read by __init__() | agents/sdk/src/unitares_sdk/client.py |
+| `UNITARES_CONSULT_MODEL_HINTS` | `''` | Comma-separated local model examples published to all MCP clients | src/tool_schemas.py |
 | `UNITARES_DASHBOARD_DB_BUDGET_S` | `None (no reader fallback)` | Inner DB-read budget in seconds | src/mcp_handlers/admin/dashboard.py |
 | `UNITARES_DASHBOARD_OPERATOR_LABEL` | `'operator'` | read by _operator_label() | src/dashboard_auth.py |
 | `UNITARES_DIALECTIC_ANTIGRAVITY_TIMEOUT_S` | varies: `None (no reader fallback)` (src/mcp_handlers/dialectic/orchestrator_dispatch.py); `'420'` (agents/dialectic_reviewer/host_backends.py) | Run agy headless from an empty workspace; never raises. | src/mcp_handlers/dialectic/orchestrator_dispatch.py, agents/dialectic_reviewer/host_backends.py |
@@ -221,7 +227,6 @@ ordinary install does not need them.
 | `UNITARES_DROP_UNIQUE_TOOLS_I_BLEND` | `'1'` | Return True when ``unique_tools_ratio`` is dropped from behavioral I | src/behavioral_sensor.py |
 | `UNITARES_EMBEDDED_DATABASE` | `''` | True when src/local_install.py started this server on its own database | src/db/postgres_backend.py, src/local_embedding_model.py, src/mcp_handlers/knowledge/search_helpers.py |
 | `UNITARES_EMBEDDING_DEVICE` | `''` | read by _load_model() | src/embeddings.py |
-| `UNITARES_EMBEDDING_MODEL_DIR` | `''` | read by model_directory() | src/local_embedding_model.py |
 | `UNITARES_ENABLE_AUTO_AGENT_ARCHIVAL` | `''` | Return whether automated agent archival may mutate lifecycle state | src/agent_lifecycle.py |
 | `UNITARES_EXPIRED_TOKENS` | `'log'` | ``UNITARES_EXPIRED_TOKENS``: ``log`` (default) or ``refuse`` | src/mcp_handlers/identity/session.py |
 | `UNITARES_FINDINGS_AGENT_TOKEN` | `''` | Optional per-agent findings-scoped bearer for POST /api/findings; falls back to HTTP/MCP env tokens when unset. | agents/common/findings.py |
@@ -235,6 +240,8 @@ ordinary install does not need them.
 | `UNITARES_GOVERNED_EFFECT_BINDING` | `None (no reader fallback)` | Return whether effect binding is enabled for this type; unset is off | src/http_routes/effects.py |
 | `UNITARES_GOVERNED_EFFECT_BINDING_AGENT_SPAWN` | `None (no reader fallback)` | Default-off per-effect binding gate for agent_spawn | src/http_routes/effects.py |
 | `UNITARES_GOVERNED_EFFECT_BINDING_FILE_WRITE` | `None (no reader fallback)` | Default-off per-effect binding gate for file_write | src/http_routes/effects.py |
+| `UNITARES_GROK_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_GROK_MODEL` | `''` | Default model for grok:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_HARNESS_ONBOARDING` | `''` | Whether a harness may ask this server for an identity: ``welcome`` or ``agent_only``; unset, ``welcome`` on loopback and ``agent_only`` beyo | src/identity/harness_onboarding.py |
 | `UNITARES_HEALTH_PROBE_INTERVAL_SECONDS` | `None (no reader fallback)` | Periodically run the deep health check and cache the result | src/background_tasks.py |
 | `UNITARES_HERMES_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
@@ -262,7 +269,11 @@ ordinary install does not need them.
 | `UNITARES_METADATA_BACKEND` | `'postgres'` | — | src/agent_metadata_persistence.py |
 | `UNITARES_METADATA_WRITE_JSON_SNAPSHOT` | `'0'` | — | src/agent_metadata_persistence.py |
 | `UNITARES_MIRROR_SIGNAL_EMIT` | `'1'` | Phase 0 mirror-effectiveness instrumentation (mirror-effectiveness-measurement-v0) | src/mcp_handlers/response_formatter.py |
+| `UNITARES_MUSE_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_MUSE_MODEL` | `''` | Default model for muse:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_NX_FAIL_CLOSED` | `''` | read by _nx_fail_closed_enabled() | src/mcp_handlers/identity/persistence.py |
+| `UNITARES_OPENCODE_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_OPENCODE_MODEL` | `''` | Default model for opencode:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_OPERATOR_TOKEN` | `None (no reader fallback)` | read by main() | agents/github_observer/observer.py |
 | `UNITARES_ORCHESTRATOR_PROFILES` | `''` | Whether spawns go out as the orchestrator's launch profiles | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_ORCHESTRATOR_VOUCH` | `''` | Return whether the (inert, default-off) vouch path is enabled | src/substrate/vouch.py |
@@ -308,4 +319,3 @@ ordinary install does not need them.
 | `UNITARES_TRIAL_MODE` | `''` | — | src/mcp_server_std.py |
 | `UNITARES_UDS_SOCKET` | `None (no reader fallback)` | Start the optional kernel-attested resident listener. | src/services/mcp_transport_service.py, agents/sdk/src/unitares_sdk/agent.py, agents/sdk/src/unitares_sdk/client.py |
 | `UNITARES_URL` | `None (no reader fallback)` | read by main() | agents/github_observer/observer.py |
-| `UNITARES_WATCHER_DATA_DIR` | `None (no reader fallback)` | Checkout-independent home for Watcher's local state (reader's view) | src/watcher_state_reader.py |

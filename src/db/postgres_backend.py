@@ -1,7 +1,7 @@
 """
-PostgreSQL + AGE Backend
+PostgreSQL Backend
 
-Async PostgreSQL backend using asyncpg with Apache AGE for graph queries.
+Async PostgreSQL backend using asyncpg.
 Methods are organized into mixin modules under src/db/mixins/.
 """
 
@@ -70,18 +70,18 @@ COMMAND_TIMEOUT_SECONDS = 30
 # Postgres extensions the server needs. This tuple is the source of truth for
 # "required": init() logs any that are missing, health_check() reports them as
 # degraded, and tests/test_required_stack_docs.py holds the docs to it.
-#   age      - lineage and graph traversal run Cypher through graph_query
-#   vector   - schema.sql creates core.discovery_embeddings (pgvector)
+# Both ship in stock PostgreSQL contrib; pgvector is optional (for bge-m3/HNSW)
+# and Apache AGE is retired.
 #   pgcrypto - core.hash_api_key()/verify_api_key() call crypt()
-#   pg_trgm  - created by schema.sql
-REQUIRED_EXTENSIONS = ("age", "vector", "pgcrypto", "pg_trgm")
+#   pg_trgm  - created by schema.sql (trigram similarity for FTS)
+REQUIRED_EXTENSIONS = ("pgcrypto", "pg_trgm")
 
 
 def embedded_database() -> bool:
     """True when src/local_install.py started this server on its own database.
 
     That PostgreSQL uses no extensions. The launcher selects the postgres
-    knowledge backend, which needs no AGE graph and has no semantic search.
+    knowledge backend with pure-NumPy local embeddings.
     """
     return os.environ.get("UNITARES_EMBEDDED_DATABASE", "") == "1"
 
@@ -252,7 +252,7 @@ class PostgresBackend(
     DatabaseBackend,
 ):
     """
-    PostgreSQL + AGE backend.
+    PostgreSQL backend.
 
     Requires:
         pip install asyncpg
@@ -261,7 +261,6 @@ class PostgresBackend(
         DB_POSTGRES_URL=postgresql://user:pass@host:port/dbname
         DB_POSTGRES_MIN_CONN=2
         DB_POSTGRES_MAX_CONN=10
-        DB_AGE_GRAPH=governance
     """
 
     def __init__(self):
@@ -722,13 +721,6 @@ class PostgresBackend(
                     "See db/postgres/README.md."
                 )
 
-            if embedded_database():
-                return
-            try:
-                await self._prepare_age_connection(conn)
-            except Exception as e:
-                logger.error(f"LOAD 'age' failed; lineage and graph queries will error: {e}")
-
     async def _missing_required_extensions(self, conn) -> Optional[list]:
         """Return REQUIRED_EXTENSIONS absent from pg_extension, or None if the
         check itself failed (unknown is not the same as all-present)."""
@@ -784,30 +776,52 @@ class PostgresBackend(
             identity_count = row["identity_count"]
             session_count = row["active_session_count"]
 
-            # AGE status: require the configured graph to be usable, not just the extension to load.
-            try:
-                age_available = await self.graph_available()
-            except Exception:
-                age_available = False
+            # Apache AGE is retired as a runtime backend; age_available=False
+            # reports retired runtime capability (not whether a legacy `age`
+            # extension still lingers in pg_extension) and avoids failing Cypher probes.
+            age_available = False
 
             missing_extensions = await self._missing_required_extensions(conn)
 
             pgvector_table_available: Optional[bool] = None
+            embeddings_table_available: Optional[bool] = None
             try:
                 from src.embeddings import get_active_table_name
 
-                regclass = await conn.fetchval(
-                    "SELECT to_regclass($1)", get_active_table_name()
+                embed_row = await conn.fetchrow(
+                    """
+                    SELECT
+                        EXISTS (
+                            SELECT 1 FROM pg_extension WHERE extname = 'vector'
+                        ) AS has_vector_ext,
+                        (
+                            SELECT t.typname
+                            FROM pg_attribute a
+                            JOIN pg_type t ON t.oid = a.atttypid
+                            WHERE a.attrelid = to_regclass($1)
+                              AND a.attname = 'embedding'
+                              AND NOT a.attisdropped
+                            LIMIT 1
+                        ) AS embedding_typname
+                    """,
+                    get_active_table_name(),
                 )
-                pgvector_table_available = regclass is not None
+                has_vector_ext = bool(embed_row and embed_row["has_vector_ext"])
+                typname = embed_row["embedding_typname"] if embed_row else None
+                pgvector_table_available = has_vector_ext and typname == "vector"
+                embeddings_table_available = pgvector_table_available or (
+                    typname in ("_float4", "_float8")
+                )
             except Exception:
                 pgvector_table_available = None
+                embeddings_table_available = None
 
             return {
                 # None (the check failed) is unverified, so it is not healthy.
                 "status": "healthy" if missing_extensions == [] else "degraded",
                 "missing_extensions": missing_extensions,
                 "pgvector_table_available": pgvector_table_available,
+                "embeddings_table_available": embeddings_table_available,
                 "backend": "postgres",
                 "db_url": self._db_url.split("@")[-1] if "@" in self._db_url else "***",  # Hide credentials
                 "pool_size": self._pool.get_size(),

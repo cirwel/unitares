@@ -114,6 +114,8 @@ from .support.delegated_inference import handle_delegate_inference
 from .support.consultation import handle_consult
 # Files an agent says it is working on
 from .support.file_claim import handle_file_claim
+# Read the agent mailbox (read-only; off until configured)
+from .support.agent_mail import handle_agent_mail
 # Outcome Events - EISV validation infrastructure (Feb 2026)
 from .observability.outcome_events import handle_outcome_event
 # Resident Progress - sentinel push-based pulse (Phase 1)

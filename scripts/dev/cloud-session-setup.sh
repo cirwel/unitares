@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Cloud-session setup: install the UNITARES governance plugin into an
-# ephemeral Claude Code cloud container.
+# Cloud-session setup: install the UNITARES governance plugin and its
+# unitares-hooks companion into an ephemeral Claude Code cloud container.
+# The main plugin ships no hooks; cloud sessions take them from unitares-hooks
+# (operator decision 2026-12-31, docs/proposals/active/hooks-default-install-v0.md).
 #
 # Why this exists. Plugin install state lives in ~/.claude/plugins on the
 # machine that ran `/plugin`, per user and not per project. A cloud container
@@ -30,10 +32,14 @@ set -uo pipefail
 MARKETPLACE_SOURCE="${UNITARES_PLUGIN_SOURCE:-cirwel/unitares-governance-plugin}"
 MARKETPLACE_NAME="unitares-governance"
 PLUGIN_ID="unitares-governance@${MARKETPLACE_NAME}"
+HOOKS_PLUGIN_ID="unitares-hooks@${MARKETPLACE_NAME}"
 # Two sequential network steps must fit inside Claude Cloud's roughly five-minute
 # setup-script ceiling, with margin left for inspection and preflight probes.
+# The worst case is marketplace add, one install and one local enable.
 PLUGIN_COMMAND_TIMEOUT_SECONDS=120
 PLUGIN_INSPECTION_TIMEOUT_SECONDS=15
+# Enabling an installed plugin writes local settings only.
+PLUGIN_ENABLE_TIMEOUT_SECONDS=15
 # Claude clones GitHub owner/repo shorthand over SSH by default. Hosted cloud
 # containers have HTTPS GitHub access but no operator SSH key.
 export CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1
@@ -85,7 +91,8 @@ fi
 
 plugin_json=$(timeout "${PLUGIN_INSPECTION_TIMEOUT_SECONDS}" claude plugin list --json 2>/dev/null) \
   || plugin_json=""
-plugin_state=$(printf '%s' "${plugin_json}" | python3 -c '
+plugin_state() {
+  printf '%s' "${plugin_json}" | python3 -c '
 import json
 import sys
 
@@ -96,38 +103,54 @@ for plugin in json.load(sys.stdin):
         break
 else:
     print("missing")
-' "${PLUGIN_ID}" 2>/dev/null) || plugin_state="unknown"
+' "$1" 2>/dev/null || echo "unknown"
+}
+main_state=$(plugin_state "${PLUGIN_ID}")
+hooks_state=$(plugin_state "${HOOKS_PLUGIN_ID}")
 
-case "${plugin_state}" in
-  enabled)
-    if [ "${runtime_preflight}" -eq 1 ]; then
-      log "plugin ${PLUGIN_ID} reports enabled; this does not prove hooks loaded in this session"
-    else
-      log "plugin ${PLUGIN_ID} already installed and enabled for the session launch"
+for pair in "${PLUGIN_ID}:${main_state}" "${HOOKS_PLUGIN_ID}:${hooks_state}"; do
+  case "${pair##*:}" in
+    enabled|disabled|missing) ;;
+    *) finish "could not inspect plugin state — continuing without governance hooks." ;;
+  esac
+done
+
+if [ "${runtime_preflight}" -eq 1 ]; then
+  for pair in "${PLUGIN_ID}:${main_state}" "${HOOKS_PLUGIN_ID}:${hooks_state}"; do
+    id="${pair%:*}"
+    case "${pair##*:}" in
+      enabled) log "plugin ${id} reports enabled; this does not prove hooks loaded in this session" ;;
+      disabled) finish "plugin ${id} is disabled; enable it during setup and start a new cloud session before verifying hooks." ;;
+      missing) finish "plugin ${id} is missing; install it during setup and start a new cloud session before verifying hooks." ;;
+    esac
+  done
+else
+  # unitares-hooks declares unitares-governance as a dependency, so one install
+  # covers both when both are missing and keeps setup to two network steps.
+  if [ "${hooks_state}" = "missing" ]; then
+    log "installing ${HOOKS_PLUGIN_ID} (brings ${PLUGIN_ID})"
+    if ! timeout "${PLUGIN_COMMAND_TIMEOUT_SECONDS}" claude plugin install "${HOOKS_PLUGIN_ID}" 2>&1 | sed 's/^/  /'; then
+      finish "plugin install failed — continuing without governance hooks."
     fi
-    ;;
-  disabled)
-    if [ "${runtime_preflight}" -eq 1 ]; then
-      finish "plugin ${PLUGIN_ID} is disabled; enable it during setup and start a new cloud session before verifying hooks."
-    fi
-    log "enabling ${PLUGIN_ID}"
-    if ! timeout "${PLUGIN_COMMAND_TIMEOUT_SECONDS}" claude plugin enable "${PLUGIN_ID}" 2>&1 | sed 's/^/  /'; then
-      finish "plugin enable failed — continuing without governance hooks."
-    fi
-    ;;
-  missing)
-    if [ "${runtime_preflight}" -eq 1 ]; then
-      finish "plugin ${PLUGIN_ID} is missing; install it during setup and start a new cloud session before verifying hooks."
-    fi
+  elif [ "${main_state}" = "missing" ]; then
     log "installing ${PLUGIN_ID}"
     if ! timeout "${PLUGIN_COMMAND_TIMEOUT_SECONDS}" claude plugin install "${PLUGIN_ID}" 2>&1 | sed 's/^/  /'; then
       finish "plugin install failed — continuing without governance hooks."
     fi
-    ;;
-  *)
-    finish "could not inspect plugin state — continuing without governance hooks."
-    ;;
-esac
+  fi
+  for pair in "${PLUGIN_ID}:${main_state}" "${HOOKS_PLUGIN_ID}:${hooks_state}"; do
+    id="${pair%:*}"
+    case "${pair##*:}" in
+      enabled) log "plugin ${id} already installed and enabled for the session launch" ;;
+      disabled)
+        log "enabling ${id}"
+        if ! timeout "${PLUGIN_ENABLE_TIMEOUT_SECONDS}" claude plugin enable "${id}" 2>&1 | sed 's/^/  /'; then
+          finish "plugin enable failed — continuing without governance hooks."
+        fi
+        ;;
+    esac
+  done
+fi
 
 # --- preflight -----------------------------------------------------------
 #

@@ -15,8 +15,8 @@ class IdentityParams(AgentIdentityMixin):
     agent_uuid: Optional[str] = Field(
         default=None,
         description=(
-            "Rebind to a UUID you own; a bare UUID without continuity_token "
-            "is refused under strict identity. Errors if not found."
+            "Rebind to an owned UUID; bare UUID without continuity_token "
+            "is refused under strict identity. Errors if missing."
         ),
     )
     name: Optional[str] = Field(

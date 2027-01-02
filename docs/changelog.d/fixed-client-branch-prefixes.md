@@ -1,0 +1,1 @@
+- Automatic branch creation now uses the writing client or asks for an explicit prefix when the client is hidden. The PR owner audit and orphan-push guard cover all registered client branches, including Muse.

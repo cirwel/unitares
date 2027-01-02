@@ -2,7 +2,8 @@
 OAuth 2.1 Authorization Server Provider for unitares-governance.
 
 Implements the MCP SDK's OAuthAuthorizationServerProvider protocol.
-State lives in memory and, when a store is given (Redis in production), is
+State lives in memory and, when a store is given (PostgreSQL
+``core.oauth_state`` in production, with optional legacy Redis read-through), is
 written through so issued tokens and DCR registrations survive a restart: a
 connector signed in before a restart stays signed in after it. Authorization
 codes are short-lived, provider-signed envelopes, so abandoned authorization
@@ -68,6 +69,7 @@ class RefreshTokenEntry:
     #: Read by the SDK's token handler on every refresh grant; without it the
     #: grant raised AttributeError (HTTP 500) and no connector could refresh.
     expires_at: int | None = None
+    resource: str | None = None
 
     def is_expired(self, ttl: int = 604800) -> bool:
         return time.time() > self.created_at + ttl
@@ -82,12 +84,12 @@ logger = logging.getLogger(__name__)
 CLIENT_STATE_TTL = 30 * 86400
 PENDING_CLIENT_TTL = 10 * 60
 
-# Process-local OAuth state stays bounded even when Redis is unavailable.
-# Authorization codes are stateless signed envelopes, and live token caches
-# are bounded per client so one client's token churn cannot evict another's
-# live tokens. The dynamic-client cache has a separate global cap: Redis can
-# reload an issued client after eviction, while memory-only open enrollment
-# may require that client to register again. Evicting a dynamic client also
+# Process-local OAuth state stays bounded even when the durable store is
+# unavailable. Authorization codes are stateless signed envelopes, and live
+# token caches are bounded per client so one client's token churn cannot evict
+# another's live tokens. The dynamic-client cache has a separate global cap:
+# the durable store can reload an issued client after eviction, while
+# memory-only open enrollment may require that client to register again. Evicting a dynamic client also
 # drops its cached tokens. With a store, dynamic clients' cached tokens also
 # have a global cap (an evicted token reloads from the store on its next
 # use). Redeemed codes and used refresh-token digests from dynamic clients
@@ -183,6 +185,159 @@ class RedisOAuthStore(OAuthStateStore):
             return False
 
 
+class PostgresOAuthStore(OAuthStateStore):
+    """Durable OAuth state in PostgreSQL ``core.oauth_state`` with per-row TTLs.
+
+    Keys keep the provider's existing SHA-256 token digests (never raw tokens).
+    Every database operation forwards ``timeout=self._timeout`` to asyncpg AND
+    wraps the full acquire+query coroutine (including pool initialization) in
+    ``asyncio.wait_for(..., timeout=self._timeout)``; any DB error or timeout
+    fails soft to memory-only. No negative-lookup or extra L1 cache lives in
+    this store.
+
+    When ``fallback_redis`` is supplied for zero-disruption cutover:
+    - ``get()`` is pure read-through on a clean PostgreSQL miss: it checks
+      PostgreSQL first and reads from ``fallback_redis`` only when PostgreSQL
+      was reachable and returned ``None`` (never on PostgreSQL errors or
+      timeouts, so an unreachable PostgreSQL revocation marker cannot be
+      bypassed), without writing back to PostgreSQL.
+    - ``set()`` writes to PostgreSQL and best-effort clears any stale legacy
+      Redis copy once the PostgreSQL write lands (logging a warning if the
+      legacy cleanup fails).
+    - ``delete()`` deletes from PostgreSQL with ``RETURNING key`` and also
+      attempts ``fallback_redis.delete()``. If every requested key was present
+      and deleted in PostgreSQL (post-cutover keys), a legacy Redis outage does
+      not fail ``delete()``; if any requested key was absent from PostgreSQL
+      (possibly a pre-cutover legacy Redis-only key), both deletes must succeed
+      so a failed legacy Redis delete keeps the provider's consumed-refresh
+      guard active.
+    """
+
+    def __init__(
+        self,
+        timeout: float = 2.0,
+        fallback_redis: OAuthStateStore | None = None,
+    ):
+        self._timeout = timeout
+        self._fallback_redis = fallback_redis
+
+    def _db(self):
+        from src.db import get_db
+
+        return get_db()
+
+    async def _run_pg(self, op):
+        """Acquire a connection and execute ``op(conn)`` within ``self._timeout``."""
+        async def _inner():
+            db = self._db()
+            if db is None:
+                return None, False
+            async with db.acquire(timeout=self._timeout) as conn:
+                return await op(conn), True
+
+        return await asyncio.wait_for(_inner(), timeout=self._timeout)
+
+    async def _set_pg(self, key: str, value: str, ttl: int) -> bool:
+        if ttl <= 0:
+            return True
+        try:
+            _, ran = await self._run_pg(
+                lambda conn: conn.execute(
+                    "INSERT INTO core.oauth_state (key, value, expires_at, updated_at) "
+                    "VALUES ($1, $2, now() + ($3 * INTERVAL '1 second'), now()) "
+                    "ON CONFLICT (key) DO UPDATE SET "
+                    "value = EXCLUDED.value, "
+                    "expires_at = EXCLUDED.expires_at, "
+                    "updated_at = now()",
+                    key,
+                    value,
+                    int(ttl),
+                    timeout=self._timeout,
+                )
+            )
+            return ran
+        except Exception as exc:
+            logger.warning("OAuth Postgres store write failed (%s); state is memory-only", type(exc).__name__)
+            return False
+
+    async def get(self, key: str) -> str | None:
+        pg_ok = False
+        try:
+            val, ran = await self._run_pg(
+                lambda conn: conn.fetchval(
+                    "SELECT value FROM core.oauth_state "
+                    "WHERE key = $1 AND expires_at > now()",
+                    key,
+                    timeout=self._timeout,
+                )
+            )
+            pg_ok = ran
+            if val is not None:
+                return val
+        except Exception as exc:
+            logger.warning("OAuth Postgres store read failed (%s); using memory only", type(exc).__name__)
+
+        if not pg_ok or self._fallback_redis is None:
+            return None
+
+        try:
+            return await self._fallback_redis.get(key)
+        except Exception as exc:
+            logger.warning("OAuth fallback Redis read failed (%s)", type(exc).__name__)
+            return None
+
+    async def set(self, key: str, value: str, ttl: int) -> bool:
+        if ttl <= 0:
+            return True
+        ok = await self._set_pg(key, value, ttl)
+        if ok and self._fallback_redis is not None:
+            try:
+                if not await self._fallback_redis.delete(key):
+                    logger.warning("OAuth fallback Redis cleanup after write returned False")
+            except Exception as exc:
+                logger.warning("OAuth fallback Redis cleanup after write failed (%s)", type(exc).__name__)
+        return ok
+
+    async def delete(self, *keys: str) -> bool:
+        if not keys:
+            return True
+        unique_keys = list(dict.fromkeys(keys))
+        pg_ok = False
+        pg_deleted: set[str] = set()
+        try:
+            rows, ran = await self._run_pg(
+                lambda conn: conn.fetch(
+                    "DELETE FROM core.oauth_state WHERE key = ANY($1::text[]) RETURNING key",
+                    unique_keys,
+                    timeout=self._timeout,
+                )
+            )
+            pg_ok = ran
+            if ran and rows:
+                pg_deleted = {str(r["key"]) for r in rows}
+        except Exception as exc:
+            logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
+
+        missing_from_pg = [k for k in unique_keys if k not in pg_deleted]
+        redis_ok = True
+        if self._fallback_redis is not None:
+            try:
+                redis_ok = bool(await self._fallback_redis.delete(*unique_keys))
+            except Exception as exc:
+                redis_ok = False
+                if missing_from_pg:
+                    logger.warning("OAuth fallback Redis delete failed (%s)", type(exc).__name__)
+                else:
+                    logger.debug("OAuth fallback Redis cleanup failed (%s)", type(exc).__name__)
+            else:
+                if not redis_ok and not missing_from_pg:
+                    logger.debug("OAuth fallback Redis cleanup returned False for PostgreSQL-owned keys")
+
+        if not missing_from_pg:
+            return pg_ok
+        return pg_ok and redis_ok
+
+
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -215,7 +370,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
         max_refresh_tokens_total: int = DEFAULT_MAX_REFRESH_TOKENS_TOTAL,
         max_consumed_refresh_per_client: int = DEFAULT_MAX_CONSUMED_REFRESH_PER_CLIENT,
         max_consumed_refresh: int = DEFAULT_MAX_CONSUMED_REFRESH,
+        resource_url: str | None = None,
     ):
+        self.resource_url = resource_url
         self._secret = secret or secrets.token_hex(32)
         self._auth_code_secret = hmac.new(
             self._secret.encode(), secrets.token_bytes(32), hashlib.sha256
@@ -415,7 +572,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
             "redirect_uri_provided_explicitly": params.redirect_uri_provided_explicitly,
             "created_at": now,
             "expires_at": now + self._auth_code_ttl,
-            "resource": str(params.resource) if params.resource is not None else None,
+            # A client omitting the indicator requests this server's sole
+            # resource. Never infer an audience for an already-issued token.
+            "resource": str(params.resource) if params.resource is not None else self.resource_url,
         }
         encoded = base64.urlsafe_b64encode(
             json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
@@ -578,6 +737,7 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 "client_id": entry.client_id,
                 "scopes": list(entry.scopes),
                 "created_at": entry.created_at,
+                "resource": entry.resource,
             }),
             ttl,
         )
@@ -607,12 +767,13 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
         # A client that just got a token is in use; keep its registration.
         await self._persist_client(client)
 
-    def _new_refresh(self, token: str, client_id: str, scopes: list[str]) -> RefreshTokenEntry:
+    def _new_refresh(self, token: str, access: AccessToken) -> RefreshTokenEntry:
         now = time.time()
         return RefreshTokenEntry(
             token=token,
-            client_id=client_id,
-            scopes=scopes,
+            client_id=access.client_id,
+            scopes=access.scopes,
+            resource=access.resource,
             created_at=now,
             expires_at=int(now + self._refresh_token_ttl),
         )
@@ -739,9 +900,15 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 time.time() + PENDING_CLIENT_TTL
             )
 
+    def _matches_resource(self, resource: str | None) -> bool:
+        """Only a provider without a configured audience accepts unbound grants."""
+        return self.resource_url is None or resource == self.resource_url
+
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams,
     ) -> str:
+        if params.resource is not None and not self._matches_resource(params.resource):
+            raise AuthorizeError(error="invalid_request", error_description="Unknown MCP resource")
         managed = managed_client_id(client.client_id or "")
         if managed and await self.managed_connector(client.client_id) is None:
             raise AuthorizeError(error="unauthorized_client", error_description="connector is disabled or unavailable")
@@ -777,6 +944,8 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthCodeEntry,
     ) -> OAuthToken:
+        if not self._matches_resource(authorization_code.resource):
+            raise TokenError(error="invalid_grant", error_description="Wrong MCP resource")
         # Claim the code before minting anything, as exchange_refresh_token
         # claims its token: load_authorization_code only reads, so two
         # requests carrying the same code could both pass it. Whichever pops
@@ -800,9 +969,7 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
             resource=authorization_code.resource,
         )
 
-        refresh = self._new_refresh(
-            refresh_token_str, client.client_id, authorization_code.scopes or ["mcp:tools"]
-        )
+        refresh = self._new_refresh(refresh_token_str, access)
         await self._issued(
             client,
             access,
@@ -852,12 +1019,15 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                         scopes=list(data.get("scopes") or []),
                         created_at=created,
                         expires_at=int(created + self._refresh_token_ttl),
+                        resource=data.get("resource"),
                     )
                 except (ValueError, KeyError, TypeError):
                     return None
         if entry is None:
             return None
         if entry.client_id != client.client_id:
+            return None
+        if not self._matches_resource(entry.resource):
             return None
         if entry.is_expired(self._refresh_token_ttl) or await self._revoked_after(entry):
             self._refresh_tokens.pop(refresh_token, None)
@@ -878,6 +1048,8 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
         refresh_token: RefreshTokenEntry,
         scopes: list[str],
     ) -> OAuthToken:
+        if not self._matches_resource(refresh_token.resource):
+            raise TokenError(error="invalid_grant", error_description="Wrong MCP resource")
         # Claim before any await: load_refresh_token awaits the store, so two
         # requests with the same token can both pass it. Only the one that
         # records the digest as consumed proceeds; the other gets invalid_grant.
@@ -899,8 +1071,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 # This process refuses it (consumed set); another process, or
                 # this one after a restart, would not until it expires.
                 logger.error(
-                    "A used refresh token could NOT be deleted from the store; it "
-                    "stays redeemable after a restart until it expires"
+                    "A used refresh token could NOT be deleted from the durable store "
+                    "(PostgreSQL and/or legacy Redis); it stays redeemable after a "
+                    "restart until it expires"
                 )
 
         access_token_str = self._generate_token("at")
@@ -913,11 +1086,10 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
             client_id=client.client_id,
             scopes=effective_scopes,
             expires_at=expires_at,
+            resource=refresh_token.resource,
         )
 
-        refresh = self._new_refresh(
-            new_refresh_str, client.client_id, effective_scopes
-        )
+        refresh = self._new_refresh(new_refresh_str, access)
         await self._issued(
             client,
             access,
@@ -948,6 +1120,8 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                     return None
                 self._cache_access(entry)
         if entry is None:
+            return None
+        if not self._matches_resource(entry.resource):
             return None
         if entry.expires_at and entry.expires_at < int(time.time()):
             self._access_tokens.pop(token, None)
@@ -992,9 +1166,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 )
                 if not (marked and deleted):
                     logger.error(
-                        "OAuth revocation for a client did NOT reach the store; its "
-                        "persisted tokens stay valid until they expire or the "
-                        "revocation is repeated"
+                        "OAuth revocation for a client did NOT reach the store "
+                        "(PostgreSQL and/or legacy Redis); its persisted tokens stay "
+                        "valid until they expire or the revocation is repeated"
                     )
         elif isinstance(token, RefreshTokenEntry):
             self._refresh_tokens.pop(token.token, None)
@@ -1002,8 +1176,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 f"rt:{_digest(token.token)}"
             ):
                 logger.error(
-                    "OAuth refresh-token revocation did NOT reach the store; the "
-                    "token stays valid until it expires or is revoked again"
+                    "OAuth refresh-token revocation did NOT reach the store "
+                    "(PostgreSQL and/or legacy Redis); the token stays valid until "
+                    "it expires or is revoked again"
                 )
 
 

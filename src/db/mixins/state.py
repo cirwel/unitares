@@ -70,6 +70,127 @@ class StateMixin:
             )
         return [dict(row) for row in rows]
 
+    async def find_agent_state_id_for_checkpoint(
+        self,
+        conn,
+        checkpoint_uuid,
+        *,
+        identity_id: Optional[int] = None,
+    ) -> Optional[int]:
+        """Look up an existing state_id for a checkpoint on the caller's connection."""
+        if identity_id is not None:
+            state_id = await conn.fetchval(
+                """
+                SELECT state_id FROM core.agent_state
+                WHERE checkpoint_id = $1 AND identity_id = $2
+                LIMIT 1
+                """,
+                checkpoint_uuid,
+                identity_id,
+            )
+        else:
+            state_id = await conn.fetchval(
+                """
+                SELECT state_id FROM core.agent_state
+                WHERE checkpoint_id = $1
+                LIMIT 1
+                """,
+                checkpoint_uuid,
+            )
+        return int(state_id) if state_id is not None else None
+
+    async def insert_agent_state_in_tx(
+        self,
+        conn,
+        *,
+        identity_id: int,
+        entropy: float,
+        integrity: float,
+        void: float,
+        regime: str,
+        coherence: float,
+        state_json: Optional[Dict[str, Any]] = None,
+        risk_score: Optional[float] = None,
+        epistemic_class: Optional[str] = None,
+        checkpoint_id: Optional[str] = None,
+    ) -> int:
+        """Insert an assessed state row on the caller's connection/transaction.
+
+        Uses ``clock_timestamp()`` for ``recorded_at`` when ``checkpoint_id``
+        is present so concurrent transactions do not collide on
+        ``UNIQUE (identity_id, recorded_at)`` ahead of ``ON CONFLICT (checkpoint_id)``.
+        """
+        import asyncpg
+        import uuid as _uuid
+        from config.governance_config import GovernanceConfig
+
+        payload = dict(state_json or {})
+        if epistemic_class is not None:
+            payload.setdefault("epistemic_class", epistemic_class)
+        cp_uuid = _uuid.UUID(str(checkpoint_id)) if checkpoint_id is not None else None
+        # stability_index is omitted deliberately — retired in 20684dd1,
+        # made nullable by migration 058, so the column lands as NULL
+        # ("not measured") instead of a hardcoded float that reads as one.
+        if cp_uuid is not None:
+            for attempt in range(3):
+                try:
+                    # Nested transaction acts as a PostgreSQL SAVEPOINT inside
+                    # commit_checkpoint_assessment's outer transaction so a
+                    # recorded_at microsecond collision never poisons the outer
+                    # transaction with 25P02 InFailedSQLTransactionError.
+                    async with conn.transaction():
+                        state_id = await conn.fetchval(
+                            """
+                            INSERT INTO core.agent_state
+                                (identity_id, recorded_at, entropy, integrity, volatility, regime,
+                                 coherence, state_json, epoch, risk_score, epistemic_class,
+                                 checkpoint_id)
+                            VALUES (
+                                $1,
+                                clock_timestamp() + make_interval(secs => $12::double precision),
+                                $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+                            )
+                            ON CONFLICT (checkpoint_id) WHERE checkpoint_id IS NOT NULL DO NOTHING
+                            RETURNING state_id
+                            """,
+                            identity_id, entropy, integrity, void,  # void maps to volatility column
+                            regime, coherence, json.dumps(payload),
+                            GovernanceConfig.CURRENT_EPOCH,
+                            risk_score,
+                            epistemic_class,
+                            cp_uuid,
+                            attempt * 0.000001,
+                        )
+                    break
+                except asyncpg.UniqueViolationError:
+                    existing = await self.find_agent_state_id_for_checkpoint(
+                        conn, cp_uuid, identity_id=identity_id,
+                    )
+                    if existing is not None:
+                        return existing
+                    if attempt == 2:
+                        raise
+            if state_id is None:
+                state_id = await self.find_agent_state_id_for_checkpoint(
+                    conn, cp_uuid, identity_id=identity_id,
+                )
+            return state_id
+        state_id = await conn.fetchval(
+            """
+            INSERT INTO core.agent_state
+                (identity_id, entropy, integrity, volatility, regime,
+                 coherence, state_json, epoch, risk_score, epistemic_class)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            RETURNING state_id
+            """,
+            identity_id, entropy, integrity, void,  # void maps to volatility column
+            regime, coherence, json.dumps(payload),
+            GovernanceConfig.CURRENT_EPOCH,
+            risk_score,
+            epistemic_class,
+        )
+        return state_id
+
     async def record_agent_state(
         self,
         identity_id: int,
@@ -81,30 +202,78 @@ class StateMixin:
         state_json: Optional[Dict[str, Any]] = None,
         risk_score: Optional[float] = None,
         epistemic_class: Optional[str] = None,
+        checkpoint_id: Optional[str] = None,
     ) -> int:
-        from config.governance_config import GovernanceConfig
-        payload = dict(state_json or {})
-        if epistemic_class is not None:
-            payload.setdefault("epistemic_class", epistemic_class)
         async with self.acquire() as conn:
-            # stability_index is omitted deliberately — retired in 20684dd1,
-            # made nullable by migration 058, so the column lands as NULL
-            # ("not measured") instead of a hardcoded float that reads as one.
-            state_id = await conn.fetchval(
-                """
-                INSERT INTO core.agent_state
-                    (identity_id, entropy, integrity, volatility, regime,
-                     coherence, state_json, epoch, risk_score, epistemic_class)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                RETURNING state_id
-                """,
-                identity_id, entropy, integrity, void,  # void maps to volatility column
-                regime, coherence, json.dumps(payload),
-                GovernanceConfig.CURRENT_EPOCH,
-                risk_score,
-                epistemic_class,
+            return await self.insert_agent_state_in_tx(
+                conn,
+                identity_id=identity_id,
+                entropy=entropy,
+                integrity=integrity,
+                void=void,
+                regime=regime,
+                coherence=coherence,
+                state_json=state_json,
+                risk_score=risk_score,
+                epistemic_class=epistemic_class,
+                checkpoint_id=checkpoint_id,
             )
-            return state_id
+
+    async def count_agent_states(
+        self,
+        identity_id: int,
+        *,
+        exclude_synthetic: bool = True,
+    ) -> int:
+        """Count committed state rows for an identity in the current epoch."""
+        from config.governance_config import GovernanceConfig
+
+        synthetic_clause = "AND COALESCE(synthetic, false) = false" if exclude_synthetic else ""
+        async with self.acquire() as conn:
+            val = await conn.fetchval(
+                f"""
+                SELECT COUNT(*)
+                FROM core.agent_state
+                WHERE identity_id = $1 AND epoch = $2 {synthetic_clause}
+                """,
+                identity_id,
+                GovernanceConfig.CURRENT_EPOCH,
+            )
+            return int(val or 0)
+
+    async def get_agent_state_by_checkpoint_id(
+        self,
+        *,
+        identity_id: int,
+        checkpoint_id: str,
+        agent_id: str = "",
+    ) -> Optional[AgentStateRecord]:
+        """Look up the assessed state row linked to one checkpoint for one identity."""
+        import uuid as _uuid
+
+        cp_uuid = _uuid.UUID(str(checkpoint_id))
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT s.state_id, s.identity_id, $3::text AS agent_id, s.recorded_at,
+                       s.entropy, s.integrity, s.volatility,
+                       s.regime, s.coherence, s.state_json, s.epistemic_class,
+                       s.risk_score
+                FROM core.agent_state s
+                WHERE s.identity_id = $1
+                  AND s.checkpoint_id = $2
+                LIMIT 1
+                """,
+                identity_id,
+                cp_uuid,
+                str(agent_id or ""),
+            )
+            if not row:
+                return None
+            record = self._row_to_agent_state(row)
+            if row["risk_score"] is not None and record.state_json.get("risk_score") is None:
+                record.state_json["risk_score"] = float(row["risk_score"])
+            return record
 
     async def record_bootstrap_state(
         self,

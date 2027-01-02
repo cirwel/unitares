@@ -757,8 +757,24 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "Ask whether this check-in was already accepted, and accept nothing. "
             "Send the same content and idempotency_key as the original call. "
             "Returns its checkpoint with the recorded assessment status, or "
-            "CHECKPOINT_NOT_FOUND. No verdict is returned and no assessment runs."
+            "CHECKPOINT_NOT_FOUND. No verdict is returned and no assessment runs "
+            "(unless include_assessment_result=true is also set)."
         ),
+        json_schema_extra={
+            "brief": "Check receipt without accepting."
+        },
+    )
+    include_assessment_result: bool = Field(
+        default=False,
+        description=(
+            "With receipt_only=true, attach a read-only assessment_result "
+            "(verdict, action, risk_score, coherence, EISV, prediction_id) when "
+            "assessment completed, or pending status when still running. "
+            "Ignored when receipt_only is false."
+        ),
+        json_schema_extra={
+            "brief": "With receipt_only=true, attach assessment_result."
+        },
     )
     parameters: List[float] = Field(
         default_factory=list,
@@ -771,6 +787,9 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "coherence_loss, complexity_contribution]. declared coherence_loss "
             "is caller context, not the server's legacy C(V) field."
         ),
+        json_schema_extra={
+            "brief": "3-element drift signals (optional)."
+        },
     )
     response_text: Optional[str] = Field(
         default=None,
@@ -810,9 +829,8 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
         ),
         json_schema_extra={
             "brief": (
-                "Storage label for this row: agent_report (default), "
-                "substrate_observation (measured), substrate_interpretation "
-                "(derived), prediction (forward claim)."
+                "Row storage label: agent_report (default), "
+                "substrate_observation, substrate_interpretation, prediction."
             )
         },
     )
@@ -1501,6 +1519,18 @@ def council_host_ids(value: Any) -> Any:
     return value
 
 
+def council_models(value: Any) -> Any:
+    """consult's per-host models map, accepting JSON text on REST/use_tool."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("{"):
+            try:
+                return json.loads(stripped)
+            except ValueError:
+                return value
+    return value
+
+
 class ConsultParams(AgentIdentityMixin):
     """Bounded policy surface for advisory model consultation."""
 
@@ -1517,7 +1547,7 @@ class ConsultParams(AgentIdentityMixin):
             "hosts require cloud_allowed; allow_degraded must be false. No peer "
             "or local fallback occurs when a host is pinned."
         ),
-        json_schema_extra={"brief": "Pin a host; omitted effort follows it. External needs cloud_allowed; no fallback."},
+        json_schema_extra={"brief": "Pin one host; effort follows it."},
     )
     # No size bounds here: the handler refuses a wrong size with the valid
     # host ids and a recovery, which a schema error cannot carry.
@@ -1525,13 +1555,14 @@ class ConsultParams(AgentIdentityMixin):
         None,
         description=(
             "Ask 2 or 3 distinct CLI hosts (claude:host-adapter, "
-            "codex:host-adapter, antigravity:host-adapter, hermes:host-adapter) "
+            "codex:host-adapter, antigravity:host-adapter, hermes:host-adapter, "
+            "muse:host-adapter, grok:host-adapter, opencode:host-adapter) "
             "the same brief in parallel; each answer comes back separately under "
             "members, with its own audit record. Needs cloud_allowed; effort is "
             "thorough, allow_degraded false, and host_id unset. Nothing combines "
             "the answers. No fallback or same-family exclusion: you choose the hosts."
         ),
-        json_schema_extra={"brief": "Ask 2-3 CLI hosts at once; needs cloud_allowed."},
+        json_schema_extra={"brief": "2-3 CLI hosts in parallel; needs cloud_allowed."},
     )
 
     brief: str = Field(
@@ -1543,6 +1574,7 @@ class ConsultParams(AgentIdentityMixin):
             "project_dir the host is sent only this text, not your files or local "
             "paths: paste the relevant file contents or diff."
         ),
+        json_schema_extra={"brief": "Question and material to judge."},
     )
     project_dir: Optional[str] = Field(
         None,
@@ -1555,23 +1587,48 @@ class ConsultParams(AgentIdentityMixin):
             ".unitares can go to the provider, so omit it unless the question "
             "needs the code. Git history is not readable: paste the diff. Needs "
             "thorough effort, cloud_allowed, no allow_degraded, and a caller on "
-            "the server's machine. In host_ids, antigravity answers from the brief."
+            "the server's machine. In host_ids, antigravity, hermes, muse, "
+            "grok and opencode answer from the brief."
         ),
-        json_schema_extra={"brief": "Let claude/codex hosts read one operator-listed project."},
+        json_schema_extra={"brief": "Listed project for claude/codex."},
     )
     model: Optional[str] = Field(
         None,
         min_length=1,
         max_length=200,
         description=(
-            "Standard lane only: the local model to use, one of the models "
-            "list_inference_hosts reports for ollama:local. A model the endpoint "
-            "does not list is refused (MODEL_NOT_SERVED). Naming one routes the "
-            "call to the configured endpoint (no Hugging Face fallback); privacy "
-            "still applies. Omitted: the operator's UNITARES_MODEL_ID, else the "
-            "sole served model at an explicitly configured UNITARES_MODEL_BASE_URL."
+            "Model for the local standard lane (a model list_inference_hosts "
+            "reports for ollama:local; unlisted IDs fail with MODEL_NOT_SERVED) "
+            "or for a pinned thorough CLI host_id within that host's own model "
+            "family (opencode:host-adapter stays pinned to the operator's free "
+            "DeepSeek model). Refused on hf:router, automatic thorough calls "
+            "without host_id, and host_ids (use models for host_ids)."
         ),
-        json_schema_extra={"brief": "Standard lane: a model ollama:local lists."},
+        json_schema_extra={"brief": "Model for local or pinned CLI host."},
+    )
+    models: Optional[Dict[str, str]] = Field(
+        None,
+        description=(
+            "Per-host model overrides for host_ids calls, mapping each chosen "
+            "host_id to a model within that host's own model family "
+            "(opencode:host-adapter stays pinned to the operator's free DeepSeek "
+            "model). Keys must appear in host_ids; omitted hosts use their "
+            "defaults. Refused without host_ids or alongside model."
+        ),
+        json_schema_extra={"brief": "host_ids {host_id: model} map."},
+    )
+    timeout_s: Optional[int] = Field(
+        None,
+        ge=5,
+        le=420,
+        description=(
+            "Optional per-attempt wait cap in seconds (5-420). Omitted uses "
+            "the lane default (provider timeout for standard; 240s for thorough, "
+            "360s with project_dir or antigravity:host-adapter). Use a smaller "
+            "value (e.g. 45) when your MCP client enforces a shorter tool "
+            "timeout so the server returns a structured timeout with execution_id."
+        ),
+        json_schema_extra={"brief": "Optional wait cap in seconds (5-420)."},
     )
     purpose: Literal["answer", "critique", "summarize", "generate"] = Field(
         "answer",
@@ -1579,6 +1636,7 @@ class ConsultParams(AgentIdentityMixin):
             "Desired advisory operation. critique remains model advice, not a "
             "governed peer-review verdict."
         ),
+        json_schema_extra={"brief": "Advisory mode (never a verdict)."},
     )
     effort: Literal["standard", "thorough"] = Field(
         # host_id and host_ids are declared first, so they are validated before
@@ -1591,6 +1649,9 @@ class ConsultParams(AgentIdentityMixin):
                 "codex:host-adapter",
                 "antigravity:host-adapter",
                 "hermes:host-adapter",
+                "muse:host-adapter",
+                "grok:host-adapter",
+                "opencode:host-adapter",
             ) else "standard"
         ),
         description=(
@@ -1599,7 +1660,7 @@ class ConsultParams(AgentIdentityMixin):
             "standard uses HTTP inference; thorough uses the operator-authorized CLI lane. "
             "An explicit value must match the selected host. Neither is a latency SLA."
         ),
-        json_schema_extra={"brief": "Omit: thorough for a CLI host_id or host_ids, else standard. Explicit effort must match."},
+        json_schema_extra={"brief": "Omit: thorough for host_ids/CLI, else standard."},
     )
     privacy: Literal["local", "cloud_allowed"] = Field(
         "local",
@@ -1607,6 +1668,7 @@ class ConsultParams(AgentIdentityMixin):
             "local confines routing to the configured local inference service; "
             "cloud_allowed permits, but does not require, external processing."
         ),
+        json_schema_extra={"brief": "local (default) or cloud_allowed."},
     )
     allow_degraded: bool = Field(
         False,
@@ -1614,6 +1676,7 @@ class ConsultParams(AgentIdentityMixin):
             "Allow thorough effort to fall back to standard local inference. "
             "This never weakens the requested privacy policy."
         ),
+        json_schema_extra={"brief": "Allow fallback to standard local."},
     )
     response_mode: Literal["compact", "full"] = Field(
         "compact",
@@ -1621,12 +1684,28 @@ class ConsultParams(AgentIdentityMixin):
             "compact returns the advisory result and policy outcome; full adds "
             "a single diagnostics object with route and inference provenance."
         ),
+        json_schema_extra={"brief": "compact (default) or full."},
     )
 
     @field_validator("host_ids", mode="before")
     @classmethod
     def host_ids_from_json_text(cls, value: Any) -> Any:
         return council_host_ids(value)
+
+    @field_validator("models", mode="before")
+    @classmethod
+    def models_from_json_text(cls, value: Any) -> Any:
+        return council_models(value)
+
+    @field_validator("model")
+    @classmethod
+    def model_must_not_be_blank(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("model must contain non-whitespace text")
+        return normalized
 
     @field_validator("brief")
     @classmethod
@@ -1651,7 +1730,8 @@ class ListInferenceHostsParams(AgentIdentityMixin):
         None,
         description=(
             "Optional provider kind filter, e.g. ollama, hf, codex_host_adapter, "
-            "claude_host_adapter, antigravity_host_adapter, hermes_host_adapter."
+            "claude_host_adapter, antigravity_host_adapter, hermes_host_adapter, "
+            "muse_host_adapter, grok_host_adapter, opencode_host_adapter."
         ),
     )
 

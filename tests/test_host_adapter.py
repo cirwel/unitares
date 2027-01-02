@@ -688,10 +688,10 @@ def test_every_host_adapter_is_agent_callable(monkeypatch):
             assert hosts[host_id]["accepts_host_id_from"] == ["delegate_inference", "consult"]
             assert hosts[host_id]["implementation_status"] == "active"
 
-    # The synchronous hosts are the ones call_model can actually serve.
+    # The synchronous hosts are served by consult (call_model was pruned in 4.0.0).
     hosts = {h["host_id"]: h for h in reg.list_inference_hosts(include_unconfigured=True)}
-    assert hosts["ollama:local"]["accepts_host_id_from"] == ["call_model", "consult"]
-    assert hosts["hf:router"]["accepts_host_id_from"] == ["call_model", "consult"]
+    assert hosts["ollama:local"]["accepts_host_id_from"] == ["consult"]
+    assert hosts["hf:router"]["accepts_host_id_from"] == ["consult"]
 
 
 def test_codex_model_request_is_passed_to_the_cli(monkeypatch):
@@ -785,6 +785,8 @@ def test_spawn_spec_neutralises_console_api_credentials(monkeypatch):
     assert env["ANTHROPIC_API_KEY"] == ""
     assert env["ANTHROPIC_AUTH_TOKEN"] == ""
     assert env["OPENAI_API_KEY"] == ""
+    assert env["XAI_API_KEY"] == ""
+    assert env["CURSOR_API_KEY"] == ""
 
 
 def test_codex_spawn_spec_enables_instrumented_client_and_records_selection(monkeypatch):
@@ -891,6 +893,25 @@ def test_invoke_antigravity_happy_path(monkeypatch):
     assert prov["model_used"] is None
     assert prov["antigravity_resumes"] == {"denied": 1}
     assert prov["provider_thread_id"] == "c-1"
+    # No pin in the envelope (an older client): nothing to credit.
+    assert prov["model_reporting_status"] == "unavailable_from_antigravity_json"
+
+
+@pytest.mark.parametrize("fields, requested, status", [
+    ({"status": "SUCCESS", "model_pinned": "gemini-4-neon-high"},
+     "gemini-4-neon-high", "pinned_model_accepted"),
+    # A fallback to agy's unnamed default carries no pin.
+    ({"status": "SUCCESS", "model_pinned": None}, None, "unavailable_from_antigravity_json"),
+    ({"status": "ERROR", "model_pinned": "gemini-4-neon-high", "error": "quota"},
+     "gemini-4-neon-high", "unavailable_from_antigravity_json"),
+])
+def test_antigravity_credits_only_a_pin_a_completed_run_kept(fields, requested, status):
+    answer = {"schema": "unitares.terminal_answer.v1", "status": "complete", "answer": "hi"}
+    _, meta = ha._extract_antigravity_result(
+        [_agy_envelope(response=json.dumps(answer), **fields)])
+    assert meta.get("model_requested") == requested
+    assert meta["model_reporting_status"] == status
+    assert meta["model_used"] is None and meta["models_used"] == []
 
 
 def test_invoke_antigravity_client_error_fails_even_on_a_valid_envelope(monkeypatch):
@@ -908,6 +929,43 @@ def test_invoke_antigravity_client_error_fails_even_on_a_valid_envelope(monkeypa
     r = _run(ha.invoke_host_adapter("antigravity:host-adapter", "q", timeout_s=5))
     assert r["ok"] is False
     assert r["error"] == "Antigravity CLI reported: output limit not recovered after 1 resume(s)"
+
+
+@pytest.mark.parametrize("answer, exit_status", [
+    # agy said SUCCESS, but the model's answer was not complete.
+    ({"schema": "unitares.terminal_answer.v1", "status": "incomplete", "answer": "x"}, 0),
+    # A complete answer from a command that still exited nonzero.
+    ({"schema": "unitares.terminal_answer.v1", "status": "complete", "answer": "x"}, 1),
+])
+def test_invoke_antigravity_failed_delivery_never_credits_its_pin(monkeypatch, answer, exit_status):
+    _enable(monkeypatch)
+    _patch_httpx(monkeypatch, [
+        _FakeResp(201, {"execution_id": "ex-agy"}),
+        _FakeResp(200, {"result": {"exit_status": exit_status, "output": [
+            _agy_envelope(status="SUCCESS", response=json.dumps(answer),
+                          model_pinned="gemini-4-neon-high"),
+        ]}}),
+    ])
+    r = _run(ha.invoke_host_adapter("antigravity:host-adapter", "q", timeout_s=5))
+    assert r["ok"] is False
+    assert r["provenance"]["model_reporting_status"] == "unavailable_from_antigravity_json"
+
+
+def test_invoke_antigravity_complete_answer_credits_its_pin(monkeypatch):
+    _enable(monkeypatch)
+    answer = {"schema": "unitares.terminal_answer.v1", "status": "complete", "answer": "hi"}
+    _patch_httpx(monkeypatch, [
+        _FakeResp(201, {"execution_id": "ex-agy"}),
+        _FakeResp(200, {"result": {"exit_status": 0, "output": [
+            _agy_envelope(status="SUCCESS", response=json.dumps(answer),
+                          model_pinned="gemini-4-neon-high"),
+        ]}}),
+    ])
+    r = _run(ha.invoke_host_adapter("antigravity:host-adapter", "q", timeout_s=5))
+    assert r["ok"] is True
+    assert r["provenance"]["model_requested"] == "gemini-4-neon-high"
+    assert r["provenance"]["model_reporting_status"] == "pinned_model_accepted"
+    assert r["provenance"]["model_substitution_status"] == "unobservable"
 
 
 def test_invoke_antigravity_without_an_envelope_fails_closed(monkeypatch):
@@ -1183,7 +1241,9 @@ def test_host_profiles_match_the_generator():
     document = generator.build_profiles(
         repo_root="/opt/unitares", python="/usr/bin/python3", user="op",
         claude_cli="/usr/bin/claude", codex_cli="/usr/bin/codex",
-        antigravity_cli="/usr/bin/agy", hermes_cli="/usr/bin/hermes")
+        antigravity_cli="/usr/bin/agy", hermes_cli="/usr/bin/hermes",
+        muse_cli="/usr/bin/muse", grok_cli="/usr/bin/python3",
+        opencode_cli="/usr/bin/opencode")
 
     for host_id, name in ha._HOST_PROFILES.items():
         declared = document["profiles"][name]["vars"]

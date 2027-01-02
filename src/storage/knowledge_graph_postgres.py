@@ -254,8 +254,47 @@ class KnowledgeGraphPostgres:
         )
         return [self._dict_to_discovery(r) for r in rows]
 
+    async def _embedding_column_type(self, conn: Any, table: str) -> str:
+        """Detect whether ``table.embedding`` uses ``vector`` or ``real[]``.
+
+        Returns ``"vector"``, ``"real[]"``, or ``"none"`` (table/column missing).
+        Falls back to ``"vector"`` without caching when running against minimal
+        unit-test mocks that do not stub ``conn.fetchval`` for catalog queries.
+        """
+        cache = getattr(self, "_embedding_column_type_cache", None)
+        if cache is None:
+            cache = {}
+            self._embedding_column_type_cache = cache
+        if table in cache:
+            return cache[table]
+        try:
+            typname = await conn.fetchval(
+                """
+                SELECT t.typname
+                FROM pg_attribute a
+                JOIN pg_type t ON t.oid = a.atttypid
+                WHERE a.attrelid = to_regclass($1)
+                  AND a.attname = 'embedding'
+                  AND NOT a.attisdropped
+                """,
+                table,
+            )
+        except Exception:
+            return "vector"
+        if typname is None:
+            return "none"
+        if not isinstance(typname, str):
+            return "vector"
+        if typname == "vector":
+            cache[table] = "vector"
+            return "vector"
+        if typname in ("_float4", "_float8", "real[]", "float4[]"):
+            cache[table] = "real[]"
+            return "real[]"
+        return "vector"
+
     async def _pgvector_available(self) -> bool:
-        """Check if pgvector extension and the active embeddings table exist."""
+        """Check if the active embeddings table exists (pgvector ``vector`` or plain PG ``real[]``)."""
         if getattr(self, "_pgvector_available_cached", None) is True:
             return True
         if time.monotonic() < getattr(self, "_pgvector_unavailable_until", 0.0):
@@ -269,31 +308,19 @@ class KnowledgeGraphPostgres:
             from src.embeddings import get_active_table_name
 
             qualified = get_active_table_name()
-            schema, _, table = qualified.partition(".")
             async with db.acquire() as conn:
-                ext_exists = await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
-                )
-                if not ext_exists:
-                    self._pgvector_available_cached = False
-                    self._pgvector_unavailable_until = (
-                        time.monotonic() + self._PGVECTOR_NEGATIVE_CACHE_TTL_SECONDS
+                col_type = await self._embedding_column_type(conn, qualified)
+                if col_type == "vector":
+                    ext_exists = await conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
                     )
-                    return False
+                    available = bool(ext_exists)
+                elif col_type == "real[]":
+                    available = True
+                else:
+                    available = False
 
-                table_exists = bool(
-                    await conn.fetchval(
-                        """
-                        SELECT EXISTS (
-                            SELECT 1 FROM information_schema.tables
-                            WHERE table_schema = $1 AND table_name = $2
-                        )
-                        """,
-                        schema,
-                        table,
-                    )
-                )
-                if table_exists:
+                if available:
                     self._pgvector_available_cached = True
                     self._pgvector_unavailable_until = 0.0
                 else:
@@ -301,9 +328,9 @@ class KnowledgeGraphPostgres:
                     self._pgvector_unavailable_until = (
                         time.monotonic() + self._PGVECTOR_NEGATIVE_CACHE_TTL_SECONDS
                     )
-                return table_exists
+                return available
         except Exception as e:
-            logger.debug(f"pgvector check failed: {e}")
+            logger.debug(f"embeddings table check failed: {e}")
             return False
 
     async def _pgvector_search(
@@ -317,63 +344,118 @@ class KnowledgeGraphPostgres:
         created_before: Optional[datetime] = None,
         filters: Optional[Dict[str, Any]] = None,
     ) -> List[tuple[str, float]]:
-        """Search using pgvector's cosine distance over the active embeddings table."""
+        """Search over the active embeddings table (pgvector HNSW or plain PG ``real[]``)."""
         from src.embeddings import get_active_table_name
 
         db = await self._get_db()
         table = get_active_table_name()
-        embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
-
-        params: List[Any] = [embedding_str, min_similarity]
-        inner_conditions = []
-        if tags:
-            from src.knowledge_graph import normalize_tags
-
-            params.append(normalize_tags(tags))
-            inner_conditions.append(f"d.tags && ${len(params)}")
-        if created_after:
-            params.append(created_after)
-            inner_conditions.append(f"d.created_at > ${len(params)}")
-        if created_before:
-            params.append(created_before)
-            inner_conditions.append(f"d.created_at < ${len(params)}")
-        effective_filters = filters or {}
-        effective_agent_id = effective_filters.get("agent_id") or agent_id
-        if effective_agent_id:
-            params.append(effective_agent_id)
-            inner_conditions.append(f"d.agent_id = ${len(params)}")
-        for column in ("type", "severity", "status"):
-            value = effective_filters.get(column)
-            if value:
-                params.append(value)
-                inner_conditions.append(f"d.{column} = ${len(params)}")
-        exclusion_conditions = []
-        if not effective_filters.get("status"):
-            if effective_filters.get("exclude_archived"):
-                exclusion_conditions.append("d.status IS DISTINCT FROM 'archived'")
-            if effective_filters.get("exclude_cold"):
-                exclusion_conditions.append("d.status IS DISTINCT FROM 'cold'")
-        has_filter_join = bool(inner_conditions or exclusion_conditions)
-        all_join = inner_conditions + exclusion_conditions
-        if all_join:
-            tag_join = (
-                f"INNER JOIN {_DISCOVERIES_TABLE} d ON d.id = de.discovery_id AND "
-                + " AND ".join(all_join)
-            )
-        else:
-            tag_join = f"INNER JOIN {_DISCOVERIES_TABLE} d ON d.id = de.discovery_id"
-        params.append(limit)
-        sql = f"""
-            SELECT de.discovery_id, (1 - (de.embedding <=> $1::vector)) AS similarity
-            FROM {table} de
-            {tag_join}
-            WHERE de.embedding IS NOT NULL
-              AND (1 - (de.embedding <=> $1::vector)) >= $2
-            ORDER BY de.embedding <=> $1::vector
-            LIMIT ${len(params)}
-        """
 
         async with db.acquire() as conn:
+            col_type = await self._embedding_column_type(conn, table)
+            use_array = col_type == "real[]"
+
+            params: List[Any] = (
+                []
+                if use_array
+                else [
+                    "[" + ",".join(str(x) for x in query_embedding) + "]",
+                    min_similarity,
+                ]
+            )
+            inner_conditions = []
+            if tags:
+                from src.knowledge_graph import normalize_tags
+
+                params.append(normalize_tags(tags))
+                inner_conditions.append(f"d.tags && ${len(params)}")
+            if created_after:
+                params.append(created_after)
+                inner_conditions.append(f"d.created_at > ${len(params)}")
+            if created_before:
+                params.append(created_before)
+                inner_conditions.append(f"d.created_at < ${len(params)}")
+            effective_filters = filters or {}
+            effective_agent_id = effective_filters.get("agent_id") or agent_id
+            if effective_agent_id:
+                params.append(effective_agent_id)
+                inner_conditions.append(f"d.agent_id = ${len(params)}")
+            for column in ("type", "severity", "status"):
+                value = effective_filters.get(column)
+                if value:
+                    params.append(value)
+                    inner_conditions.append(f"d.{column} = ${len(params)}")
+            exclusion_conditions = []
+            if not effective_filters.get("status"):
+                if effective_filters.get("exclude_archived"):
+                    exclusion_conditions.append("d.status IS DISTINCT FROM 'archived'")
+                if effective_filters.get("exclude_cold"):
+                    exclusion_conditions.append("d.status IS DISTINCT FROM 'cold'")
+            has_filter_join = bool(inner_conditions or exclusion_conditions)
+            all_join = inner_conditions + exclusion_conditions
+            if all_join:
+                tag_join = (
+                    f"INNER JOIN {_DISCOVERIES_TABLE} d ON d.id = de.discovery_id AND "
+                    + " AND ".join(all_join)
+                )
+            else:
+                tag_join = f"INNER JOIN {_DISCOVERIES_TABLE} d ON d.id = de.discovery_id"
+
+            if use_array:
+                # Fallback path executed ONLY when pure-NumPy local search
+                # (UNITARES_EMBEDDING_RUNTIME=numpy, the default across all
+                # install surfaces) is disabled (e.g. sentence-transformers)
+                # AND pgvector is absent (embedding column is real[]).
+                # Performs an O(N) brute-force scan in Python; for large
+                # corpora, enable pgvector HNSW or use the default pure-NumPy
+                # local search (KnowledgeGraphLocalSearch) which caches vectors
+                # in memory and refreshes metadata on a throttled interval.
+                import numpy as np
+
+                rows = await conn.fetch(
+                    f"""
+                    SELECT de.discovery_id, de.embedding
+                    FROM {table} de
+                    {tag_join}
+                    WHERE de.embedding IS NOT NULL
+                    """,
+                    *params,
+                )
+                q = np.asarray(query_embedding, dtype=np.float32)
+                q_norm = float(np.linalg.norm(q))
+                if q.size == 0 or q_norm == 0.0:
+                    return []
+                q = q / q_norm
+                scored: List[tuple[str, float]] = []
+                for row in rows:
+                    raw = row["embedding"]
+                    if raw is None:
+                        continue
+                    if isinstance(raw, str):
+                        vec = np.fromstring(raw.strip("[]"), sep=",", dtype=np.float32)
+                    else:
+                        vec = np.asarray(raw, dtype=np.float32)
+                    if vec.size != q.size:
+                        continue
+                    v_norm = float(np.linalg.norm(vec))
+                    if v_norm == 0.0:
+                        continue
+                    sim = float(np.dot(q, vec) / v_norm)
+                    if sim >= min_similarity:
+                        scored.append((row["discovery_id"], sim))
+                scored.sort(key=lambda item: item[1], reverse=True)
+                return scored[:limit]
+
+            params.append(limit)
+            sql = f"""
+                SELECT de.discovery_id, (1 - (de.embedding <=> $1::vector)) AS similarity
+                FROM {table} de
+                {tag_join}
+                WHERE de.embedding IS NOT NULL
+                  AND (1 - (de.embedding <=> $1::vector)) >= $2
+                ORDER BY de.embedding <=> $1::vector
+                LIMIT ${len(params)}
+            """
+
             if has_filter_join:
                 async with conn.transaction():
                     await conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
@@ -389,27 +471,33 @@ class KnowledgeGraphPostgres:
         failure_level: int = logging.WARNING,
         failure_hint: str = _BACKFILL_MISSING_HINT,
     ) -> None:
-        """Store embedding in the active pgvector table."""
+        """Store embedding in the active embeddings table (``vector`` or ``real[]``)."""
         from src.embeddings import get_active_table_name, get_embeddings_service
 
         db = await self._get_db()
         table = get_active_table_name()
         svc = await get_embeddings_service()
         model_name = svc.model_name
-        embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
         try:
             async with db.acquire() as conn:
+                col_type = await self._embedding_column_type(conn, table)
+                if col_type == "real[]":
+                    embed_param: Any = [float(x) for x in embedding]
+                    cast = "$2::real[]"
+                else:
+                    embed_param = "[" + ",".join(str(x) for x in embedding) + "]"
+                    cast = "$2::vector"
                 await conn.execute(
                     f"""
                     INSERT INTO {table} (discovery_id, embedding, model_name)
-                    VALUES ($1, $2::vector, $3)
+                    VALUES ($1, {cast}, $3)
                     ON CONFLICT (discovery_id) DO UPDATE SET
                         embedding = EXCLUDED.embedding,
                         model_name = EXCLUDED.model_name,
                         updated_at = now()
                     """,
                     discovery_id,
-                    embedding_str,
+                    embed_param,
                     model_name,
                 )
         except Exception as e:
@@ -1021,6 +1109,26 @@ class KnowledgeGraphPostgres:
             self._schedule_embedding_refresh(old_id)
         return result
 
+    async def resolve_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve corrections with conflict/target-hash metadata, raising on DB failure."""
+        if not discovery_ids:
+            return {}
+        db = await self._get_db()
+        return await db.kg_resolve_corrections(discovery_ids)
+
+    async def resolve_superseded_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve supersession chains with conflict/dead-end metadata, raising on DB failure."""
+        if not discovery_ids:
+            return {}
+        db = await self._get_db()
+        return await db.kg_resolve_supersession(discovery_ids)
+
     async def get_corrected_by(
         self,
         discovery_ids: List[str],
@@ -1102,6 +1210,10 @@ class KnowledgeGraphPostgres:
                 set_clauses.append(f"closure_evidence = ${param_idx}")
                 params.append(closure_evidence_to_json(value))
                 param_idx += 1
+            elif key == "provenance":
+                set_clauses.append(f"provenance = ${param_idx}::jsonb")
+                params.append(json.dumps(value) if value is not None else None)
+                param_idx += 1
 
         self._last_update_error = None
         if not set_clauses and not superseded_by:
@@ -1128,6 +1240,18 @@ class KnowledgeGraphPostgres:
                     [(discovery_id, tag) for tag in normalized_tags],
                 )
 
+        reopening_to_open = updates.get("status") == "open"
+        retire_supersedes_sql = """
+            UPDATE knowledge.discovery_edges
+            SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                'inactive_on_reopen', true,
+                'reopened_at', now()::text,
+                'reopened_by', COALESCE($2::text, 'unknown')
+            )
+            WHERE dst_id = $1
+              AND edge_type = 'supersedes'
+              AND NOT COALESCE((metadata->>'inactive_on_reopen')::boolean, false)
+        """
         if not actor and not superseded_by and normalized_tags is None:
             query = f"""
                 UPDATE knowledge.discoveries
@@ -1136,7 +1260,16 @@ class KnowledgeGraphPostgres:
                 RETURNING id
             """
             async with db.acquire() as conn:
-                result = await conn.fetchval(query, *params)
+                if reopening_to_open and hasattr(conn, "transaction"):
+                    async with conn.transaction():
+                        await acquire_supersedes_advisory_lock(conn)
+                        result = await conn.fetchval(query, *params)
+                        if result is not None:
+                            await conn.execute(retire_supersedes_sql, discovery_id, actor)
+                else:
+                    result = await conn.fetchval(query, *params)
+                    if result is not None and reopening_to_open and hasattr(conn, "execute"):
+                        await conn.execute(retire_supersedes_sql, discovery_id, actor)
             if result is not None and ("summary" in updates or "details" in updates):
                 self._schedule_embedding_refresh(discovery_id)
             return result is not None
@@ -1144,7 +1277,7 @@ class KnowledgeGraphPostgres:
         try:
             async with db.acquire() as conn:
                 async with conn.transaction():
-                    if superseded_by:
+                    if superseded_by or reopening_to_open:
                         await acquire_supersedes_advisory_lock(conn)
                     if set_clauses:
                         query = f"""
@@ -1159,6 +1292,8 @@ class KnowledgeGraphPostgres:
                         if result is None:
                             return False
                     await _sync_tags_in_tx(conn)
+                    if reopening_to_open:
+                        await conn.execute(retire_supersedes_sql, discovery_id, actor)
                     if superseded_by:
                         await insert_supersedes_edge_or_raise(
                             db, conn, superseded_by, discovery_id
@@ -1321,7 +1456,7 @@ class KnowledgeGraphPostgres:
 
             covered_clauses = list(clauses)
             covered_params = list(params)
-            if local_embedding_model.local_runtime_selected():
+            if local_embedding_model.local_runtime_active():
                 embed_table = "core.discovery_embeddings"
                 covered_params.append(local_embedding_model.VECTOR_LABEL)
                 covered_clauses.append(
@@ -1350,7 +1485,7 @@ class KnowledgeGraphPostgres:
                 "ratio": ratio,
                 "active_table": embed_table,
             }
-            if local_embedding_model.local_runtime_selected():
+            if local_embedding_model.local_runtime_active():
                 embedding_coverage["model_name"] = local_embedding_model.VECTOR_LABEL
         except Exception as exc:
             logger.debug(f"embedding coverage probe failed: {exc}")

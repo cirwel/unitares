@@ -2,8 +2,8 @@
 
 Exposes what the server can route today: the synchronous local hosts (Ollama, HF
 via ``call_model``) plus the strong-heterogeneous subscription-CLI hosts (Codex,
-Claude, Antigravity) served ASYNCHRONOUSLY via the agent-orchestrator
-(``host_adapter.py``).
+Claude, Antigravity, Hermes, Muse, Grok, OpenCode) served ASYNCHRONOUSLY via the
+agent-orchestrator (``host_adapter.py``).
 It does not store credentials; availability is probed live (socket / resolved CLI /
 opt-in flag). The strong hosts are an operator extension (the agent
 orchestrator, not started by the default install), gated by
@@ -25,8 +25,8 @@ implementation status in the same change.
 about traffic. This registry does not see all inference: ``llm_delegation.py``
 opens the Ollama endpoint directly for the dialectic, knowledge-synthesis, and
 check-in-coaching paths, none of which take a ``host_id`` or consult this
-module. So ``ollama:local`` carries ``["call_model", "consult"]`` — the tools that will
-accept it as an argument — and that is not a claim that ``call_model`` is the
+module. So ``ollama:local`` carries ``["consult"]`` — the tool that will
+accept it as an argument — and that is not a claim that ``consult`` is the
 only code reaching Ollama. Do not "fix" it to enumerate those callers; that
 would answer a question no caller of this registry is asking.
 """
@@ -256,17 +256,39 @@ def _local_models(configured: str) -> list[str]:
     return [configured] if configured else []
 
 
-def _static_hosts() -> list[InferenceHost]:
+def _host_needed(
+    host_id: str,
+    provider_kind: str,
+    *,
+    only: str | None,
+    kind: str | None,
+) -> bool:
+    """Whether this registry read needs the named host's live probes."""
+    if only is not None and host_id != only:
+        return False
+    if kind and provider_kind != kind:
+        return False
+    return True
+
+
+def _static_hosts(
+    *,
+    only: str | None = None,
+    provider_kind: str | None = None,
+) -> list[InferenceHost]:
     ollama_model = default_local_model()
     # A switched-off endpoint is not contacted, not even to learn it is up.
     local_on = inference_config.host_switched_off("ollama:local") is None
-    local_models = _local_models(ollama_model) if local_on else []
+    need_ollama = _host_needed(
+        "ollama:local", "ollama", only=only, kind=provider_kind
+    )
+    local_models = _local_models(ollama_model) if local_on and need_ollama else []
     hf_configured = _hf_token_present()
     hf_cooldown = host_availability.cooldown("hf:router")
     # The record describes the configured endpoint, not the loopback default:
     # an endpoint that classifies external is neither local nor free.
     local_route_is_local = classify_endpoint(model_base_url()).is_local
-    return [
+    hosts = [
         InferenceHost(
             host_id="ollama:local",
             display_name="Ollama local",
@@ -276,7 +298,7 @@ def _static_hosts() -> list[InferenceHost]:
             # named, a call must pass one explicitly; models is then empty and
             # the notes say so.
             configured=True,
-            available=local_on and _ollama_available(),
+            available=local_on and need_ollama and _ollama_available(),
             privacy_class="local" if local_route_is_local else "external",
             cost_class="local_free" if local_route_is_local else "unknown",
             accountability_class="tool_evidence",
@@ -286,7 +308,7 @@ def _static_hosts() -> list[InferenceHost]:
             # host_id="ollama:local" forces privacy='local', so an endpoint
             # that classifies external cannot be selected by host id; the
             # record says so instead of advertising a call that is refused.
-            accepts_host_id_from=["call_model", "consult"] if local_route_is_local else [],
+            accepts_host_id_from=["consult"] if local_route_is_local else [],
             # Each problem the record has is named: an operator who fixes
             # one must not find the host still unusable without a reason.
             notes=(
@@ -304,8 +326,8 @@ def _static_hosts() -> list[InferenceHost]:
                 if local_route_is_local
                 else "The configured model endpoint classifies external, so "
                 "host_id='ollama:local' (which requests local privacy) is refused. "
-                "Reach it with consult(privacy='cloud_allowed') or the deprecated "
-                "call_model(provider='ollama', privacy='auto' or 'cloud'), or reclassify it "
+                "Reach it with consult(privacy='cloud_allowed') without a host_id, "
+                "or reclassify it "
                 "with UNITARES_MODEL_LOCAL_HOSTS or UNITARES_TRUSTED_NETWORKS."
                 + (
                     ""
@@ -328,7 +350,7 @@ def _static_hosts() -> list[InferenceHost]:
             capabilities=["reasoning", "generation", "analysis"],
             models=["deepseek-ai/DeepSeek-R1:fastest", "Qwen/Qwen2.5-72B-Instruct:fastest"],
             implementation_status="active",
-            accepts_host_id_from=["call_model", "consult"],
+            accepts_host_id_from=["consult"],
             cooldown=hf_cooldown,
             notes=(
                 "Requires HF_TOKEN or HUGGINGFACE_TOKEN in the server environment. "
@@ -343,7 +365,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("codex:host-adapter"),
+            available=(
+                host_adapter_available("codex:host-adapter")
+                if _host_needed(
+                    "codex:host-adapter",
+                    "codex_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("codex:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -356,7 +387,7 @@ def _static_hosts() -> list[InferenceHost]:
                 "Agent-callable through consult or delegate_inference. Subscription-backed "
                 "Codex served ASYNC via the agent-orchestrator (or, under the `unitares` "
                 "command, by this server itself), not the sync "
-                "call_model path. Requires "
+                "consult path. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, a codex CLI (PATH, "
                 "~/.local/bin/codex, or UNITARES_CODEX_CLI) authenticated "
                 "against the operator's ChatGPT subscription, and "
@@ -378,7 +409,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("claude:host-adapter"),
+            available=(
+                host_adapter_available("claude:host-adapter")
+                if _host_needed(
+                    "claude:host-adapter",
+                    "claude_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("claude:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -392,7 +432,7 @@ def _static_hosts() -> list[InferenceHost]:
                 "Claude (`claude -p`) runs with safe mode, no tools, and no "
                 "session persistence via the agent-orchestrator (or, under the "
                 "`unitares` command, by this server itself); it is not on "
-                "the synchronous call_model path. Requires "
+                "the synchronous consult path. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, an authenticated Claude CLI "
                 "(PATH, ~/.local/bin/claude, or UNITARES_CLAUDE_CLI), and "
                 "AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it. Exact provider-reported model "
@@ -406,7 +446,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("antigravity:host-adapter"),
+            available=(
+                host_adapter_available("antigravity:host-adapter")
+                if _host_needed(
+                    "antigravity:host-adapter",
+                    "antigravity_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("antigravity:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -436,7 +485,16 @@ def _static_hosts() -> list[InferenceHost]:
             transport="host_adapter",
             configured=host_adapter_lane_configured(),
             extension=HOST_ADAPTER_EXTENSION,
-            available=host_adapter_available("hermes:host-adapter"),
+            available=(
+                host_adapter_available("hermes:host-adapter")
+                if _host_needed(
+                    "hermes:host-adapter",
+                    "hermes_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
             cooldown=host_availability.cooldown("hermes:host-adapter"),
             privacy_class="operator_authorized_external",
             cost_class="subscription_backed",
@@ -459,18 +517,143 @@ def _static_hosts() -> list[InferenceHost]:
                 "usage, and latency are returned as evidence."
             ),
         ),
+        InferenceHost(
+            host_id="muse:host-adapter",
+            display_name="Muse host adapter",
+            provider_kind="muse_host_adapter",
+            transport="host_adapter",
+            configured=host_adapter_lane_configured(),
+            extension=HOST_ADAPTER_EXTENSION,
+            available=(
+                host_adapter_available("muse:host-adapter")
+                if _host_needed(
+                    "muse:host-adapter",
+                    "muse_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
+            cooldown=host_availability.cooldown("muse:host-adapter"),
+            privacy_class="operator_authorized_external",
+            cost_class="subscription_backed",
+            accountability_class="tool_evidence",
+            capabilities=["reasoning", "review", "summarize"],
+            models=["muse"],
+            implementation_status="active",
+            accepts_host_id_from=["delegate_inference", "consult"],
+            notes=(
+                "Agent-callable through consult or delegate_inference. Read-only "
+                "Muse Code (`muse exec --json --preset empty`, default "
+                "`muse-wonder-1.0`, meta family) runs in an empty temporary "
+                "workspace with shell, writes, web tools and MCP disabled, via "
+                "the agent-orchestrator (or, under the `unitares` command, by "
+                "this server itself). Requires UNITARES_HOST_ADAPTER_ENABLED=1, "
+                "an authenticated muse CLI (PATH, ~/.local/bin/muse, or "
+                "UNITARES_MUSE_CLI), and AGENT_ORCHESTRATOR_BEARER_TOKEN where "
+                "the orchestrator runs it. Provider-reported model IDs and token "
+                "usage are returned as evidence when Muse emits them."
+            ),
+        ),
+        InferenceHost(
+            host_id="grok:host-adapter",
+            display_name="Grok host adapter",
+            provider_kind="grok_host_adapter",
+            transport="host_adapter",
+            configured=host_adapter_lane_configured(),
+            extension=HOST_ADAPTER_EXTENSION,
+            available=(
+                host_adapter_available("grok:host-adapter")
+                if _host_needed(
+                    "grok:host-adapter",
+                    "grok_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
+            cooldown=host_availability.cooldown("grok:host-adapter"),
+            privacy_class="operator_authorized_external",
+            cost_class="subscription_backed",
+            accountability_class="tool_evidence",
+            capabilities=["reasoning", "review", "summarize"],
+            models=["grok"],
+            implementation_status="active",
+            accepts_host_id_from=["delegate_inference", "consult"],
+            notes=(
+                "Agent-callable through consult (or legacy delegate_inference). Read-only "
+                "Grok Build (standalone `grok` CLI in isolated HOME with deny-all tool "
+                "rules, or optional `cursor_sdk` fallback; default `grok-4.7`, xai "
+                "family) runs with no tools in an empty temporary workspace via "
+                "the agent-orchestrator (or, under the `unitares` command, by "
+                "this server itself). Requires UNITARES_HOST_ADAPTER_ENABLED=1, "
+                "an authenticated `grok` CLI (PATH, ~/.local/bin/grok, ~/.grok/bin/grok, "
+                "or UNITARES_GROK_CLI) or a `cursor_sdk` Python interpreter, "
+                "and AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it."
+            ),
+        ),
+        InferenceHost(
+            host_id="opencode:host-adapter",
+            display_name="OpenCode host adapter",
+            provider_kind="opencode_host_adapter",
+            transport="host_adapter",
+            configured=host_adapter_lane_configured(),
+            extension=HOST_ADAPTER_EXTENSION,
+            available=(
+                host_adapter_available("opencode:host-adapter")
+                if _host_needed(
+                    "opencode:host-adapter",
+                    "opencode_host_adapter",
+                    only=only,
+                    kind=provider_kind,
+                )
+                else False
+            ),
+            cooldown=host_availability.cooldown("opencode:host-adapter"),
+            privacy_class="operator_authorized_external",
+            cost_class="token_or_free_tier",
+            accountability_class="tool_evidence",
+            capabilities=["reasoning", "review", "summarize"],
+            models=["deepseek"],
+            implementation_status="active",
+            accepts_host_id_from=["delegate_inference", "consult"],
+            notes=(
+                "Agent-callable through consult or delegate_inference. Read-only "
+                "OpenCode (`opencode --standalone run`, default "
+                "`opencode/deepseek-v4.1-flash-free`, deepseek family; the "
+                "operator model is fixed and a caller model must match it) runs in "
+                "an empty temporary workspace with deny-all permissions, no MCP "
+                "servers, and no project instructions, via the "
+                "agent-orchestrator (or, under the `unitares` command, by this "
+                "server itself). Requires UNITARES_HOST_ADAPTER_ENABLED=1, an "
+                "authenticated opencode CLI (PATH, ~/.local/bin/opencode, or "
+                "UNITARES_OPENCODE_CLI), and AGENT_ORCHESTRATOR_BEARER_TOKEN "
+                "where the orchestrator runs it. Exact provider-reported model "
+                "IDs are returned as evidence when session export emits them."
+            ),
+        ),
     ]
+    if only is not None:
+        hosts = [host for host in hosts if host.host_id == only]
+    if provider_kind:
+        hosts = [host for host in hosts if host.provider_kind == provider_kind]
+    return hosts
 
 
-
-def _base_hosts() -> list[InferenceHost]:
+def _base_hosts(
+    *,
+    only: str | None = None,
+    provider_kind: str | None = None,
+) -> list[InferenceHost]:
     """The registry's hosts, each with its family from the shared vocabulary.
 
     The two HTTP hosts read as unavailable while the operator's hosts file
     stops them; the CLI hosts' callers check the file themselves.
+    ``only`` / ``provider_kind`` skip live probes for hosts the caller will
+    discard, so a local Ollama read does not import-probe the Grok SDK.
     """
     hosts = []
-    for host in _static_hosts():
+    for host in _static_hosts(only=only, provider_kind=provider_kind):
         host = replace(host, family=inference_config.host_family(host.host_id))
         if host.provider_kind in ("ollama", "hf"):
             off = inference_config.host_switched_off(host.host_id)
@@ -502,16 +685,16 @@ def list_inference_hosts(
     include_unconfigured: bool = False,
     provider_kind: str | None = None,
 ) -> list[dict[str, Any]]:
-    hosts = _base_hosts()
-    if provider_kind:
-        hosts = [host for host in hosts if host.provider_kind == provider_kind]
+    if isinstance(provider_kind, str):
+        provider_kind = provider_kind.strip() or None
+    hosts = _base_hosts(provider_kind=provider_kind)
     if not include_unconfigured:
         hosts = [host for host in hosts if host.configured]
     return [host.to_dict() for host in hosts]
 
 
 def get_inference_host(host_id: str) -> dict[str, Any] | None:
-    for host in _base_hosts():
+    for host in _base_hosts(only=host_id):
         if host.host_id == host_id:
             return host.to_dict()
     return None
@@ -525,7 +708,7 @@ def host_for_routed_provider(provider: str) -> dict[str, Any]:
 
     # Defensive fallback for future providers not yet in the static registry.
     return replace(
-        _base_hosts()[0],
+        _base_hosts(only="ollama:local")[0],
         host_id=f"{provider}:direct",
         display_name=f"{provider} direct",
         provider_kind=provider,
@@ -535,8 +718,8 @@ def host_for_routed_provider(provider: str) -> dict[str, Any]:
         privacy_class="unknown",
         cost_class="unknown",
         implementation_status="unregistered",
-        # This branch only runs on a provider call_model already routed, so it is
+        # This branch only runs on a provider consult already routed, so it is
         # reachable by construction even though the catalog does not list it.
-        accepts_host_id_from=["call_model"],
+        accepts_host_id_from=["consult"],
         notes="Provider was routed but is not registered in the inference host catalog.",
     ).to_dict()

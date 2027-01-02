@@ -734,6 +734,63 @@ async def test_delegate_inference_carries_model_reporting_status_and_reroutes(mo
     assert inference["model_used"] is None
     assert inference["model_reporting_status"] == "unavailable_from_exec_jsonl"
     assert inference["model_reroutes"][0]["toModel"] == "gpt-b"
+    assert inference["model_requested"] is None
+
+
+@pytest.mark.asyncio
+async def test_delegate_inference_reports_a_pin_the_host_client_chose(monkeypatch):
+    """The caller named no model, but the host client pinned one (Antigravity
+    does): the record names the model actually asked for."""
+    monkeypatch.setattr(di, "get_inference_host", lambda _host_id: _codex_host())
+    monkeypatch.setattr(di, "get_context_resolved_agent_id", lambda: "uuid-requester")
+
+    async def fake_invoke(host_id, prompt, **kwargs):
+        assert not (kwargs.get("model") or "").strip()
+        return {
+            "ok": True, "host_id": host_id, "text": "answer", "exit_status": 0,
+            "provenance": {
+                "model_used": None,
+                "model_requested": "gemini-4-neon-high",
+                "model_reporting_status": "pinned_model_accepted",
+                "tokens_used": 3,
+                "terminal_answer": {"schema": "unitares.terminal_answer.v1", "status": "complete"},
+            },
+        }
+
+    monkeypatch.setattr(di, "invoke_host_adapter", fake_invoke)
+    for blank in ({}, {"model": "   "}):
+        parsed = _payload(await di.handle_delegate_inference({
+            "prompt": "question", "host_id": "codex:host-adapter", **blank,
+        }))
+        inference = parsed["inference"]
+        assert inference["model_requested"] == "gemini-4-neon-high"
+        assert inference["model_reporting_status"] == "pinned_model_accepted"
+
+
+@pytest.mark.asyncio
+async def test_a_blank_model_with_no_client_pin_records_no_model(monkeypatch):
+    """The adapter seeds model_requested from the caller's model, as
+    invoke_host_adapter does; a blank one is no model, not a name."""
+    monkeypatch.setattr(di, "get_inference_host", lambda _host_id: _codex_host())
+    monkeypatch.setattr(di, "get_context_resolved_agent_id", lambda: "uuid-requester")
+
+    async def fake_invoke(host_id, prompt, **kwargs):
+        return {
+            "ok": True, "host_id": host_id, "text": "answer", "exit_status": 0,
+            "provenance": {
+                "model_used": None,
+                "model_requested": kwargs.get("model"),
+                "model_reporting_status": "unavailable_from_antigravity_json",
+                "tokens_used": 3,
+                "terminal_answer": {"schema": "unitares.terminal_answer.v1", "status": "complete"},
+            },
+        }
+
+    monkeypatch.setattr(di, "invoke_host_adapter", fake_invoke)
+    parsed = _payload(await di.handle_delegate_inference({
+        "prompt": "question", "host_id": "codex:host-adapter", "model": "   ",
+    }))
+    assert parsed["inference"]["model_requested"] is None
 
 
 @pytest.mark.asyncio
@@ -935,6 +992,30 @@ async def test_preference_controls_selection_without_silent_failover(monkeypatch
     assert parsed["error_code"] == "INFERENCE_HOST_UNAVAILABLE"
     assert parsed["host"]["host_id"] == "claude:host-adapter"
     invoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicit_only_applies_only_to_unpinned_delegation(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    hosts = ["claude:host-adapter", "codex:host-adapter"]
+    path = tmp_path / "hosts.json"
+    path.write_text(json.dumps({"version": 1, "jobs": {"consult.thorough": {
+        "prefer": hosts, "explicit_only": [hosts[0]]}}}))
+    path.chmod(0o600)
+    monkeypatch.setenv(di.inference_config.HOSTS_FILE_ENV, str(path))
+    monkeypatch.setattr(di, "list_inference_hosts", lambda **_: [dict(_claude_host(), host_id=h) for h in hosts])
+    monkeypatch.setattr(di, "get_inference_host", lambda hid: dict(_claude_host(), host_id=hid))
+    invoke = AsyncMock(return_value={"ok": False, "error": "test refusal",
+                                    "dispatch_phase": "spawn_rejected", "provenance": {}})
+    monkeypatch.setattr(di, "invoke_host_adapter", invoke)
+    await di.handle_delegate_inference({"prompt": "review"})
+    await di.handle_delegate_inference({"prompt": "review", "host_id": hosts[0]})
+    monkeypatch.setattr(di, "list_inference_hosts", lambda **_: [_claude_host()])
+    blocked = _payload(await di.handle_delegate_inference({"prompt": "review"}))
+    assert blocked["error_code"] == "INFERENCE_HOST_UNAVAILABLE"
+    assert "host_id" in blocked["recovery"]["action"]
+    assert [call.args[0] for call in invoke.await_args_list] == [hosts[1], hosts[0]]
 
 
 @pytest.mark.asyncio

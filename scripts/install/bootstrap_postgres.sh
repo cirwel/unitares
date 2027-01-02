@@ -18,8 +18,8 @@ usage() {
     printf '%s\n' \
         "Usage: scripts/install/bootstrap_postgres.sh [--apply --install-id UUID] [--db-url DSN]" \
         "" \
-        "Initializes the base schemas, numbered migrations, partitions, and AGE" \
-        "graph in the same order as the Docker quickstart. Dry-run is the default." \
+        "Initializes the base schemas, numbered migrations, and partitions" \
+        "in the same order as the Docker quickstart. Dry-run is the default." \
         "DB_POSTGRES_URL supplies the DSN when --db-url is omitted." \
         "Apply requires a new database marked by the provisioning journal." \
         "Completed or interrupted bootstraps must not be replayed."
@@ -194,7 +194,6 @@ for migration in "$MIGRATIONS_ROOT"/*.sql; do
 done
 
 run_file "partitions.sql"
-run_file "graph_schema.sql"
 
 for migration in "$MIGRATIONS_ROOT"/*.sql; do
     base="$(basename "$migration")"

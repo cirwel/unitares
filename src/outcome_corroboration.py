@@ -156,7 +156,12 @@ _CLAIM_FIELD_FAMILIES = {
         "commit_sha",
         "commit_hash",
         "sha",
+        "head_sha",
+        "tested_sha",
+        "tested_head_sha",
+        "tested_revision",
         "merge_commit",
+        "merge_commit_sha",
         "git_commit",
     },
     "ci": {

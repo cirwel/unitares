@@ -240,7 +240,13 @@ def _lean_discovery_detail_record(
     elif "details" in disc:
         lean_disc["details"] = disc["details"]
 
-    if lean_disc.get("status") in _CLOSING_STATUSES and "closure_class" not in lean_disc:
+    if (
+        (
+            lean_disc.get("status") in _CLOSING_STATUSES
+            or (lean_disc.get("status") in {"archived", "cold"} and bool(disc.get("resolved_at")))
+        )
+        and "closure_class" not in lean_disc
+    ):
         lean_disc["closure_standard"] = "undeclared"
     return lean_disc
 
@@ -256,7 +262,13 @@ def _lean_details_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         lean_out["success"] = payload["success"]
     lean_out["discovery"] = _lean_discovery_detail_record(disc, is_chain_item=False)
 
-    for key in ("details", "pagination", "resolution_notes_hint", "_param_coercions"):
+    for key in (
+        "details",
+        "pagination",
+        "resolution_notes_hint",
+        "annotations_incomplete",
+        "_param_coercions",
+    ):
         if payload.get(key) is not None or (key == "details" and key in payload):
             lean_out[key] = payload[key]
 
@@ -1114,8 +1126,8 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
         include_details=include_details,
         writer_facts=writer_facts,
     )
-    await _annotate_supersession(discoveries, state.graph, deadline=state.deadline)
-    await _annotate_corrections(discoveries, state.graph, deadline=state.deadline)
+    sup_incomplete = await _annotate_supersession(discoveries, state.graph, deadline=state.deadline)
+    corr_incomplete = await _annotate_corrections(discoveries, state.graph, deadline=state.deadline)
 
     response = _base_search_response(
         state,
@@ -1123,6 +1135,12 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
         auto_details=auto_details,
         include_details=include_details,
     )
+    if sup_incomplete or corr_incomplete:
+        response["annotations_incomplete"] = True
+        response["annotations_incomplete_reason"] = (
+            "Supersession or correction lookup did not complete for all rows; "
+            "open details before treating unannotated findings as current."
+        )
     _attach_search_diagnostics(response, state)
     _attach_empty_search_guidance(response, state)
     _attach_search_usage_hints(
@@ -1166,12 +1184,77 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
     return response
 
 
-@mcp_tool("search_knowledge_graph", timeout=KNOWLEDGE_SEARCH_TIMEOUT_S, requires_identity="pre_onboard")
+# register=False: the public search_knowledge_graph name was pruned as a
+# duplicate spelling (search_shared_memory is the advertised workflow name,
+# and the knowledge router's search action delegates to this handler).
+@mcp_tool("search_knowledge_graph", timeout=KNOWLEDGE_SEARCH_TIMEOUT_S, requires_identity="pre_onboard", register=False)
 @_knowledge_read_response_mode
 async def handle_search_knowledge_graph(
     arguments: Dict[str, Any],
 ) -> Sequence[TextContent]:
-    """Search the KG through the explicit retrieval and response pipeline."""
+    """Search the KG through the explicit retrieval and response pipeline.
+
+    When ``discovery_id`` is passed without a search query, delegates directly
+    to ``handle_get_discovery_details`` so progressive callers can open full
+    finding details via ``search_shared_memory(discovery_id=...)`` in one call.
+    """
+    if "discovery_id" in arguments and arguments["discovery_id"] is not None:
+        raw_id = arguments["discovery_id"]
+        cleaned_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not cleaned_id:
+            return [error_response(
+                "discovery_id must be a non-empty string.",
+                error_code="INVALID_PARAM",
+            )]
+        conflicting = []
+        for filter_key in (
+            "query", "search_query", "tags", "discovery_type",
+            "status", "severity", "agent_id_filter",
+            "created_after", "created_before",
+        ):
+            val = arguments.get(filter_key)
+            if isinstance(val, str):
+                if val.strip():
+                    conflicting.append(filter_key)
+            elif val:
+                conflicting.append(filter_key)
+        if conflicting:
+            return [error_response(
+                "Pass either discovery_id (to open one finding's full details) "
+                f"or search filters ({', '.join(conflicting)}), not both.",
+                error_code="INVALID_PARAM",
+            )]
+        # Forward discovery_id plus identity/mode plumbing only so
+        # search_shared_memory's dropped pagination fields are never read here
+        # while caller binding and agent_signature remain intact.
+        detail_args: Dict[str, Any] = {"discovery_id": cleaned_id}
+        for passthrough_key in (
+            "agent_id",
+            "client_session_id",
+            "continuity_token",
+            "response_mode",
+        ):
+            if arguments.get(passthrough_key) is not None:
+                detail_args[passthrough_key] = arguments[passthrough_key]
+        details_result = await handle_get_discovery_details(detail_args)
+        # Canonical `knowledge(action="search", discovery_id=...)` skips the
+        # alias envelope, so rewrite truncated pagination hints here to point at
+        # `knowledge(action="details", ...)` rather than implying offset/length
+        # work on action="search".
+        if details_result and hasattr(details_result[0], "text"):
+            try:
+                parsed = json.loads(details_result[0].text)
+            except (TypeError, ValueError):
+                parsed = None
+            pagination = parsed.get("pagination") if isinstance(parsed, dict) else None
+            if isinstance(pagination, dict) and pagination.get("has_more"):
+                next_offset = pagination.get("next_offset")
+                pagination["hint"] = (
+                    f"Continue with knowledge(action='details', discovery_id='{cleaned_id}', "
+                    f"offset={next_offset}) or pass a larger length there."
+                )
+                return [TextContent(type="text", text=json.dumps(parsed, ensure_ascii=False))]
+        return details_result
     # The decorator's timeout started a moment earlier; the second pass's
     # response reserve covers the difference.
     deadline = time.monotonic() + KNOWLEDGE_SEARCH_TIMEOUT_S
@@ -1260,20 +1343,32 @@ async def handle_get_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[Text
                 d_dict["session_id_at_write"] = audit_reference(session_at_write)
             if include_details and full_dict.get("details"):
                 d_dict["details"] = full_dict.get("details")
+            if full_dict.get("closure_class") is not None:
+                d_dict["closure_class"] = full_dict["closure_class"]
+            elif (
+                d_dict.get("status") in _CLOSING_STATUSES
+                or (d_dict.get("status") in {"archived", "cold"} and bool(full_dict.get("resolved_at")))
+            ):
+                d_dict["closure_standard"] = "undeclared"
+            for verify_key in ("verification_stale", "verification_state"):
+                if full_dict.get(verify_key) is not None:
+                    d_dict[verify_key] = full_dict[verify_key]
             d_dict["_agent_id"] = d.agent_id
             annotate_resolution_notes(d_dict, d)
             annotate_imported_read(d_dict, d)
             discovery_list.append(d_dict)
 
         # Agent-facing trust flag (same as search): mark superseded rows.
-        await _annotate_supersession(discovery_list, graph)
-        await _annotate_corrections(discovery_list, graph)
+        sup_incomplete = await _annotate_supersession(discovery_list, graph)
+        corr_incomplete = await _annotate_corrections(discovery_list, graph)
 
         response_data = {
             "agent": agent_display,
             "discoveries": discovery_list,
             "count": len(discoveries)
         }
+        if sup_incomplete or corr_incomplete:
+            response_data["annotations_incomplete"] = True
         add_resolution_notes_hint(response_data)
 
         # Visibility hints (v2.5.0+)
@@ -1533,13 +1628,35 @@ async def handle_get_discovery_details(arguments: Dict[str, Any]) -> Sequence[Te
         annotate_resolution_notes(response["discovery"], discovery)
         add_resolution_notes_hint(response)
 
+        disc_payload = response["discovery"]
+        if (
+            disc_payload.get("closure_class") is None
+            and (
+                disc_payload.get("status") in _CLOSING_STATUSES
+                or (
+                    disc_payload.get("status") in {"archived", "cold"}
+                    and bool(disc_payload.get("resolved_at"))
+                )
+            )
+        ):
+            disc_payload["closure_standard"] = "undeclared"
+
         # This is the route a search digest's open_one hint points at, so a
-        # superseded record has to name its replacement here too; the stored
-        # row carries no successor column, only the AGE SUPERSEDES edge.
-        if response["discovery"].get("status") == "superseded":
-            await _annotate_supersession([response["discovery"]], graph)
-        else:
-            await _annotate_corrections([response["discovery"]], graph)
+        # superseded record has to name its replacement here too.
+        sup_incomplete = False
+        corr_incomplete = False
+        if disc_payload.get("status") == "superseded":
+            sup_incomplete = await _annotate_supersession([disc_payload], graph)
+        if (
+            disc_payload.get("status") != "superseded"
+            or (
+                not disc_payload.get("superseded_by")
+                and not disc_payload.get("annotations_incomplete")
+            )
+        ):
+            corr_incomplete = await _annotate_corrections([disc_payload], graph)
+        if sup_incomplete or corr_incomplete:
+            response["annotations_incomplete"] = True
 
         # Response chain traversal (Dec 2025 - restores get_response_chain_graph functionality)
         include_chain = arguments.get("include_response_chain", False)

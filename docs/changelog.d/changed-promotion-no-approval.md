@@ -1,0 +1,1 @@
+- **release:** Promote Release again moves `latest` once verify and native-bootstrap acceptance pass, with no person approving the `release-promotion` environment. This reverts #3753 by operator decision; the master-ancestry, non-prerelease and fail-closed container checks from #3783 stay.

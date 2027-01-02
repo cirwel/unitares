@@ -58,8 +58,15 @@ External-service wrappers and remote-host adapters belong in that operator's
 separate deployment repository; the shared `deploy-lib.sh` provides restart,
 locking, revision, and migration safety without copying those implementations.
 
-The optional health watchdog uses the server's port registry. Additional
-services require `UNITARES_HEALTH_EXTRA_PROBES`, a TSV file with name, HTTP(S)
+The optional health watchdog checks every service in the server's probe
+registry by default. For services absent on this host, set
+`UNITARES_HEALTH_SKIP_PORTS` to a comma-separated list of exact port numbers.
+Spaces around a number are allowed. Each omission produces a `SKIP` entry per
+run. If the log cannot be written, the watchdog still probes the service.
+Remove an exemption before reusing its port. This setting never skips the
+governance role, its pool check, or separately configured external probes.
+
+Additional services require `UNITARES_HEALTH_EXTRA_PROBES`, a TSV file with name, HTTP(S)
 URL, accepted comma-separated status codes, and timeout seconds. A configured
 unreadable or malformed file is logged as a failure. No external host or agent
 is probed by default.

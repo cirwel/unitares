@@ -38,6 +38,8 @@ def placeholder_document():
     return gen.build_profiles(
         repo_root="/srv/unitares", python="/usr/bin/python3", user="operator",
         claude_cli="/usr/local/bin/claude", codex_cli="/usr/local/bin/codex",
+        muse_cli="/usr/local/bin/muse", grok_cli="/usr/bin/python3",
+        opencode_cli="/usr/local/bin/opencode",
         antigravity_cli="/usr/local/bin/agy", hermes_cli="/usr/local/bin/hermes",
         council_roots=["/srv/repos"],
         reviewer={"fixed": fixed, "secrets": secrets, "clis": clis,
@@ -49,6 +51,26 @@ def placeholder_document():
 
 def test_fixture_is_the_generator_output_for_placeholder_paths():
     assert FIXTURE.read_text(encoding="utf-8") == gen.render(placeholder_document())
+
+
+def test_grok_profile_runs_the_sdk_interpreter_not_the_shared_python():
+    grok = gen.grok_profile(
+        repo_root="/srv/unitares", python="/usr/bin/python3",
+        cli="/opt/grok/bin/python3", user="operator",
+    )
+    assert grok["cmd"] == "/opt/grok/bin/python3"
+    assert grok["env"]["set"]["HA_CLI"] == "/opt/grok/bin/python3"
+    assert grok["args"][:1] == ["-I"]
+
+
+def test_grok_profile_runs_shared_python_for_standalone_grok_cli():
+    grok = gen.grok_profile(
+        repo_root="/srv/unitares", python="/usr/bin/python3",
+        cli="/usr/local/bin/grok", user="operator",
+    )
+    assert grok["cmd"] == "/usr/bin/python3"
+    assert grok["env"]["set"]["HA_CLI"] == "/usr/local/bin/grok"
+    assert grok["args"][:1] == ["-I"]
 
 
 def test_write_capable_is_an_attribute_of_the_lanes_that_change_files():

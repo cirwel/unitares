@@ -20,9 +20,20 @@ name: Orphan Push Guard
 
 on:
   push:
+    # GitHub evaluates filters before checkout. test_merge_loss_guards.py
+    # checks this list against scripts/dev/agent_branch_prefixes.txt.
     branches:
+      - "agy/**"
+      - "antigravity/**"
       - "claude/**"
       - "codex/**"
+      - "cursor/**"
+      - "gemini/**"
+      - "grok/**"
+      - "hermes/**"
+      - "muse/**"
+      - "opencode/**"
+      - "t3/**"
 
 permissions:
   contents: read

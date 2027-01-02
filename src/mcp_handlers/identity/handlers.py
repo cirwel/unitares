@@ -2483,14 +2483,9 @@ def _sync_onboard_parent_metadata(
 def _schedule_onboard_lineage_tasks(
     agent_uuid: str,
     parent_agent_id: str,
-    spawn_reason: Optional[str],
 ) -> None:
     from src.background_tasks import create_tracked_task
 
-    create_tracked_task(
-        _create_spawned_edge_bg(agent_uuid, parent_agent_id, spawn_reason),
-        name="spawned_edge",
-    )
     create_tracked_task(
         _seed_genesis_from_parent_bg(agent_uuid, parent_agent_id),
         name="seed_genesis_from_parent",
@@ -2528,15 +2523,11 @@ async def _finalize_onboard_lineage(
 
     if schedule_fail_soft:
         try:
-            _schedule_onboard_lineage_tasks(
-                agent_uuid, parent_agent_id, spawn_reason
-            )
+            _schedule_onboard_lineage_tasks(agent_uuid, parent_agent_id)
         except Exception as exc:
             logger.debug("[ONBOARD] Could not schedule lineage tasks: %s", exc)
     else:
-        _schedule_onboard_lineage_tasks(
-            agent_uuid, parent_agent_id, spawn_reason
-        )
+        _schedule_onboard_lineage_tasks(agent_uuid, parent_agent_id)
     return parent_agent_id, "provisional"
 
 
@@ -4021,25 +4012,6 @@ async def handle_get_trajectory_status(arguments: Dict[str, Any]) -> Sequence[Te
         logger.error(f"[TRAJECTORY] Status check failed: {e}")
         return error_response(f"Trajectory status check failed: {e}")
 
-async def _create_spawned_edge_bg(
-    child_id: str, parent_id: str, reason: str | None
-):
-    """Create SPAWNED edge in AGE graph (fire-and-forget background task)."""
-    try:
-        db = get_db()
-        from src.db.age_queries import create_spawned_edge, create_agent_node
-        # Ensure both Agent nodes exist
-        q, p = create_agent_node(parent_id)
-        await db.graph_query(q, p)
-        q, p = create_agent_node(child_id)
-        await db.graph_query(q, p)
-        # Create edge
-        q, p = create_spawned_edge(parent_id, child_id, spawn_reason=reason)
-        await db.graph_query(q, p)
-        logger.info(f"[SPAWNED] Created edge {parent_id[:8]}... -> {child_id[:8]}...")
-    except Exception as e:
-        logger.warning(f"SPAWNED edge creation failed (non-fatal): {e}")
-
 
 def _harness_onboarding_refusal():
     """The decline for a harness call under ``agent_only``, or None to proceed."""
@@ -4209,8 +4181,7 @@ async def _r2_pre_check_and_declare(
       - ``("provisional", None)`` — declaration accepted; the row's
         ``lineage_declared_at`` was stamped (idempotent), the
         ``lineage_declared`` audit fired. Caller continues with
-        existing lineage dispatches (R1 score, SPAWNED edge,
-        genesis seed).
+        existing lineage dispatches (R1 score, genesis seed).
       - ``("rejected_cross_role", details)`` — class mismatch.
         ``parent_agent_id`` was cleared from ``core.identities`` and
         from in-memory metadata; ``lineage_cross_role_rejected`` audit

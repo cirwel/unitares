@@ -155,8 +155,11 @@ class TestInferenceHostRegistry:
             "claude:host-adapter",
             "antigravity:host-adapter",
             "hermes:host-adapter",
+            "muse:host-adapter",
+            "grok:host-adapter",
+            "opencode:host-adapter",
         }
-        assert parsed["count"] == 6
+        assert parsed["count"] == 9
         assert next(h for h in parsed["hosts"] if h["host_id"] == "ollama:local")["models"] == [
             "test-local:latest"
         ]
@@ -228,7 +231,7 @@ class TestInferenceHostRegistry:
 
         assert described["host"]["configured"] is False
         assert described["host"]["available"] is False
-        assert described["host"]["accepts_host_id_from"] == ["call_model", "consult"]
+        assert described["host"]["accepts_host_id_from"] == ["consult"]
         assert outcome.failure.code == "INFERENCE_HOST_UNAVAILABLE"
         assert outcome.failure.execution_started is False
         client.assert_not_called()
@@ -259,7 +262,7 @@ class TestInferenceHostRegistry:
         assert parsed["host"]["host_id"] == "ollama:local"
         assert parsed["host"]["provider_kind"] == "ollama"
         assert parsed["host"]["available"] is True
-        assert parsed["host"]["accepts_host_id_from"] == ["call_model", "consult"]
+        assert parsed["host"]["accepts_host_id_from"] == ["consult"]
     def test_ollama_available_caches_probe_within_ttl(self):
         """The blocking socket probe runs once within the TTL, not per call —
         the bound on event-loop pressure from repeated host-registry reads."""
@@ -292,28 +295,34 @@ class TestInvocationRoutingDisclosure:
     """
 
     @pytest.mark.asyncio
-    async def test_describe_recommends_delegate_inference_for_host_adapters(self):
-        """The regression this exists for: following `invocation.tool` on a
-        Codex or Claude host lands on call_model, which fails closed."""
+    async def test_describe_recommends_consult_for_host_adapters(self):
+        """With call_model pruned (4.0.0) and delegate_inference deprecated in
+        favour of consult, discovery points both `invocation.recommended_tool`
+        and `invocation.tool` at consult while keeping `tool_authoritative`
+        explicitly false."""
         from src.mcp_handlers.support.model_inference import handle_describe_inference_host
 
         for host_id in ("codex:host-adapter", "claude:host-adapter"):
             result = await handle_describe_inference_host({"host_id": host_id})
             parsed = _parse_text_content(result)
 
-            assert parsed["invocation"]["recommended_tool"] == "delegate_inference", host_id
-            # The legacy scalar is preserved verbatim, and labelled.
-            assert parsed["invocation"]["tool"] == "call_model", host_id
+            assert parsed["invocation"]["recommended_tool"] == "consult", host_id
+            assert parsed["invocation"]["tool"] == "consult", host_id
             assert parsed["invocation"]["tool_authoritative"] is False, host_id
 
     @pytest.mark.asyncio
-    async def test_describe_recommends_call_model_for_call_model_hosts(self):
+    async def test_describe_recommends_consult_for_consult_hosts(self):
         from src.mcp_handlers.support.model_inference import handle_describe_inference_host
 
         result = await handle_describe_inference_host({"host_id": "ollama:local"})
         parsed = _parse_text_content(result)
 
-        assert parsed["invocation"]["recommended_tool"] == "call_model"
+        assert parsed["invocation"]["recommended_tool"] == "consult"
+
+    def test_recommended_tool_falls_back_when_only_deprecated_tools_accepted(self):
+        from src.mcp_handlers.support.model_inference import _recommended_tool
+
+        assert _recommended_tool({"accepts_host_id_from": ["delegate_inference"]}) == "delegate_inference"
 
     @pytest.mark.asyncio
     async def test_recommended_tool_never_contradicts_accepts_host_id_from(self):
@@ -461,7 +470,7 @@ class TestCallModelReachabilityGate:
             "provider_kind": "some_new_kind",
             "configured": True,
             "available": True,
-            "accepts_host_id_from": ["call_model"],  # claims validity...
+            "accepts_host_id_from": ["consult"],  # claims validity...
         }                                            # ...with no route below.
 
         with patch.object(mi, "get_inference_host", return_value=drifted), \
@@ -1454,7 +1463,7 @@ class TestErrorHandling:
         assert hf["available"] is False
         assert hf["cooldown"]["reason"] == reason
         assert "private provider error" not in json.dumps(hf)
-        assert hf["accepts_host_id_from"] == ["call_model", "consult"]
+        assert hf["accepts_host_id_from"] == ["consult"]
 
         for route in (
             {"host_id": "hf:router"},
@@ -1482,6 +1491,53 @@ class TestErrorHandling:
         assert recovered.ok
         assert "hf:router" not in ha._state
         assert registry.get_inference_host("hf:router")["cooldown"] is None
+
+    @pytest.mark.asyncio
+    async def test_hf_success_uses_bounded_deferred_cooldown_clear(self, monkeypatch):
+        """A successful HF inference returns once the inline clear budget elapses
+        without cancelling clear_async (pinning run_model_inference -> _clear_hf_cooldown_bounded)."""
+        import asyncio
+        from src.mcp_handlers.support import host_availability as ha
+        from src.mcp_handlers.support import inference_registry as registry
+
+        release = asyncio.Event()
+        completed = asyncio.Event()
+        cancelled = False
+
+        async def _hung_clear(host_id: str, **kwargs) -> None:
+            nonlocal cancelled
+            try:
+                await release.wait()
+                completed.set()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        monkeypatch.setenv("HF_TOKEN", "hf_test_token")
+        monkeypatch.setattr(registry, "_ollama_available", lambda: False)
+        monkeypatch.setattr(_mi, "_ollama_available", lambda: False)
+        monkeypatch.setattr(_mi, "OPENAI_AVAILABLE", True)
+        monkeypatch.setattr(_mi, "_HF_COOLDOWN_CLEAR_BUDGET_S", 0.02)
+        monkeypatch.setattr(ha, "clear_async", _hung_clear)
+        client = MagicMock()
+        client.chat.completions.create.return_value = _make_mock_response()
+        monkeypatch.setattr(_mi, "OpenAI", lambda **kwargs: client)
+
+        outcome = await asyncio.wait_for(
+            _mi.run_model_inference(_mi.CallModelRequest(
+                prompt="hello", requesting_agent_uuid=None, provider="hf",
+            )),
+            timeout=1.0,
+        )
+        assert outcome.ok
+        assert not cancelled
+        assert not completed.is_set()
+
+        release.set()
+        await asyncio.wait_for(completed.wait(), timeout=1.0)
+        assert not cancelled
+        await asyncio.sleep(0)
+        assert not _mi._deferred_cooldown_tasks
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("provider,status", [

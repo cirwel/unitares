@@ -372,7 +372,9 @@ def _selector_default(model):
 def test_the_survey_found_the_routers_with_a_default_action():
     """Guard the fixture: the selector check below matters where a default exists."""
     defaults = {name for name, model in ROUTERS if _selector_default(model)}
-    assert defaults == {"self_recovery", "dialectic", "calibration", "config", "export", "file_claim"}
+    assert defaults == {
+        "self_recovery", "dialectic", "calibration", "config", "export", "file_claim", "agent_mail",
+    }
 
 
 @pytest.mark.parametrize(
@@ -486,7 +488,7 @@ _DECLARING = [
 
 
 def test_the_survey_found_every_requirement_declaration():
-    assert {name for name, _ in _DECLARING} == {"knowledge", "dialectic", "agent"}
+    assert {name for name, _ in _DECLARING} == {"knowledge", "dialectic", "agent", "agent_mail"}
 
 
 @pytest.mark.parametrize("router,model", _DECLARING, ids=[n for n, _ in _DECLARING])
@@ -556,7 +558,8 @@ _DIALECTIC_SESSION_WRITES = sorted(
 
 def test_the_survey_found_the_dialectic_session_writes():
     assert _DIALECTIC_SESSION_WRITES == [
-        "antithesis", "consult", "reassign", "reconcile_effect", "synthesis", "thesis",
+        "antithesis", "consult", "reassign", "reconcile_effect",
+        "record_external_verdict", "synthesis", "thesis",
     ]
 
 

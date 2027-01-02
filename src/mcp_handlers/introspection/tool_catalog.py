@@ -51,29 +51,59 @@ DEPRECATION_REGISTRY: Dict[str, Dict[str, str]] = {
     # diagnosis. That count does not show the controls are unwanted, since
     # nothing advertised call_model in the progressive surface.
     #
-    # Removal window (2026-10-16, decision delegated by the operator): the
-    # model, temperature and max_tokens controls retire WITH call_model.
-    # consult stays bounded, as docs/proposals/active/consult-advisory-facade-v1.md
-    # designs it (it rejects raw controls), and local model choice is
-    # operator configuration (UNITARES_MODEL_ID, which consult's standard lane
-    # resolves through default_local_model()), not a per-call knob.
+    # consult accepts local model selection. HF model selection and sampling controls retire.
     # Removal is not before 2026-12-02 (the feedback window advertised in the
     # migration notice below). #2484 removed the synthetic Energy-accounting
     # update and added event_type='inference_call' on 2026-11-03 (the #1425
     # read's input window closed at 2026-10-15T13:45:00Z and its run date
     # moved to 2026-11-03T16:00:00Z in #3180; result in #3183). The internal
-    # callers already moved (#2849, #2851). Until then the handler stays
-    # callable.
-    "call_model": {
-        "deprecated_since": "2026-10-16",
+    # callers already moved (#2849, #2851). The public name was pruned after
+    # the window (register=False on the handler, no ToolMeta record), so —
+    # like request_dialectic_review above — it has no registry entry here:
+    # there is nothing callable left to describe as deprecated. The handler
+    # function stays importable for internal callers.
+    #
+    # delegate_inference (2027-01-01, operator direction): deprecated because
+    # it is a second public name for the thorough CLI lane consult already owns,
+    # now that consult accepts per-call model/models and optional timeout_s.
+    # Stays registered and callable for existing SDK callers and 100k prompts.
+    "delegate_inference": {
+        "deprecated_since": "2027-01-01",
         "superseded_by": "consult",
         "migration": (
-            "Use consult(brief=..., effort='standard') for a local completion; "
-            "it reaches the same ollama:local host. call_model is scheduled for "
-            "removal no earlier than 2026-12-02, and its model, temperature and "
-            "max_tokens controls go with it: consult does not take them, by "
-            "design. If you depend on one, say so with leave_note(...) before "
-            "then."
+            "Use consult(brief=..., host_id=..., privacy='cloud_allowed') for a CLI "
+            "host, with model=... for one host, host_ids=[...] + models={...} for "
+            "parallel calls, and optional timeout_s (5-420s). delegate_inference "
+            "stays callable for legacy SDK callers."
+        ),
+    },
+    # Verified-equivalent standalone wrappers over consolidated routers
+    # (2027-01-02 tool-surface hygiene Wave 1; earliest removal 2027-03-01).
+    "get_workspace_health": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "admin",
+        "migration": (
+            "Use admin(action='workspace_health'), which calls the exact same "
+            "handler with identical authorization and payload. get_workspace_health "
+            "is scheduled for removal no earlier than 2027-03-01."
+        ),
+    },
+    "get_thresholds": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "config",
+        "migration": (
+            "Use config(action='get'), which calls the same handler and also "
+            "serves unbound callers. get_thresholds is scheduled for removal "
+            "no earlier than 2027-03-01."
+        ),
+    },
+    "set_thresholds": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "config",
+        "migration": (
+            "Use config(action='set', thresholds={...}), which calls the exact "
+            "same admin-gated handler. set_thresholds is scheduled for removal "
+            "no earlier than 2027-03-01."
         ),
     },
 }
@@ -224,21 +254,21 @@ WORKFLOWS: Dict[str, List[str]] = {
         "request_review",
     ],
     "onboarding": [
-        "onboard",  # 🚀 Portal tool - call FIRST
-        "process_agent_update",  # Start working
+        "start_session",
+        "sync_state",  # Start working
         "identity",  # (Optional) Check/name yourself later
         "agent(action='list')",  # See who else is here
     ],
     "monitoring": [
         "agent(action='list')",
-        "get_governance_metrics",
+        "check_working_state",
         "observe(action='agent')",
         "observe(action='aggregate')",
         "observe(action='anomalies')",
     ],
     "governance_cycle": [
-        "process_agent_update",
-        "get_governance_metrics"
+        "sync_state",
+        "check_working_state"
     ],
     "recovery": [
         "dialectic",  # View dialectic sessions (action=get/list)
@@ -322,11 +352,6 @@ COMMON_PATTERNS: Dict[str, Dict[str, str]] = {
         "local_summary": "consult(brief=\"Summarize this document\", purpose=\"summarize\")",
         "thorough": "consult(brief=\"Analyze this deeply\", effort=\"thorough\", privacy=\"cloud_allowed\")",
         "full_diagnostics": "consult(brief=\"Explain this route\", response_mode=\"full\")",
-    },
-    "search_knowledge_graph": {
-        "by_tag": "knowledge(action=\"search\", tags=[\"bug\"], limit=10)",
-        "by_type": "knowledge(action=\"search\", discovery_type=\"insight\", limit=5)",
-        "full_text": "knowledge(action=\"search\", query=\"authentication\", limit=10)"
     },
     "knowledge": {
         "quick_note": "knowledge(action=\"note\", content=\"Short shared note\", tags=[\"topic\"])",
@@ -432,7 +457,7 @@ def essential_toolkit() -> Dict[str, Any]:
         "default_path": [item["tool"] for item in getting_started_path()],
         "small_surface": "Use list_tools(lite=true) for the name-only index, or add essential_only=true to narrow it to the core workflow.",
         "preferred_consolidated_tools": {
-            "knowledge": "Use action='search'|'note'|'store' instead of older KG-specific tools.",
+            "knowledge": "Prefer search_shared_memory, store_finding and update_finding for routine work. Use knowledge for other actions.",
             "consult": "Use for advisory answers, critique, summaries, and generation; it is never an on-record verdict.",
             "request_review": "Use when you need governed, on-record judgment or paused-state recovery with reviewer provenance.",
             "dialectic": "Use the raw action router only for explicit session lifecycle operations after request_review.",
