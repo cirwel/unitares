@@ -276,6 +276,7 @@ class _P3InMemoryDB:
             "behavioral_eisv": kwargs.get("behavioral_eisv"),
             "eisv_instrument": kwargs.get("eisv_instrument"),
             "eisv_telemetry": kwargs.get("eisv_telemetry"),
+            "ode_controller": kwargs.get("ode_controller"),
         }
         rec = AgentStateRecord(
             state_id=self._next_state_id,
@@ -1688,58 +1689,93 @@ async def test_codex_grok_round7_reconcile_prev_axes_velocity_aligned_histories_
     from src.agent_monitor_state import reconcile_monitor_from_db
 
     # Part 1: Uninterrupted vs post-crash reconciled trajectory parity on N -> N+1 -> N+2.
+    real_hydrate = agent_monitor_state.hydrate_from_db_if_fresh
     db_reconcile = _P3InMemoryDB()
     agent_a = f"agent-r7-rec-{uuid4().hex[:6]}"
     h_rec = _build_real_monitor_harness(monkeypatch, db_reconcile, agent_id=agent_a)
 
     r1 = await _submit(h_rec, key="k-r7-1", text="Step one steady baseline.", complexity=0.35)
     assert r1["success"] is True
-    # Snapshot agent_a's pre-step-2 live monitor (representing N before N+1 published):
+    # Snapshot agent_a's pre-step-2 live monitor AND AgentBaseline (representing N before N+1 published):
+    import copy as _copy
+    from governance_core import set_agent_baseline
     pre_step2_mon = h_rec.monitors[agent_a].clone_for_staged_update()
     pre_step2_mon._staged_update = False
     pre_step2_mon._reattach_staged_redis_handles()
+    pre_step2_baseline = _copy.deepcopy(peek_agent_baseline(agent_a))
+    assert pre_step2_baseline is not None and pre_step2_baseline.update_count == 1
 
     r2 = await _submit(h_rec, key="k-r7-2", text="Step two distinct shift.", complexity=0.85)
     assert r2["success"] is True
-    # Capture an exact clone of the uninterrupted published monitor right after step 2:
+    # Capture an exact clone of the uninterrupted published monitor + baseline right after step 2:
     ok_mon_after_2 = h_rec.monitors[agent_a].clone_for_staged_update()
     ok_mon_after_2._staged_update = False
     ok_mon_after_2._reattach_staged_redis_handles()
+    ok_baseline_after_2 = _copy.deepcopy(peek_agent_baseline(agent_a))
+    assert ok_baseline_after_2 is not None and ok_baseline_after_2.update_count == 2
 
-    # Roll agent_a back to pre-step-2 monitor (simulating crash after DB commit of step 2, before publish):
+    # Roll agent_a AND its shared AgentBaseline back to pre-step-2 (simulating crash after DB commit
+    # of step 2, before publish), AND shift DB recorded_at +40s later than assessment start time
+    # to prove reconciliation restores exact last_update_iso rather than DB insert clock_timestamp()!
     h_rec.monitors[agent_a] = pre_step2_mon
+    set_agent_baseline(agent_a, _copy.deepcopy(pre_step2_baseline))
+    db_reconcile.all_states[-1] = replace(
+        db_reconcile.all_states[-1],
+        recorded_at=db_reconcile.all_states[-1].recorded_at + timedelta(seconds=40),
+    )
     monkeypatch.setattr("src.db.get_db", lambda: db_reconcile)
     monkeypatch.setattr("src.agent_monitor_state.save_monitor_state_async", AsyncMock())
     reconciled_ok = await reconcile_monitor_from_db(agent_a, monitors_dict=h_rec.monitors)
     assert reconciled_ok is True
 
     rec_mon_after_2 = h_rec.monitors[agent_a]
+    rec_baseline_after_2 = peek_agent_baseline(agent_a)
+    assert rec_mon_after_2.last_update == ok_mon_after_2.last_update
+    assert rec_baseline_after_2 is not None
+    assert rec_baseline_after_2.update_count == ok_baseline_after_2.update_count
+    assert rec_baseline_after_2.baseline_coherence == pytest.approx(ok_baseline_after_2.baseline_coherence, abs=1e-6)
+    assert rec_baseline_after_2.baseline_confidence == pytest.approx(ok_baseline_after_2.baseline_confidence, abs=1e-6)
+    assert rec_baseline_after_2.baseline_complexity == pytest.approx(ok_baseline_after_2.baseline_complexity, abs=1e-6)
     assert rec_mon_after_2._prev_E == pytest.approx(ok_mon_after_2._prev_E, abs=1e-6)
     assert rec_mon_after_2._prev_I == pytest.approx(ok_mon_after_2._prev_I, abs=1e-6)
     assert rec_mon_after_2._prev_S == pytest.approx(ok_mon_after_2._prev_S, abs=1e-6)
     assert rec_mon_after_2._prev_V == pytest.approx(ok_mon_after_2._prev_V, abs=1e-6)
     assert rec_mon_after_2._last_state_velocity == pytest.approx(ok_mon_after_2._last_state_velocity, abs=1e-6)
     assert rec_mon_after_2.state.current_rho == pytest.approx(ok_mon_after_2.state.current_rho, abs=1e-6)
-    # Aligned histories (timestamp, lambda1, risk, rho) all advanced to length 2:
+    # Aligned histories (timestamp, lambda1, risk, rho) all advanced to length 2 and validate cleanly:
     assert len(rec_mon_after_2.state.E_history) == 2
     assert len(rec_mon_after_2.state.timestamp_history) == 2
     assert len(rec_mon_after_2.state.lambda1_history) == 2
     assert len(rec_mon_after_2.state.risk_history) == 2
     assert len(rec_mon_after_2.state.rho_history) == 2
+    assert rec_mon_after_2.state.validate()[0] is True
 
-    # Run step 3 on BOTH monitors with identical input -> next step's rho and velocity match!
+    # Run step 3 on BOTH monitors WITHOUT touching last_update -> next step's rho and velocity match!
     step3_input = {"response_text": "Step three parity check.", "complexity": 0.45, "ethical_drift": [0.0, 0.0, 0.0]}
-    rec_mon_after_2.last_update = ok_mon_after_2.last_update
     rec_mon_after_2.process_update(dict(step3_input), confidence=0.8)
     ok_mon_after_2.process_update(dict(step3_input), confidence=0.8)
     assert rec_mon_after_2.state.current_rho == pytest.approx(ok_mon_after_2.state.current_rho, abs=1e-5)
     assert rec_mon_after_2._last_state_velocity == pytest.approx(ok_mon_after_2._last_state_velocity, abs=1e-5)
 
-    # Part 2: Pre-upgrade snapshot (no _last_committed_state_id) with 400 DB rows recovers all 400!
+    # Part 2: Pre-upgrade snapshot (no _last_committed_state_id) AND file-missing cold hydrate
+    # with 400 DB rows (including mixed unscored rows without risk_score!) recover all 400
+    # with aligned risk_history (passing state.validate()) and exact total_db_count!
     db_400 = _P3InMemoryDB()
     agent_400 = f"agent-r7-400-{uuid4().hex[:6]}"
     base_ts = datetime(2027, 1, 2, 8, 0, tzinfo=timezone.utc)
     for i in range(400):
+        sj_400: dict = {
+            "E": 0.7,
+            "verdict": "safe",
+            "action": "proceed",
+            "eisv_telemetry": {
+                "measurement": {
+                    "ode": {"source": "ode_diagnostic", "values": {"E": 0.7, "I": 0.8, "S": 0.2, "V": 0.05 if i < 200 else 0.0}},
+                },
+            },
+        }
+        if i % 2 == 0:  # Mix scored and unscored rows to verify risk_history stays aligned!
+            sj_400["risk_score"] = 0.15
         db_400.all_states.append(AgentStateRecord(
             state_id=2000 + i,
             identity_id=db_400.identity_id,
@@ -1752,17 +1788,7 @@ async def test_codex_grok_round7_reconcile_prev_axes_velocity_aligned_histories_
             regime="EXPLORATION",
             coherence=0.5,
             epistemic_class="agent_report",
-            state_json={
-                "E": 0.7,
-                "verdict": "safe",
-                "action": "proceed",
-                "risk_score": 0.15,
-                "eisv_telemetry": {
-                    "measurement": {
-                        "ode": {"source": "ode_diagnostic", "values": {"E": 0.7, "I": 0.8, "S": 0.2, "V": 0.05 if i < 200 else 0.0}},
-                    },
-                },
-            },
+            state_json=sj_400,
         ))
     stale_400 = UNITARESMonitor(agent_id=agent_400, load_state=False)
     stale_400.state.update_count = 399
@@ -1774,6 +1800,16 @@ async def test_codex_grok_round7_reconcile_prev_axes_velocity_aligned_histories_
     assert len(monitors_400[agent_400].state.timestamp_history) == 400
     assert len(monitors_400[agent_400].state.lambda1_history) == 400
     assert len(monitors_400[agent_400].state.risk_history) == 400
+    assert monitors_400[agent_400].state.validate()[0] is True
+
+    # File-missing cold hydrate (hydrate_from_db_if_fresh) ALSO recovers full 400-row window + exact count!
+    fresh_400 = UNITARESMonitor(agent_id=agent_400, load_state=False)
+    assert fresh_400.state.update_count == 0
+    assert await real_hydrate(fresh_400, agent_400) is True
+    assert fresh_400.state.update_count == 400
+    assert len(fresh_400.state.V_history) == 400
+    assert len(fresh_400.state.risk_history) == 400
+    assert fresh_400.state.validate()[0] is True
 
 
 

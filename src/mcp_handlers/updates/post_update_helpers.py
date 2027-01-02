@@ -625,10 +625,12 @@ def _eisv_instrument_stamp(monitor) -> Optional[dict]:
 
 
 def _ode_controller_snapshot(monitor) -> Optional[dict]:
-    """Snapshot committed ODE controller + adaptive governor state for DB recovery."""
+    """Snapshot committed ODE controller, governor, assessment clock, and drift baseline for DB recovery."""
     if monitor is None:
         return None
     try:
+        from datetime import datetime as _dt
+
         state = getattr(monitor, "state", None)
         theta = getattr(state, "unitaires_theta", None) if state is not None else None
         if state is None or theta is None:
@@ -645,6 +647,51 @@ def _ode_controller_snapshot(monitor) -> Optional[dict]:
             gov_dict = gov_state.to_dict()
             if isinstance(gov_dict, dict):
                 snap["governor"] = gov_dict
+        # Persist the exact assessment-start clock (monitor.last_update) so DB
+        # reconciliation restores the uninterrupted integration/gap-recovery clock
+        # rather than substituting the later DB insert clock_timestamp().
+        last_upd = getattr(monitor, "last_update", None)
+        if isinstance(last_upd, _dt):
+            snap["last_update_iso"] = last_upd.isoformat()
+        # Persist the committed ethical-drift AgentBaseline inside the atomic
+        # commit barrier so post-crash reconciliation restores exact drift EMAs.
+        baseline = (
+            getattr(monitor, "_staged_baseline", None)
+            if getattr(monitor, "_staged_update", False) is True
+            else None
+        )
+        if baseline is None:
+            agent_id = getattr(monitor, "agent_id", None)
+            if isinstance(agent_id, str) and agent_id:
+                from governance_core.ethical_drift import peek_agent_baseline
+                baseline = peek_agent_baseline(agent_id)
+        if baseline is not None and callable(getattr(baseline, "to_dict", None)):
+            bl_dict = baseline.to_dict()
+            if isinstance(bl_dict, dict):
+                snap["drift_baseline"] = bl_dict
+        # Persist small scalar controller/gap counters needed for uninterrupted parity.
+        for dst, raw in (
+            ("gap_recovery_cycles_remaining", getattr(monitor, "_gap_recovery_cycles_remaining", None)),
+            ("lambda1_update_skips", getattr(state, "lambda1_update_skips", None)),
+            ("locked_persistence_count", getattr(state, "locked_persistence_count", None)),
+            ("resonance_events", getattr(state, "resonance_events", None)),
+            ("damping_applied_count", getattr(state, "damping_applied_count", None)),
+        ):
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                snap[dst] = raw
+        for dst, raw in (
+            ("state_time", getattr(state, "time", None)),
+            ("void_threshold_effective", getattr(state, "void_threshold_effective", None)),
+            ("prev_drift_norm", getattr(monitor, "_prev_drift_norm", None)),
+            ("prev_confidence", getattr(monitor, "_prev_confidence", None)),
+        ):
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                snap[dst] = float(raw)
+        if isinstance(getattr(state, "void_active", None), bool):
+            snap["void_active"] = bool(state.void_active)
+        prev_action = getattr(monitor, "_prev_verdict_action", None)
+        if isinstance(prev_action, str) and prev_action:
+            snap["prev_verdict_action"] = prev_action
         return snap
     except Exception:
         return None

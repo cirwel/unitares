@@ -600,7 +600,7 @@ async def validate_update_admission_async(
 
 
 def _auto_dialectic_recovery_enabled() -> bool:
-    """Return whether durable pauses auto-start dialectic recovery."""
+    """Auto-start a dialectic recovery session when a durable pause is applied."""
     return os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
 
 

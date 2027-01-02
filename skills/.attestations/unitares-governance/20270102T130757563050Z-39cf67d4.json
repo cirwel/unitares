@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2027-01-02T12:55:40Z",
+  "verified_at": "2027-01-02T13:07:57Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: re-verified governance-lifecycle and unitares-governance after merging origin/master (#3862) and rebasing interface contract to 4.1.0",
+  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-8 recovery parity and FLAGS.md docstring polish",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "3eb1181e38ae3d10",
     "unitares/skills/dialectic-reasoning/SKILL.md": "08c619fbb54c39f4",
@@ -11,7 +11,7 @@
     "unitares/skills/governance-lifecycle/SKILL.md": "43efb5fda709b373",
     "unitares/skills/knowledge-graph/SKILL.md": "2a20fc7687d9fbce",
     "unitares/skills/unitares-dashboard/SKILL.md": "70e1890f000043df",
-    "unitares/src/agent_loop_detection.py": "adbff23652f822b9",
+    "unitares/src/agent_loop_detection.py": "7629dbaacbf6d924",
     "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
     "unitares/src/eisv/adapter.py": "61003cb6567575f2",
     "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",

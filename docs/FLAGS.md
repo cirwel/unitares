@@ -175,7 +175,7 @@ ordinary install does not need them.
 | `UNITARES_AUTOMATION_CENSUS_PATH` | `default_path` | GET /api/automations — automation census snapshot for the dashboard | scripts/ops/automation_census_route.py |
 | `UNITARES_AUTOMATION_STATE_DIR` | `None (no reader fallback)` | GET /api/automations — automation census snapshot for the dashboard | scripts/ops/automation_census_route.py |
 | `UNITARES_AUTOSELECT_REVIEWER` | `''` | Gate for reviewer auto-selection | src/mcp_handlers/dialectic/reviewer.py |
-| `UNITARES_AUTO_DIALECTIC_RECOVERY` | `'1'` | Return whether durable pauses auto-start dialectic recovery. | src/agent_loop_detection.py |
+| `UNITARES_AUTO_DIALECTIC_RECOVERY` | `'1'` | Auto-start a dialectic recovery session when a durable pause is applied. | src/agent_loop_detection.py |
 | `UNITARES_BASELINE_CACHE_MAXLEN` | `'1000'` | — | governance_core/ethical_drift.py |
 | `UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1` | `'0'` | Whether the v1 behavioral sensor defect repairs are active (UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1) | config/governance_config.py |
 | `UNITARES_CALIBRATION_ALLOW_SCRAPED_CONFIDENCE` | `''` | Record a validated outcome and return its canonical acknowledgement | src/outcomes.py |

@@ -615,6 +615,36 @@ def _apply_db_state_history(
                 gov.state = GovernorState.from_dict(gov_blob)
             except Exception:
                 logger.debug("AdaptiveGovernor state restore during DB reconcile skipped", exc_info=True)
+        bl_blob = ctrl_blob.get("drift_baseline")
+        if isinstance(bl_blob, dict):
+            try:
+                from governance_core.ethical_drift import AgentBaseline
+                monitor._restored_drift_baseline = AgentBaseline.from_dict(bl_blob)
+            except Exception:
+                logger.debug("AgentBaseline restore during DB reconcile skipped", exc_info=True)
+        for key_name, attr_obj, attr_name in (
+            ("gap_recovery_cycles_remaining", monitor, "_gap_recovery_cycles_remaining"),
+            ("lambda1_update_skips", monitor.state, "lambda1_update_skips"),
+            ("locked_persistence_count", monitor.state, "locked_persistence_count"),
+            ("resonance_events", monitor.state, "resonance_events"),
+            ("damping_applied_count", monitor.state, "damping_applied_count"),
+        ):
+            raw_i = ctrl_blob.get(key_name)
+            if isinstance(raw_i, int) and not isinstance(raw_i, bool):
+                setattr(attr_obj, attr_name, raw_i)
+        for key_name, attr_obj, attr_name in (
+            ("state_time", monitor.state, "time"),
+            ("void_threshold_effective", monitor.state, "void_threshold_effective"),
+            ("prev_drift_norm", monitor, "_prev_drift_norm"),
+            ("prev_confidence", monitor, "_prev_confidence"),
+        ):
+            raw_f = ctrl_blob.get(key_name)
+            if isinstance(raw_f, (int, float)) and not isinstance(raw_f, bool) and math.isfinite(float(raw_f)):
+                setattr(attr_obj, attr_name, float(raw_f))
+        if isinstance(ctrl_blob.get("void_active"), bool):
+            monitor.state.void_active = bool(ctrl_blob["void_active"])
+        if isinstance(ctrl_blob.get("prev_verdict_action"), str) and ctrl_blob["prev_verdict_action"]:
+            monitor._prev_verdict_action = ctrl_blob["prev_verdict_action"]
 
     from config.governance_config import config as _gov_cfg
     _hist_cap = max(100, int(getattr(_gov_cfg, "HISTORY_WINDOW", 1000)))
@@ -659,7 +689,7 @@ def _apply_db_state_history(
                     pass
         return _fallback_lambda1
 
-    def _row_risk(row_obj) -> float | None:
+    def _row_risk(row_obj) -> float:
         sj = getattr(row_obj, "state_json", None)
         raw = sj.get("risk_score") if isinstance(sj, dict) else None
         if raw is None:
@@ -668,7 +698,7 @@ def _apply_db_state_history(
             val = float(raw)
             if math.isfinite(val) and 0.0 <= val <= 1.0:
                 return val
-        return None
+        return 0.0
 
     _compute_rho = getattr(monitor, "compute_update_coherence", None)
 
@@ -729,11 +759,13 @@ def _apply_db_state_history(
                 list(getattr(monitor.state, "lambda1_history", []) or [])
                 + [_row_lambda1(r) for r in _delta_rows]
             )[-_hist_cap:]
-            _delta_risks = [rv for r in _delta_rows if (rv := _row_risk(r)) is not None]
-            if _delta_risks:
-                monitor.state.risk_history = (
-                    list(getattr(monitor.state, "risk_history", []) or []) + _delta_risks
-                )[-_hist_cap:]
+            _delta_risks = [_row_risk(r) for r in _delta_rows]
+            _prior_risks = list(getattr(monitor.state, "risk_history", []) or [])
+            # Keep risk_history strictly index-aligned with E_history/V_history.
+            _target_prior_len = len(monitor.state.E_history) - len(_delta_rows)
+            if len(_prior_risks) < _target_prior_len:
+                _prior_risks = ([0.0] * (_target_prior_len - len(_prior_risks))) + _prior_risks
+            monitor.state.risk_history = (_prior_risks + _delta_risks)[-_hist_cap:]
             monitor.state.rho_history = (
                 list(getattr(monitor.state, "rho_history", []) or []) + _delta_rhos
             )[-_hist_cap:]
@@ -755,9 +787,7 @@ def _apply_db_state_history(
         monitor.state.verdict_history = verdicts[-_hist_cap:]
         monitor.state.timestamp_history = [_row_timestamp_iso(r) for r in chrono][-_hist_cap:]
         monitor.state.lambda1_history = [_row_lambda1(r) for r in chrono][-_hist_cap:]
-        _rebuilt_risks = [rv for r in chrono if (rv := _row_risk(r)) is not None]
-        if _rebuilt_risks:
-            monitor.state.risk_history = _rebuilt_risks[-_hist_cap:]
+        monitor.state.risk_history = [_row_risk(r) for r in chrono][-_hist_cap:]
         monitor.state.rho_history = _rebuilt_rhos[-_hist_cap:]
 
     # Restore previous-step ODE axes, 4D state velocity, and current_rho from
@@ -783,15 +813,26 @@ def _apply_db_state_history(
         monitor._last_state_velocity = 0.0
         monitor.state.current_rho = 0.0
 
-    # Advance monitor.last_update to the recovered row's timestamp in the same
-    # naive-local clock domain that GovernanceMonitor.process_update reads via
-    # datetime.now(), so the next check-in integrates only the elapsed time since
-    # the recovered update rather than double-integrating the pre-recovery gap.
-    rec_at = getattr(latest, "recorded_at", None)
-    if isinstance(rec_at, _datetime):
-        if rec_at.tzinfo is not None:
-            rec_at = rec_at.astimezone().replace(tzinfo=None)
-        monitor.last_update = rec_at
+    # Advance monitor.last_update to the exact committed assessment clock
+    # (ode_controller.last_update_iso, set when process_update() began), falling
+    # back to recorded_at only for pre-P3 rows that lack last_update_iso.
+    restored_clock = False
+    raw_last_upd = ctrl_blob.get("last_update_iso") if isinstance(ctrl_blob, dict) else None
+    if isinstance(raw_last_upd, str) and raw_last_upd.strip():
+        try:
+            parsed_lu = _datetime.fromisoformat(raw_last_upd.strip())
+            if parsed_lu.tzinfo is not None:
+                parsed_lu = parsed_lu.astimezone().replace(tzinfo=None)
+            monitor.last_update = parsed_lu
+            restored_clock = True
+        except ValueError:
+            pass
+    if not restored_clock:
+        rec_at = getattr(latest, "recorded_at", None)
+        if isinstance(rec_at, _datetime):
+            if rec_at.tzinfo is not None:
+                rec_at = rec_at.astimezone().replace(tzinfo=None)
+            monitor.last_update = rec_at
 
     # Derive update_count from exact DB truth without ever rewinding past the
     # fetched history window OR inventing +1 when a rolled-back commit added 0 rows.
@@ -1096,6 +1137,15 @@ async def reconcile_monitor_from_db(
             clear_if_empty=not reconciled._open_predictions,
         )
 
+        restored_baseline = getattr(reconciled, "_restored_drift_baseline", None)
+        if restored_baseline is not None:
+            reconciled._restored_drift_baseline = None
+            try:
+                from governance_core import set_agent_baseline
+                set_agent_baseline(agent_id, restored_baseline)
+            except Exception as bl_err:
+                logger.debug("Reconciled drift baseline restore skipped for %s: %s", agent_id, bl_err)
+
         target[agent_id] = reconciled
         if target is not monitors and agent_id in monitors:
             monitors[agent_id] = reconciled
@@ -1155,15 +1205,34 @@ async def hydrate_from_db_if_fresh(monitor: UNITARESMonitor, agent_id: str) -> b
         # seeded values as measured. A bootstrap-only agent stays
         # update_count=0 here so those downstream paths' existing
         # "no measured trajectory yet" guards refuse-with-explanation.
+        from config.governance_config import config as _hyd_cfg
+        _hyd_limit = max(_DB_RECONCILE_HISTORY_LIMIT, int(getattr(_hyd_cfg, "HISTORY_WINDOW", 1000)))
         rows = await db.get_agent_state_history(
-            identity_id=identity.identity_id, limit=_DB_RECONCILE_HISTORY_LIMIT,
+            identity_id=identity.identity_id, limit=_hyd_limit,
             exclude_synthetic=True,
         )
         if not rows:
             if getattr(monitor, "_cold_start_confirmation_lineage_status", None) == "hydration_uncertain":
                 monitor._cold_start_confirmation_lineage_status = None
             return False
-        _apply_db_state_history(monitor, rows)
+        total_db_count: int | None = None
+        count_fn = getattr(db, "count_agent_states", None)
+        if callable(count_fn):
+            try:
+                raw_cnt = await count_fn(identity.identity_id, exclude_synthetic=True)
+                if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool):
+                    total_db_count = raw_cnt
+            except Exception:
+                total_db_count = None
+        _apply_db_state_history(monitor, rows, total_db_count=total_db_count)
+        restored_baseline = getattr(monitor, "_restored_drift_baseline", None)
+        if restored_baseline is not None:
+            monitor._restored_drift_baseline = None
+            try:
+                from governance_core import set_agent_baseline
+                set_agent_baseline(agent_id, restored_baseline)
+            except Exception:
+                pass
         latest_sid = getattr(rows[0], "state_id", None)
         if isinstance(latest_sid, int) and not isinstance(latest_sid, bool):
             monitor._last_committed_state_id = latest_sid

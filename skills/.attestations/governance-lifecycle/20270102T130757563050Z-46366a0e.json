@@ -1,15 +1,15 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2027-01-02T12:55:40Z",
+  "verified_at": "2027-01-02T13:07:57Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: re-verified governance-lifecycle and unitares-governance after merging origin/master (#3862) and rebasing interface contract to 4.1.0",
+  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-8 recovery parity and FLAGS.md docstring polish",
   "source_digests": {
     "unitares/commands/closeout.md": "5eb82f6e8b71f6ef",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "f6c0644f7034fad4",
     "unitares/skills/governance-lifecycle/references/identity-and-recovery.md": "dd1e96868dc5216a",
     "unitares/skills/governance-lifecycle/references/tools-and-envelopes.md": "ecd8f83b084d5ffc",
-    "unitares/src/agent_loop_detection.py": "adbff23652f822b9",
+    "unitares/src/agent_loop_detection.py": "7629dbaacbf6d924",
     "unitares/src/agent_storage.py": "ba9f4c7d0f07e644",
     "unitares/src/checkpoints.py": "91cec647c2fbfb85",
     "unitares/src/db/mixins/checkpoint.py": "5533782221cc9bd1",
