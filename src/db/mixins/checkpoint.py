@@ -302,7 +302,79 @@ class CheckpointMixin:
                     and status == "started"
                     and bool(row["lease_expired"])
                 )
+                find_existing_state = getattr(self, "find_agent_state_id_for_checkpoint", None)
+                cp_identity_id = int(cp_meta["identity_id"]) if cp_meta is not None else None
+                reconciled_predecessor_state = False
+
                 if (can_claim_pending or can_reclaim_started) and cp_meta is not None:
+                    # Retire abandoned expired earlier deliveries before checking
+                    # overtake blocking, so a stalled keyless (or lost-key) check-in
+                    # cannot permanently brick later check-ins after its lease expires.
+                    expired_preds = await conn.fetch(
+                        """
+                        SELECT d.checkpoint_id
+                        FROM core.checkpoints c
+                        JOIN assessment.checkpoint_deliveries d
+                          ON d.checkpoint_id = c.checkpoint_id
+                         AND d.assessor = $3
+                        WHERE c.identity_id = $1
+                          AND c.seq < $2
+                          AND (
+                              (
+                                  d.status = 'started'
+                                  AND COALESCE(
+                                      d.lease_expires_at,
+                                      d.started_at + make_interval(secs => $4)
+                                  ) < clock_timestamp()
+                              )
+                              OR (
+                                  d.status = 'pending'
+                                  AND c.recorded_at < clock_timestamp() - make_interval(secs => $4)
+                              )
+                          )
+                        ORDER BY c.seq ASC
+                        FOR UPDATE OF d
+                        """,
+                        cp_meta["identity_id"],
+                        cp_meta["seq"],
+                        assessor,
+                        lease_val,
+                    )
+                    for pred in expired_preds:
+                        pred_cp = pred["checkpoint_id"]
+                        pred_state_id = (
+                            await find_existing_state(conn, pred_cp, identity_id=cp_identity_id)
+                            if callable(find_existing_state)
+                            else None
+                        )
+                        if pred_state_id is not None:
+                            await conn.execute(
+                                """
+                                UPDATE assessment.checkpoint_deliveries
+                                SET status = 'completed',
+                                    finished_at = clock_timestamp()
+                                WHERE checkpoint_id = $1
+                                  AND assessor = $2
+                                  AND status IN ('pending', 'started')
+                                """,
+                                pred_cp,
+                                assessor,
+                            )
+                            reconciled_predecessor_state = True
+                        else:
+                            await conn.execute(
+                                """
+                                UPDATE assessment.checkpoint_deliveries
+                                SET status = 'failed',
+                                    finished_at = clock_timestamp()
+                                WHERE checkpoint_id = $1
+                                  AND assessor = $2
+                                  AND status IN ('pending', 'started')
+                                """,
+                                pred_cp,
+                                assessor,
+                            )
+
                     predecessor_seq = await conn.fetchval(
                         """
                         SELECT MIN(c.seq)
@@ -330,10 +402,8 @@ class CheckpointMixin:
                             reclaimed=False,
                             existing_state_id=None,
                             blocked_by_predecessor_seq=int(predecessor_seq),
+                            reconciled_predecessor_state=reconciled_predecessor_state,
                         )
-
-                find_existing_state = getattr(self, "find_agent_state_id_for_checkpoint", None)
-                cp_identity_id = int(cp_meta["identity_id"]) if cp_meta is not None else None
 
                 if can_claim_pending:
                     existing_state_id = (
@@ -368,6 +438,7 @@ class CheckpointMixin:
                             lease_expires_at=updated["lease_expires_at"],
                             reclaimed=False,
                             existing_state_id=int(existing_state_id) if existing_state_id is not None else None,
+                            reconciled_predecessor_state=reconciled_predecessor_state,
                         )
                 elif can_reclaim_started:
                     existing_state_id = (
@@ -403,6 +474,7 @@ class CheckpointMixin:
                             lease_expires_at=updated["lease_expires_at"],
                             reclaimed=True,
                             existing_state_id=int(existing_state_id) if existing_state_id is not None else None,
+                            reconciled_predecessor_state=reconciled_predecessor_state,
                         )
 
                 return CheckpointAssessmentClaim(

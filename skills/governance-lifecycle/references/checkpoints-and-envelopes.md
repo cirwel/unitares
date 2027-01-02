@@ -128,15 +128,19 @@ New servers return `checkpoint` when neutral acceptance is known:
   acknowledgement was lost; without an explicit key, another call can create a
   new record.
 - `checkpoint.assessment.status` reports execution: `completed` means the
-  assessment state row and delivery completion committed (monitor state is
-  published only after durable DB commit succeeds); `failed` is terminal and
-  never auto-retried; `started` carries a fenced `attempt_generation` and
-  `lease_expires_at` (>90 s default). An active `started` delivery is never
+  assessment state row and delivery completion committed atomically (monitor
+  state and post-update effects publish only after durable DB commit succeeds);
+  `failed` is terminal and never auto-retried; `started` carries a fenced
+  `attempt_generation` and `lease_expires_at` (90 s default, strictly above
+  Python's 60 s handler timeout). An active `started` delivery is never
   reclaimed; once its lease expires, a keyed retry reclaims it with a bumped
-  `attempt_generation` (reconciling without re-stepping ODE/EMA if
-  `core.agent_state` already committed, or running once with duplicate side
-  effects suppressed). Later checkpoints cannot overtake unresolved `pending` or
-  `started` predecessors (`CHECKPOINT_PREDECESSOR_PENDING`).
+  `attempt_generation` (reconciling without re-stepping ODE/EMA or repeating
+  post-update side effects if `core.agent_state` already committed, or running
+  once cleanly when no state committed). Later checkpoints cannot overtake
+  active unresolved `pending` or unexpired `started` predecessors
+  (`CHECKPOINT_PREDECESSOR_PENDING`); expired abandoned predecessors are retired
+  when a later checkpoint claims so keyless or lost-key stalls cannot lock out
+  an identity.
 - On a server with no assessor (`assessor: "none"`, the opt-in core profile)
   the status is `not_requested`, or `not_repeated` on a keyed replay, and no
   `state_persistence` receipt follows: no assessment row is written.

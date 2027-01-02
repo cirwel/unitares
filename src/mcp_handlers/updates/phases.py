@@ -1674,12 +1674,7 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
         ):
             try:
                 from src.db import get_db as _get_db
-                _db = _get_db()
-                use_atomic_tx = (
-                    _db is not None
-                    and callable(getattr(_db, "commit_checkpoint_assessment", None))
-                    and callable(getattr(_db, "insert_agent_state_in_tx", None))
-                )
+                use_atomic_tx = _supports_atomic_checkpoint_commit(_get_db())
             except Exception:
                 use_atomic_tx = False
 
@@ -1728,9 +1723,11 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
             and staged_monitor is not None
             and getattr(ctx.state_persistence, "confirmed", False)
         ):
-            staged_monitor.publish_staged_update(
-                suppress_calibration=bool(getattr(ctx, "recovery_reclaim", False)),
-            )
+            # Because staged isolation prevented any pre-commit mutations or
+            # post-update side effects on an earlier failed attempt (whereas a
+            # post-state-commit crash took CheckpointAssessmentReconciled above
+            # and never reaches here), publish and run post-commit effects once.
+            staged_monitor.publish_staged_update()
             mcp_server.monitors[ctx.agent_id] = staged_monitor
             from src.agent_monitor_state import monitors as _global_monitors
             if mcp_server.monitors is not _global_monitors and ctx.agent_id in _global_monitors:
@@ -1738,7 +1735,7 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
             commit_auto_save = _staged_publish_slot.get("commit_auto_save")
             if callable(commit_auto_save):
                 await commit_auto_save(
-                    recovery_reclaim=bool(getattr(ctx, "recovery_reclaim", False)),
+                    recovery_reclaim=False,
                     advance_instrument=False,
                 )
         ctx._state_committed_in_lock = True
@@ -1954,6 +1951,25 @@ def _reconcile_canonical_prediction_on_monitor(
     monitor._last_prediction_id = canonical_pid
 
 
+def _supports_atomic_checkpoint_commit(db: Any) -> bool:
+    """True when the active DB backend genuinely implements atomic checkpoint commit."""
+    if db is None:
+        return False
+    # Never trigger auto-synthesized MagicMock/AsyncMock child attributes on
+    # unit-test doubles that only stub record_agent_state + finish_checkpoint_assessment.
+    from unittest.mock import Base as _MockBase
+    if isinstance(db, _MockBase):
+        children = getattr(db, "_mock_children", {}) or {}
+        return (
+            "commit_checkpoint_assessment" in children
+            and "insert_agent_state_in_tx" in children
+        )
+    return (
+        callable(getattr(db, "commit_checkpoint_assessment", None))
+        and callable(getattr(db, "insert_agent_state_in_tx", None))
+    )
+
+
 async def _atomic_commit_checkpoint_assessment(
     ctx: UpdateContext,
     *,
@@ -2032,6 +2048,12 @@ async def _atomic_commit_checkpoint_assessment(
             ) from exc
         raise
 
+    if not isinstance(commit_res, dict):
+        if base_monitor is not None:
+            base_monitor._needs_db_reconcile = True
+        raise CheckpointAssessmentCommitError(
+            "Atomic checkpoint assessment commit returned an unexpected response."
+        )
     if commit_res.get("fenced"):
         ctx.checkpoint_assessment_fenced = True
         ctx.checkpoint_assessment_status = "unconfirmed"
@@ -2047,6 +2069,10 @@ async def _atomic_commit_checkpoint_assessment(
         raise CheckpointAssessmentCommitError(
             "Checkpoint assessment commit returned without a confirmed state_id."
         )
+    if monitor is not None:
+        if isinstance(state_id, int) and not isinstance(state_id, bool):
+            monitor._last_committed_state_id = state_id
+        monitor._last_committed_checkpoint_id = str(checkpoint_id)
     ctx.checkpoint_assessment_status = "completed"
     canonical_pid = commit_res.get("prediction_id")
     if canonical_pid and canonical_pid != minted_pid:
@@ -2164,6 +2190,11 @@ async def _persist_agent_state_row(
             **cp_extra,
         )
         ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
+        if ctx.state_persistence.confirmed and monitor is not None:
+            if isinstance(state_id, int) and not isinstance(state_id, bool):
+                monitor._last_committed_state_id = state_id
+            if checkpoint_id is not None:
+                monitor._last_committed_checkpoint_id = str(checkpoint_id)
         logger.debug(f"PostgreSQL: Recorded state for {agent_id}")
     except ValueError:
         from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
@@ -2204,6 +2235,11 @@ async def _persist_agent_state_row(
                 **cp_extra,
             )
             ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
+            if ctx.state_persistence.confirmed and monitor is not None:
+                if isinstance(state_id, int) and not isinstance(state_id, bool):
+                    monitor._last_committed_state_id = state_id
+                if checkpoint_id is not None:
+                    monitor._last_committed_checkpoint_id = str(checkpoint_id)
             logger.debug(f"PostgreSQL: Created agent and recorded state for {agent_id}")
         except Exception as create_error:
             if has_claimed_checkpoint and _is_transient_db_error(create_error):
@@ -2448,11 +2484,6 @@ async def execute_post_update_effects(ctx: UpdateContext) -> None:
     if not getattr(ctx, "_stated_confidence_recorded", False):
         await _record_stated_confidence(ctx)
     await _post_update_health_and_baselines(ctx)
-    if getattr(ctx, "recovery_reclaim", False):
-        # P3 recovery reclaim suppresses duplicate non-idempotent side effects
-        # (CIRS alerts/outcomes, auto-outcomes, trajectory outcomes, Phase-5
-        # evidence outcomes, R2 lineage hook).
-        return
     if not getattr(ctx, "_state_committed_in_lock", False):
         await _post_update_cirs_and_drift(ctx)
         if not await _post_update_record_state(ctx):

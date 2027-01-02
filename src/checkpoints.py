@@ -132,6 +132,7 @@ class CheckpointAssessmentClaim:
     reclaimed: bool = False
     existing_state_id: int | None = None
     blocked_by_predecessor_seq: int | None = None
+    reconciled_predecessor_state: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {

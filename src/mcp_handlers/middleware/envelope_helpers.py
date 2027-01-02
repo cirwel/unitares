@@ -261,7 +261,10 @@ def _project_checkpoint_receipt(value: Any) -> Optional[Dict[str, Any]]:
                 "assessor": assessor, "status": status, "automatic_replay": False,
             }
             meaning = assessment.get("completion_means")
-            if meaning == "execution_returned; effects_are_not_atomic":
+            if meaning in {
+                "state_and_delivery_committed; post_update_effects_best_effort",
+                "execution_returned; effects_are_not_atomic",
+            }:
                 projected["assessment"]["completion_means"] = meaning
     return projected
 

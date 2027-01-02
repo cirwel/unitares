@@ -103,7 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_checkpoint_deliveries_started_lease
     WHERE status = 'started';
 
 COMMENT ON TABLE assessment.checkpoint_deliveries IS
-    'Fenced assessment execution claims: started carries an attempt_generation and lease_expires_at (>90s default); expired started deliveries may be reclaimed with a bumped attempt_generation and idempotent state reconciliation.';
+    'Fenced assessment execution claims: started carries an attempt_generation and lease_expires_at (90s default, strictly above Python''s 60s handler timeout); expired started deliveries may be reclaimed with a bumped attempt_generation and idempotent state reconciliation.';
 
 INSERT INTO core.schema_migrations (version, name, applied_at)
 VALUES (95, 'checkpoint_assessment_idempotency', now())

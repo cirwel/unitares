@@ -353,6 +353,8 @@ class UNITARESMonitor:
         )
         self._last_prediction_id: Optional[str] = None
         self._prediction_ttl_seconds: float = 3600.0  # orphan cleanup threshold
+        self._last_committed_state_id: Optional[int] = None
+        self._last_committed_checkpoint_id: Optional[str] = None
 
         # CIRS: Initialize oscillation detector / adaptive governor
         from config.governance_config import GovernanceConfig as GovConfig
@@ -496,6 +498,12 @@ class UNITARESMonitor:
                 from src.eisv_instrument import TRACK_STATE_KEY, restore_track
 
                 restore_track(self, data.pop(TRACK_STATE_KEY, None))
+                committed_sid = data.pop('last_committed_state_id', None)
+                if isinstance(committed_sid, int) and not isinstance(committed_sid, bool) and committed_sid > 0:
+                    self._last_committed_state_id = committed_sid
+                committed_cpid = data.pop('last_committed_checkpoint_id', None)
+                if isinstance(committed_cpid, str) and committed_cpid.strip():
+                    self._last_committed_checkpoint_id = committed_cpid.strip()
                 div_hist = data.pop('sensor_divergence_history', None)
                 if div_hist:
                     self._sensor_divergence_history = deque(
@@ -1188,6 +1196,7 @@ class UNITARESMonitor:
         clone._staged_update = True
         clone._pending_tactical_calibration = None
         clone._pending_drift_telemetry = None
+        clone._pending_staged_audit_callbacks = []
         clone._needs_db_reconcile = False
         cached = peek_agent_baseline(self.agent_id)
         clone._staged_baseline = (
@@ -1196,6 +1205,15 @@ class UNITARESMonitor:
             else AgentBaseline(agent_id=self.agent_id)
         )
         return clone
+
+    def _emit_or_stage_audit(self, callback) -> None:
+        """Execute an audit/shadow side effect immediately, or queue until staged DB commit."""
+        if getattr(self, "_staged_update", False):
+            pending = getattr(self, "_pending_staged_audit_callbacks", None)
+            if isinstance(pending, list):
+                pending.append(callback)
+                return
+        callback()
 
     def publish_staged_update(self, *, suppress_calibration: bool = False) -> None:
         """Promote a staged clone's deferred process-level mutations after DB commit."""
@@ -1248,6 +1266,14 @@ class UNITARESMonitor:
                 calibration_checker.record_tactical_decision(**pending_cal)
             except Exception as exc:
                 logger.debug("Staged tactical calibration flush skipped for %s: %s", self.agent_id, exc)
+        pending_audits = getattr(self, "_pending_staged_audit_callbacks", None)
+        self._pending_staged_audit_callbacks = []
+        if isinstance(pending_audits, list):
+            for cb in pending_audits:
+                try:
+                    cb()
+                except Exception as exc:
+                    logger.debug("Staged audit callback skipped for %s: %s", self.agent_id, exc)
 
     def simulate_update(self, agent_state: Dict, confidence: Optional[float] = None) -> Dict:
         """
@@ -1955,14 +1981,17 @@ class UNITARESMonitor:
             )
             if coherence_gate_shadow_enabled():
                 from src.audit_log import audit_logger as _audit
-                _coh_gate_record(_audit, getattr(self, "agent_id", "") or "unknown",
-                                 _coh_gate_eval(
-                                     behavioral=self._behavioral_state,
-                                     fleet_action=decision.get("action"),
-                                     coherence=self.state.coherence,
-                                     fleet_sub_action=decision.get("sub_action"),
-                                     fleet_nearest_edge=decision.get("nearest_edge"),
-                                 ))
+                _coh_payload = _coh_gate_eval(
+                    behavioral=self._behavioral_state,
+                    fleet_action=decision.get("action"),
+                    coherence=self.state.coherence,
+                    fleet_sub_action=decision.get("sub_action"),
+                    fleet_nearest_edge=decision.get("nearest_edge"),
+                )
+                _coh_agent = getattr(self, "agent_id", "") or "unknown"
+                self._emit_or_stage_audit(
+                    lambda _r=_coh_gate_record, _a=_audit, _id=_coh_agent, _p=_coh_payload: _r(_a, _id, _p)
+                )
         except Exception as exc:
             logger.debug(f"coherence gate shadow skipped: {exc}")
 
@@ -1979,15 +2008,15 @@ class UNITARESMonitor:
                     attach_live_decision as _vshadow_attach,
                     record as _vshadow_record,
                 )
-                _vshadow_record(
-                    audit_logger,
-                    getattr(self, "agent_id", "") or "unknown",
-                    _vshadow_attach(
-                        _vshadow_row,
-                        action=decision.get("action"),
-                        sub_action=decision.get("sub_action"),
-                        live_verdict=unitares_verdict,
-                    ),
+                _vshadow_attached = _vshadow_attach(
+                    _vshadow_row,
+                    action=decision.get("action"),
+                    sub_action=decision.get("sub_action"),
+                    live_verdict=unitares_verdict,
+                )
+                _vshadow_agent = getattr(self, "agent_id", "") or "unknown"
+                self._emit_or_stage_audit(
+                    lambda _r=_vshadow_record, _a=audit_logger, _id=_vshadow_agent, _row=_vshadow_attached: _r(_a, _id, _row)
                 )
             except Exception as exc:
                 logger.debug(f"verification floor shadow record skipped: {exc}")
@@ -2071,7 +2100,7 @@ class UNITARESMonitor:
             if statement_kept_from_estimator
             else {}
         )
-        audit_logger.log_auto_attest(
+        _auto_attest_kwargs = dict(
             agent_id=self.agent_id,
             confidence=float(self_confidence) if statement_kept_from_estimator else confidence,
             ci_passed=False,  # CI status not available in governance_monitor
@@ -2119,6 +2148,9 @@ class UNITARESMonitor:
                     'absolute_floor_observation': absolute_floor_observation,
                 },
             }
+        )
+        self._emit_or_stage_audit(
+            lambda _kw=_auto_attest_kwargs: audit_logger.log_auto_attest(**_kw)
         )
 
         # Track decision history for governance auditing
@@ -2168,10 +2200,13 @@ class UNITARESMonitor:
             and not self._simulation_active
         ):
             try:
-                audit_logger.log_cold_start_risk_confirmation_evaluated(
+                _csrc_kwargs = dict(
                     agent_id=self.agent_id,
                     risk_score=risk_score,
                     evaluation=cold_start_confirmation,
+                )
+                self._emit_or_stage_audit(
+                    lambda _kw=_csrc_kwargs: audit_logger.log_cold_start_risk_confirmation_evaluated(**_kw)
                 )
             except Exception:
                 logger.debug(
@@ -2199,10 +2234,13 @@ class UNITARESMonitor:
             and not self._simulation_active
         ):
             try:
-                audit_logger.log_cold_start_epistemic_deferred(
+                _cseg_kwargs = dict(
                     agent_id=self.agent_id,
                     risk_score=risk_score,
                     evaluation=cold_start_epistemic_gate,
+                )
+                self._emit_or_stage_audit(
+                    lambda _kw=_cseg_kwargs: audit_logger.log_cold_start_epistemic_deferred(**_kw)
                 )
             except Exception:
                 logger.debug(

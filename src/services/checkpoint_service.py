@@ -20,6 +20,7 @@ from src.report_excerpt import make_report_excerpt, scrub_credentials
 
 logger = get_logger(__name__)
 ASSESSOR = "eisv-sync-v1"
+COMPLETION_MEANS = "state_and_delivery_committed; post_update_effects_best_effort"
 
 _TRANSIENT_SQLSTATE_CLASSES = frozenset({"08", "40", "53", "57", "58"})
 
@@ -216,6 +217,34 @@ async def accept_before_assessment(ctx) -> None:
             )
         )
         if not can_reclaim:
+            # If the delivery already completed atomically in PostgreSQL before
+            # an earlier process crashed (prior to publishing the monitor /
+            # saving its JSON snapshot), heal a stale in-memory monitor from DB
+            # before returning the idempotent replay receipt.
+            if isinstance(delivery, dict) and delivery.get("status") == "completed":
+                from src.agent_monitor_state import reconcile_monitor_from_db
+
+                monitors_dict = getattr(getattr(ctx, "mcp_server", None), "monitors", None)
+                existing_mon = (
+                    monitors_dict.get(ctx.agent_id)
+                    if isinstance(monitors_dict, dict)
+                    else None
+                )
+                mon_may_be_behind = (
+                    existing_mon is None
+                    or getattr(existing_mon, "_needs_db_reconcile", False) is True
+                    or getattr(existing_mon, "_needs_hydration", False) is True
+                    or getattr(existing_mon, "_last_committed_checkpoint_id", None) != receipt.checkpoint_id
+                )
+                if mon_may_be_behind:
+                    reconciled_ok = await reconcile_monitor_from_db(
+                        ctx.agent_id,
+                        monitors_dict=monitors_dict if isinstance(monitors_dict, dict) else None,
+                        checkpoint_id=receipt.checkpoint_id,
+                        only_if_stale=True,
+                    )
+                    if not reconciled_ok and existing_mon is not None:
+                        existing_mon._needs_db_reconcile = True
             raise CheckpointBoundaryStop(
                 "CHECKPOINT_REPLAY",
                 "Returning the original accepted checkpoint; assessment was not repeated.",
@@ -253,6 +282,14 @@ async def accept_before_assessment(ctx) -> None:
         )
 
     ctx.recovery_reclaim = bool(getattr(claim, "reclaimed", False))
+    if getattr(claim, "reconciled_predecessor_state", False):
+        # An abandoned expired predecessor already had a committed core.agent_state
+        # row and was finalized to 'completed'; force DB reconciliation before
+        # stepping the current checkpoint so in-memory state stays aligned.
+        monitors_dict = getattr(getattr(ctx, "mcp_server", None), "monitors", None)
+        existing_mon = monitors_dict.get(ctx.agent_id) if isinstance(monitors_dict, dict) else None
+        if existing_mon is not None:
+            existing_mon._needs_db_reconcile = True
     existing_state_id = getattr(claim, "existing_state_id", None)
     if existing_state_id is not None:
         # Post-state-commit crash reconciliation: core.agent_state already holds
@@ -483,7 +520,7 @@ def checkpoint_response(ctx) -> dict | None:
             claim.status if claim is not None else "unconfirmed"
         ),
         "automatic_replay": False,
-        "completion_means": "execution_returned; effects_are_not_atomic",
+        "completion_means": COMPLETION_MEANS,
     }
     return response
 
@@ -603,7 +640,7 @@ async def checkpoint_receipt_only_response(ctx):
             checkpoint["assessment"] = {
                 "assessor": ASSESSOR, "status": effective_status,
                 "automatic_replay": False,
-                "completion_means": "execution_returned; effects_are_not_atomic",
+                "completion_means": COMPLETION_MEANS,
             }
         if include_result:
             if effective_status == "completed":

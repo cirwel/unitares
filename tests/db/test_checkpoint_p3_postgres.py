@@ -520,3 +520,151 @@ async def test_postgres_end_to_end_drills_and_receipt_only_assessment_result(pg_
             "SELECT count(*) FROM core.tactical_predictions WHERE checkpoint_id = $1 AND prediction_role = 'advertised'",
             uuid.UUID(cp2.checkpoint_id),
         ) == 1
+
+
+@pytest.mark.asyncio
+async def test_postgres_p3_keyless_stalled_predecessor_retires_after_lease_expiry_and_savepoint_recovers(
+    pg_identities,
+):
+    """Grok P0 + P2 #4 live Postgres drill:
+    1. A keyless check-in (idempotency_key=None) that stalls in 'started' blocks later seq while lease is active,
+       then retires cleanly to 'failed' (or 'completed' if state exists) once its lease expires so the identity is never bricked.
+    2. A duplicate/collision inside commit_checkpoint_assessment recovers via nested SAVEPOINT without 25P02.
+    """
+    backend = _PGBackend()
+    agent, identity_id = pg_identities[0]
+    prov = CheckpointProvenance(identity_tier="strong", proof_origin="caller_asserted")
+
+    # 1. Keyless check-in #1 (idempotency_key=None, retry_safe=False) accepted & claimed 'started':
+    cp1 = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key=None,
+        request_payload=b'{"step":"keyless-stalled"}',
+        report_excerpt="keyless stalled",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    assert cp1.retry_safe is False
+    c1 = await backend.claim_checkpoint_assessment(
+        checkpoint_id=cp1.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert c1.claimed is True
+
+    # While cp1's lease is active, cp2 is blocked with CHECKPOINT_PREDECESSOR_PENDING:
+    cp2 = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key=None,
+        request_payload=b'{"step":"keyless-after-stall"}',
+        report_excerpt="keyless after stall",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    blocked = await backend.claim_checkpoint_assessment(
+        checkpoint_id=cp2.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert blocked.claimed is False
+    assert blocked.blocked_by_predecessor_seq == cp1.seq
+
+    # Expire cp1's lease -> cp2 claims cleanly, retiring un-retryable cp1 to 'failed' (never bricking identity!):
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE assessment.checkpoint_deliveries "
+            "SET lease_expires_at = clock_timestamp() - interval '5 seconds' "
+            "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(cp1.checkpoint_id),
+        )
+    unblocked = await backend.claim_checkpoint_assessment(
+        checkpoint_id=cp2.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert unblocked.claimed is True
+    assert unblocked.blocked_by_predecessor_seq is None
+    assert unblocked.reconciled_predecessor_state is False
+    assert await backend.get_checkpoint_assessment_status(
+        checkpoint_id=cp1.checkpoint_id, assessor="eisv-sync-v1",
+    ) == "failed"
+
+    # Commit cp2 cleanly, then test expired predecessor WITH committed core.agent_state -> retires to 'completed'
+    # and flags reconciled_predecessor_state=True on cp3!
+    state_id_2 = await backend.record_agent_state(
+        identity_id=identity_id,
+        entropy=0.2,
+        integrity=0.8,
+        void=-0.01,
+        regime="EXPLORATION",
+        coherence=0.5,
+        state_json={
+            "E": 0.7,
+            "verdict": "safe",
+            "action": "proceed",
+            "eisv_telemetry": {
+                "measurement": {
+                    "ode": {"source": "ode_diagnostic", "values": {"E": 0.64, "I": 0.77, "S": 0.25, "V": -0.04}},
+                },
+            },
+        },
+        risk_score=0.14,
+        checkpoint_id=cp2.checkpoint_id,
+    )
+    assert isinstance(state_id_2, int)
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE assessment.checkpoint_deliveries "
+            "SET lease_expires_at = clock_timestamp() - interval '5 seconds' "
+            "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(cp2.checkpoint_id),
+        )
+    cp3 = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key="k-pg-cp3",
+        request_payload=b'{"step":"after-committed-expired-pred"}',
+        report_excerpt="after committed expired pred",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    c3 = await backend.claim_checkpoint_assessment(
+        checkpoint_id=cp3.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert c3.claimed is True
+    assert c3.reconciled_predecessor_state is True
+    assert await backend.get_checkpoint_assessment_status(
+        checkpoint_id=cp2.checkpoint_id, assessor="eisv-sync-v1",
+    ) == "completed"
+    assert await backend.count_agent_states(identity_id, exclude_synthetic=True) == 1
+
+    # 2. Verify nested SAVEPOINT inside commit_checkpoint_assessment handles duplicate checkpoint_id
+    # without aborting the outer transaction (25P02):
+    await backend.record_agent_state(
+        identity_id=identity_id,
+        entropy=0.22,
+        integrity=0.81,
+        void=-0.02,
+        regime="EXPLORATION",
+        coherence=0.51,
+        state_json={"E": 0.71, "verdict": "safe", "action": "proceed"},
+        risk_score=0.16,
+        checkpoint_id=cp3.checkpoint_id,
+    )
+    commit3 = await backend.commit_checkpoint_assessment(
+        checkpoint_id=cp3.checkpoint_id,
+        assessor="eisv-sync-v1",
+        claim_token=c3.claim_token,
+        expected_generation=c3.attempt_generation,
+        state_row={
+            "identity_id": identity_id,
+            "entropy": 0.22,
+            "integrity": 0.81,
+            "void": -0.02,
+            "regime": "EXPLORATION",
+            "coherence": 0.51,
+            "state_json": {"E": 0.71, "verdict": "safe", "action": "proceed"},
+            "risk_score": 0.16,
+            "epistemic_class": "agent_report",
+        },
+    )
+    assert commit3["committed"] is True
+    assert commit3["fenced"] is False
+    assert isinstance(commit3["state_id"], int)
+    assert await backend.count_agent_states(identity_id, exclude_synthetic=True) == 2

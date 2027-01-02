@@ -599,6 +599,11 @@ async def validate_update_admission_async(
     return _UpdateAdmission(agent_id=agent_id, posture=posture)
 
 
+def _auto_dialectic_recovery_enabled() -> bool:
+    """Return whether durable pauses auto-start dialectic recovery."""
+    return os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
+
+
 async def _apply_auto_save_effects(
     *,
     agent_id: str,
@@ -749,7 +754,7 @@ async def _apply_auto_save_effects(
                 logger.debug(f"Could not broadcast circuit_breaker_trip: {e}")
 
             try:
-                auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
+                auto_recovery = _auto_dialectic_recovery_enabled()
                 if auto_recovery and durable_pause_applied:
                     task = loop.create_task(_auto_initiate_dialectic_recovery(agent_id, decision_reason))
                     _background_tasks.add(task)

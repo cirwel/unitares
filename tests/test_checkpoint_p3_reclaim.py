@@ -569,16 +569,16 @@ async def test_drill_process_survived_timeout_keeps_monitor_unmutated_and_reclai
     assert len(db.predictions) == 1
     assert db.predictions[0]["checkpoint_id"] == cp_id
     assert db.predictions[0]["prediction_role"] == "advertised"
-    # Non-tautological side-effect suppression check: our response_text carries
-    # "Implemented and verified the fix — task completed." (which triggers
-    # auto-outcome on a normal check-in below), yet recovery_reclaim emitted 0!
-    assert len(db.outcome_events) == 0
+    # Because staged isolation ensured Attempt 1 emitted 0 post-update effects
+    # prior to timing out before DB commit, the winning pre-commit reclaim runs
+    # post-update effects (auto-outcome, baseline, etc.) EXACTLY ONCE!
+    assert len(db.outcome_events) == 1
 
-    # Control: a normal non-reclaim check-in with the EXACT SAME text DOES emit
-    # an auto-outcome event and advances eisv_instrument to updates_since_change=2!
+    # Control: a second normal check-in advances eisv_instrument to updates_since_change=2
+    # and emits a second auto-outcome event.
     normal = await _submit(harness, key="k-normal-2")
     assert normal["success"] is True
-    assert len(db.outcome_events) == 1
+    assert len(db.outcome_events) == 2
     cp2_id = normal["checkpoint"]["checkpoint_id"]
     assert db.agent_states[cp2_id].state_json["eisv_instrument"]["updates_since_change"] == 2
 
@@ -589,9 +589,11 @@ async def test_drill_post_state_commit_crash_reconciles_without_restepping_ode_a
 ):
     """Drill 2: core.agent_state exists while delivery is 'started' -> reclaim fences FIRST, then reconciles without ODE/EMA re-step, preserves update_count > 50, and sync_state envelope satisfies LIFECYCLE_SUCCESS_REQUIRED_FIELDS."""
     db = _P3InMemoryDB()
+    db._state_seq = 75
     agent_id = f"agent-post-commit-crash-{uuid4().hex[:6]}"
     mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
     mon.state.update_count = 75  # Established monitor (> 50-row DB fetch cap)
+    mon._last_committed_state_id = 75
     harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id, monitor=mon)
 
     # Attempt 1: core.agent_state commits, then process is killed before finish commits!
@@ -892,3 +894,200 @@ async def test_include_assessment_result_rejects_non_boolean_values(
 def test_include_assessment_result_is_declared_boolean_parameter():
     assert ProcessAgentUpdateParams().include_assessment_result is False
     assert ProcessAgentUpdateParams(receipt_only=True, include_assessment_result=True).include_assessment_result is True
+
+
+@pytest.mark.asyncio
+async def test_codex_p1_completed_atomic_commit_heals_stale_monitor_on_replay_and_next_checkin(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Codex P1 #1: crash after atomic commit ('completed') before monitor publish/snapshot save heals on BOTH keyed replay and next cold-loaded check-in."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-completed-crash-{uuid4().hex[:6]}"
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id)
+
+    # First check-in commits normally (update_count=1, state_id=101).
+    first = await _submit(harness, key="k-c1", text="Check-in one.")
+    assert first["success"] is True
+    assert harness.monitors[agent_id].state.update_count == 1
+    assert harness.monitors[agent_id]._last_committed_state_id == 101
+
+    # Simulate check-in #2 committing core.agent_state (state_id=102) + delivery='completed'
+    # atomically, followed by process crash BEFORE publishing monitors[agent_id]!
+    pre_crash_mon = harness.monitors[agent_id].clone_for_staged_update()
+    pre_crash_mon._staged_update = False
+    second = await _submit(harness, key="k-c2", text="Check-in two.")
+    assert second["success"] is True
+    cp2_id = second["checkpoint"]["checkpoint_id"]
+    assert db.deliveries[(cp2_id, "eisv-sync-v1")]["status"] == "completed"
+    assert harness.monitors[agent_id].state.update_count == 2
+
+    # Roll memory back to pre-crash stale snapshot (update_count=1, _last_committed_state_id=101):
+    harness.monitors[agent_id] = pre_crash_mon
+    assert harness.monitors[agent_id].state.update_count == 1
+
+    # Path A: keyed replay of completed cp2 heals the unpublished monitor from DB without re-stepping!
+    process_spy = MagicMock(wraps=UNITARESMonitor.process_update)
+    monkeypatch.setattr(UNITARESMonitor, "process_update", process_spy)
+    replay = await _submit(harness, key="k-c2", text="Check-in two.")
+    assert replay["checkpoint"]["idempotent_replay"] is True
+    process_spy.assert_not_called()
+    assert harness.monitors[agent_id].state.update_count == 2
+    assert harness.monitors[agent_id]._last_committed_state_id == 102
+    assert harness.monitors[agent_id]._last_committed_checkpoint_id == cp2_id
+
+    # Path B: cold snapshot load with _needs_hydration=True (caller skips replay and sends check-in #3)
+    # catches monitor up from DB (1 -> 2) BEFORE stepping check-in #3 (2 -> 3)!
+    stale_cold = pre_crash_mon.clone_for_staged_update()
+    stale_cold._staged_update = False
+    stale_cold._needs_hydration = True
+    harness.monitors[agent_id] = stale_cold
+    monkeypatch.undo()
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id, monitor=stale_cold)
+    third = await _submit(harness, key="k-c3", text="Check-in three.")
+    assert third["success"] is True
+    assert harness.monitors[agent_id].state.update_count == 3
+    assert harness.monitors[agent_id]._last_committed_state_id == 103
+
+
+@pytest.mark.asyncio
+async def test_codex_p1_failed_reconcile_preserves_flag_and_blocks_stale_assessment(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Codex P1 #2: when _needs_db_reconcile=True and DB read fails, assess_eisv preserves the flag and refuses to advance stale state."""
+    from src.eisv.adapter import EisvRequest, assess_eisv
+    from src.services.checkpoint_service import CheckpointAssessmentCommitError
+
+    agent_id = f"agent-reconcile-fail-{uuid4().hex[:6]}"
+    mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+    mon.state.update_count = 5
+    mon._needs_db_reconcile = True
+
+    monkeypatch.setattr("src.agent_lifecycle.get_or_create_monitor", lambda _aid: mon)
+    monkeypatch.setattr(
+        "src.agent_monitor_state.reconcile_monitor_from_db",
+        AsyncMock(return_value=False),
+    )
+
+    with pytest.raises(CheckpointAssessmentCommitError):
+        await assess_eisv(EisvRequest(
+            agent_id=agent_id,
+            agent_state={"response_text": "must not advance stale state", "complexity": 0.5},
+            confidence=0.8,
+        ))
+    assert mon._needs_db_reconcile is True
+    assert mon.state.update_count == 5
+
+
+@pytest.mark.asyncio
+async def test_codex_p2_rolled_back_commit_does_not_invent_update_count(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Codex P2 #3: rolled-back commit on an established monitor (update_count=75) keeps count at 75 on reconcile; retry advances to 76 (not 77)."""
+    from src.agent_monitor_state import reconcile_monitor_from_db
+
+    db = _P3InMemoryDB()
+    agent_id = f"agent-rollback-75-{uuid4().hex[:6]}"
+    # Existing DB history up through state_id=750 (no new row committed for update #76):
+    existing_rec = AgentStateRecord(
+        state_id=750,
+        identity_id=db.identity_id,
+        agent_id=agent_id,
+        recorded_at=datetime.now(timezone.utc),
+        energy=0.72,
+        entropy=0.18,
+        integrity=0.84,
+        void=-0.02,
+        regime="EXPLORATION",
+        coherence=0.51,
+        epistemic_class="agent_report",
+        state_json={"E": 0.72, "verdict": "safe", "action": "proceed", "risk_score": 0.15},
+    )
+    db.all_states.append(existing_rec)
+
+    mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+    mon.state.update_count = 75
+    mon._last_committed_state_id = 750
+    mon._needs_db_reconcile = True
+    monitors_dict = {agent_id: mon}
+
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    monkeypatch.setattr("src.agent_monitor_state.save_monitor_state_async", AsyncMock())
+
+    ok = await reconcile_monitor_from_db(agent_id, monitors_dict=monitors_dict)
+    assert ok is True
+    assert monitors_dict[agent_id].state.update_count == 75
+    assert monitors_dict[agent_id]._needs_db_reconcile is False
+
+
+@pytest.mark.asyncio
+async def test_grok_p1_reconcile_restores_canonical_measurement_ode_values_not_behavioral_primary(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Grok P1 #1: reconcile_monitor_from_db reads eisv_telemetry.measurement.ode.values rather than behavioral primary columns."""
+    from src.agent_monitor_state import reconcile_monitor_from_db
+
+    db = _P3InMemoryDB()
+    agent_id = f"agent-ode-values-{uuid4().hex[:6]}"
+    # Primary columns hold behavioral EISV (0.91, 0.92, 0.05, 0.01), while canonical
+    # eisv_telemetry.measurement.ode.values holds distinct ODE axes (0.61, 0.73, 0.29, -0.08).
+    rec = AgentStateRecord(
+        state_id=12,
+        identity_id=db.identity_id,
+        agent_id=agent_id,
+        recorded_at=datetime.now(timezone.utc),
+        energy=0.91,
+        integrity=0.92,
+        entropy=0.05,
+        void=0.01,
+        regime="EXPLORATION",
+        coherence=0.52,
+        epistemic_class="agent_report",
+        state_json={
+            "E": 0.91,
+            "verdict": "safe",
+            "action": "proceed",
+            "risk_score": 0.12,
+            "eisv_telemetry": {
+                "measurement": {
+                    "primary": {"source": "behavioral", "values": {"E": 0.91, "I": 0.92, "S": 0.05, "V": 0.01}},
+                    "ode": {"source": "ode_diagnostic", "values": {"E": 0.61, "I": 0.73, "S": 0.29, "V": -0.08}},
+                },
+            },
+        },
+    )
+    db.all_states.append(rec)
+    monitors_dict: dict[str, UNITARESMonitor] = {}
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    monkeypatch.setattr("src.agent_monitor_state.save_monitor_state_async", AsyncMock())
+
+    ok = await reconcile_monitor_from_db(agent_id, monitors_dict=monitors_dict)
+    assert ok is True
+    restored = monitors_dict[agent_id]
+    assert restored.state.unitaires_state.E == pytest.approx(0.61)
+    assert restored.state.unitaires_state.I == pytest.approx(0.73)
+    assert restored.state.unitaires_state.S == pytest.approx(0.29)
+    assert restored.state.unitaires_state.V == pytest.approx(-0.08)
+
+
+def test_grok_p2_staged_clone_defers_live_audit_writes_until_publish(monkeypatch: pytest.MonkeyPatch):
+    """Grok P2 #5: staged process_update emits 0 live audit writes before publish_staged_update()."""
+    from src.audit_log import audit_logger
+
+    agent_id = f"agent-staged-audit-{uuid4().hex[:6]}"
+    mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+    attest_spy = MagicMock()
+    monkeypatch.setattr(audit_logger, "log_auto_attest", attest_spy)
+
+    clone = mon.clone_for_staged_update()
+    clone.process_update(
+        {"response_text": "staged audit isolation check", "complexity": 0.4, "ethical_drift": [0.0, 0.0, 0.0]},
+        confidence=0.8,
+    )
+    # Zero live audit writes while uncommitted!
+    attest_spy.assert_not_called()
+    assert len(clone._pending_staged_audit_callbacks) >= 1
+
+    # Flushed exactly once on publish_staged_update():
+    clone.publish_staged_update()
+    assert attest_spy.call_count == 1
+    assert clone._pending_staged_audit_callbacks == []

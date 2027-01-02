@@ -552,9 +552,6 @@ async def _post_update_health_and_baselines(ctx: UpdateContext) -> None:
         )
         ctx.meta.health_status = _hs
 
-    if getattr(ctx, "recovery_reclaim", False):
-        return
-
     # Record current signals into per-agent behavioral baseline (post-ODE)
     try:
         from src.agent_behavioral_baseline import get_agent_behavioral_baseline, schedule_baseline_save

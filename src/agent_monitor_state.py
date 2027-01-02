@@ -186,6 +186,13 @@ def _attach_monitor_transients(monitor: UNITARESMonitor, state_data: dict) -> No
         if isinstance(instrument_track, dict):
             state_data[TRACK_STATE_KEY] = dict(instrument_track)
 
+        committed_sid = getattr(monitor, "_last_committed_state_id", None)
+        if isinstance(committed_sid, int) and not isinstance(committed_sid, bool) and committed_sid > 0:
+            state_data["last_committed_state_id"] = committed_sid
+        committed_cpid = getattr(monitor, "_last_committed_checkpoint_id", None)
+        if isinstance(committed_cpid, str) and committed_cpid.strip():
+            state_data["last_committed_checkpoint_id"] = committed_cpid.strip()
+
         # Open check-in forecasts, so a restart between a check-in and its
         # outcome does not orphan the prediction_id the agent was given.
         open_predictions = getattr(monitor, "_open_predictions", None)
@@ -489,11 +496,13 @@ def _apply_db_state_history(
     rows: list,
     *,
     prior_update_count: int = 0,
+    prior_last_committed_state_id: int | None = None,
+    total_db_count: int | None = None,
 ) -> bool:
     """Populate a monitor's ODE, behavioral, and authority state from DB rows.
 
     Returns True when ODE ``unitaires_state`` was seeded directly from stored
-    ODE measurements (``eisv_telemetry.measurement.ode``), False when seeded
+    ODE measurements (``eisv_telemetry.measurement.ode.values``), False when seeded
     from primary EISV columns (in which case callers mark hydration).
     """
     chrono = list(reversed(rows))
@@ -507,14 +516,25 @@ def _apply_db_state_history(
 
     # Prefer stored ODE coordinates when present in eisv_telemetry so
     # reconciliation does not seed ODE state from behavioral primary values.
-    ode_block = (
+    # Canonical telemetry stores axes at measurement.ode.values (with flat
+    # measurement.ode accepted as legacy fallback).
+    ode_container = (
         ((latest_sj.get("eisv_telemetry") or {}).get("measurement") or {}).get("ode")
         if isinstance(latest_sj, dict)
         else None
     )
+    ode_block = (
+        ode_container.get("values")
+        if isinstance(ode_container, dict) and isinstance(ode_container.get("values"), dict)
+        else ode_container
+    )
     used_exact_ode = (
         isinstance(ode_block, dict)
-        and all(isinstance(ode_block.get(k), (int, float)) for k in ("E", "I", "S", "V"))
+        and all(
+            isinstance(ode_block.get(k), (int, float))
+            and not isinstance(ode_block.get(k), bool)
+            for k in ("E", "I", "S", "V")
+        )
     )
     if used_exact_ode:
         monitor.state.unitaires_state.E = float(ode_block["E"])
@@ -542,12 +562,25 @@ def _apply_db_state_history(
     monitor.state.decision_history = actions
     monitor.state.verdict_history = verdicts
 
-    # Never rewind an established monitor's update_count past the 50-row DB
-    # fetch ceiling.
-    if prior_update_count >= len(chrono):
-        monitor.state.update_count = prior_update_count + 1
+    # Derive update_count from exact DB truth without ever rewinding past the
+    # 50-row history window OR inventing +1 when a rolled-back commit added 0 rows.
+    if total_db_count is not None and isinstance(total_db_count, int) and not isinstance(total_db_count, bool):
+        monitor.state.update_count = max(int(total_db_count), len(chrono))
+    elif (
+        prior_last_committed_state_id is not None
+        and isinstance(prior_last_committed_state_id, int)
+        and not isinstance(prior_last_committed_state_id, bool)
+    ):
+        new_rows = sum(
+            1
+            for r in chrono
+            if isinstance(getattr(r, "state_id", None), int)
+            and not isinstance(getattr(r, "state_id", None), bool)
+            and int(r.state_id) > prior_last_committed_state_id
+        )
+        monitor.state.update_count = max(len(chrono), prior_update_count + new_rows)
     else:
-        monitor.state.update_count = len(chrono)
+        monitor.state.update_count = max(prior_update_count, len(chrono))
 
     try:
         beh_blob = latest_sj.get("behavioral_eisv") if isinstance(latest_sj, dict) else None
@@ -566,14 +599,20 @@ async def reconcile_monitor_from_db(
     *,
     monitors_dict: dict[str, UNITARESMonitor] | None = None,
     checkpoint_id: str | None = None,
+    only_if_stale: bool = False,
 ) -> bool:
     """Align the in-memory monitor with persisted ``core.agent_state`` rows.
 
-    Used during P3 post-state-commit crash reconciliation: ``core.agent_state``
-    already contains the committed row for the reclaimed checkpoint, so we
-    refresh ``monitors[agent_id]`` from PostgreSQL instead of re-stepping
-    ODE/EMA. Re-binds ``_AGENT_PREDICTIONS`` and restores any unconsumed
-    advertised prediction linked to ``checkpoint_id``. Fail-open: never raises.
+    Used during P3 post-state-commit crash reconciliation and cold-snapshot
+    catch-up: if ``core.agent_state`` contains committed row(s) ahead of
+    ``monitors[agent_id]``, refreshes ``monitors[agent_id]`` from PostgreSQL
+    instead of re-stepping ODE/EMA or advancing stale state. Re-binds
+    ``_AGENT_PREDICTIONS`` and restores any unconsumed advertised prediction
+    linked to ``checkpoint_id``.
+
+    Returns True when the DB read succeeded and the monitor is synchronized
+    (including when DB confirms 0 committed rows or no newer rows than the
+    current monitor); returns False if the DB could not be read.
     """
     target = monitors_dict if monitors_dict is not None else monitors
     try:
@@ -590,21 +629,100 @@ async def reconcile_monitor_from_db(
             limit=50,
             exclude_synthetic=True,
         )
-        if not rows:
-            return False
         existing = target.get(agent_id)
+        if not rows:
+            # DB query succeeded and confirmed 0 committed non-synthetic rows
+            # (e.g. a first check-in rolled back). Existing monitor is in sync.
+            if existing is not None:
+                existing._needs_db_reconcile = False
+            return True
+
+        total_db_count: int | None = None
+        count_fn = getattr(db, "count_agent_states", None)
+        if callable(count_fn):
+            try:
+                raw_count = await count_fn(identity.identity_id, exclude_synthetic=True)
+                if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+                    total_db_count = raw_count
+            except Exception:
+                total_db_count = None
+
+        latest = rows[0]
+        latest_sid = getattr(latest, "state_id", None)
+        latest_sid_int = (
+            int(latest_sid)
+            if isinstance(latest_sid, int) and not isinstance(latest_sid, bool)
+            else None
+        )
         prior_count = 0
+        prior_sid: int | None = None
+        prior_cpid: str | None = None
         if existing is not None and isinstance(existing, UNITARESMonitor):
             prior_count = int(getattr(existing.state, "update_count", 0) or 0)
+            raw_psid = getattr(existing, "_last_committed_state_id", None)
+            if isinstance(raw_psid, int) and not isinstance(raw_psid, bool):
+                prior_sid = raw_psid
+            raw_pcpid = getattr(existing, "_last_committed_checkpoint_id", None)
+            if isinstance(raw_pcpid, str) and raw_pcpid.strip():
+                prior_cpid = raw_pcpid.strip()
+
+            # If existing monitor already reflects the latest committed state_id
+            # in PostgreSQL (e.g. an atomic commit rolled back with 0 new rows),
+            # preserve it intact without fabricating an update_count increment.
+            if prior_sid is not None and latest_sid_int is not None and latest_sid_int <= prior_sid:
+                existing._needs_db_reconcile = False
+                existing._needs_hydration = False
+                return True
+
+            if only_if_stale:
+                is_stale = False
+                if prior_sid is not None and latest_sid_int is not None and latest_sid_int > prior_sid:
+                    is_stale = True
+                elif total_db_count is not None and total_db_count > prior_count:
+                    is_stale = True
+                elif len(rows) > prior_count:
+                    is_stale = True
+                elif checkpoint_id and prior_cpid != checkpoint_id:
+                    get_by_cp = getattr(db, "get_agent_state_by_checkpoint_id", None)
+                    if callable(get_by_cp):
+                        try:
+                            cp_row = await get_by_cp(
+                                identity_id=identity.identity_id,
+                                checkpoint_id=checkpoint_id,
+                                agent_id=agent_id,
+                            )
+                            cp_sid = getattr(cp_row, "state_id", None) if cp_row is not None else None
+                            if (
+                                isinstance(cp_sid, int)
+                                and not isinstance(cp_sid, bool)
+                                and (prior_sid is None or cp_sid > prior_sid)
+                            ):
+                                is_stale = True
+                        except Exception:
+                            pass
+                if not is_stale:
+                    existing._needs_db_reconcile = False
+                    return True
+
             reconciled = existing.clone_for_staged_update()
             reconciled._staged_update = False
             reconciled._staged_baseline = None
             reconciled._staged_redis_handles = None
+            reconciled._pending_staged_audit_callbacks = []
         else:
             reconciled = UNITARESMonitor(agent_id, load_state=False)
+
         used_exact_ode = _apply_db_state_history(
-            reconciled, rows, prior_update_count=prior_count,
+            reconciled,
+            rows,
+            prior_update_count=prior_count,
+            prior_last_committed_state_id=prior_sid,
+            total_db_count=total_db_count,
         )
+        if latest_sid_int is not None:
+            reconciled._last_committed_state_id = latest_sid_int
+        if checkpoint_id:
+            reconciled._last_committed_checkpoint_id = str(checkpoint_id)
         reconciled._needs_hydration = False
         reconciled._needs_db_reconcile = False
         reconciled._cold_start_confirmation_lineage_status = "db_reconciled"

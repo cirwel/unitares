@@ -64,13 +64,34 @@ async def assess_eisv(request: EisvRequest) -> EisvAssessment:
         reconcile_monitor_from_db,
     )
     if getattr(monitor, "_needs_db_reconcile", False) is True:
-        await reconcile_monitor_from_db(request.agent_id)
+        reconciled_ok = await reconcile_monitor_from_db(request.agent_id)
+        if not reconciled_ok:
+            # Fail closed: preserve _needs_db_reconcile = True and refuse to
+            # advance potentially stale in-memory state when DB cannot be read.
+            from src.services.checkpoint_service import CheckpointAssessmentCommitError
+
+            monitor._needs_db_reconcile = True
+            raise CheckpointAssessmentCommitError(
+                "Monitor state requires database reconciliation after an uncertain "
+                "prior commit, but the database could not be read; retry once the "
+                "database recovers."
+            )
         monitor = await loop.run_in_executor(None, get_or_create_monitor, request.agent_id)
         monitor._needs_db_reconcile = False
     await hydrate_from_db_if_fresh(monitor, request.agent_id)
     if getattr(monitor, "_needs_hydration", False) is True:
         try:
             if getattr(monitor.state, "update_count", 0) > 0:
+                # If the process crashed after an atomic DB commit completed
+                # before the disk JSON snapshot was saved, catch the cold
+                # snapshot up from PostgreSQL before stepping ODE/EMA again.
+                reconciled_ok = await reconcile_monitor_from_db(
+                    request.agent_id, only_if_stale=True,
+                )
+                if reconciled_ok:
+                    monitor = await loop.run_in_executor(
+                        None, get_or_create_monitor, request.agent_id,
+                    )
                 await hydrate_resolved_authority_if_missing(monitor, request.agent_id)
         finally:
             monitor._needs_hydration = False
