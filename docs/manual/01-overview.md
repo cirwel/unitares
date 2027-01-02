@@ -95,14 +95,10 @@ The shared record answers five questions about any piece of work:
   continuity is *declared* and assessed, never silently inherited. See
   [chapter 4](04-integrating-agents.md#42-identity-rule) and
   [`../ontology/identity.md`](../ontology/identity.md).
-- **Shared memory (knowledge graph, KG)** — a shared discovery store across all agents and sessions, so agents build on each other's findings instead of re-discovering known issues. Search it with `search_shared_memory` (no identity needed), write with `store_finding`, and revise via `use_tool(tool_name="update_finding", arguments={...})` (omitted from the default 14-tool progressive surface); `supersede`, `related`, and `responds_to` links are stored in PostgreSQL `knowledge.discovery_edges`. Agent-facing discipline: [`../../skills/knowledge-graph/SKILL.md`](../../skills/knowledge-graph/SKILL.md).
-- **Review (dialectic)** — a structured protocol (thesis → antithesis →
-  synthesis) that an agent or operator requests with `request_review`, for
-  disputed work or a disputed decision. A review completes when its session resolves.
-- **Outcomes** — `record_result` stores test, build, exit-code or review
-  results. Evidence from CI or an operator is stronger than an agent-authored
-  outcome; if the agent controls both its confidence and every result record,
-  it can forge a calibrated story.
+- **Shared memory (knowledge graph, KG)** — shared discovery store across agents and sessions so work builds on prior findings. Search via `search_shared_memory` (unbound), write via `store_finding`, and revise via `use_tool(tool_name="update_finding", arguments={...})` (outside the 14-tool progressive surface); `supersede`, `related`, and `responds_to` links live in PostgreSQL `knowledge.discovery_edges`. Discipline: [`../../skills/knowledge-graph/SKILL.md`](../../skills/knowledge-graph/SKILL.md).
+- **Review (dialectic)** — structured thesis → antithesis → synthesis protocol via `request_review` for disputed work or decisions; completes on resolution.
+- **Outcomes** — `record_result` stores test, build, exit-code, or review outcomes. CI or operator evidence outranks agent-authored outcomes; controlling confidence and results allows forged calibration.
+- **Local workspaces (SDK / stdio)** — `unitares_sdk.workspace` saves `.unitares-brief.json` briefs (exclude from Git) and verifies source hashes/public PRs on resume ([guide](../../agents/sdk/WORKSPACE_BRIEFS.md)); `studies` tracks local study attempts, `workspace_agent` exposes stdio MCP discovery and brief/study tools, and `registry` manages portable cross-project registries.
 
 ## 1.5 The policy action
 

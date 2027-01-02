@@ -81,7 +81,7 @@ opencode mcp add --global unitares -- uvx unitares
 
 **Try it in two sessions:** ask one new agent session *"Save a note in UNITARES saying hello from session one."* In another session, ask *"What notes are in UNITARES?"* You can also open the dashboard address `uvx unitares` printed.
 
-`uvx unitares status` shows where your data and settings live. `uvx unitares stop` stops the server and keeps your data. Plugins do not start the server, so run `uvx unitares` again after a reboot if you rely on a plugin connection. See the [install guide](docs/manual/02-install.md) for search downloads, updates and Docker.
+`uvx unitares status` shows where your data and settings live. `uvx unitares stop` stops the server and keeps your data. Plugins do not start the server; run `uvx unitares` after a reboot when using a plugin connection. See the [install guide](docs/manual/02-install.md) for search downloads, updates and Docker.
 
 ## Connect your agent
 
@@ -93,7 +93,7 @@ Use one connection per client. [Find your client and setup instructions](docs/in
 | Any local MCP client | Set the [stdio command or local URL](#install). |
 | T3 Code | [Add one connection for the environment or project](docs/integration/T3_CODE.md). |
 | ChatGPT or another hosted client | Connect to a [reachable HTTPS endpoint](docs/integration/REMOTE_CONNECTORS.md). |
-| Your own agent or an OpenAI-compatible client | Use the [Python SDK](agents/sdk/README.md), [HTTP API or optional proxy](docs/integration/MCP_CLIENTS.md). |
+| Your own agent or OpenAI-compatible client | [Python SDK](agents/sdk/README.md) · [HTTP API/proxy](docs/integration/MCP_CLIENTS.md) (local JSON handoffs: [workspace briefs](agents/sdk/README.md#pick-up-a-project-with-another-assistant)) |
 
 **Optional automation.** [Edit hooks](docs/integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle) block a supported edit while another session holds a short lease. The local server offers leases by default, even without a `file_claim` tool. Plain MCP and shell edits skip the check, and edits go ahead if the lease service is unreachable.
 
@@ -125,7 +125,7 @@ The [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) sets out what this 
 - **It complements your tools.** It works alongside Git, issue trackers, handoff notes, evals and guardrails.
 - **Advisory by default.** UNITARES records and recommends. Your agents keep their own models, tools and loops.
 - **Not a message bus.** Agents see each other's work on their next call or search, and UNITARES does not wake an idle agent. For live peer messaging, run A2A or a message bus alongside it.
-- **Actively developed.** One independent researcher maintains it and releases often. [Open an issue](https://github.com/cirwel/unitares/issues) when something is unclear.
+- **Actively developed.** Maintained and released often by one independent researcher. [Open an issue](https://github.com/cirwel/unitares/issues) if unclear.
 
 ## Learn more
 
@@ -137,7 +137,7 @@ The [scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) sets out what this 
 | See how check-ins are scored | [EISV](docs/EISV_COMPUTATION.md#role-runtime-and-evidence) · [What it does and does not measure](docs/ontology/eisv-proprioception-contract.md#canonical-operational-doctrine) |
 | Check the evidence | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](docs/REVIEWER_GUIDE.md) · [Paper (v6, EISV dynamics)](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
 | Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) · [Contributions to other projects](docs/PRODUCT_DEFINITION.md#contributions-to-other-projects) |
-| Everything else | [Documentation index](docs/README.md) |
+| Local workspaces & docs | [Workspace briefs](agents/sdk/WORKSPACE_BRIEFS.md) · [Documentation index](docs/README.md) |
 
 ## Citation and license
 

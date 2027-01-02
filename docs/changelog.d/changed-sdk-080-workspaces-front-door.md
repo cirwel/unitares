@@ -1,0 +1,1 @@
+- **sdk, docs:** Bump `unitares-sdk` to `0.8.0` for the post-`0.7.3` `studies`, `workspace_agent`, `registry`, and alias-cleanup additions on `master`, and link local Workspace briefs from the front-door docs.
