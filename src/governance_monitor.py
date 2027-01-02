@@ -1220,6 +1220,34 @@ class UNITARESMonitor:
         """Execute an audit/shadow side effect immediately, or queue until staged DB commit."""
         emit_or_stage_audit(self, callback)
 
+    def reset_transient_update_caches(self) -> None:
+        """Clear all per-check-in transient caches before DB state reconciliation.
+
+        Prevents pre-crash attributes from an earlier check-in (e.g.
+        ``_last_governance_result``, ``_prev_confidence``, ``_prev_checkin_time``,
+        ``_last_drift_vector``) from leaking onto a monitor whose durable state
+        was advanced from PostgreSQL.
+        """
+        self.prev_parameters = None
+        self._last_sensor_divergence = None
+        self._last_continuity_metrics = None
+        self._last_restorative_status = None
+        self._last_drift_vector = None
+        self._last_surfaced_complexity_gap = None
+        self._last_behavioral_verdict = None
+        self._last_absolute_floor_observation = None
+        self._last_governance_result = None
+        self._pending_verification_shadow_row = None
+        self._cached_outcome_history = None
+        self._prev_verdict_action = None
+        self._prev_drift_norm = None
+        self._prev_confidence = None
+        self._prev_checkin_time = None
+        self._last_oscillation_state = None
+        self._gains_modulated = False
+        self._cold_start_confirmation_previous = None
+        self._last_basin_s_setpoint = None
+
     def _reattach_staged_redis_handles(self) -> None:
         """Restore live Redis handles detached by clone_for_staged_update()."""
         redis_handles = getattr(self, "_staged_redis_handles", None)

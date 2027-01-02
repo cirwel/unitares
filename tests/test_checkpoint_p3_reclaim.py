@@ -821,7 +821,7 @@ async def test_receipt_only_include_assessment_result_contract_and_all_states(
     )
     assert "assessment_result" not in default_lookup
 
-    # Opt-in include_assessment_result=True while 'started' returns pending without synthetic verdict!
+    # Opt-in include_assessment_result=True while 'started' returns pending + lease_expires_at without synthetic verdict!
     pending_lookup = await _submit(
         harness, key="k-s74", text="Checking §7.4 lookup.",
         receipt_only=True, include_assessment_result=True,
@@ -831,9 +831,24 @@ async def test_receipt_only_include_assessment_result_contract_and_all_states(
     assert ar_pending["status"] == "pending"
     assert ar_pending["delivery_status"] == "started"
     assert ar_pending["checkpoint_id"] == cp_id
+    assert isinstance(ar_pending.get("lease_expires_at"), str) and ar_pending["lease_expires_at"]
     assert "lease_expires_at" in ar_pending["hint"]
     for forbidden in ("verdict", "action", "risk_score", "E", "I", "S", "V", "prediction_id"):
         assert forbidden not in ar_pending
+
+    # Pre-095 legacy started delivery (lease_expires_at=None) omits lease_expires_at and reclaim hint!
+    saved_lease = db.deliveries[(cp_id, "eisv-sync-v1")]["lease_expires_at"]
+    db.deliveries[(cp_id, "eisv-sync-v1")]["lease_expires_at"] = None
+    legacy_started_lookup = await _submit(
+        harness, key="k-s74", text="Checking §7.4 lookup.",
+        receipt_only=True, include_assessment_result=True,
+    )
+    ar_legacy = legacy_started_lookup["assessment_result"]
+    assert ar_legacy["status"] == "pending"
+    assert ar_legacy["delivery_status"] == "started"
+    assert "lease_expires_at" not in ar_legacy
+    assert "lease_expires_at" not in ar_legacy["hint"]
+    db.deliveries[(cp_id, "eisv-sync-v1")]["lease_expires_at"] = saved_lease
 
     # Unclaimed 'pending' delivery gives an immediate-claim hint (not a non-existent lease hint).
     db.deliveries[(cp_id, "eisv-sync-v1")]["status"] = "pending"
@@ -1734,13 +1749,24 @@ async def test_codex_grok_round7_reconcile_prev_axes_velocity_aligned_histories_
     assert ok_baseline_after_2 is not None and ok_baseline_after_2.update_count == 2
 
     # Roll agent_a AND its shared AgentBaseline back to pre-step-2 (simulating crash after DB commit
-    # of step 2, before publish), AND shift DB recorded_at +40s later than assessment start time
-    # to prove reconciliation restores exact last_update_iso rather than DB insert clock_timestamp()!
+    # of step 2, before publish), attach a stale _last_governance_result and stale _prev_confidence=0.9
+    # on pre_step2_mon, clear prev_confidence=None in the committed DB row, AND shift DB recorded_at
+    # +40s later than assessment start time to prove reconciliation:
+    # (a) invalidates stale _last_governance_result (never leaks step-1 bundle into step-2 review!),
+    # (b) clears _prev_confidence to None when step 2 omitted confidence, and
+    # (c) restores exact last_update_iso rather than DB insert clock_timestamp()!
+    pre_step2_mon._last_governance_result = {"decision": {"action": "proceed"}, "stale_from_step_1": True}
+    pre_step2_mon._prev_confidence = 0.9
     h_rec.monitors[agent_a] = pre_step2_mon
     set_agent_baseline(agent_a, _copy.deepcopy(pre_step2_baseline))
+    step2_sj = dict(db_reconcile.all_states[-1].state_json)
+    step2_ctrl = dict(step2_sj["ode_controller"])
+    step2_ctrl["prev_confidence"] = None
+    step2_sj["ode_controller"] = step2_ctrl
     db_reconcile.all_states[-1] = replace(
         db_reconcile.all_states[-1],
         recorded_at=db_reconcile.all_states[-1].recorded_at + timedelta(seconds=40),
+        state_json=step2_sj,
     )
     monkeypatch.setattr("src.db.get_db", lambda: db_reconcile)
     monkeypatch.setattr("src.agent_monitor_state.save_monitor_state_async", AsyncMock())
@@ -1749,6 +1775,8 @@ async def test_codex_grok_round7_reconcile_prev_axes_velocity_aligned_histories_
 
     rec_mon_after_2 = h_rec.monitors[agent_a]
     rec_baseline_after_2 = peek_agent_baseline(agent_a)
+    assert rec_mon_after_2._last_governance_result is None
+    assert rec_mon_after_2._prev_confidence is None
     assert rec_mon_after_2.last_update == ok_mon_after_2.last_update
     assert rec_baseline_after_2 is not None
     assert rec_baseline_after_2.update_count == ok_baseline_after_2.update_count

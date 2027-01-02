@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2027-01-02T13:07:57Z",
+  "verified_at": "2027-01-02T13:32:01Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-8 recovery parity and FLAGS.md docstring polish",
+  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-10 transient cache reset, lease_expires_at lookup, and word-limit trim",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "3eb1181e38ae3d10",
     "unitares/skills/dialectic-reasoning/SKILL.md": "08c619fbb54c39f4",

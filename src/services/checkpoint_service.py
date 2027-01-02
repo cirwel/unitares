@@ -719,23 +719,52 @@ async def checkpoint_receipt_only_response(ctx):
                         ),
                     }
             elif effective_status in ("pending", "started"):
-                pending_hint = (
-                    "Assessment delivery is pending and has not been claimed yet. "
-                    "Retry with the same idempotency_key now to claim and run assessment, "
-                    "or poll receipt_only=true with include_assessment_result=true."
-                    if effective_status == "pending"
-                    else (
+                lease_expires_iso: str | None = None
+                if effective_status == "started":
+                    get_delivery = getattr(db, "get_checkpoint_delivery", None)
+                    if callable(get_delivery):
+                        try:
+                            d_info = await get_delivery(
+                                checkpoint_id=receipt.checkpoint_id, assessor=ASSESSOR,
+                            )
+                            raw_lease = (
+                                d_info.get("lease_expires_at")
+                                if isinstance(d_info, dict)
+                                else None
+                            )
+                            if raw_lease is not None:
+                                lease_expires_iso = (
+                                    raw_lease.isoformat()
+                                    if hasattr(raw_lease, "isoformat")
+                                    else str(raw_lease)
+                                )
+                        except Exception:
+                            lease_expires_iso = None
+                if effective_status == "pending":
+                    pending_hint = (
+                        "Assessment delivery is pending and has not been claimed yet. "
+                        "Retry with the same idempotency_key now to claim and run assessment, "
+                        "or poll receipt_only=true with include_assessment_result=true."
+                    )
+                elif lease_expires_iso is not None:
+                    pending_hint = (
                         "Assessment is still in progress. Poll receipt_only=true with "
                         "include_assessment_result=true again shortly, or retry with the "
                         "same idempotency_key after lease_expires_at if stalled."
                     )
-                )
+                else:
+                    pending_hint = (
+                        "Assessment is still in progress. Poll receipt_only=true with "
+                        "include_assessment_result=true again shortly."
+                    )
                 assessment_result = {
                     "status": "pending",
                     "delivery_status": effective_status,
                     "checkpoint_id": receipt.checkpoint_id,
                     "hint": pending_hint,
                 }
+                if lease_expires_iso is not None:
+                    assessment_result["lease_expires_at"] = lease_expires_iso
                 custom_next_action = (
                     "This check-in is recorded with a pending delivery. Retry with the "
                     "same idempotency_key to claim assessment, or poll with receipt_only=true "

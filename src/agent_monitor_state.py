@@ -644,17 +644,28 @@ def _apply_db_state_history(
                 setattr(attr_obj, attr_name, raw_i)
         for key_name, attr_obj, attr_name in (
             ("state_time", monitor.state, "time"),
-            ("void_threshold_effective", monitor.state, "void_threshold_effective"),
-            ("prev_drift_norm", monitor, "_prev_drift_norm"),
-            ("prev_confidence", monitor, "_prev_confidence"),
         ):
             raw_f = ctrl_blob.get(key_name)
             if isinstance(raw_f, (int, float)) and not isinstance(raw_f, bool) and math.isfinite(float(raw_f)):
                 setattr(attr_obj, attr_name, float(raw_f))
+        for key_name, attr_obj, attr_name in (
+            ("void_threshold_effective", monitor.state, "void_threshold_effective"),
+            ("prev_drift_norm", monitor, "_prev_drift_norm"),
+            ("prev_confidence", monitor, "_prev_confidence"),
+        ):
+            if key_name in ctrl_blob:
+                raw_f = ctrl_blob.get(key_name)
+                if raw_f is None:
+                    setattr(attr_obj, attr_name, None)
+                elif isinstance(raw_f, (int, float)) and not isinstance(raw_f, bool) and math.isfinite(float(raw_f)):
+                    setattr(attr_obj, attr_name, float(raw_f))
         if isinstance(ctrl_blob.get("void_active"), bool):
             monitor.state.void_active = bool(ctrl_blob["void_active"])
-        if isinstance(ctrl_blob.get("prev_verdict_action"), str) and ctrl_blob["prev_verdict_action"]:
-            monitor._prev_verdict_action = ctrl_blob["prev_verdict_action"]
+        if "prev_verdict_action" in ctrl_blob:
+            raw_act = ctrl_blob.get("prev_verdict_action")
+            monitor._prev_verdict_action = (
+                raw_act if isinstance(raw_act, str) and raw_act else None
+            )
 
     from config.governance_config import config as _gov_cfg
     _hist_cap = max(100, int(getattr(_gov_cfg, "HISTORY_WINDOW", 1000)))
@@ -1099,6 +1110,7 @@ async def reconcile_monitor_from_db(
             reconciled._staged_baseline = None
             reconciled._reattach_staged_redis_handles()
             reconciled._pending_staged_audit_callbacks = []
+            reconciled.reset_transient_update_caches()
         else:
             reconciled = UNITARESMonitor(agent_id, load_state=False)
 

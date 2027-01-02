@@ -127,23 +127,18 @@ New servers return `checkpoint` when neutral acceptance is known:
 - Acceptance `status: unconfirmed` may follow a committed record whose
   acknowledgement was lost; without an explicit key, another call can create a
   new record.
-- `checkpoint.assessment.status` reports execution: `completed` means the
-  assessment state row and delivery completion committed atomically (monitor
-  state and post-update effects publish only after durable DB commit succeeds);
-  `failed` is terminal and never auto-retried; `started` carries a fenced
-  `attempt_generation` and `lease_expires_at` (90 s default, strictly above
-  Python's 60 s handler timeout). An active `started` delivery is never
-  reclaimed; once a post-095 lease expires, a keyed retry reclaims it with a
-  bumped `attempt_generation` (reconciling without re-stepping ODE/EMA or
-  repeating post-update side effects if `core.agent_state` already committed,
-  or running once cleanly when no state committed). Pre-095 legacy deliveries
-  (with `NULL` `lease_expires_at` and unlinked state) are never reclaimed on
-  retry. Later checkpoints cannot overtake active unresolved `pending` or
-  `started` predecessors (`CHECKPOINT_PREDECESSOR_PENDING`); expired keyless
-  (`idempotency_key` omitted) and pre-095 legacy predecessors are retired when
-  a later checkpoint claims so stalls cannot lock out an identity, while
-  post-095 keyed predecessors without committed state remain reclaimable by
-  their original `idempotency_key`.
+- `checkpoint.assessment.status` reports execution: `completed` means state row
+  and delivery committed atomically (monitor and post-update effects publish
+  only after DB commit); `failed` is terminal; `started` carries fenced
+  `attempt_generation` and `lease_expires_at` (90 s default, above the 60 s
+  handler timeout). Active `started` deliveries never reclaim; once a post-095
+  lease expires, a keyed retry reclaims with bumped `attempt_generation`
+  (reconciling without re-stepping ODE/EMA if `core.agent_state` committed, or
+  running once cleanly otherwise). Pre-095 `NULL`-lease deliveries never
+  reclaim. Later checkpoints cannot overtake unresolved predecessors
+  (`CHECKPOINT_PREDECESSOR_PENDING`); expired keyless and pre-095 predecessors
+  retire on later claims, while post-095 keyed predecessors remain reclaimable
+  by their original `idempotency_key`.
 - On a server with no assessor (`assessor: "none"`, the opt-in core profile)
   the status is `not_requested`, or `not_repeated` on a keyed replay, and no
   `state_persistence` receipt follows: no assessment row is written.

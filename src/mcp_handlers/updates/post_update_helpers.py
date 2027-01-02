@@ -682,9 +682,6 @@ def _ode_controller_snapshot(monitor) -> Optional[dict]:
         for dst, raw in (
             ("state_time", getattr(state, "time", None)),
             ("ode_coherence", getattr(state, "coherence", None)),
-            ("void_threshold_effective", getattr(state, "void_threshold_effective", None)),
-            ("prev_drift_norm", getattr(monitor, "_prev_drift_norm", None)),
-            ("prev_confidence", getattr(monitor, "_prev_confidence", None)),
         ):
             if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
                 snap[dst] = float(raw)
@@ -701,11 +698,24 @@ def _ode_controller_snapshot(monitor) -> Optional[dict]:
                 val = hist[-1]
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
                     snap[dst] = float(val)
+        # Always serialize nullable calibration/void fields (explicit None when
+        # unset) so DB reconciliation clears pre-crash values when a subsequent
+        # check-in omitted confidence or cleared the field.
+        for dst, raw in (
+            ("void_threshold_effective", getattr(state, "void_threshold_effective", None)),
+            ("prev_drift_norm", getattr(monitor, "_prev_drift_norm", None)),
+            ("prev_confidence", getattr(monitor, "_prev_confidence", None)),
+        ):
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                snap[dst] = float(raw)
+            else:
+                snap[dst] = None
         if isinstance(getattr(state, "void_active", None), bool):
             snap["void_active"] = bool(state.void_active)
         prev_action = getattr(monitor, "_prev_verdict_action", None)
-        if isinstance(prev_action, str) and prev_action:
-            snap["prev_verdict_action"] = prev_action
+        snap["prev_verdict_action"] = (
+            prev_action if isinstance(prev_action, str) and prev_action else None
+        )
         return snap
     except Exception:
         return None
