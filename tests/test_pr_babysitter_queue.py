@@ -2988,6 +2988,42 @@ def test_unstable_failing_pr_behind_green_base_updates_instead_of_retrying(tmp_p
     assert "#9 updating before arming" in out
 
 
+def test_unstable_failing_required_check_behind_green_base_updates_instead_of_skipping(tmp_path: Path) -> None:
+    # Even when the failing check itself is in PR_QUEUE_REQUIRED_CHECKS, an unretried
+    # behind PR must update onto green master rather than skipping without update or retry.
+    behind_compare = {
+        "status": "diverged",
+        "behind_by": 1,
+        "merge_base_commit": {"sha": "older-base"},
+        "files": [{"filename": "f", "status": "modified", "sha": "b1", "patch": "@@ -1 +1 @@\n+x"}],
+    }
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, head="old9", state="UNSTABLE", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=[_base_run("test", "success")],
+        compares={"old9": behind_compare},
+        PR_QUEUE_REQUIRED_CHECKS="test review",
+    )
+    assert calls == ["api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=old9"]
+    assert "#9 updating before arming" in out
+
+    # If `review` itself is NEUTRAL (unreviewed), do not auto-update; skip and request review.
+    unrev = tmp_path / "unrev"
+    unrev.mkdir()
+    calls, out = _run(
+        unrev,
+        [_pr(9, head="old9", state="UNSTABLE", review="NEUTRAL", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=[_base_run("test", "success")],
+        compares={"old9": behind_compare},
+        PR_QUEUE_REQUIRED_CHECKS="test review",
+    )
+    assert "api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=old9" not in calls
+    assert _arm(10) in calls
+    assert "review=NEUTRAL" in out
+
+
 def test_unstable_failing_pr_already_retried_behind_green_base_does_not_update(tmp_path: Path) -> None:
     behind_compare = {
         "status": "diverged",

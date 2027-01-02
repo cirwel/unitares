@@ -1269,6 +1269,24 @@ unmet_required_checks() {
   echo "${unmet# }"
 }
 
+# Succeeds when every unmet required check is a failing non-review check, so an
+# unretried behind PR can update onto the current base for a fresh CI run
+# instead of skipping without update or retry.
+unmet_only_failing_non_review() {  # <unmet-string>
+  local tok
+  [ -n "$1" ] || return 1
+  case " $1 " in
+    *" could not be read"*|*" could not be checked"*|*" review="*) return 1 ;;
+  esac
+  for tok in $1; do
+    case "$tok" in
+      *=FAILURE|*=TIMED_OUT|*=CANCELLED|*=STARTUP_FAILURE|*=ERROR) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
 # <pr-json> -> space-separated "<check>=<state>" for each fast preflight check
 # that has not concluded SUCCESS on this head; empty when review may be requested.
 unmet_review_preflight_checks() {
@@ -3117,7 +3135,9 @@ while read -r labelled_at n head last_act; do
       continue ;;
     *) if [ "$waits" -gt 0 ]; then clear_unreadable "$wait_slot"; fi ;;
   esac
-  if [ -n "$unmet" ]; then
+  if [ -n "$unmet" ] \
+     && ! { [ "$pr_behind" -eq 1 ] && [ "$failed" -gt 0 ] && [ "$has_retried" -eq 0 ] \
+            && unmet_only_failing_non_review "$unmet"; }; then
     log "#$n: $unmet (must pass before arming); skipped"
     notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
     mark_evaluated "$n"
