@@ -26,6 +26,17 @@ rl = importlib.util.module_from_spec(_local_spec)
 _local_spec.loader.exec_module(rl)
 
 
+def _envelope(reviewer, answer):
+    if reviewer == "antigravity":
+        return json.dumps({"status": "SUCCESS", "response": answer})
+    if reviewer == "claude":
+        model = "claude-fable-5-2"
+        return json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                           "terminal_reason": "completed", "stop_reason": "end_turn", "result": answer,
+                           "modelUsage": {model: {"canonicalModel": model, "outputTokens": 20, "provider": "firstParty"}}})
+    return answer
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -246,10 +257,10 @@ def test_parallel_anthropic_and_openai_run_concurrently_and_refresh_comments_on_
             # At least when probed cleanly, pr-11 is NOT held across inference.
             coord_free_during_inference.append(probe.held)
         if reviewer == "claude":
-            return "Reviewed auth flow thoroughly.\nVERDICT: CLEAN", "exit 0"
+            return _envelope(reviewer, "Reviewed auth flow thoroughly.\nVERDICT: CLEAN"), "exit 0"
         # Let claude finish and post first so codex is deterministically the second finisher.
         claude_posts_first.wait(timeout=5.0)
-        return "Reviewed token boundaries thoroughly.\nVERDICT: CLEAN", "exit 0"
+        return _envelope(reviewer, "Reviewed token boundaries thoroughly.\nVERDICT: CLEAN"), "exit 0"
 
     monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
 
@@ -314,7 +325,7 @@ def test_same_family_deduplicates_while_brief_coord_lock_never_sets_joined(repo,
         invocations.append(reviewer)
         started.set()
         release.wait(timeout=5.0)
-        return "Examined change.\nVERDICT: CLEAN", "exit 0"
+        return _envelope(reviewer, "Examined change.\nVERDICT: CLEAN"), "exit 0"
 
     monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
     orig_sleep = time.sleep
@@ -414,10 +425,10 @@ def test_same_family_join_waits_past_sibling_clean_and_recovers_on_unposted_exit
         if reviewer == "claude":
             claude_started.set()
             release_claude.wait(timeout=5.0)
-            return "Claude inspected diff.\nVERDICT: CLEAN", "exit 0"
+            return _envelope(reviewer, "Claude inspected diff.\nVERDICT: CLEAN"), "exit 0"
         codex_started.set()
         release_codex.wait(timeout=5.0)
-        return "1. [P1] Bug in src/a.txt:1\nVERDICT: FINDINGS(1)", "exit 0"
+        return _envelope(reviewer, "1. [P1] Bug in src/a.txt:1\nVERDICT: FINDINGS(1)"), "exit 0"
 
     monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
 
@@ -476,7 +487,7 @@ def test_same_family_join_waits_past_sibling_clean_and_recovers_on_unposted_exit
     # or brief probe collision), the waiting joiner acquires exec_lock and runs normally!
     comments.clear()
     invocations.clear()
-    monkeypatch.setattr(rg, "run_reviewer", lambda r, *a: (invocations.append(r) or ("Recovered run.\nVERDICT: CLEAN", "exit 0")))
+    monkeypatch.setattr(rg, "run_reviewer", lambda r, *a: (invocations.append(r) or (_envelope(r, "Recovered run.\nVERDICT: CLEAN"), "exit 0")))
 
     crash_ready = threading.Event()
     release_crash = threading.Event()
@@ -618,7 +629,7 @@ def test_fresh_reruns_with_run_id_spend_third_cycle_and_block_fourth_cycle(repo,
     def fake_run_reviewer(reviewer, *a):
         two_running.wait()
         allow_exit.wait(timeout=15.0)
-        return "Fresh full rerun.\nVERDICT: CLEAN", "exit 0"
+        return _envelope(reviewer, "Fresh full rerun.\nVERDICT: CLEAN"), "exit 0"
 
     def fake_post_record(pr, rec, heading, text):
         posted_ids.append(rec.review_id)
@@ -714,7 +725,7 @@ def test_default_followup_slims_prompt_while_fresh_and_full_force_full_scope(rep
     def fake_run_reviewer(reviewer, prompt, out_dir, budget_s, materials=None, *extra):
         prior_file = out_dir / "prior-review.txt"
         captured_contexts.append(prior_file.read_text() if prior_file.exists() else "")
-        return "Verified 1-line follow-up delta.\nSCOPE: FOLLOWUP\nVERDICT: CLEAN", "exit 0"
+        return _envelope(reviewer, "Verified 1-line follow-up delta.\nSCOPE: FOLLOWUP\nVERDICT: CLEAN"), "exit 0"
 
     monkeypatch.setattr(rg, "run_reviewer", fake_run_reviewer)
 
@@ -729,10 +740,11 @@ def test_default_followup_slims_prompt_while_fresh_and_full_force_full_scope(rep
 
     # 2) --fresh forces a full review pass (consistent with github-workflow-conventions.md:598)!
     captured_contexts.clear()
-    def full_review(reviewer, prompt, out_dir, *args, retry_agy_default=False):
-        assert retry_agy_default == (reviewer == "antigravity")
+    def full_review(reviewer, prompt, out_dir, *args):
+        if reviewer == "antigravity":
+            (out_dir / "agy-model.txt").write_text(rg.agy_model_name())
         captured_contexts.append("full" if not (out_dir / "prior-review.txt").exists() else "followup")
-        return "Full review via an explicit request.\nVERDICT: CLEAN", "exit 0"
+        return _envelope(reviewer, "Full review via an explicit request.\nVERDICT: CLEAN"), "exit 0"
 
     monkeypatch.setattr(rg, "run_reviewer", full_review)
     rc_fresh = rg.cmd_review(SimpleNamespace(base="master", budget=30, fresh=True, full=False, reviewer="claude"))
@@ -805,7 +817,8 @@ def test_review_local_releases_pr_lock_during_ollama_inference(
     base = _git(repo, "rev-parse", "master")
 
     monkeypatch.setattr(rl, "gate_module", lambda: rg)
-    monkeypatch.setattr(rl, "pr_info", lambda *a: {"state": "OPEN", "headRefOid": head, "baseRefOid": base})
+    monkeypatch.setattr(rl, "pr_info", lambda *a: {
+        "state": "OPEN", "headRefOid": head, "baseRefOid": base, "baseRefName": "master"})
     monkeypatch.setattr(rl, "api", lambda *a: {
         "details": {"format": "gguf"},
         "capabilities": ["tools"],
@@ -887,7 +900,7 @@ def test_post_inference_lock_timeout_still_publishes_completed_review(repo, monk
     key = rg.diff_key(base, head)
 
     monkeypatch.setattr(rg, "POST_LOCK_TIMEOUT_S", 0.05)
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a: ("Completed expensive review.\nVERDICT: CLEAN", "exit 0"))
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (_envelope(a[0], "Completed expensive review.\nVERDICT: CLEAN"), "exit 0"))
     posted: list[rg.Record] = []
     monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: posted.append(rec))
 

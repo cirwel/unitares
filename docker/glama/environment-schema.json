@@ -7,7 +7,11 @@
     },
     "UNITARES_KNOWLEDGE_BACKEND": {
       "type": "string", "enum": ["postgres", "age"], "default": "postgres",
-      "description": "PostgreSQL full-text search is the default. AGE enables graph-specific knowledge operations. Both use the private bundled PostgreSQL instance."
+      "description": "PostgreSQL is the sole canonical knowledge graph backend. Legacy value 'age' is deprecated and aliased to 'postgres' for one release."
+    },
+    "UNITARES_EMBEDDING_RUNTIME": {
+      "type": "string", "enum": ["numpy", "none"], "default": "numpy",
+      "description": "Embedding runtime for knowledge search. 'numpy' runs all-MiniLM-L6-v2 without PyTorch (falls back to PostgreSQL FTS when offline); 'none' uses PostgreSQL FTS only."
     },
     "UNITARES_BUNDLE_STARTUP_TIMEOUT": {
       "type": "string", "default": "120",

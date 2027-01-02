@@ -1,1 +1,0 @@
-- **Pre-push hook:** a push that carries only recovery snapshots of unfinished work (`refs/wip-backup/v2/`) is no longer refused for not being the checked-out commit, and skips the clean-tree, preflight and smoke checks. Branches and tags in the same push are checked as before (#3709).

@@ -798,7 +798,12 @@ async def handle_cleanup_stale_locks(arguments: Dict[str, Any]) -> Sequence[Text
     except Exception as e:
         return [error_response(f"Error cleaning stale locks: {str(e)}")]
 
-@mcp_tool("get_workspace_health", timeout=20.0)
+@mcp_tool(
+    "get_workspace_health",
+    timeout=20.0,
+    deprecated=True,
+    superseded_by="admin",
+)
 async def handle_get_workspace_health(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Handle get_workspace_health tool - comprehensive workspace health status"""
     from src.workspace_health import get_workspace_health
@@ -996,7 +1001,7 @@ async def handle_validate_file_path(arguments: Dict[str, Any]) -> Sequence[TextC
             "file_path": file_path,
             "recommendation": "Consider using knowledge(action='store') for insights/discoveries, or consolidate into existing approved docs",
             "guidance": guidance,
-            "related_tools": ["knowledge", "search_knowledge_graph"],
+            "related_tools": ["knowledge", "search_shared_memory"],
             "quick_action": "For insights/discoveries, use: knowledge(action='store', discovery_type='insight', summary='...', tags=[...])"
         })
     

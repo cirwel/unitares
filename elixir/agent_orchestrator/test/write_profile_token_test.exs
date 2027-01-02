@@ -516,9 +516,10 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
   end
 
   describe "the started log line" do
+    # Keep the end-of-line assertions strict even when the terminal enables ANSI resets.
     test "names the profile of a profile spawn, and nothing of its request" do
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        ExUnit.CaptureLog.capture_log([colors: [enabled: false]], fn ->
           assert {201, %{"execution_id" => id}} = post(@shared, "beta")
           stop(id)
         end)
@@ -528,7 +529,7 @@ defmodule AgentOrchestrator.WriteProfileTokenTest do
 
     test "is unchanged for a spawn with no profile" do
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        ExUnit.CaptureLog.capture_log([colors: [enabled: false]], fn ->
           {:ok, id, _pid} = AgentOrchestrator.run(%{cmd: "sleep", args: ["5"]})
           stop(id)
         end)

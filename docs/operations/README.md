@@ -10,6 +10,9 @@ or [User Manual](../manual/README.md).
 - [`DEFINITIVE_PORTS.md`](DEFINITIVE_PORTS.md) — service and port registry.
 - [`database_architecture.md`](database_architecture.md) — PostgreSQL/schema
   ownership and Redis posture.
+- [`OFFLINE_EXPORT.md`](OFFLINE_EXPORT.md) — offline, read-only record export
+  (`unitares export`), bundle format, AAT/OTLP deviations, verification, and
+  Collector replay.
 - [`DEPLOYMENT_DATA_CAVEAT.md`](DEPLOYMENT_DATA_CAVEAT.md) — limits on what
   maintainer-deployment counts establish.
 
@@ -45,6 +48,8 @@ or [User Manual](../manual/README.md).
   monitoring agents and the repository, owner and services they are pointed at.
 - [`cloud-deploy-runbook.md`](cloud-deploy-runbook.md) — hosting the governance
   stack off the primary machine: exposure, off-site backups, cutover.
+- [`inference-hosts-reference.md`](inference-hosts-reference.md) — which models
+  UNITARES may ask: the hosts file, the reviewer's host list, launch profiles.
 - [`cloud-session-plugin.md`](cloud-session-plugin.md) — why the governance
   plugin is absent in Claude Code cloud sessions, a hook-by-hook audit of what
   survives a residentless container, and the setup-script wiring.

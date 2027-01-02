@@ -251,7 +251,7 @@ def _project_checkpoint_receipt(value: Any) -> Optional[Dict[str, Any]]:
             and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", assessor)
             and isinstance(status, str)
             and status in {
-                "started", "completed", "failed", "unconfirmed", "not_repeated",
+                "pending", "started", "completed", "failed", "unconfirmed", "not_repeated",
                 # UNITARES_CHECKIN_ASSESSOR=none: no assessment was asked for.
                 "not_requested",
             }
@@ -261,24 +261,40 @@ def _project_checkpoint_receipt(value: Any) -> Optional[Dict[str, Any]]:
                 "assessor": assessor, "status": status, "automatic_replay": False,
             }
             meaning = assessment.get("completion_means")
-            if meaning == "execution_returned; effects_are_not_atomic":
+            if meaning in {
+                "state_and_delivery_committed; post_update_effects_best_effort",
+                "execution_returned; effects_are_not_atomic",
+            }:
                 projected["assessment"]["completion_means"] = meaning
     return projected
 
 
 def _checkpoint_receipt_only(payload: Dict[str, Any], receipt) -> bool:
-    """Capture acknowledgement does not supply a new operational decision."""
+    """Capture acknowledgement does not supply a new operational decision.
+
+    A P3 lease-expired reclaim or unblocked pending retry sets
+    ``idempotent_replay=True`` on the checkpoint while actually completing a
+    fresh assessment (``assessment.status == 'completed'``, a computed
+    decision, and no ``assessment_repeated: False`` flag); those replies carry
+    their newly computed verdict and pass through the full envelope.
+    """
     if "checkpoint" not in payload:
         return False
-    return (
+    if (
         payload.get("success") is False
         or "error" in payload
         or payload.get("assessment_repeated") is False
-        or (receipt is not None and (
-            receipt["status"] == "unconfirmed" or receipt.get("idempotent_replay") is True
-        ))
         or _decision_action(payload) is None
-    )
+    ):
+        return True
+    if receipt is not None:
+        if receipt["status"] == "unconfirmed":
+            return True
+        if receipt.get("idempotent_replay") is True:
+            assessment = receipt.get("assessment")
+            if not (isinstance(assessment, dict) and assessment.get("status") == "completed"):
+                return True
+    return False
 
 
 SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
@@ -546,6 +562,15 @@ def _no_assessor_fields(source) -> Dict[str, Any]:
 
 def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
     """A small acknowledgement with no current-state inference, even in full mode."""
+    next_action = (
+        "Keep this checkpoint acknowledgement as evidence; "
+        "no new assessment or policy decision is supplied."
+    )
+    if receipt is None and source.get("success") is False:
+        if source.get("error_code") == "CHECKPOINT_KEY_CONFLICT":
+            next_action = "Retry with the original content and key, or use a new key for a new check-in."
+        else:
+            next_action = _one_line(source.get("error"), limit=500) or "Check the failure before retrying."
     if _receipt_requested(arguments, None):
         envelope = {
             "success": source.get("success", True) is True,
@@ -553,10 +578,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
             "schema": SYNC_RECEIPT_SCHEMA,
             # A receipt-only reply's guidance, not the routine cadence: it is
             # what keeps a replay from reading as a new assessment.
-            "next_action": (
-                "Keep this checkpoint acknowledgement as evidence; "
-                "no new assessment or policy decision is supplied."
-            ),
+            "next_action": next_action,
         }
         envelope.update(_no_assessor_fields(source))
         compact_checkpoint = _receipt_checkpoint(receipt)
@@ -577,10 +599,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
     envelope = {
         "success": source.get("success", True) is True,
         "tool": friendly_name,
-        "next_action": (
-            "Keep this checkpoint acknowledgement as evidence; "
-            "no new assessment or policy decision is supplied."
-        ),
+        "next_action": next_action,
     }
     envelope.update(_no_assessor_fields(source))
     if receipt is not None:
@@ -2370,32 +2389,40 @@ def _attach_response_size(
         current = _mode_in_effect(friendly_name, arguments, payload)
         reduce_with = None
         if friendly_name == "search_shared_memory":
-            # Name only levers that shrink this response. Outside full mode
-            # normalize_compact_search_details already forces
-            # include_details=false, so it can matter only in full.
-            open_one = (
-                "open one discovery with knowledge(action='details', "
-                "discovery_id='...')"
-            )
-            if current == "full":
-                # Name include_details=false only when details are actually
-                # inline in this response, whether the caller asked for them
-                # or the handler auto-included them for 1-3 results
-                # (_resolve_detail_inclusion).
-                discoveries = (payload or {}).get("discoveries") or []
-                details_inline = any(
-                    isinstance(d, dict) and d.get("details") for d in discoveries
-                )
-                levers = (
-                    "include_details=false, response_mode='lean' or a lower limit"
-                    if details_inline
-                    else "response_mode='lean' or a lower limit"
-                )
-                reduce_with = f"Use {levers}; {open_one}."
-            elif current == "compact":
-                reduce_with = f"Use response_mode='lean'; {open_one}."
+            if isinstance((payload or {}).get("discovery"), dict):
+                # Single-finding detail lookup: never suggest lowering search
+                # `limit` or re-opening one discovery. Only full mode duplicates
+                # the record under raw_governance.
+                if current == "full":
+                    reduce_with = (
+                        "Use response_mode='lean' to omit the duplicate raw_governance copy."
+                    )
             else:
-                reduce_with = f"{open_one[0].upper()}{open_one[1:]}."
+                # Name only levers that shrink this response. Outside full mode
+                # normalize_compact_search_details already forces
+                # include_details=false, so it can matter only in full.
+                open_one = (
+                    "open one discovery with search_shared_memory(discovery_id='...')"
+                )
+                if current == "full":
+                    # Name include_details=false only when details are actually
+                    # inline in this response, whether the caller asked for them
+                    # or the handler auto-included them for 1-3 results
+                    # (_resolve_detail_inclusion).
+                    discoveries = (payload or {}).get("discoveries") or []
+                    details_inline = any(
+                        isinstance(d, dict) and d.get("details") for d in discoveries
+                    )
+                    levers = (
+                        "include_details=false, response_mode='lean' or a lower limit"
+                        if details_inline
+                        else "response_mode='lean' or a lower limit"
+                    )
+                    reduce_with = f"Use {levers}; {open_one}."
+                elif current == "compact":
+                    reduce_with = f"Use response_mode='lean'; {open_one}."
+                else:
+                    reduce_with = f"{open_one[0].upper()}{open_one[1:]}."
         elif friendly_name == "sync_state" and current == "full":
             reduce_with = (
                 "Use response_mode='compact' for routine check-ins or 'mirror' "
@@ -2558,12 +2585,21 @@ def _truncate_search_projection(
             for key in (
                 "status",
                 "superseded_by",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
                 "corrected_by",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
                 "last_activity_days",
                 "last_written_on",
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "verification_stale",
+                "verification_state",
                 "resolution_notes",
             ):
                 value = item.get(key)

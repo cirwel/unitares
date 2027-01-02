@@ -59,9 +59,12 @@
 # This script checks label/head coverage, not the human origin of a handover.
 # The maintainer vetoes by removing the label. It approves the PR as it stood when the label went on. The
 # script pins the head and diff fingerprint it first sees under a label
-# (STATE_FILE); a later head stays covered only while the diff is unchanged
-# (a clean base update), and a commit dated after the label is refused
-# outright. Anything else is stale
+# (STATE_FILE); a later head stays covered while the diff is unchanged across a
+# GitHub base update, or when scripts/ops/verify_clean_base_merge.py proves a
+# chain of clean two-parent merges onto the base branch with zero edits or
+# conflict resolutions (the verifier also refuses distinct-content 3-way
+# overlaps on second_family_paths). Any other
+# commit or diff change is stale
 # until the label is removed and re-added, which pins afresh. A label is pinned only if
 # the script sees it within PR_QUEUE_PIN_WINDOW_MIN of going on; an older one
 # with no pin (the script was down, or its state lost) must be removed and re-added. The
@@ -157,6 +160,9 @@ STALL_WARN_MIN="${PR_QUEUE_STALL_WARN_MIN:-90}"
 OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_OPAQUE_BLOCK_GRACE_MIN:-90}"
 DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN:-15}"
 PIN_WINDOW_MIN="${PR_QUEUE_PIN_WINDOW_MIN:-15}"
+CLEAN_MERGE_MAX_HOPS="${PR_QUEUE_CLEAN_MERGE_MAX_HOPS:-8}"
+MERGE_PROOF_TIMEOUT_SEC="${PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC:-45}"
+MERGE_PROOF_TICK_BUDGET_SEC="${PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC:-90}"
 # Extra checks (space-separated names) that must have passed on the head before
 # it is armed, beyond the ones branch protection requires. Empty by default:
 # review is advisory (operator decision, 2026-10-08), so the queue merges on
@@ -338,6 +344,32 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
         esac ;;
     esac
   fi
+  local model="" labels_json="[]" family=""
+  # -n: without it jq reads stdin, and empty stdin yields no Model line.
+  model=$(jq -nr --argjson pr "$pr_json" "$OBSERVATION_LINES"'
+    ($pr | plain_lines) as $plain
+    | ([$plain[] | capture("^Model:[ \\t]*(?<v>[^\\r\\n]*?)[ \\t]*$"; "i") | .v] | last // "")
+  ' 2>/dev/null) || model=""
+  labels_json=$(jq -c '[.labels[]?.name]' <<<"$pr_json" 2>/dev/null) || labels_json="[]"
+  if command -v python3 >/dev/null 2>&1; then
+    family=$(python3 "$SCRIPT_DIR/queue_author_family.py" "$model" --labels-json "$labels_json" 2>/dev/null) || family=""
+  fi
+  if [ -z "$family" ]; then
+    # python3 missing or the helper failed: keep the previous three-family rule.
+    family=$(jq -nr --arg model "$model" --argjson labels "$labels_json" '
+      if ($model | test("^claude"; "i")) then "anthropic"
+      elif ($model | test("^(gpt|o[134](-|$)|codex)"; "i")) then "openai"
+      elif ($model | test("^gemini"; "i")) then "google"
+      elif any($labels[]; . == "agent/claude") then "anthropic"
+      elif any($labels[]; . == "agent/gpt") then "openai"
+      elif any($labels[]; . == "agent/gemini") then "google"
+      else "unclassified" end
+    ' 2>/dev/null) || family="unclassified"
+  fi
+  case "$family" in
+    anthropic|openai|google|zhipu|xai|deepseek|meta|unclassified) ;;
+    *) family="unclassified" ;;
+  esac
   jq -nc \
     --arg observed_at "$(date -u +%FT%TZ)" \
     --arg repo "$REPO" \
@@ -347,6 +379,7 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
     --arg reason_key "$reason_key" \
     --arg detail "$detail" \
     --arg last_act "$last_act" \
+    --arg family "$family" \
     --argjson adoptable "$adoptable" \
     --argjson second_family_path "$second_family_json" \
     --argjson pr "$pr_json" \
@@ -356,13 +389,6 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
     | ([$plain[] | capture("^UNITARES agent:[ \\t]*(?<v>[0-9A-Fa-f-]{36})[ \\t]*$"; "i") | .v | ascii_downcase]
        | last // "") as $uuid
     | [($pr.labels // [])[] | .name] as $labels
-    | (if ($model | test("^claude"; "i")) then "anthropic"
-       elif ($model | test("^(gpt|o[134](-|$)|codex)"; "i")) then "openai"
-       elif ($model | test("^gemini"; "i")) then "google"
-       elif any($labels[]; . == "agent/claude") then "anthropic"
-       elif any($labels[]; . == "agent/gpt") then "openai"
-       elif any($labels[]; . == "agent/gemini") then "google"
-       else "unclassified" end) as $family
     | {
         schema: "unitares.pr_queue_observation.v1",
         observed_at: $observed_at,
@@ -466,6 +492,16 @@ DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
 esac
+case "$CLEAN_MERGE_MAX_HOPS" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_CLEAN_MERGE_MAX_HOPS must be a positive whole number; nothing done"; exit 1 ;;
+esac
+case "$MERGE_PROOF_TIMEOUT_SEC" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
+esac
+case "$MERGE_PROOF_TICK_BUDGET_SEC" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
+esac
+[ "$MERGE_PROOF_TIMEOUT_SEC" -gt "$MERGE_PROOF_TICK_BUDGET_SEC" ] && MERGE_PROOF_TIMEOUT_SEC="$MERGE_PROOF_TICK_BUDGET_SEC"
 # At most six digits (about 694 days), so the shell's integer comparison
 # below can never overflow into an error that reads as "no window", and no
 # leading zero, which jq --argjson rejects when it computes the window's end.
@@ -498,6 +534,7 @@ gh_read_once_retry() {
   [ -z "$out" ] || printf '%s\n' "$out"
 }
 
+REQUIRED_WAIT_TICKS=6
 UNREADABLE_TICKS="${PR_QUEUE_UNREADABLE_TICKS:-3}"
 UNREADABLE_FILE="$STATE_FILE.unreadable"
 record_unreadable() {  # <slot> <head>
@@ -642,6 +679,104 @@ def parked_check_names: parked | map(.name // .context // "unnamed check") | uni
 '
 # q [jq options...] EXPR — jq with the vocabulary above; the filter comes last.
 q() { local expr="${!#}"; jq "${@:1:$#-1}" "$JQ_DEFS $expr"; }
+
+# Checks that have finished failing on the base commit itself, one name per
+# line. A PR whose failures all appear here is waiting on the base, not on its
+# owner: it spends no retry and is not reported stuck (a fixture date that
+# expired on 2027-01-01 turned master red and parked every PR the queue
+# updated onto it). A commit carries several runs of a name (check suites,
+# re-runs), so every run is read and the newest finished, non-skipped run of
+# each name decides: a re-run still going leaves the last finished answer
+# standing. Unreadable means empty, the old behaviour.
+base_failed_names=""
+if [ -n "$tick_base_sha" ]; then
+  if base_runs=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/check-runs?filter=all&per_page=100" 2>/dev/null) \
+     && base_failed_names=$(jq -rs '
+          [.[].check_runs[]?]
+          | map(select(.status == "completed" and (.conclusion // "") != "skipped"))
+          | group_by(.name)[]
+          | max_by([(.started_at // .completed_at // ""), (.completed_at // "")])
+          | select((.conclusion // "") | test("^(failure|timed_out|startup_failure)$"))
+          | .name' <<<"$base_runs" | sort -u); then
+    [ -z "$base_failed_names" ] \
+      || log "$BASE at ${tick_base_sha:0:8} is failing $(paste -sd '|' - <<<"$base_failed_names" | sed 's/|/, /g'); PRs failing only those wait for $BASE"
+  else
+    base_failed_names=""
+    log "checks on $BASE at ${tick_base_sha:0:8} could not be read; failures are not compared with the base this tick"
+  fi
+fi
+
+# Commit statuses failing on the base, one context per line. Read at most once
+# a tick, and only when a PR fails a status context: the combined status lists
+# the latest state of each context. Unreadable means empty.
+base_failed_contexts=""
+base_contexts_read=0
+read_base_failed_contexts() {
+  [ "$base_contexts_read" = "1" ] && return 0
+  base_contexts_read=1
+  [ -n "$tick_base_sha" ] || return 0
+  base_failed_contexts=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/status?per_page=100" 2>/dev/null \
+    | jq -rs '[.[].statuses[]?] | map(select(.state == "failure" or .state == "error")) | .[].context' 2>/dev/null \
+    | sort -u) || base_failed_contexts=""
+}
+
+# <pr-json> [jq prefix] -> succeeds when the PR has failing checks and every
+# one of them is also failing on the base: check runs against the base's check
+# runs, status contexts against its commit statuses.
+base_explains_failures() {
+  local runs contexts name
+  runs=$(q -r "${2:-.} | failed | map(select(.name != null) | .name) | unique | .[]" <<<"$1") || return 1
+  contexts=$(q -r "${2:-.} | failed | map(select(.name == null) | (.context // \"\")) | unique | .[]" <<<"$1") || return 1
+  [ -n "$runs$contexts" ] || return 1
+  if [ -n "$runs" ]; then
+    [ -n "$base_failed_names" ] || return 1
+    while IFS= read -r name; do
+      [ -n "$name" ] && grep -qxF -- "$name" <<<"$base_failed_names" || return 1
+    done <<<"$runs"
+  fi
+  if [ -n "$contexts" ]; then
+    read_base_failed_contexts
+    [ -n "$base_failed_contexts" ] || return 1
+    while IFS= read -r name; do
+      [ -n "$name" ] && grep -qxF -- "$name" <<<"$base_failed_contexts" || return 1
+    done <<<"$contexts"
+  fi
+}
+base_failure_names() {  # <pr-json> [jq prefix] -> its failing check names, comma-joined
+  q -r "${2:-.} | failed | map(.name // .context) | unique | join(\", \")" <<<"$1"
+}
+# A retry is handed back at most once per approval: a base that keeps
+# flaking red on a check the PR really fails would otherwise hand it back and
+# update the PR on every red-green swing, the churn #3468 stopped.
+BASE_RED_HANDBACKS_FILE="$STATE_FILE.base-red-handbacks"
+base_red_handed_back() {  # <pr> <approval-time> -> succeeds when already handed back, or when the record cannot be read
+  [ -e "$BASE_RED_HANDBACKS_FILE" ] || return 1
+  [ -r "$BASE_RED_HANDBACKS_FILE" ] || return 0
+  awk -v n="$1" -v t="$2" '$1 == n && $2 == t { f = 1 } END { exit !f }' "$BASE_RED_HANDBACKS_FILE"
+}
+forget_base_red_handback() {  # <pr>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -f "$BASE_RED_HANDBACKS_FILE" ] || return 0
+  tmp="$BASE_RED_HANDBACKS_FILE.tmp.$$"
+  if awk -v n="$1" '$1 != n' "$BASE_RED_HANDBACKS_FILE" >"$tmp"; then
+    mv "$tmp" "$BASE_RED_HANDBACKS_FILE"
+  else
+    rm -f "$tmp"; return 1
+  fi
+}
+record_base_red_handback() {  # <pr> <approval-time>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$BASE_RED_HANDBACKS_FILE")" || return 1
+  tmp="$BASE_RED_HANDBACKS_FILE.tmp.$$"
+  if ( if [ -e "$BASE_RED_HANDBACKS_FILE" ]; then awk -v n="$1" '$1 != n' "$BASE_RED_HANDBACKS_FILE" || exit 1; fi
+       echo "$1 $2" ) >"$tmp"; then
+    mv "$tmp" "$BASE_RED_HANDBACKS_FILE"
+  else
+    rm -f "$tmp"; return 1
+  fi
+}
 
 # <head-sha> -> {"check_runs": [every `review` run on that head]}; fails when
 # they cannot be read. `filter=all`, because GitHub's default returns only the
@@ -842,20 +977,132 @@ approval_times() {
 # mid-tick). Per file: name, status, previous name, and only the patch's added
 # and removed lines (no hunk headers, no context, both of which a clean base
 # update can shift), so a clean base update leaves the fingerprint unchanged; a file with no patch (binary, or too large) contributes its blob
-# SHA instead. A later head stays covered only while the fingerprint matches:
-# commit metadata (committer name, message, even a web-flow signature) is
-# author-controlled or API-mintable, so it cannot prove a commit was only a
-# base update, but the content can. A removed-and-re-added label pins afresh.
+# SHA instead. A later head stays covered when the fingerprint matches across a
+# GitHub base update, or when clean_base_merge_proof proves a clean base-merge
+# chain from the pinned head (including across stacked-parent landings or
+# clean agent-pushed base merges): commit metadata (committer name, message,
+# even a web-flow signature) is author-controlled or API-mintable, so it cannot
+# prove a commit was only a base update, whereas the verified merge content can.
+# A removed-and-re-added label pins afresh.
 # A missing state file reads as no pins; an unreadable one is an error, never
 # "no pins", since that would re-approve whatever head is there now.
-pinned() {  # <pr> <labelled-at> -> "<sha> <fingerprint>"
+pinned() {  # <pr> <labelled-at> -> "<sha> <fingerprint>[ <provenance>]"
   [ -e "$STATE_FILE" ] || return 0
   [ -f "$STATE_FILE" ] && [ -r "$STATE_FILE" ] || return 1
-  awk -v n="$1" -v l="$2" '$1 == n && $3 == l { h = $2 " " $4 } END { if (h) print h }' "$STATE_FILE"
+  awk -v n="$1" -v l="$2" '$1 == n && $3 == l { h = ($5 != "" ? $2 " " $4 " " $5 : $2 " " $4) } END { if (h) print h }' "$STATE_FILE"
 }
-pin() {  # <pr> <sha> <labelled-at> <fingerprint>
+pin() {  # <pr> <sha> <labelled-at> <fingerprint> [provenance]
   [ "$DRY_RUN" = "1" ] && return 0
-  mkdir -p "$(dirname "$STATE_FILE")" && echo "$1 $2 $3 $4" >>"$STATE_FILE"
+  mkdir -p "$(dirname "$STATE_FILE")" && echo "$1 $2 $3 $4${5:+ $5}" >>"$STATE_FILE"
+}
+MERGE_PROOF_NEG_FILE="$STATE_FILE.merge-proof-neg"
+merge_proof_spent_sec=0
+merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
+merge_proof_skip_strike=""  # "", "budget", or "policy"
+# Prove that <head-sha> is reachable from <pinned-sha> by 1..CLEAN_MERGE_MAX_HOPS
+# clean two-parent merges with BASE (zero manual edits or conflict resolutions,
+# and no 3-way overlaps on second_family_paths).
+# Exit codes: 0=clean, 1=definitive refusal (cached in MERGE_PROOF_NEG_FILE),
+# 2=transient API/timeout/budget/unexpected error (never cached; Steps 0/2 defer
+# and escalate after UNREADABLE_TICKS, Step 1 disarms fail-closed while holding the slot).
+clean_base_merge_proof() {  # <pinned-sha> <head-sha>
+  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag rem call_timeout shortened=0 t0 elapsed
+  local -a args
+  merge_proof_skip_strike=""
+  [ -f "$verifier" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  cache_tag=$(printf '%s\n%s\n%s\n%s\n' "$BASE" "$CLEAN_MERGE_MAX_HOPS" "${auth_state:-none}" "$auth_globs" | shasum -a 256 | cut -c1-16)
+  if [ -f "$MERGE_PROOF_NEG_FILE" ] && [ -r "$MERGE_PROOF_NEG_FILE" ] \
+     && awk -v a="$1" -v b="$2" -v c="$cache_tag" \
+          '$1 == a && $2 == b && $3 == c { f = 1; exit } END { exit !f }' "$MERGE_PROOF_NEG_FILE" 2>/dev/null; then
+    return 1
+  fi
+  rem=$(( merge_proof_budget_cap - merge_proof_spent_sec ))
+  if [ "$rem" -le 0 ]; then
+    merge_proof_skip_strike="budget"
+    return 2
+  fi
+  call_timeout="$MERGE_PROOF_TIMEOUT_SEC"
+  if [ "$rem" -lt "$call_timeout" ]; then
+    call_timeout="$rem"
+    shortened=1
+  fi
+  args=(--repo "$REPO" --base "$BASE" --pinned "$1" --head "$2"
+        --max-hops "$CLEAN_MERGE_MAX_HOPS" --timeout "$call_timeout")
+  if [ "$auth_state" = "ok" ]; then
+    while IFS= read -r glob; do
+      [ -n "$glob" ] && args+=(--forbid-overlap-glob "$glob")
+    done <<<"$auth_globs"
+  elif [ "$auth_state" = "unreadable" ]; then
+    args+=(--forbid-overlap-glob "*")
+  fi
+  t0=$SECONDS
+  python3 "$verifier" "${args[@]}" >/dev/null || rc=$?
+  elapsed=$(( SECONDS - t0 ))
+  merge_proof_spent_sec=$(( merge_proof_spent_sec + elapsed ))
+  case "$rc" in
+    0|1) ;;
+    *) rc=2 ;;
+  esac
+  if [ "$rc" -eq 2 ] && [ "$shortened" -eq 1 ] && [ "$elapsed" -ge "$call_timeout" ]; then
+    merge_proof_skip_strike="budget"
+    return 2
+  fi
+  if [ "$rc" -eq 1 ] && [ "$auth_state" = "unreadable" ]; then
+    merge_proof_skip_strike="policy"
+    return 2
+  fi
+  if [ "$rc" -eq 1 ] && [ "$DRY_RUN" != "1" ]; then
+    mkdir -p "$(dirname "$MERGE_PROOF_NEG_FILE")" 2>/dev/null \
+      && echo "$1 $2 $cache_tag" >>"$MERGE_PROOF_NEG_FILE" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+# Returns 0 if <slot>/<head> already escalated past UNREADABLE_TICKS, re-invoking
+# deduplicated notify so a failed comment post on the escalation tick recovers.
+merge_proof_locked_out() {  # <slot> <pr-json> <stage> <n> <head> <pinned-sha> <label> <reason-key> <last-act>
+  local slot="$1" pr_json="$2" stage="$3" pr_n="$4" pr_head="$5" pin_sha="$6" lbl="$7" rkey="$8" lact="$9" tries
+  tries=$(unreadable_ticks "$slot" "$pr_head")
+  [ "$tries" -ge "$UNREADABLE_TICKS" ] || return 1
+  log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} previously failed across $tries ticks; skipped"
+  notify "$pr_n" "$rkey" "$pr_head" "skipped: clean base-merge verification from \`${pin_sha:0:8}\` to \`${pr_head:0:8}\` failed or timed out across $tries consecutive checks. Once validation passes on \`${pr_head:0:8}\`, renew the \`$lbl\` label (remove it, then add it)."
+  record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification unreadable across $tries checks; renew $lbl" "$lact"
+  return 0
+}
+# Handle a transient exit-2 merge proof in Step 0 / Step 2:
+# - per-tick budget exhaustion or unreadable review policy defers without
+#   recording strikes against the PR so recovery is automatic next tick;
+# - otherwise record_unreadable escalates after UNREADABLE_TICKS with one notice
+#   and stops re-running the slow proof on subsequent ticks for the same head.
+handle_unreadable_merge_proof() {  # <slot> <pr-json> <stage> <n> <head> <pinned-sha> <label> <reason-key> <last-act>
+  local slot="$1" pr_json="$2" stage="$3" pr_n="$4" pr_head="$5" pin_sha="$6" lbl="$7" rkey="$8" lact="$9" tries
+  if [ "$merge_proof_skip_strike" = "budget" ]; then
+    log "#$pr_n clean base merge verification deferred: per-tick proof budget (${merge_proof_budget_cap}s) exhausted"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification deferred: per-tick proof budget exhausted" "$lact"
+    return 0
+  fi
+  if [ "$merge_proof_skip_strike" = "policy" ]; then
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} temporarily unreadable (review policy unreadable); skipped"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification deferred: review policy unreadable" "$lact"
+    return 0
+  fi
+  if ! record_unreadable "$slot" "$pr_head"; then
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} temporarily unreadable, and state could not be recorded ($UNREADABLE_FILE); skipped"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification temporarily unreadable" "$lact"
+    return 0
+  fi
+  tries=$(unreadable_ticks "$slot" "$pr_head")
+  if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} unreadable across $tries ticks; skipped"
+    notify "$pr_n" "$rkey" "$pr_head" "skipped: clean base-merge verification from \`${pin_sha:0:8}\` to \`${pr_head:0:8}\` failed or timed out across $tries consecutive checks. Once validation passes on \`${pr_head:0:8}\`, renew the \`$lbl\` label (remove it, then add it)."
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification unreadable across $tries checks; renew $lbl" "$lact"
+  else
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} temporarily unreadable ($tries of $UNREADABLE_TICKS); skipped"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$lact"
+  fi
+}
+update_pr_branch() {  # <pr> <expected-head-sha>
+  act gh api -X PUT "repos/$REPO/pulls/$1/update-branch" -f "expected_head_sha=$2"
 }
 # <head-sha>. GitHub's compare lists at most 300 files; a list that long may
 # be cut short, so it fails, and so does the approval that depends on it.
@@ -868,20 +1115,42 @@ fingerprint() {
     | tojson' 2>/dev/null | shasum -a 256 | cut -c1-64
 }
 
-# An armed, labelled PR whose head has moved since its pin stays armed only if
-# its content still matches (GitHub's base updates move the head too).
+# An armed, labelled PR whose head has moved since its pin stays armed when a
+# GitHub base update preserves its fingerprint, or when clean_base_merge_proof
+# verifies a clean base-merge chain (required whenever a non-updater commit
+# postdates the label, even if the fingerprint matches).
 # --match-head-commit binds only the arming; a push after it would otherwise
 # merge. With no pin (armed by hand, or state lost) it is left alone.
+# Returns 0=approved, 1=changed/unverified, 2=transient proof error (disarm + hold).
 still_approved() {  # <pr> <head>
-  local at line sha fp now
-  at=$(latest_label_time "$1") || return 1
+  local times at pushed_at line sha fp prov now rc=0
+  times=$(approval_times "$1") || return 1
+  at=$({ grep '^L ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
+  pushed_at=$({ grep '^C ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$at" ] || return 0
   line=$(pinned "$1" "$at") || return 1
   [ -n "$line" ] || return 0
-  read -r sha fp <<<"$line"
+  read -r sha fp prov <<<"$line"
   [ "$sha" = "$2" ] && return 0
-  now=$(fingerprint "$2") && [ "$now" = "$fp" ] || return 1
-  pin "$1" "$2" "$at" "$fp" || true
+  now=$(fingerprint "$2") || return 1
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$at" ]]; then
+    clean_base_merge_proof "$sha" "$2" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      pin "$1" "$2" "$at" "$now" clean_merge || return 1
+      return 0
+    fi
+    return "$rc"
+  fi
+  if [ "$now" = "$fp" ]; then
+    pin "$1" "$2" "$at" "$now" || return 1
+    return 0
+  fi
+  clean_base_merge_proof "$sha" "$2" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    pin "$1" "$2" "$at" "$now" clean_merge || return 1
+    return 0
+  fi
+  return "$rc"
 }
 
 # Prints the latest label time, or nothing when there is no label event;
@@ -889,22 +1158,49 @@ still_approved() {  # <pr> <head>
 # <pr-json> -> space-separated "<check>=<state>" for each required check that
 # is not SUCCESS; empty when all passed. MISSING and PENDING are normal for
 # about a minute after a base update, while the review gate re-evaluates.
+has_capability_classification() {
+  jq -e '((.body // "") | test("\\b(?:classification|class)(?:\\*{1,2}|_{1,2})?\\s*:\\s*[*_` ]*capability\\b"; "i"))' <<<"$1" >/dev/null 2>&1
+}
+
 unmet_required_checks() {
-  local check state unmet="" checks="$REQUIRED_CHECKS" auth=""
-  # Review is advisory, except on an auth path (auth_path below): there it is
-  # required whatever PR_QUEUE_REQUIRED_CHECKS says.
+  local check state unmet="" checks="$REQUIRED_CHECKS" auth="" cap_req="" cap_why=""
+  # Review is advisory, except on an auth/second-family path (auth_path below)
+  # or a PR declaring Classification: capability: there it is required whatever
+  # PR_QUEUE_REQUIRED_CHECKS says.
+  if has_capability_classification "$1"; then
+    cap_req="1"
+  fi
   case " $checks " in
     *" review "*) ;;
-    *) auth=$(auth_path "$(jq -r .headRefOid <<<"$1")") && checks+=" review" || auth="" ;;
+    *)
+      if auth=$(auth_path "$(jq -r .headRefOid <<<"$1")"); then
+        checks+=" review"
+      else
+        auth=""
+        if [ -n "$cap_req" ]; then
+          checks+=" review"
+        fi
+      fi ;;
   esac
   for check in $checks; do
     state=$(q -r --arg c "$check" '[rollup[] | select((.name // .context) == $c)
              | (.conclusion // .state // "") | if . == "" then "PENDING" else . end]
              | if length == 0 then "MISSING" elif all(. == "SUCCESS") then "SUCCESS"
                else map(select(. != "SUCCESS")) | .[0] end' <<<"$1")
-    [ "$state" = "SUCCESS" ] && continue
+    if [ "$state" = "SUCCESS" ]; then
+      if [ "$check" = "review" ] && [ -n "$cap_req" ]; then
+        if cap_why=$(capability_review_unverified \
+             "$(jq -r .number <<<"$1")" \
+             "$(jq -r .headRefOid <<<"$1")" \
+             "$1"); then
+          unmet+=" review=PENDING ($cap_why)"
+        fi
+      fi
+      continue
+    fi
     unmet+=" $check=$state"
     [ "$check" = "review" ] && [ -n "$auth" ] && unmet+=" (required on an auth path: $auth)"
+    [ "$check" = "review" ] && [ -z "$auth" ] && [ -n "$cap_req" ] && unmet+=" (required on a capability PR)"
   done
   echo "${unmet# }"
 }
@@ -989,11 +1285,13 @@ second_family_file() {  # <compare-json> -> prints the first file on the policy'
 
 # The label is best-effort (CI tolerates failing to apply it), so before
 # arming, the queue checks the diff itself against the same manifest CI uses
-# (scripts/dev/check_governance_sensitivity.sh's --diff rules), read from
-# GitHub's compare of base...<head>. It fails closed: a 300+-file compare or a
-# matched file with no patch counts as hand-merge only, while an unreadable
-# manifest or compare holds briefly without posting false sensitivity notices
-# and escalates after PR_QUEUE_UNREADABLE_TICKS ticks.
+# (scripts/dev/check_governance_sensitivity.sh's --diff rules: diff-line regex
+# matching plus Python AST declaration-span overlap across merge-base and HEAD
+# snapshots fetched via GitHub contents API), read from GitHub's compare of
+# base...<head>. It fails closed: a 300+-file compare or a matched file with no
+# patch counts as hand-merge only, while an unreadable manifest, compare, or
+# Python snapshot holds briefly without posting false sensitivity notices and
+# escalates after PR_QUEUE_UNREADABLE_TICKS ticks.
 # The manifest is read from the base branch through GitHub, not from this
 # script's checkout: the deploy tree can lag master, and CI judges against
 # master's manifest. PR_QUEUE_SENSITIVITY_MANIFEST names a local file instead
@@ -1020,6 +1318,250 @@ load_manifest() {
       && [ -n "$manifest_rows" ] && manifest_state="ok" || manifest_state="unreadable"
   fi
 }
+
+# Fetch and cache a repository file snapshot at <ref> via GitHub's contents API.
+# Prints the local file path; returns 1 when unreadable (fail closed).
+fetch_repo_snapshot() {
+  local cache_dir="$1" ref="$2" repo_path="$3" key dest encoded=""
+  [ -n "$ref" ] && [ -n "$repo_path" ] || return 1
+  key=$(printf '%s\0%s' "$ref" "$repo_path" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') || return 1
+  dest="$cache_dir/$key.py"
+  if [ -f "$dest" ]; then
+    printf '%s\n' "$dest"
+    return 0
+  fi
+  encoded=$(gh_read_once_retry gh api "repos/$REPO/contents/$repo_path?ref=$ref" --jq 'select(.encoding == "base64") | .content // empty') || return 1
+  [ -n "$encoded" ] || return 1
+  printf '%s' "$encoded" | python3 -c '
+import base64
+import binascii
+import sys
+from pathlib import Path
+
+raw = "".join(sys.stdin.read().split())
+if not raw:
+    sys.exit(1)
+try:
+    data = base64.b64decode(raw, validate=True)
+except (binascii.Error, ValueError):
+    sys.exit(1)
+Path(sys.argv[1]).write_bytes(data)
+' "$dest" || return 1
+  printf '%s\n' "$dest"
+}
+
+# Check whether any changed line in a unified diff patch falls inside the
+# Python AST declaration span of a manifest symbol in merge-base or HEAD.
+# Exit 0: hit (or unparseable touched Python file, failing closed).
+# Exit 1: no hit.
+# Exit 2: needed snapshot could not be read from GitHub (caller -> unreadable-diff).
+# Exit 3: python3 unavailable (caller -> hand).
+sensitive_python_ast_match() {
+  local cache_dir="$1" symbol="$2" patch="$3" status="$4" old_rev="$5" old_path="$6" new_rev="$7" new_path="$8"
+  command -v python3 >/dev/null 2>&1 || return 3
+  local patch_file="$cache_dir/current.patch"
+  printf '%s' "$patch" > "$patch_file"
+  local sides need_old need_new old_file="" new_file=""
+  sides=$(python3 - "$patch_file" "$symbol" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+syms = [s for s in sys.argv[2].split("|") if IDENT_RE.match(s)]
+if not syms:
+    print("0 0")
+    sys.exit(0)
+
+has_old = False
+has_new = False
+old_rem = 0
+new_rem = 0
+for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+    if old_rem == 0 and new_rem == 0:
+        m = HUNK_RE.match(line)
+        if m:
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+        continue
+    if line.startswith("\\"):
+        continue
+    if line.startswith("-"):
+        has_old = True
+        old_rem = max(0, old_rem - 1)
+    elif line.startswith("+"):
+        has_new = True
+        new_rem = max(0, new_rem - 1)
+    elif line.startswith(" "):
+        old_rem = max(0, old_rem - 1)
+        new_rem = max(0, new_rem - 1)
+    else:
+        old_rem = 0
+        new_rem = 0
+        m = HUNK_RE.match(line)
+        if m:
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+print(f"{1 if has_old else 0} {1 if has_new else 0}")
+PY
+  ) || return 2
+  read -r need_old need_new <<<"$sides"
+  if [ "$need_old" = "0" ] && [ "$need_new" = "0" ]; then
+    return 1
+  fi
+  if [ "$need_old" = "1" ] && [ "$status" != "added" ]; then
+    old_file=$(fetch_repo_snapshot "$cache_dir" "$old_rev" "$old_path") || return 2
+  fi
+  if [ "$need_new" = "1" ] && [ "$status" != "removed" ]; then
+    new_file=$(fetch_repo_snapshot "$cache_dir" "$new_rev" "$new_path") || return 2
+  fi
+  python3 - "$patch_file" "$symbol" "$old_file" "$new_file" <<'PY'
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+import sys
+
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+patch_path = Path(sys.argv[1])
+syms = {s for s in sys.argv[2].split("|") if IDENT_RE.match(s)}
+old_file = sys.argv[3]
+new_file = sys.argv[4]
+if not syms:
+    sys.exit(1)
+
+old_lines: set[int] = set()
+new_lines: set[int] = set()
+old_ln = 0
+new_ln = 0
+old_rem = 0
+new_rem = 0
+for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    if old_rem == 0 and new_rem == 0:
+        m = HUNK_RE.match(line)
+        if m:
+            old_ln = int(m.group(1))
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_ln = int(m.group(3))
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+        continue
+    if line.startswith("\\"):
+        continue
+    if line.startswith("-"):
+        old_lines.add(old_ln)
+        old_ln += 1
+        old_rem = max(0, old_rem - 1)
+    elif line.startswith("+"):
+        new_lines.add(new_ln)
+        new_ln += 1
+        new_rem = max(0, new_rem - 1)
+    elif line.startswith(" "):
+        old_ln += 1
+        new_ln += 1
+        old_rem = max(0, old_rem - 1)
+        new_rem = max(0, new_rem - 1)
+    else:
+        old_rem = 0
+        new_rem = 0
+        m = HUNK_RE.match(line)
+        if m:
+            old_ln = int(m.group(1))
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_ln = int(m.group(3))
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+
+
+def _target_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_target_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.update(_target_names(target.value))
+    return names
+
+
+def _node_span(node: ast.stmt) -> tuple[int, int]:
+    decs = getattr(node, "decorator_list", ())
+    start = min([node.lineno] + [d.lineno for d in decs])
+    end = node.end_lineno if node.end_lineno is not None else node.lineno
+    return (start, end)
+
+
+def _declaration_spans(tree: ast.Module) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name in syms:
+                spans.append(_node_span(stmt))
+        elif isinstance(stmt, ast.ClassDef):
+            if stmt.name in syms:
+                spans.append(_node_span(stmt))
+            for cstmt in stmt.body:
+                if isinstance(cstmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if cstmt.name in syms:
+                        spans.append(_node_span(cstmt))
+                    if isinstance(cstmt, ast.FunctionDef) and cstmt.name == "__init__":
+                        params = list(cstmt.args.posonlyargs) + list(cstmt.args.args)
+                        if params:
+                            recv = params[0].arg
+                            for istmt in cstmt.body:
+                                attr_name: str | None = None
+                                if (
+                                    isinstance(istmt, ast.Assign)
+                                    and len(istmt.targets) == 1
+                                    and isinstance(istmt.targets[0], ast.Attribute)
+                                    and isinstance(istmt.targets[0].value, ast.Name)
+                                    and istmt.targets[0].value.id == recv
+                                ):
+                                    attr_name = istmt.targets[0].attr
+                                elif (
+                                    isinstance(istmt, ast.AnnAssign)
+                                    and isinstance(istmt.target, ast.Attribute)
+                                    and isinstance(istmt.target.value, ast.Name)
+                                    and istmt.target.value.id == recv
+                                ):
+                                    attr_name = istmt.target.attr
+                                if attr_name in syms:
+                                    spans.append(_node_span(istmt))
+                elif isinstance(cstmt, ast.Assign):
+                    if any(_target_names(t) & syms for t in cstmt.targets):
+                        spans.append(_node_span(cstmt))
+                elif isinstance(cstmt, ast.AnnAssign):
+                    if _target_names(cstmt.target) & syms:
+                        spans.append(_node_span(cstmt))
+        elif isinstance(stmt, ast.Assign):
+            if any(_target_names(t) & syms for t in stmt.targets):
+                spans.append(_node_span(stmt))
+        elif isinstance(stmt, ast.AnnAssign):
+            if _target_names(stmt.target) & syms:
+                spans.append(_node_span(stmt))
+    return spans
+
+
+def _check_file(path_str: str, changed: set[int]) -> bool:
+    if not path_str or not changed:
+        return False
+    try:
+        tree = ast.parse(Path(path_str).read_bytes(), filename=path_str)
+    except (SyntaxError, ValueError):
+        return True
+    spans = _declaration_spans(tree)
+    return any(start <= ln <= end for ln in changed for start, end in spans)
+
+
+if _check_file(old_file, old_lines) or _check_file(new_file, new_lines):
+    sys.exit(0)
+sys.exit(1)
+PY
+}
 # <pr-json> -> "<class><TAB><why>"; fails when the PR is not sensitive.
 #   unreadable-manifest  the base manifest could not be read this tick
 #   unreadable-diff      the PR compare could not be read this tick
@@ -1035,6 +1577,7 @@ load_manifest() {
 # patch fails the whole diff closed even when another row matched first.
 sensitive_verdict() {
   local label="" cmp path symbol why file patch hit=""
+  local old_rev="" head_sha="" status="" old_path="" new_path="" ast_cache_dir="" ast_rc=0
   case " $OPERATOR_ONLY_LABELS " in
     *" $SENSITIVE_LABEL "*)
       jq -e --arg l "$SENSITIVE_LABEL" 'any(.labels[]?; .name == $l)' <<<"$1" >/dev/null && label=1 ;;
@@ -1047,11 +1590,13 @@ sensitive_verdict() {
   elif [ "$manifest_state" != "ok" ]; then
     printf 'unreadable-manifest\tthe sensitivity manifest could not be read\n'; return 0
   fi
-  cmp=$(gh_read_once_retry gh api "repos/$REPO/compare/${base_sha:-$BASE}...$(jq -r .headRefOid <<<"$1")") \
+  head_sha=$(jq -r '.headRefOid // empty' <<<"$1")
+  cmp=$(gh_read_once_retry gh api "repos/$REPO/compare/${base_sha:-$BASE}...$head_sha") \
     && jq -e '(.files | type) == "array"' <<<"$cmp" >/dev/null 2>&1 \
     || { printf 'unreadable-diff\tits diff could not be checked\n'; return 0; }
   jq -e '(.files | length) < 300' <<<"$cmp" >/dev/null 2>&1 \
     || { printf 'hand\tits diff has 300+ files and could not be checked in full\n'; return 0; }
+  old_rev=$(jq -r --arg fb "${base_sha:-$BASE}" '.merge_base_commit.sha // $fb' <<<"$cmp")
   if [ "$manifest_state" = "ok" ]; then
     while IFS=$'\t' read -r path symbol why; do
       [ -n "$path" ] || continue
@@ -1061,12 +1606,43 @@ sensitive_verdict() {
         [ -n "$hit" ] || hit="$path"
         continue
       fi
+      status=$(jq -r '.status // "modified"' <<<"$file")
+      old_path=$(jq -r '.previous_filename // .filename' <<<"$file")
+      new_path=$(jq -r '.filename' <<<"$file")
+      if [ "$status" = "renamed" ] && [ "$old_path" = "$path" ] && [ "$new_path" != "$path" ]; then
+        [ -n "$hit" ] || hit="$path"
+        continue
+      fi
       patch=$(jq -r '.patch // empty' <<<"$file")
-      [ -n "$patch" ] || { printf 'hand\t%s (no patch to check)\n' "$path"; return 0; }
+      if [ -z "$patch" ]; then
+        [ -n "$ast_cache_dir" ] && rm -rf "$ast_cache_dir"
+        printf 'hand\t%s (no patch to check)\n' "$path"
+        return 0
+      fi
       if grep -E '^[+-][^+-]' <<<"$patch" | grep -Eq -- "$symbol"; then
         [ -n "$hit" ] || hit="$path"
+        continue
+      fi
+      if [ -z "$hit" ] && [[ "$path" == *.py ]]; then
+        if [ -z "$ast_cache_dir" ]; then
+          ast_cache_dir=$(mktemp -d "${TMPDIR:-/tmp}/pr-queue-ast.XXXXXX")
+        fi
+        ast_rc=0
+        sensitive_python_ast_match "$ast_cache_dir" "$symbol" "$patch" "$status" "$old_rev" "$old_path" "$head_sha" "$new_path" || ast_rc=$?
+        if [ "$ast_rc" -eq 0 ]; then
+          hit="$path"
+        elif [ "$ast_rc" -eq 2 ]; then
+          rm -rf "$ast_cache_dir"
+          printf 'unreadable-diff\t%s (file contents could not be read for AST check)\n' "$path"
+          return 0
+        elif [ "$ast_rc" -eq 3 ]; then
+          rm -rf "$ast_cache_dir"
+          printf 'hand\t%s (python3 unavailable for AST check)\n' "$path"
+          return 0
+        fi
       fi
     done < <(grep -v '^#' <<<"$manifest_rows" | grep -v '^[[:space:]]*$')
+    [ -n "$ast_cache_dir" ] && rm -rf "$ast_cache_dir"
   fi
   if [ "$SENSITIVE_DELEGATED" = "0" ]; then
     # The old rule. The label never reaches here: operator_only took it.
@@ -1154,6 +1730,42 @@ review_waived() {
                  | sort_by([(.started_at // .completed_at // ""), (.completed_at // "")]) | last
                  | if . == null or (.status // "completed") != "completed" then "" else (.output.title // "") end' <<<"$runs")
   grep -qi 'waived' <<<"$title" && { echo "its review passed on an operator waiver, not on two model families"; return 0; }
+  return 1
+}
+
+# <pr> <head-sha> <pr-json> -> prints why the PR's passing `review` check does
+# not prove review-gate evaluated this exact body under capability rules; fails
+# (returns 1) when verified. Closes the race where an unlisted PR is edited
+# from fix -> capability (before or during a tick) while a prior single-family
+# review=SUCCESS check run is still on the head.
+capability_review_unverified() {
+  local runs body_sha marker deciding conclusion summary
+  runs=$(review_check_runs "$2") || { echo "its review check could not be read for capability verification"; return 0; }
+  runs=$(jq -c --arg id "unitares-review:$1:$2" \
+           '[.check_runs[] | select(.name == "review")] as $all
+            | (any($all[]; (.external_id // "") != "")) as $tagged
+            | .check_runs = [$all[] | select(if $tagged then .external_id == $id else true end)]' <<<"$runs") \
+    || { echo "its review check could not be read for capability verification"; return 0; }
+  deciding=$(jq -c '[.check_runs[] | select(.name == "review" and (.conclusion // "") != "skipped")]
+                    | sort_by([(.started_at // .completed_at // ""), (.completed_at // "")]) | last // empty' <<<"$runs")
+  if [ -z "$deciding" ] || [ "$(jq -r '.status // "completed"' <<<"$deciding")" != "completed" ]; then
+    echo "review check for the current capability PR body is still pending"
+    return 0
+  fi
+  conclusion=$(jq -r '(.conclusion // "") | ascii_downcase' <<<"$deciding")
+  if [ -n "$conclusion" ] && [ "$conclusion" != "success" ]; then
+    echo "review check has not passed for the current capability PR body (conclusion=$conclusion)"
+    return 0
+  fi
+  # Use `jq -j` directly into shasum so trailing newlines in `.body` are never
+  # stripped by bash command substitution, matching review_gate.py's UTF-8 SHA-256.
+  body_sha=$(jq -j '.body // ""' <<<"$3" | shasum -a 256 | cut -c1-16)
+  marker="<!-- unitares-review-check body_sha256=${body_sha} capability=1 -->"
+  summary=$(jq -r '.output.summary // ""' <<<"$deciding")
+  if ! grep -Fq -- "$marker" <<<"$summary"; then
+    echo "review check has not yet evaluated the current capability PR body (expected body_sha256=${body_sha})"
+    return 0
+  fi
   return 1
 }
 
@@ -1279,6 +1891,14 @@ declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declare
 declared_deferred=0
 declared_worked=0
 turn_open=""  # "<pr> <head>" of the draft being worked, closed when the step moves on
+# Reserve one full proof out of the shared tick budget for Steps 1 and 2
+# whenever the tick budget fits two or more proofs, without resetting total spend.
+merge_proof_spent_sec=0
+if [ "$MERGE_PROOF_TICK_BUDGET_SEC" -ge $(( MERGE_PROOF_TIMEOUT_SEC * 2 )) ]; then
+  merge_proof_budget_cap=$(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC ))
+else
+  merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
+fi
 while read -r pr; do
   [ -n "$pr" ] || continue
   [ -z "$turn_open" ] || { record_turn $turn_open; turn_open=""; }
@@ -1373,9 +1993,10 @@ while read -r pr; do
   fi
   # Every declared draft must state a single classification (`fix` or
   # `capability`, operator ruling 2026-11-21); an unclassified body or one
-  # stating both is skipped. A `capability` PR requires two reviewer families
-  # outside the authors, which `review` only enforces on `second_family_paths`
-  # (without a waiver), so an unlisted capability diff is not auto-promoted.
+  # stating both is skipped. `review` enforces two independent model families
+  # on all `capability` PRs, and `ready-when-validated` auto-promotion stays
+  # restricted to `second_family_paths` drafts (owners mark unlisted capability
+  # drafts ready directly once both families and CI pass).
   declared_class=$(jq -r '[(.body // "") | match("\\b(?:classification|class)\\s*:\\s*[*` ]*(fix|capability)\\b"; "gi")
                            | .captures[0].string | ascii_downcase]
                           | unique | if length == 1 then .[0] else "" end' <<<"$pr")
@@ -1388,7 +2009,7 @@ while read -r pr; do
   if [ "$declared_class" = "capability" ]; then
     if [ "$auth_state" != "ok" ] || ! auth_path "$head" >/dev/null; then
       log "#$n declared ready as Classification: capability outside two-family review paths; skipped"
-      notify "$n" declared-capability-unlisted "$head" "not promoted: \`$READY_LABEL\` promotes a \`Classification: capability\` draft only when its diff touches a \`scripts/dev/review_policy.json\` \`second_family_paths\` file (so the \`review\` check enforces two model families). On unlisted paths, get two reviewer families first, record both in the PR body, and mark ready with \`$LABEL\` directly."
+      notify "$n" declared-capability-unlisted "$head" "not promoted: \`$READY_LABEL\` auto-promotes a \`Classification: capability\` draft only when its diff touches a \`scripts/dev/review_policy.json\` \`second_family_paths\` file. On unlisted capability PRs, \`review\` still enforces two independent model families; mark the PR ready and apply \`$LABEL\` directly once both families and CI pass."
       record_observation "$pr" declared needs_owner declared-capability-unlisted "not promoted: Classification: capability outside second_family_paths; needs two families then manual ready + $LABEL"
       continue
     fi
@@ -1398,14 +2019,38 @@ while read -r pr; do
   pushed_at=$(grep '^C ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
   declared_last_act=$({ grep '^A ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$declared_at" ] || { log "#$n has no readable $READY_LABEL event; skipped"; record_observation "$pr" declared automation_broken declared-unreadable "no readable $READY_LABEL event" "$declared_last_act"; continue; }
-  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$declared_at" ]]; then
-    log "#$n has a commit from $pushed_at, after its declaration at $declared_at; remove and re-add $READY_LABEL to declare it"
-    notify "$n" declared-stale-push "$head" "not promoted: a commit from $pushed_at came after the \`$READY_LABEL\` label ($declared_at), so the declaration no longer covers this head. To declare this head, remove the label, then add it (AGENTS.md says who may)."
-    record_observation "$pr" declared needs_owner declared-stale-push "not promoted: commit after $READY_LABEL ($declared_at); renew label" "$declared_last_act"
-    continue
-  fi
   pinned_line=$(STATE_FILE="$READY_STATE_FILE" pinned "$n" "$declared_at") \
     || { log "#$n declaration state unreadable ($READY_STATE_FILE); skipped"; record_observation "$pr" declared automation_broken declared-unreadable "declaration state unreadable" "$declared_last_act"; continue; }
+  verified_clean_merge=0
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$declared_at" ]]; then
+    stale_ok=0
+    if [ -n "$pinned_line" ]; then
+      read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
+      if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
+        stale_ok=1
+      elif [ "$pinned_sha" != "$head" ]; then
+        if merge_proof_locked_out "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"; then
+          continue
+        fi
+        proof_rc=0
+        clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+        if [ "$proof_rc" -eq 0 ]; then
+          clear_unreadable "declared-merge-proof-$n"
+          stale_ok=1
+          verified_clean_merge=1
+        elif [ "$proof_rc" -eq 2 ]; then
+          handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"
+          continue
+        fi
+      fi
+    fi
+    if [ "$stale_ok" -ne 1 ]; then
+      log "#$n has a commit from $pushed_at, after its declaration at $declared_at; remove and re-add $READY_LABEL to declare it"
+      notify "$n" declared-stale-push "$head" "not promoted: a commit from $pushed_at came after the \`$READY_LABEL\` label ($declared_at), so the declaration no longer covers this head. To declare this head, remove the label, then add it (AGENTS.md says who may)."
+      record_observation "$pr" declared needs_owner declared-stale-push "not promoted: commit after $READY_LABEL ($declared_at); renew label" "$declared_last_act"
+      continue
+    fi
+  fi
   if [ -z "$pinned_line" ]; then
     age=$(minutes_since "$declared_at")
     if [ "$age" -gt "$PIN_WINDOW_MIN" ]; then
@@ -1419,17 +2064,42 @@ while read -r pr; do
       || { log "#$n could not record its declaration; skipped"; continue; }
     declared_fp="$fp"
   else
-    read -r pinned_sha pinned_fp <<<"$pinned_line"
+    read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
     declared_fp="$pinned_fp"
     if [ "$pinned_sha" != "$head" ]; then
       fp=$(fingerprint "$head") || { log "#$n diff unreadable; declaration skipped"; record_observation "$pr" declared automation_broken declared-unreadable "diff unreadable for pin verify" "$declared_last_act"; continue; }
       if [ "$fp" != "$pinned_fp" ]; then
-        log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
-        notify "$n" declared-changed "$head" "not promoted: the change differs from what was declared at \`${pinned_sha:0:8}\` (more than a base update). To declare \`${head:0:8}\`, remove the \`$READY_LABEL\` label, then add it (AGENTS.md says who may)."
-        record_observation "$pr" declared needs_owner declared-changed "not promoted: diff changed since declaration at ${pinned_sha:0:8}; renew $READY_LABEL" "$declared_last_act"
-        continue
+        if [ "$verified_clean_merge" -eq 1 ]; then
+          log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
+        else
+          if merge_proof_locked_out "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"; then
+            continue
+          fi
+          proof_rc=0
+          clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+          if [ "$proof_rc" -eq 0 ]; then
+            clear_unreadable "declared-merge-proof-$n"
+            verified_clean_merge=1
+            log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
+          elif [ "$proof_rc" -eq 2 ]; then
+            handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"
+            continue
+          else
+            log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
+            notify "$n" declared-changed "$head" "not promoted: the change differs from what was declared at \`${pinned_sha:0:8}\` (more than a base update). To declare \`${head:0:8}\`, remove the \`$READY_LABEL\` label, then add it (AGENTS.md says who may)."
+            record_observation "$pr" declared needs_owner declared-changed "not promoted: diff changed since declaration at ${pinned_sha:0:8}; renew $READY_LABEL" "$declared_last_act"
+            continue
+          fi
+        fi
       fi
-      STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" || true
+      if [ "$verified_clean_merge" -eq 1 ]; then
+        STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" clean_merge \
+          || { log "#$n could not record its carried declaration; skipped"; continue; }
+      else
+        STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" \
+          || { log "#$n could not record its declaration update; skipped"; continue; }
+      fi
+      declared_fp="$fp"
     fi
   fi
 
@@ -1447,6 +2117,17 @@ while read -r pr; do
 
   others='[rollup[] | select((.name // .context) != "review")] as $o | {statusCheckRollup: $o}'
   if [ "$(q "$others | failed | length" <<<"$pr")" -gt 0 ]; then
+    # Before the infra lane, as in the queue: failures the base shares are the
+    # base's. While its other checks still run, wait to see whether it fails
+    # anything of its own.
+    if base_explains_failures "$pr" "$others"; then
+      [ "$(q "$others | pending | length" <<<"$pr")" -eq 0 ] || continue
+      failed_names=$(base_failure_names "$pr" "$others")
+      log "#$n declared ready; $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE"
+      notify "$n" declared-base-red "$head" "not promoted yet: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. Once \`$BASE\` is green, update the branch; a failure of its own shows then."
+      record_observation "$pr" declared automation_broken base-red "waiting: $failed_names also failing on $BASE" "$declared_last_act"
+      continue
+    fi
     if [ "$INFRA_RETRY_MAX" -gt 0 ] \
        && [ "$(q "$others | pending | length" <<<"$pr")" -eq 0 ] \
        && infra_run=$(macos_runner_candidate_run "$(q -c "$others" <<<"$pr")"); then
@@ -1639,6 +2320,15 @@ done <<<"$declared"
 [ -z "$turn_open" ] || record_turn $turn_open
 [ "$declared_deferred" -eq 0 ] \
   || log "$declared_deferred declared draft(s) left for the next tick: ${SECONDS}s in, past PR_QUEUE_DECLARED_DEADLINE_SEC=$DECLARED_DEADLINE_SEC, so the approved PRs keep their time"
+
+# Unlock the reserved proof budget for Steps 1 and 2 while keeping total
+# Step 0 + Steps 1-2 proof spend bounded by MERGE_PROOF_TICK_BUDGET_SEC
+# (clamping any 1s timer overshoot from Step 0 so the reserved proof still fits).
+if [ "$MERGE_PROOF_TICK_BUDGET_SEC" -ge $(( MERGE_PROOF_TIMEOUT_SEC * 2 )) ] \
+   && [ "$merge_proof_spent_sec" -gt $(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC )) ]; then
+  merge_proof_spent_sec=$(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC ))
+fi
+merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
 
 # --- 1. tidy the slot -----------------------------------------------------------
 # Arms this script made: "<pr> <armed-at> <subject-key>" per line. An armed PR
@@ -1869,8 +2559,13 @@ while read -r pr; do
     hold_reason="a disarmed PR needs its squash subject refreshed"
   elif [ "$(jq -r .mergeable <<<"$pr")" = "CONFLICTING" ]; then
     reason="CONFLICTING"
-  elif ! still_approved "$n" "$(jq -r .headRefOid <<<"$pr")"; then
-    reason="its head changed since the approval"
+  elif still_rc=0; still_approved "$n" "$(jq -r .headRefOid <<<"$pr")" || still_rc=$?; [ "$still_rc" -ne 0 ]; then
+    if [ "$still_rc" -eq 2 ]; then
+      reason="its approval check could not run"
+      hold_reason="a disarmed PR's approval check could not run"
+    else
+      reason="its head changed since the approval"
+    fi
   elif unmet=$(REQUIRED_CHECKS="$REQUIRED_CHECKS${verdict:+ review}" unmet_required_checks "$pr") && [ -n "$unmet" ]; then
     # Anything but SUCCESS disarms: review is not a branch-protection check,
     # so an armed PR would otherwise merge without it (NEUTRAL means
@@ -1948,15 +2643,41 @@ while read -r pr; do
   pushed_at=$(grep '^C ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
   last_act=$({ grep '^A ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$labelled_at" ] || { log "#$n has no readable label event; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken timeline-unreadable "no readable $LABEL event" "$last_act"; continue; }
-  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$labelled_at" ]]; then
-    log "#$n has a commit from $pushed_at, after its approval at $labelled_at; remove and re-add $LABEL to approve it"
-    notify "$n" stale-push "$(jq -r .headRefOid <<<"$pr")" "skipped: a commit from $pushed_at came after the \`$LABEL\` label ($labelled_at), so the approval no longer covers this head. Once validation passes again, the approval needs renewing: remove the label, then add it (AGENTS.md says who may)."
-    mark_evaluated "$n"
-    record_observation "$pr" queued needs_owner stale-push "skipped: commit from $pushed_at after $LABEL ($labelled_at); renew label" "$last_act"
-    continue
-  fi
   head=$(jq -r .headRefOid <<<"$pr")
   pinned_line=$(pinned "$n" "$labelled_at") || { log "#$n approval state unreadable ($STATE_FILE); skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken state-unreadable "approval state unreadable" "$last_act"; continue; }
+  verified_clean_merge=0
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$labelled_at" ]]; then
+    stale_ok=0
+    if [ -n "$pinned_line" ]; then
+      read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
+      if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
+        stale_ok=1
+      elif [ "$pinned_sha" != "$head" ]; then
+        if merge_proof_locked_out "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"; then
+          mark_evaluated "$n"
+          continue
+        fi
+        proof_rc=0
+        clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+        if [ "$proof_rc" -eq 0 ]; then
+          clear_unreadable "queue-merge-proof-$n"
+          stale_ok=1
+          verified_clean_merge=1
+        elif [ "$proof_rc" -eq 2 ]; then
+          mark_evaluated "$n"
+          handle_unreadable_merge_proof "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"
+          continue
+        fi
+      fi
+    fi
+    if [ "$stale_ok" -ne 1 ]; then
+      log "#$n has a commit from $pushed_at, after its approval at $labelled_at; remove and re-add $LABEL to approve it"
+      notify "$n" stale-push "$head" "skipped: a commit from $pushed_at came after the \`$LABEL\` label ($labelled_at), so the approval no longer covers this head. Once validation passes again, the approval needs renewing: remove the label, then add it (AGENTS.md says who may)."
+      mark_evaluated "$n"
+      record_observation "$pr" queued needs_owner stale-push "skipped: commit from $pushed_at after $LABEL ($labelled_at); renew label" "$last_act"
+      continue
+    fi
+  fi
   if [ -z "$pinned_line" ]; then
     # Pin only a label the script sees soon after it went on. An older label
     # with no pin (the script was down, or its state was lost) no longer says
@@ -1972,17 +2693,43 @@ while read -r pr; do
     fp=$(fingerprint "$head") || { log "#$n diff unreadable; cannot record what was approved; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken diff-unreadable "diff unreadable for approval pin" "$last_act"; continue; }
     pin "$n" "$head" "$labelled_at" "$fp" || { log "#$n could not record its approval; skipped"; continue; }
   else
-    read -r pinned_sha pinned_fp <<<"$pinned_line"
+    read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
     if [ "$pinned_sha" != "$head" ]; then
       fp=$(fingerprint "$head") || { log "#$n diff unreadable; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken diff-unreadable "diff unreadable for approval verify" "$last_act"; continue; }
       if [ "$fp" != "$pinned_fp" ]; then
-        log "#$n changed since its approval at ${pinned_sha:0:8}; remove and re-add $LABEL to approve ${head:0:8}"
-        notify "$n" changed "$head" "skipped: the change differs from what was approved at \`${pinned_sha:0:8}\` (more than a base update). Once validation passes on \`${head:0:8}\`, the approval needs renewing: remove the \`$LABEL\` label, then add it (AGENTS.md says who may)."
-        mark_evaluated "$n"
-        record_observation "$pr" queued needs_owner changed "skipped: diff changed since approval at ${pinned_sha:0:8}; renew $LABEL" "$last_act"
-        continue
+        if [ "$verified_clean_merge" -eq 1 ]; then
+          log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying approval forward"
+        else
+          if merge_proof_locked_out "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"; then
+            mark_evaluated "$n"
+            continue
+          fi
+          proof_rc=0
+          clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+          if [ "$proof_rc" -eq 0 ]; then
+            clear_unreadable "queue-merge-proof-$n"
+            verified_clean_merge=1
+            log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying approval forward"
+          elif [ "$proof_rc" -eq 2 ]; then
+            mark_evaluated "$n"
+            handle_unreadable_merge_proof "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"
+            continue
+          else
+            log "#$n changed since its approval at ${pinned_sha:0:8}; remove and re-add $LABEL to approve ${head:0:8}"
+            notify "$n" changed "$head" "skipped: the change differs from what was approved at \`${pinned_sha:0:8}\` (more than a base update). Once validation passes on \`${head:0:8}\`, the approval needs renewing: remove the \`$LABEL\` label, then add it (AGENTS.md says who may)."
+            mark_evaluated "$n"
+            record_observation "$pr" queued needs_owner changed "skipped: diff changed since approval at ${pinned_sha:0:8}; renew $LABEL" "$last_act"
+            continue
+          fi
+        fi
       fi
-      pin "$n" "$head" "$labelled_at" "$fp" || true
+      if [ "$verified_clean_merge" -eq 1 ]; then
+        pin "$n" "$head" "$labelled_at" "$fp" clean_merge \
+          || { log "#$n could not record its carried approval; skipped"; continue; }
+      else
+        pin "$n" "$head" "$labelled_at" "$fp" \
+          || { log "#$n could not record its approval update; skipped"; continue; }
+      fi
     fi
   fi
   ordered+="$labelled_at $n $head ${last_act:--}"$'\n'
@@ -2034,6 +2781,7 @@ if [ -n "$holder" ]; then
     fi
   fi
   if [ "$(jq -r .mergeStateStatus <<<"$holder")" = "BEHIND" ]; then
+    holder_head=$(jq -r .headRefOid <<<"$holder")
     # The operator's label outranks arm attribution here as in the tidy loop:
     # a re-arm within the tolerance of the queue's own record is still theirs.
     if ! jq -e --arg l "$OPERATOR_ARMED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$holder" >/dev/null \
@@ -2041,9 +2789,16 @@ if [ -n "$holder" ]; then
       # No grace for the script's own arm: GitHub's updater can move the head
       # within a minute, and the arm must not outlive the head it validated.
       # Disarm now and update; the queue re-arms it once the new head passes.
+      if [ "$(q 'failed | length' <<<"$holder")" -gt 0 ] && base_explains_failures "$holder"; then
+        # Its failures are the base's: an update would only run CI against
+        # the red base. Disarm and leave it to the queue's base-red wait.
+        log "#$n armed and BEHIND; $(base_failure_names "$holder") also failing on $BASE; disarming without an update"
+        act gh pr merge "$n" -R "$REPO" --disable-auto || log "#$n disarm failed"
+        exit 0
+      fi
       log "#$n armed and BEHIND; disarming to update"
       act gh pr merge "$n" -R "$REPO" --disable-auto || { log "#$n disarm failed; not updating"; exit 0; }
-      act gh pr update-branch "$n" -R "$REPO" || true
+      update_pr_branch "$n" "$holder_head" || true
     else
       # A hand-armed PR is the operator's: only update it, after the grace.
       moved=$(gh api "repos/$REPO/commits/$BASE" --jq .commit.committer.date) || moved=""
@@ -2053,7 +2808,7 @@ if [ -n "$holder" ]; then
         idle=$(minutes_since "$since")
         if [ "$idle" -ge "$BASE_GRACE_MIN" ]; then
           log "#$n armed and BEHIND, ${idle}m without GitHub updating it; updating"
-          act gh pr update-branch "$n" -R "$REPO" || true
+          update_pr_branch "$n" "$holder_head" || true
         fi
       fi
     fi
@@ -2082,6 +2837,14 @@ dependency_open() {
 while read -r labelled_at n head last_act; do
   [ -n "${n:-}" ] || continue
   pr=$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$prs")
+
+  # Retain only the current approval and head, even on A -> B -> A.
+  wait_slot="required-wait-$n"
+  wait_key="$head:$labelled_at"
+  waits=$(unreadable_ticks "$wait_slot" "$wait_key")
+  if [ "$waits" -eq 0 ]; then
+    clear_unreadable "$wait_slot"
+  fi
 
   if held_by=$(operator_only "$pr"); then
     log "#$n is labelled $held_by; the operator merges it by hand; skipped"
@@ -2204,6 +2967,7 @@ while read -r labelled_at n head last_act; do
 
 
   if [ "$(q 'parked | length' <<<"$pr")" -gt 0 ]; then
+    clear_unreadable "$wait_slot"
     parked_names=$(q -r parked_check_names <<<"$pr")
     log "#$n requires action on $parked_names (ACTION_REQUIRED); skipped"
     notify "$n" parked "$head" "skipped: $parked_names reported ACTION_REQUIRED. See the check details for the action needed on this head."
@@ -2241,6 +3005,46 @@ while read -r labelled_at n head last_act; do
     elif [ -z "$prev_retried" ] && [ "$failed" -gt 0 ]; then
       record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
     fi
+  fi
+  # Failures the base shares are the base's: no re-run, no update onto it, and
+  # a retry already spent on them is handed back, so the PR gets a fresh run
+  # once the base is green instead of staying parked under the marker (#3468
+  # keeps a retried head off update-branch while the base is green).
+  if [ "$failed" -gt 0 ] && base_explains_failures "$pr"; then
+    mark_evaluated "$n"
+    # Its other checks still running may yet fail on their own: no verdict,
+    # no update and no hand-back until they finish.
+    [ "$(q 'pending | length' <<<"$pr")" -eq 0 ] || continue
+    failed_names=$(base_failure_names "$pr")
+    log "#$n: $failed_names also failing on $BASE at ${tick_base_sha:0:8}; waiting for $BASE (no retry spent)"
+    kept_retried=0
+    if [ "$has_retried" -eq 1 ]; then
+      kept_retried=1
+      if [ -e "$BASE_RED_HANDBACKS_FILE" ] && [ ! -r "$BASE_RED_HANDBACKS_FILE" ]; then
+        log "#$n: hand-back record unreadable ($BASE_RED_HANDBACKS_FILE); $RETRIED_LABEL left on"
+      elif base_red_handed_back "$n" "${labelled_at:--}"; then
+        log "#$n: $RETRIED_LABEL was already handed back once for this approval; left on"
+      elif ! record_base_red_handback "$n" "${labelled_at:--}"; then
+        log "#$n: could not record the hand-back ($BASE_RED_HANDBACKS_FILE); $RETRIED_LABEL left on"
+      elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+        clear_retried_head "$n" || true
+        kept_retried=0
+        log "#$n: $RETRIED_LABEL handed back; $BASE fails the same checks"
+      else
+        forget_base_red_handback "$n" || true
+        kept_retried=2  # the label is still on; no notice until a tick settles it
+        log "#$n: could not remove $RETRIED_LABEL; retried next tick"
+      fi
+    fi
+    if [ "$kept_retried" -eq 2 ]; then
+      :  # the next tick removes the label or leaves it, and says which
+    elif [ "$kept_retried" -eq 1 ]; then
+      notify "$n" base-red-retried "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. \`$RETRIED_LABEL\` stays on (its one hand-back for this approval is used or could not be recorded), so the queue will not update this PR by itself. Once \`$BASE\` is green, remove \`$RETRIED_LABEL\` to give it a fresh run."
+    else
+      notify "$n" base-red "$head" "waiting: $failed_names also fail on \`$BASE\` at \`${tick_base_sha:0:12}\`, so the queue cannot tell whether these failures are this PR's. It spends no retry on them and updates this PR once \`$BASE\` is green, when a failure of its own shows."
+    fi
+    record_observation "$pr" queued automation_broken base-red "waiting: $failed_names also failing on $BASE" "$last_act"
+    continue
   fi
   infra_state_ok=1
   infra_attempts=0
@@ -2349,6 +3153,9 @@ while read -r labelled_at n head last_act; do
       fi
     fi
     if [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; then
+      # Reset only when handling the failure here. An unretried BEHIND
+      # head can still be waiting for a different required check below.
+      clear_unreadable "$wait_slot"
       if [ "$has_retried" -eq 1 ]; then
         failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
         mark_evaluated "$n"
@@ -2436,42 +3243,51 @@ while read -r labelled_at n head last_act; do
   # A delegated sensitive PR needs `review` to have passed, stated here and
   # not left to the auth-path rule that normally implies it.
   unmet=$(REQUIRED_CHECKS="$REQUIRED_CHECKS$delegated" unmet_required_checks "$pr")
+  # Give freshly updated heads time to finish CI before another merge
+  # moves the base. A stuck check must not reserve an unarmed slot forever.
+  case "$unmet" in
+    *=MISSING*|*=PENDING*)
+      if [ "$waits" -lt "$REQUIRED_WAIT_TICKS" ]; then
+        if ! record_unreadable "$wait_slot" "$wait_key"; then
+          log "#$n could not record wait for $unmet; holding the queue"
+          exit 0
+        fi
+        waits=$(unreadable_ticks "$wait_slot" "$wait_key")
+      fi
+      if [ "$waits" -lt "$REQUIRED_WAIT_TICKS" ]; then
+        log "#$n waiting on $unmet (must pass before arming)"
+        exit 0
+      fi
+      log "#$n still waiting on $unmet after $waits observations; trying next PR"
+      mark_evaluated "$n"
+      record_observation "$pr" queued automation_broken required-wait "still waiting on $unmet after $waits observations" "$last_act"
+      continue ;;
+    *) if [ "$waits" -gt 0 ]; then clear_unreadable "$wait_slot"; fi ;;
+  esac
   if [ -n "$unmet" ]; then
+    log "#$n: $unmet (must pass before arming); skipped"
+    notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
+    mark_evaluated "$n"
     case " $unmet" in
-      # Still being evaluated (the review gate posts NEUTRAL, not nothing, for
-      # an unreviewed PR): wait rather than let a later PR jump the order.
-      # A delegated sensitive PR waits here like any other. This state is
-      # short: a PR nobody reviewed reads NEUTRAL and is skipped below, so
-      # MISSING or PENDING means the check is being evaluated, usually on the
-      # merge commit this queue just made by updating the branch. Skipping it
-      # then would let the next PR land first, move the base again, and send
-      # this one round the update loop for good.
-      *=MISSING*|*=PENDING*) log "#$n waiting on $unmet (must pass before arming)"; exit 0 ;;
+      *"could not be read"*|*"could not be checked"*)
+        record_observation "$pr" queued automation_broken required-unreadable "skipped: $unmet" "$last_act" ;;
       *)
-        log "#$n: $unmet (must pass before arming); skipped"
-        notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
-        mark_evaluated "$n"
-        case " $unmet" in
-          *"could not be read"*|*"could not be checked"*)
-            record_observation "$pr" queued automation_broken required-unreadable "skipped: $unmet" "$last_act" ;;
-          *)
-            record_observation "$pr" queued needs_owner required "skipped: $unmet (must pass before arming)" "$last_act" ;;
-        esac
-        # Mirror step 0: when a queued PR is held on an unreviewed `review`
-        # check (e.g. a base merge reset an auth-path PR to NEUTRAL), ask the
-        # shared review sweep for it once unless explicitly held. Skip when the
-        # policy or diff itself could not be read (transient API error).
-        case " $unmet" in
-          *"could not be read"*|*"could not be checked"*) ;;
-          *review=NEUTRAL*)
-            if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
-              log "#$n queued and waiting on review; requesting review via $REVIEW_REQUEST_LABEL"
-              act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-                || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
-            fi ;;
-        esac
-        continue ;;
+        record_observation "$pr" queued needs_owner required "skipped: $unmet (must pass before arming)" "$last_act" ;;
     esac
+    # Mirror step 0: when a queued PR is held on an unreviewed `review`
+    # check (e.g. a base merge reset an auth-path PR to NEUTRAL), ask the
+    # shared review sweep for it once unless explicitly held. Skip when the
+    # policy or diff itself could not be read (transient API error).
+    case " $unmet" in
+      *"could not be read"*|*"could not be checked"*) ;;
+      *review=NEUTRAL*)
+        if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
+          log "#$n queued and waiting on review; requesting review via $REVIEW_REQUEST_LABEL"
+          act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+            || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+        fi ;;
+    esac
+    continue
   fi
 
   if [ "$(jq -r .mergeStateStatus <<<"$pr")" = "BEHIND" ]; then
@@ -2483,7 +3299,7 @@ while read -r labelled_at n head last_act; do
     # no help anyway: it acted for 1 of 16 queue arms on 2026-09-27.
     mark_evaluated "$n"
     log "#$n updating before arming (head of queue)"
-    act gh pr update-branch "$n" -R "$REPO" || log "#$n update failed; retried next tick"
+    update_pr_branch "$n" "$head" || log "#$n update failed; retried next tick"
     exit 0
   fi
 
@@ -2501,9 +3317,32 @@ while read -r labelled_at n head last_act; do
     exit 0
   fi
   # A hold put on since the tick began counts as one that was there.
-  if held_by=$(held "$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$live")"); then
+  live_pr=$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$live")
+  if [ -z "$live_pr" ]; then
+    log "#$n is no longer open on $BASE; not armed"
+    continue
+  fi
+  if held_by=$(held "$live_pr"); then
     log "#$n was labelled $held_by since this tick began; not armed"
     continue
+  fi
+  # Recheck capability classification on the live body: a PR edited from fix to
+  # capability (or any body edit on a capability PR, which re-runs review-gate)
+  # invalidates the snapshot's review check; require proof that review-gate
+  # evaluated this exact live body under capability=1 before arming.
+  if has_capability_classification "$live_pr"; then
+    if ! has_capability_classification "$pr"; then
+      log "#$n became classified as capability since this tick began; deferring arming until fresh review check"
+      continue
+    fi
+    if [ "$(jq -j '.body // ""' <<<"$live_pr" | shasum -a 256)" != "$(jq -j '.body // ""' <<<"$pr" | shasum -a 256)" ]; then
+      log "#$n body changed on a capability PR since this tick began; deferring arming until fresh review check"
+      continue
+    fi
+    if cap_why=$(capability_review_unverified "$n" "$head" "$live_pr"); then
+      log "#$n $cap_why; not armed"
+      continue
+    fi
   fi
   # So does a veto: a delegated PR whose approval came off since the snapshot
   # could otherwise merge before the next tick disarms it.

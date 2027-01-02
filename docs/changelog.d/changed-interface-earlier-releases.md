@@ -1,0 +1,1 @@
+- **docs:** the interface contract's inline notes for releases 1.2.0 through 1.33.0, and the narrative of the 1.4.0 and 1.5.0 schema changes, move verbatim to `docs/INTERFACE_CHANGELOG.md` under "Earlier releases". The contract keeps the settings and rules still in force and is now about 2,000 words.

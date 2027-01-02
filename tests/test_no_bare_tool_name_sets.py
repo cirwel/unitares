@@ -118,12 +118,16 @@ EXCEPTIONS: dict[str, str] = {
         "parameter synonyms keyed by the handler that applies them; the knowledge "
         "handlers pass their pre-consolidation names explicitly"
     ),
+    "src/mcp_handlers/introspection/tool_catalog.py::DEPRECATION_REGISTRY": (
+        "canonical-tool deprecation metadata keyed by canonical tool name; "
+        "tests/test_call_model_deprecation.py verifies every entry"
+    ),
     "src/mcp_handlers/introspection/tool_catalog.py::LITE_PARAMETER_PRIORITIES": (
         "describe_tool parameter ordering, looked up by requested then canonical name"
     ),
     # --- not a membership decision ----------------------------------------
     "src/mcp_handlers/error_helpers.py::tool_not_found_error()"
-    "[t in describe_tool,health_check,list_tools,process_agent_update,search_knowledge_graph]": (
+    "[t in describe_tool,health_check,list_tools,process_agent_update,search_shared_memory]": (
         "suggestion list filtered through the registry at call time"
     ),
     "src/mcp_handlers/validators.py::RESERVED_NAMES": "reserved agent display names, not tool names",

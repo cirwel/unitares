@@ -13,8 +13,9 @@
 # THREE THINGS THIS SERVICE DOES DIFFERENTLY — all load-bearing:
 #
 # 1. RESTART ONLY WHEN ITS OWN CODE CHANGED. The worktree tracks all of master,
-#    but the orchestrator only runs elixir/agent_orchestrator plus the SDK it
-#    compiles in. A restart is genuine risk here (see 2) and "N commits behind"
+#    but the orchestrator only runs what RUNTIME_PATHS below lists: its own
+#    app, the SDK it compiles in, and the Python its launch profiles are
+#    generated from and point at. A restart is genuine risk here (see 2) and "N commits behind"
 #    is NOT evidence the orchestrator needs one. So the ff always runs — keeping
 #    `behind` a real signal instead of permanent noise — but the restart is
 #    gated on that code differing from the revision this script last saw come up
@@ -50,9 +51,40 @@
 # service's alone, so there is nothing else to disturb.
 set -euo pipefail
 
+APP_SUBDIR="elixir/agent_orchestrator"
+# What the orchestrator runs from. start.sh generates the launch profiles with
+# orchestrator-profiles.py at every start, so a change there or in the modules it
+# imports needs a restart as much as an Elixir change does. The programs the
+# profiles launch are listed with the folders their helpers live in; each launch
+# reads those from disk, and listing them keeps this worktree from lagging.
+# Not covered: the server modules the dialectic reviewer reaches through package
+# imports (most of src/), which would restart the node on nearly every commit.
+# They arrive with the next fast-forward and need no restart.
+# --runtime-paths prints the list for a deployment inventory's subdir column.
+# tests/test_orchestrator_runtime_paths.py checks it against the code. One token
+# per entry, no globs: deploy-status.sh word-splits the list.
+RUNTIME_PATHS=(
+  "$APP_SUBDIR"
+  elixir/unitares_sdk
+  scripts/ops/orchestrator-profiles.py
+  src/__init__.py
+  src/dialectic_reviewer_config.py
+  src/inference_config.py
+  src/local_inference_env.py
+  src/trusted_networks.py
+  src/mcp_handlers/support
+  agents/common
+  agents/dialectic_reviewer
+  agents/sdk/src
+  docs/operations/adopt-lane-brief.md
+)
+if [ "$#" = 1 ] && [ "$1" = --runtime-paths ]; then
+  echo "${RUNTIME_PATHS[*]}"
+  exit 0
+fi
+
 REPO="${UNITARES_REPO:?set the source repository path}"
 DEPLOY="${UNITARES_ORCHESTRATOR_DEPLOY:?set the dedicated deployment worktree path}"
-APP_SUBDIR="elixir/agent_orchestrator"
 LABEL="com.unitares.agent-orchestrator"
 PLIST="${UNITARES_ORCHESTRATOR_PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
 PORT="${AGENT_ORCHESTRATOR_HTTP_PORT:-8789}"
@@ -101,20 +133,18 @@ NOW="$(git -C "$DEPLOY" rev-parse HEAD)"
 
 # Did the orchestrator's OWN code move since it last came up healthy? No diff =>
 # the running node is already on this code and a restart buys nothing but risk.
-# The SDK path dep (elixir/unitares_sdk, mix.exs) compiles INTO this node — an
-# SDK-only classifier fix without it here would leave the live service on stale
-# code. With no record, or one git cannot resolve, what is running is unknown:
+# With no record, or one git cannot resolve, what is running is unknown:
 # restart and record it. `git diff --quiet` is non-zero for "differs" and for
 # "bad revision", so both restart.
 RUNNING="$(cat "$RUNNING_REV_FILE" 2>/dev/null || true)"
 CODE_CHANGED=1
 if [ -n "$RUNNING" ] \
-  && git -C "$DEPLOY" diff --quiet "$RUNNING" "$NOW" -- "$APP_SUBDIR" elixir/unitares_sdk 2>/dev/null; then
+  && git -C "$DEPLOY" diff --quiet "$RUNNING" "$NOW" -- "${RUNTIME_PATHS[@]}" 2>/dev/null; then
   CODE_CHANGED=0
 fi
 
 if [ "$CODE_CHANGED" = 0 ] && [ "$FORCE" = 0 ]; then
-  echo "[$TAG] $APP_SUBDIR unchanged since the running revision (${RUNNING:0:8}..${NOW:0:8}) — NOT restarting."
+  echo "[$TAG] nothing it runs from changed since the running revision (${RUNNING:0:8}..${NOW:0:8}) — NOT restarting."
   echo "[$TAG] (commit distance on the shared history is not evidence it is stale; --force restarts anyway.)"
   # The lock releases via deploy-lib's EXIT trap; do not release it by hand.
   exit 0

@@ -150,4 +150,51 @@ describe("connector setup", () => {
     expect(status.textContent).toBe("Connector disabled; Session expired");
     expect(dom.window.document.getElementById("connector-add").disabled).toBe(true);
   });
+  describe("when OAuth setup fails", () => {
+    const setupUrl = "https://docs.example/setup";
+    const setupFailure = (url = setupUrl) => Object.assign(new Error("OAuth is not configured."), { setupUrl: url });
+    const listed = { ...settings, connectors: [{ client_id: "old-client", name: "Old app", redirect_uris: ["https://old.example/cb"], revoked_at: null }] };
+    const status = (dom) => dom.window.document.getElementById("connector-status");
+    async function expectLink(dom, text) {
+      await vi.waitFor(() => expect(status(dom).textContent).toBe(`${text} Setup steps`));
+      const link = status(dom).querySelector("a");
+      expect(link.getAttribute("href")).toBe(setupUrl);
+      expect(link.rel).toBe("noopener noreferrer");
+      expect(status(dom).className).toContain("error");
+    }
+    function disable(dom) {
+      dom.window.confirm = vi.fn().mockReturnValue(true);
+      dom.window.document.querySelector('[data-revoke="old-client"]').click();
+    }
+    it("links the setup steps when the list cannot load", async () => {
+      const dom = boot({ connectors: vi.fn().mockRejectedValue(setupFailure()) });
+      await dom.window.Connectors.load();
+      await expectLink(dom, "OAuth is not configured.");
+    });
+    it("links the setup steps when creating a connector fails", async () => {
+      const dom = boot({ createConnector: vi.fn().mockRejectedValue(setupFailure()) });
+      await dom.window.Connectors.load();
+      startSubmit(dom);
+      await expectLink(dom, "OAuth is not configured.");
+    });
+    it("links the setup steps when disabling a connector fails", async () => {
+      const dom = boot({ connectors: vi.fn().mockResolvedValue(listed), revokeConnector: vi.fn().mockRejectedValue(setupFailure()) });
+      await dom.window.Connectors.load();
+      disable(dom);
+      await expectLink(dom, "OAuth is not configured.");
+    });
+    it("keeps the link when disabling succeeds but the list reload fails", async () => {
+      const connectors = vi.fn().mockResolvedValueOnce(listed).mockRejectedValueOnce(setupFailure());
+      const dom = boot({ connectors, revokeConnector: vi.fn().mockResolvedValue({ success: true }) });
+      await dom.window.Connectors.load();
+      disable(dom);
+      await expectLink(dom, "Connector disabled; OAuth is not configured.");
+    });
+    it("does not link an address that is not https", async () => {
+      const dom = boot({ connectors: vi.fn().mockRejectedValue(setupFailure("javascript:alert(1)")) });
+      await dom.window.Connectors.load();
+      expect(status(dom).textContent).toBe("OAuth is not configured.");
+      expect(status(dom).querySelector("a")).toBeNull();
+    });
+  });
 });

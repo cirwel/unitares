@@ -1,0 +1,1 @@
+- **Host selection** — Operators can list preferred hosts in `consult.thorough.explicit_only` to reserve them for named requests. Automatic consultation, retries and unpinned delegation skip them (#3810).

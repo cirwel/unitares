@@ -179,7 +179,7 @@ async def test_mcp_default_mount_serves_progressive_surface_within_budget():
             introspection = await session.call_tool("list_tools", {"lite": True})
 
     names = {tool.name for tool in listed.tools}
-    assert len(listed.tools) == 13
+    assert len(listed.tools) == 14
     assert names == PROGRESSIVE_MODE_TOOLS
     assert init.instructions == build_server_instructions("progressive")
 
@@ -192,7 +192,7 @@ async def test_mcp_default_mount_serves_progressive_surface_within_budget():
 
     payload = json.loads(introspection.content[0].text)
     assert payload["advertisement"]["mode"] == "progressive"
-    assert payload["advertisement"]["direct_count"] == 13
+    assert payload["advertisement"]["direct_count"] == 14
     assert payload["total_available"] == 51
 
 
@@ -239,17 +239,48 @@ async def test_mcp_progressive_override_narrows_when_process_default_is_full(
             listed = await session.list_tools()
             lite_res = await session.call_tool("list_tools", {"lite": True})
 
-    assert len(listed.tools) == 13
+    assert len(listed.tools) == 14
     assert {tool.name for tool in listed.tools} == PROGRESSIVE_MODE_TOOLS
     assert init.instructions == build_server_instructions("progressive")
     lite_payload = json.loads(lite_res.content[0].text)
     assert lite_payload["advertisement"]["mode"] == "progressive"
-    assert lite_payload["advertisement"]["direct_count"] == 13
+    assert lite_payload["advertisement"]["direct_count"] == 14
+
+
+@pytest.mark.asyncio
+async def test_progressive_client_can_discover_and_call_an_omitted_tool(monkeypatch):
+    # Supply the background probe's snapshot. Exercise both real handlers and
+    # the mounted transport without depending on live infrastructure.
+    monkeypatch.delenv("WAVE_3A_HEALTH_CHECK_ON_BEAM", raising=False)
+    monkeypatch.delenv("WAVE_3A_DESCRIBE_TOOL_ON_BEAM", raising=False)
+    monkeypatch.setattr(
+        "src.services.health_snapshot.get_snapshot",
+        lambda: ({"status": "healthy"}, 1.0, 123.0),
+    )
+    async with _mounted_mcp_app() as app:
+        async with _open_mcp_session(app, "/mcp/") as session:
+            await session.initialize()
+            listing = await session.list_tools()
+            direct = {t.name for t in listing.tools}
+            assert "health_check" not in direct
+            assert {"list_tools", "describe_tool", "use_tool"} <= direct
+            index = await session.call_tool("list_tools", {"lite": True})
+            assert "health_check" in {t["name"] for t in json.loads(index.content[0].text)["tools"]}
+            description = await session.call_tool(
+                "describe_tool", {"tool_name": "health_check", "lite": True}
+            )
+            detail = json.loads(description.content[0].text)
+            assert detail["tool"] == "health_check"
+            assert detail["parameters"]
+            result = await session.call_tool(
+                "use_tool", {"tool_name": "health_check", "arguments": {"lite": True}}
+            )
+            assert json.loads(result.content[0].text)["status"] == "healthy"
 
 
 def test_identity_tool_mode_info_reflects_request_advertisement_mode():
     assert _build_tool_mode_info(verbose=True)["current_mode"] == "progressive"
-    assert _build_tool_mode_info(verbose=True)["visible_tools"] == 13
+    assert _build_tool_mode_info(verbose=True)["visible_tools"] == 14
 
     token = set_request_advertisement_mode("full")
     try:
@@ -288,8 +319,95 @@ def test_mode_filtered_server_preserves_custom_and_explicit_instructions():
             .instructions
             == "explicit call override"
         )
+        # On MCP 2.x, custom server instructions must also survive server/discover.
+        custom_ll = lowlevel_server(custom_server)
+        custom_handlers = getattr(custom_ll, "_request_handlers", {})
+        if "server/discover" in custom_handlers:
+            import asyncio
+
+            entry = custom_handlers["server/discover"]
+            ctx = type("Ctx", (), {"protocol_version": "2026-07-28"})()
+            discovered = asyncio.run(entry.handler(ctx, None))
+            assert discovered.instructions == "custom test instructions"
     finally:
         reset_request_advertisement_mode(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mcp_session_id", [None, "shared-connection"], ids=["shim-only", "both-headers"]
+)
+async def test_mcp_shim_caller_proof_after_onboarding(
+    monkeypatch, _isolate_db_backend, mcp_session_id
+):
+    """Verify record_result attribution with the headers a shim forwards."""
+    from src.mcp_handlers.context import (
+        get_session_resolution_source,
+        get_session_signals,
+    )
+    from src.mcp_handlers.identity import stable_session
+    from src.mcp_handlers.middleware import identity_step
+
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+    monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "t" * 32)
+    monkeypatch.setattr(identity_step, "_transport_identity_cache", {})
+    db = _isolate_db_backend
+    db.is_substrate_earned.return_value = False
+    db.create_or_get_thread.return_value = {"thread_id": "test", "created": True}
+    db.claim_thread_position.return_value = 1
+    headers = {"X-Session-ID": "uhaa-shim:owner"}
+    if mcp_session_id:
+        headers["Mcp-Session-Id"] = mcp_session_id
+    writes = []
+
+    async def record(arguments):
+        signals = get_session_signals()
+        assert signals.x_session_id == headers["X-Session-ID"]
+        assert signals.mcp_session_id == mcp_session_id
+        writes.append((arguments["agent_id"], get_session_resolution_source()))
+        return {"success": True, "outcome_id": "test", "agent_id": arguments["agent_id"]}
+
+    monkeypatch.setattr("src.outcomes.record_outcome", record)
+
+    async def call(client, tool, **arguments):
+        result = await client.call_tool(tool, arguments)
+        assert not result.model_dump(by_alias=True)["isError"]
+        return json.loads(result.content[0].text)
+
+    outcome = {"outcome_type": "task_completed"}
+    async with (
+        _mounted_mcp_app() as app,
+        _open_mcp_session(app, "/mcp/", headers=headers) as owner,
+    ):
+        await owner.initialize()
+        bound = await call(owner, "start_session", force_new=True)
+        assert bound["success"] and bound["is_new"]
+        uid, proof = bound["agent_uuid"], bound["client_session_id"]
+        assert proof and proof not in headers.values()
+        # Supply the single database row. Core verifies the actual onboarding ID.
+        monkeypatch.setattr(
+            stable_session, "_candidates", AsyncMock(return_value=[{"agent_id": uid}])
+        )
+
+        plain = await call(owner, "record_result", **outcome)
+        if not mcp_session_id:
+            assert plain["success"] and plain["agent_uuid"] == uid
+            assert writes == [(uid, "x_session_id")]
+            return
+
+        assert writes == []
+        assert plain["status"] == "identity_required" and plain["refused"] is True
+
+        payload = await call(owner, "record_result", client_session_id=proof, **outcome)
+        assert payload["success"] and payload["agent_uuid"] == uid
+        assert writes == [(uid, "explicit_client_session_id")]
+
+        # A successful write must leave a sibling sharing both headers unproven.
+        async with _open_mcp_session(app, "/mcp/", headers=headers) as sibling:
+            await sibling.initialize()
+            refused = await call(sibling, "record_result", **outcome)
+            assert len(writes) == 1
+            assert refused["status"] == "identity_required" and refused["refused"] is True
 
 
 @pytest.mark.asyncio
@@ -389,7 +507,7 @@ async def test_concurrent_requests_isolate_advertisement_mode_contextvar():
     assert len(results) == 12
     for expected_mode, count, instructions, reported_mode in results:
         if expected_mode == "progressive":
-            assert count == 13
+            assert count == 14
             assert instructions == build_server_instructions("progressive")
             assert reported_mode == "progressive"
         else:
@@ -442,7 +560,7 @@ async def test_wave3a_list_tools_on_beam_bypasses_beam_on_request_mode_override(
             response={
                 "success": True,
                 "served_by": "beam_stub",
-                "advertisement": {"mode": "progressive", "direct_count": 13},
+                "advertisement": {"mode": "progressive", "direct_count": 14},
             },
             fallback_reason=None,
         )
@@ -534,3 +652,61 @@ async def test_streamable_mcp_asgi_resets_advertisement_mode_in_same_task():
     finally:
         reset_request_advertisement_mode(outer_token)
     assert get_request_advertisement_mode() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "expected_mode"),
+    [
+        ("/mcp/", "progressive"),
+        ("/mcp/full/", "full"),
+        ("/mcp/full", "full"),
+        ("/mcp/?mode=full", "full"),
+    ],
+)
+async def test_mcp_modern_server_discover_returns_mode_aware_instructions(
+    path: str,
+    expected_mode: str,
+):
+    """MCP 2.x modern `server/discover` skips `create_initialization_options()`.
+
+    Without wrapping `server/discover`, `/mcp/full/` clients receive the static
+    process-default progressive instructions while `tools/list` serves all 53
+    tools.
+    """
+    ll = lowlevel_server(mcp_server.mcp)
+    handlers = getattr(ll, "_request_handlers", {})
+    if "server/discover" not in handlers:
+        pytest.skip("Installed mcp package does not expose server/discover")
+
+    httpx = mcp_httpx()
+    async with _mounted_mcp_app() as app:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=BASE_URL,
+            timeout=15,
+        ) as http_client:
+            resp = await http_client.post(
+                path,
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "MCP-Protocol-Version": "2026-07-28",
+                    "MCP-Method": "server/discover",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        }
+                    },
+                },
+            )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["result"]["instructions"] == build_server_instructions(expected_mode)

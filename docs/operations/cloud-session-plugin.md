@@ -116,6 +116,14 @@ on the tools in its runner image.
 
 ## Wiring
 
+The setup script installs two plugins from one marketplace:
+`unitares-governance` (MCP and skills, no hooks) and `unitares-hooks` (the
+automatic onboarding, per-turn check-in and session-ID hooks). Hooks in cloud
+sessions are on by operator decision of 2026-12-31 (KG
+`2026-12-31T23:22:20.599574+00:00`). `unitares-hooks` depends on the main
+plugin, so when both are missing, one install covers both. `--verify-runtime`
+fails unless both are installed and enabled.
+
 **1. Create a private environment dedicated to `cirwel/unitares`.** Do not
 reuse it for another repository or make it organization-shared. Setup runs as
 root, environment variables are readable by every session that uses the

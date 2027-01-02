@@ -50,6 +50,11 @@ def get_or_create_monitor(agent_id: str) -> UNITARESMonitor:
                 or getattr(monitor, "_last_resolved_verdict", None) is None
             )
             monitor._needs_hydration = prior_activity and authority_missing
+            # Cold snapshot load may trail PostgreSQL if a prior process died
+            # after an atomic checkpoint commit and before saving the JSON file.
+            # Trigger a one-time staleness check on the first async assessment
+            # regardless of whether resolved authority was already in the file.
+            monitor._needs_startup_db_sync = True
             monitor._cold_start_confirmation_lineage_status = "restored_snapshot"
             logger.info(f"Loaded persisted state for {agent_id} ({len(persisted_state.V_history)} history entries)")
         else:

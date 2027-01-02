@@ -1,1 +1,0 @@
-- **Lease plane:** a handoff offer with a malformed recipient or lease UUID is refused when it is made. It could previously stop the handoff process and lose other pending offers.

@@ -1,6 +1,6 @@
 # Start in Codex
 
-Use this path if you are working from Codex or ChatGPT and want the cleanest UNITARES workflow without depending on Claude-only hooks.
+Use this path if you are working from Codex or ChatGPT and want the cleanest UNITARES workflow without client hooks.
 
 `AGENTS.md` is the machine-facing Codex bootstrap. This file is the human-facing quickstart.
 
@@ -8,7 +8,7 @@ The installable Codex adapter itself is canonical in the companion `unitares-gov
 
 ## Goal
 
-Connect to a running UNITARES server, preserve continuity cleanly, and check in only at a meaningful milestone when you also hold a judgment the substrate cannot infer: a self-correction, revised belief, material change in uncertainty or complexity, or handoff assessment after substantive work. There is no fixed time-, turn-, or tool-count cadence; completion or session exit alone does not call for a check-in. The plugin's Stop hook may add its own `substrate_interpretation` row after a turn; that row is not an agent check-in and does not need echoing (see `AGENTS.md`, *Codex-specific wiring*).
+Connect to a running UNITARES server, preserve continuity cleanly, and check in only at a meaningful milestone when you also hold a judgment the substrate cannot infer: a self-correction, revised belief, material change in uncertainty or complexity, or handoff assessment after substantive work. There is no fixed time-, turn-, or tool-count cadence; completion or session exit alone does not call for a check-in. An optional Stop hook may add its own `substrate_interpretation` row after a turn; that row is not an agent check-in and does not need echoing (see `AGENTS.md`, *Codex-specific wiring*).
 
 ## Stable Workflow
 
@@ -38,10 +38,9 @@ also carries it under `raw_governance`.
 
 ## Codex Reality
 
-- Codex uses slash commands and explicit tool calls; its lifecycle hooks are synchronous and do not imply a continuously running agent
-- the plugin's Stop hook may record a `substrate_interpretation` row after a turn; that is the substrate's reading, not an agent check-in, so do not echo it
+- Codex uses slash commands and explicit tool calls; its optional lifecycle hooks are synchronous and do not imply a continuously running agent
+- an optional Stop hook may record a `substrate_interpretation` row after a turn; that is the substrate's reading, not an agent check-in, so do not echo it
 - agent-authored check-ins are yours to make, and require both a meaningful milestone and a judgment the substrate cannot infer
-- Watcher findings are manual unless you invoke the watcher CLI yourself
 - `.unitares/session.json` is local workspace state; use its `uuid` as a lineage candidate, not a resume credential
 
 ## Continuity Model
@@ -60,7 +59,7 @@ Codex-specific:
 the observed resolution source. It assists the client; the server remains the
 source of truth. Do not treat every edit or tool call as a governance event.
 
-The machine-facing rules, Watcher commands, surface-claim procedure, tests, and
+The machine-facing rules, surface-claim procedure, tests, and
 delivery checks live in [`AGENTS.md`](../../AGENTS.md). Repository delivery uses a
 draft PR, then the merge queue once the owning agent labels it
 `approved-to-merge` (a `governance-sensitive` PR first needs `review` passing with two model families);

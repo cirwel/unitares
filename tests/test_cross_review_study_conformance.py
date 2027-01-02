@@ -957,12 +957,19 @@ def test_private_directory_outside_any_checkout(tmp_path):
 
 def test_detection_parser_is_the_pinned_copy(tmp_path):
     entry = screening.check_pinned_parser()
-    assert entry["snapshot"] == screening.PINNED_SNAPSHOT and len(entry["sha256"]) == 64
-    other = make_repo(tmp_path)
-    (other.path / "scripts" / "dev").mkdir(parents=True)
-    (other.path / screening.PINNED_PARSER_RELPATH).write_text("changed\n")
-    with pytest.raises(StudyError):
-        screening.check_pinned_parser(other.path)
+    assert entry["snapshot"] == screening.PINNED_SNAPSHOT and entry["sha256"] == screening.PINNED_PARSER_SHA256
+    # Shallow clones lack PINNED_SNAPSHOT in local Git history; digest verification still holds.
+    shallow = make_repo(tmp_path / "shallow")
+    (shallow.path / "scripts" / "dev").mkdir(parents=True)
+    target = shallow.path / screening.PINNED_PARSER_RELPATH
+    target.write_bytes((screening.REPO_ROOT / screening.PINNED_PARSER_RELPATH).read_bytes())
+    assert screening.check_pinned_parser(shallow.path) == entry
+    target.write_text("changed\n")
+    with pytest.raises(StudyError, match="differs from the pinned copy"):
+        screening.check_pinned_parser(shallow.path)
+    target.unlink()
+    with pytest.raises(StudyError, match="cannot read detection_fields parser"):
+        screening.check_pinned_parser(shallow.path)
     assert any(str(p).endswith(screening.PINNED_PARSER_RELPATH) for p in commands.RUNNER_FILES)
 
 

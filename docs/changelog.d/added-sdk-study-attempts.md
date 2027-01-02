@@ -1,0 +1,1 @@
+- **Python SDK** users can record study attempts and check their reports alongside Workspace briefs in selected local directories. The new `unitares_sdk.studies` command works offline on POSIX and offers text and JSON output (#3873).

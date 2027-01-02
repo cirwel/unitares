@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import inspect
 import os
 import time
+import weakref
 
 from ..utils import success_response, error_response, require_argument
 from ..decorators import mcp_tool
@@ -51,6 +52,79 @@ from src.logging_utils import get_logger
 from src.mcp_handlers.context import get_context_resolved_agent_id
 from .inference_outcome import InferenceOutcome, record_inference_call
 logger = get_logger(__name__)
+
+_HF_COOLDOWN_CLEAR_BUDGET_S = host_availability.REDIS_TIMEOUT_S
+_deferred_cooldown_tasks: set[asyncio.Task] = set()
+_inflight_hf_clears: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[asyncio.Task, int]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _on_hf_clear_done(task: asyncio.Task) -> None:
+    _deferred_cooldown_tasks.discard(task)
+    try:
+        loop = task.get_loop()
+        entry = _inflight_hf_clears.get(loop)
+        if entry is not None and entry[0] is task:
+            _inflight_hf_clears.pop(loop, None)
+    except Exception:
+        pass
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("Deferred HF cooldown clear failed: %r", exc)
+
+
+async def _clear_hf_cooldown_bounded(
+    budget_s: float | None = None,
+) -> bool:
+    """Await ``host_availability.clear_async('hf:router')`` up to ``budget_s``.
+
+    Single-flight coalesced per event loop and failure epoch
+    (``host_availability.record_epoch('hf:router')``): redundant clears within
+    the same epoch join the existing clear task so a PostgreSQL hang cannot
+    build an unbounded backlog, while a success observed after a queued
+    ``record_unavailable_async`` sees a newer epoch and queues its own clear
+    behind that failure. Matches the pre-PostgreSQL inline budget (1s) without
+    cancelling the underlying clear on slow/hung DB or lock contention.
+    Returns True if the clear finished within ``budget_s``, False if deferred.
+    """
+    budget = _HF_COOLDOWN_CLEAR_BUDGET_S if budget_s is None else budget_s
+    loop = asyncio.get_running_loop()
+    epoch = host_availability.record_epoch("hf:router")
+    entry = _inflight_hf_clears.get(loop)
+    if entry is None or entry[0].done() or entry[1] != epoch:
+        task = asyncio.ensure_future(
+            host_availability.clear_async("hf:router", expected_epoch=epoch)
+        )
+        _inflight_hf_clears[loop] = (task, epoch)
+        task.add_done_callback(_on_hf_clear_done)
+    else:
+        task = entry[0]
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, budget))
+        return True
+    except asyncio.CancelledError:
+        if not task.done():
+            _deferred_cooldown_tasks.add(task)
+        raise
+    except TimeoutError:
+        if task.done() and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("HF cooldown clear failed: %r", exc)
+            return True
+        _deferred_cooldown_tasks.add(task)
+        logger.debug(
+            "[HOST_COOLDOWN] hf:router cooldown clear exceeded %.1fs inline budget; "
+            "continuing in background",
+            budget,
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001 — bookkeeping is best-effort
+        logger.warning("HF cooldown clear failed: %r", exc)
+        return True
 
 # Check if OpenAI SDK available (Ollama and HF Inference Providers expose
 # OpenAI-compatible APIs that this client speaks). Keep the historical
@@ -97,8 +171,10 @@ def _is_hf_model_id(model: str) -> bool:
 
 
 # Tools that take a ``host_id``. A tool added here must also be accepted in some host's
-# ``accepts_host_id_from``, or it can never be recommended.
-_HOST_ID_ACCEPTING_TOOLS = ("call_model", "delegate_inference", "consult")
+# ``accepts_host_id_from``, or it can never be recommended. Only registered
+# public tools belong here: the pruned call_model name must never be
+# recommended, because following the recommendation now gets tool-not-found.
+_HOST_ID_ACCEPTING_TOOLS = ("delegate_inference", "consult")
 
 _ROUTING_PRECEDENCE_NOTE = (
     "Per-host reachability is the host's own accepts_host_id_from. "
@@ -109,12 +185,14 @@ _ROUTING_PRECEDENCE_NOTE = (
 
 
 def _recommended_tool(host: Dict[str, Any] | None) -> str | None:
-    """The tool that will actually accept THIS host's ``host_id``.
+    """The non-deprecated tool that will actually accept THIS host's ``host_id``.
 
     Derived from the host's own ``accepts_host_id_from`` rather than maintained
     beside it, so the recommendation cannot drift from the reachability rule it
-    claims to summarize. The host's declared order decides, which keeps the
-    answer deterministic without a second precedence table to keep in sync.
+    claims to summarize. Prefers the first non-deprecated tool (``consult``) so
+    discovery does not steer callers at deprecated raw lanes (``call_model`` or
+    ``delegate_inference``), falling back to the first accepted tool if all are
+    deprecated.
 
     Returns None when the caller named no host (the list read) or when nothing
     the host accepts is a tool that takes a host_id — never a guess.
@@ -124,10 +202,15 @@ def _recommended_tool(host: Dict[str, Any] | None) -> str | None:
     accepted = host.get("accepts_host_id_from")
     if not isinstance(accepted, (list, tuple)):
         return None
-    for tool in accepted:
-        if str(tool) in _HOST_ID_ACCEPTING_TOOLS:
-            return str(tool)
-    return None
+    from ..decorators import is_tool_deprecated
+
+    valid = [str(tool) for tool in accepted if str(tool) in _HOST_ID_ACCEPTING_TOOLS]
+    if not valid:
+        return None
+    for tool in valid:
+        if not is_tool_deprecated(tool):
+            return tool
+    return valid[0]
 
 
 def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -146,7 +229,7 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     ``host`` names the single host being described, and is None for the list
     read. The scalar ``tool`` stayed "call_model" for every host long after the
     adapters moved to ``delegate_inference``, so a caller that followed it was
-    sent to the one tool guaranteed to reject a Claude, Codex or Antigravity host — exactly
+    sent to the one tool guaranteed to reject a Claude, Codex, Antigravity, Hermes, Muse, Grok or OpenCode host — exactly
     the shape the paragraph above says this block exists to prevent, reproduced
     inside it. The scalar cannot be made host-correct and kept compatible with
     a client that requires it to equal "call_model"; those are contradictory.
@@ -155,20 +238,19 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     """
     from ..decorators import get_call_identity_requirement
 
-    call_model_requirement = get_call_identity_requirement("call_model", {})
     delegate_requirement = get_call_identity_requirement("delegate_inference", {})
     consult_requirement = get_call_identity_requirement("consult", {})
     gate: Dict[str, Any] = {
-        # Preserve the original scalar fields for older clients while exposing
-        # the complete per-tool map for hosts routed outside call_model.
-        "tool": "call_model",
+        # Point the scalar at consult now that call_model is pruned (4.0.0),
+        # while keeping tool_authoritative=False and recommended_tool for
+        # per-host routing clarity.
+        "tool": "consult",
         # Says out loud what the scalar above is: a frozen default, not a
         # routing answer. Without this a caller cannot tell the two apart.
         "tool_authoritative": False,
         "routing_precedence": _ROUTING_PRECEDENCE_NOTE,
-        "requires_identity": call_model_requirement,
+        "requires_identity": consult_requirement,
         "tools": {
-            "call_model": {"requires_identity": call_model_requirement},
             "delegate_inference": {"requires_identity": delegate_requirement},
             "consult": {"requires_identity": consult_requirement},
         },
@@ -177,7 +259,6 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     if recommended:
         gate["recommended_tool"] = recommended
     if "required" in {
-        call_model_requirement,
         delegate_requirement,
         consult_requirement,
     }:
@@ -396,7 +477,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                 "workflow": [
                     "1. Install: pip install openai",
                     "2. Restart MCP server",
-                    "3. Retry call_model tool"
+                    "3. Retry consult tool"
                 ]
             }
         )
@@ -420,7 +501,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
             return _endpoint_not_local_outcome(requested_endpoint, "local")
 
     if host_id:
-        host = get_inference_host(str(host_id))
+        host = await asyncio.to_thread(get_inference_host, str(host_id))
         if host is None:
             return InferenceOutcome.failed(
                 f"Inference host '{host_id}' is not registered",
@@ -435,16 +516,16 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # nothing routes to stays unreachable no matter how configured it is, so
         # reporting it as "not available" would send the caller off to enable a
         # flag that cannot help. Say the true thing first.
-        if "call_model" not in (host.get("accepts_host_id_from") or []):
+        if str(host.get("provider_kind") or "").endswith("_host_adapter"):
             return InferenceOutcome.failed(
-                f"Inference host '{host_id}' is registered but not reachable from call_model",
+                f"Inference host '{host_id}' is registered but not reachable from consult",
                 code="INFERENCE_HOST_UNREACHABLE",
                 category="validation_error",
                 details={"host": host, "accepts_host_id_from": host.get("accepts_host_id_from") or []},
                 recovery={
                     "action": (
-                        "Pick a host whose accepts_host_id_from includes call_model. "
-                        "The Claude, Codex and Antigravity strong-model hosts run through "
+                        "Pick a host whose accepts_host_id_from includes consult. "
+                        "The Claude, Codex, Antigravity, Hermes, Muse, Grok and OpenCode strong-model hosts run through "
                         "delegate_inference instead."
                     ),
                     "related_tools": ["list_inference_hosts", "delegate_inference"],
@@ -483,8 +564,8 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                 details={"host": host},
                 recovery={
                     "action": (
-                        "Registry drift: the host claims call_model reachability but "
-                        "call_model has no route for this provider_kind. Use an "
+                        "Registry drift: the host claims consult reachability but "
+                        "consult has no route for this provider_kind. Use an "
                         "ollama or hf host and report the drift."
                     ),
                     "related_tools": ["list_inference_hosts"],
@@ -573,7 +654,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                         "1. Get free token: https://huggingface.co/settings/tokens",
                         "2. Set: export HF_TOKEN=your_token",
                         "3. Restart MCP server",
-                        "4. Retry call_model tool"
+                        "4. Retry consult tool"
                     ]
                 }
             )
@@ -661,7 +742,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                         "workflow": [
                             "1. Install & run Ollama: ollama serve (recommended - free, local)",
                             "2. Or get HF token: https://huggingface.co/settings/tokens",
-                            "3. Retry call_model tool"
+                            "3. Retry consult tool"
                         ]
                     }
                 )
@@ -768,7 +849,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         tokens_used = response.usage.total_tokens if hasattr(response, 'usage') else 0
         model_used = getattr(response, 'model', model)
         if provider == "hf":
-            await host_availability.clear_async("hf:router")
+            await _clear_hf_cooldown_bounded()
         
         # Estimate Energy cost (simple: +0.01 per call; refine later based on tokens)
         # Free/local models (llama, qwen, gemma): minimal cost.
@@ -791,7 +872,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         else:
             routed_via = "direct"
 
-        host = host_for_routed_provider(provider)
+        host = await asyncio.to_thread(host_for_routed_provider, provider)
         finish_reason = getattr(response.choices[0], "finish_reason", None)
         if not isinstance(finish_reason, str):
             finish_reason = None
@@ -932,7 +1013,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # provider: an unresolved one names no route.
         route_details: dict[str, Any] = {}
         if provider in ("ollama", "hf"):
-            routed_host = host_for_routed_provider(provider)
+            routed_host = await asyncio.to_thread(host_for_routed_provider, provider)
             route_details = {
                 "host_id": routed_host.get("host_id"),
                 "provider_kind": routed_host.get("provider_kind"),
@@ -966,13 +1047,15 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
 
 # Deprecated 2026-10-16 in favour of consult(effort='standard'), which reaches
 # the same local host through run_model_inference. The internal callers moved in
-# #2849 and #2851; the public name stays callable through the deprecation window
-# (no earlier than 2026-12-02).
+# #2849 and #2851. The public name was pruned after its deprecation window
+# (no earlier than 2026-12-02); the handler stays importable for internal
+# callers that still drive run_model_inference through it.
 @mcp_tool(
     "call_model",
     timeout=_call_model_timeout(),
     deprecated=True,
     superseded_by="consult",
+    register=False,
 )
 async def handle_call_model(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Call a standard advisory model for reasoning, generation, or analysis."""

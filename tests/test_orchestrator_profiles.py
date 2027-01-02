@@ -38,7 +38,10 @@ def placeholder_document():
     return gen.build_profiles(
         repo_root="/srv/unitares", python="/usr/bin/python3", user="operator",
         claude_cli="/usr/local/bin/claude", codex_cli="/usr/local/bin/codex",
-        antigravity_cli="/usr/local/bin/agy", council_roots=["/srv/repos"],
+        muse_cli="/usr/local/bin/muse", grok_cli="/usr/bin/python3",
+        opencode_cli="/usr/local/bin/opencode",
+        antigravity_cli="/usr/local/bin/agy", hermes_cli="/usr/local/bin/hermes",
+        council_roots=["/srv/repos"],
         reviewer={"fixed": fixed, "secrets": secrets, "clis": clis,
                   "max_runtime_ms": rc.reviewer_max_runtime_ms(settings)},
         build={"roots": ["/srv/builds"], "brief": "/srv/build-brief.md",
@@ -48,6 +51,26 @@ def placeholder_document():
 
 def test_fixture_is_the_generator_output_for_placeholder_paths():
     assert FIXTURE.read_text(encoding="utf-8") == gen.render(placeholder_document())
+
+
+def test_grok_profile_runs_the_sdk_interpreter_not_the_shared_python():
+    grok = gen.grok_profile(
+        repo_root="/srv/unitares", python="/usr/bin/python3",
+        cli="/opt/grok/bin/python3", user="operator",
+    )
+    assert grok["cmd"] == "/opt/grok/bin/python3"
+    assert grok["env"]["set"]["HA_CLI"] == "/opt/grok/bin/python3"
+    assert grok["args"][:1] == ["-I"]
+
+
+def test_grok_profile_runs_shared_python_for_standalone_grok_cli():
+    grok = gen.grok_profile(
+        repo_root="/srv/unitares", python="/usr/bin/python3",
+        cli="/usr/local/bin/grok", user="operator",
+    )
+    assert grok["cmd"] == "/usr/bin/python3"
+    assert grok["env"]["set"]["HA_CLI"] == "/usr/local/bin/grok"
+    assert grok["args"][:1] == ["-I"]
 
 
 def test_write_capable_is_an_attribute_of_the_lanes_that_change_files():
@@ -94,7 +117,8 @@ def test_no_cli_means_no_profile():
 
 def test_every_client_the_profiles_name_exists_in_this_checkout():
     document = gen.build_profiles(repo_root=str(REPO_ROOT), python=sys.executable, user="u",
-                                  claude_cli="/a", codex_cli="/b", antigravity_cli="/c")
+                                  claude_cli="/a", codex_cli="/b", antigravity_cli="/c",
+                                  hermes_cli="/d")
     for profile in document["profiles"].values():
         assert profile["args"][0] == "-I"
         assert Path(profile["args"][1]).is_file()
@@ -131,7 +155,7 @@ def test_app_server_switch_reads_like_the_host_adapter(value, expected):
 
 def test_no_host_profile_binds_a_secret_or_inherits_an_api_key():
     document = gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
-                                  codex_cli="/b", antigravity_cli="/c")
+                                  codex_cli="/b", antigravity_cli="/c", hermes_cli="/d")
     assert all(name.startswith(("host.", "council.")) for name in document["profiles"])
     for profile in document["profiles"].values():
         assert "secrets" not in profile["env"]
@@ -779,3 +803,35 @@ def test_an_unusable_adopt_state_dir_is_an_error(tmp_path):
     with pytest.raises(SystemExit, match="home directory"):
         gen.main([*args, "--adopt-state-dir", os.path.expanduser("~")])
     assert not out.exists()
+
+
+def test_hermes_home_from_env_file_is_fixed_and_replays_without_ambient_env(tmp_path, monkeypatch, capsys):
+    custom_home = tmp_path / "custom-hermes"
+    bin_dir = custom_home / "hermes-agent" / ".hermes" / "bin"
+    bin_dir.mkdir(parents=True)
+    cli = bin_dir / "hermes"
+    cli.write_text("#!/bin/sh\n")
+    cli.chmod(0o700)
+
+    env_file = tmp_path / "server.env"
+    env_file.write_text(f"HERMES_HOME={custom_home}\n")
+    out = tmp_path / "out" / "profiles.json"
+
+    # Ambient HERMES_HOME must not affect generation or replay.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "ignored-ambient"))
+    assert gen.main([
+        "--out", str(out),
+        "--repo-root", str(REPO_ROOT),
+        "--python", sys.executable,
+        "--env-file", str(env_file),
+    ]) == 0
+    profile = json.loads(out.read_text())["profiles"]["host.hermes"]
+    assert profile["env"]["set"]["HA_CLI"] == os.path.abspath(cli)
+    assert profile["env"]["set"]["HERMES_HOME"] == os.path.abspath(custom_home)
+    assert "HERMES_HOME" not in profile["env"]["inherit"]
+
+    inputs_path = Path(f"{out}{gen.INPUTS_SUFFIX}")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    capsys.readouterr()
+    assert gen.main(["--replay", str(inputs_path), "--check"]) == 0
+    assert "current" in capsys.readouterr().out

@@ -131,9 +131,52 @@ worktree, "is the merged fix actually live?" has a clean answer:
 
 > Incident 2026-06-02: a merged fix (#568) was **not** live because the service ran from the dev checkout, which sat on a feature branch with uncommitted edits to the same file. The dedicated worktree exists to make running-code == `origin/master` by construction. This is the running-process-vs-master-commit drift class.
 
+## Governed agent spawns: the launch-profile list
+
+This applies only if the plist sets `UNITARES_GOVERNED_EFFECT_EXECUTE_AGENT_SPAWN=1`.
+The shipped template does not.
+
+An `agent_spawn` that names a launch profile is forwarded to the orchestrator
+only when `UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES` lists the profile: names
+separated by `,`. Any other profile gets a 422 `spawn_profile_not_allowed`
+before the governance veto runs and before anything is sent to the
+orchestrator. A retry of a spawn that already committed still returns its
+stored record.
+
+- **Unset:** the list is `dialectic.reviewer` alone, the one profile the
+  dialectic reviewer dispatch sends. Nothing needs setting for that producer.
+- **Set:** the list is exactly the names in the value. Set to empty, it lists
+  nothing and every profile spawn is refused. To add a profile, name
+  `dialectic.reviewer` too if the reviewer should keep working.
+
+The dialectic reviewer dispatch treats `spawn_profile_not_allowed` as a
+refusal: it does not fall back to spawning the profile directly on the
+orchestrator. The dispatch names a profile only with launch profiles on
+(`UNITARES_ORCHESTRATOR_PROFILES=1`), and in that mode the in-process reviewer
+does not stand in either: the session is left awaiting facilitation with the
+reason `reviewer_profile_refused`, and the reply names the profile under
+`reviewer_profile`. The specific refusal is in the governance server's log.
+
+**Order when narrowing the list.** The governance server learned this reply in
+the same release as the list. Upgrade and restart the governance server to
+that release before setting the variable to a list that leaves out a profile a
+producer sends. With the variable unset there is no order to keep: the default
+lists the profile the producer sends.
+
+The plane logs one warning at boot for each entry it ignores (one that is not
+a profile name), and one when agent spawns are on and the list is empty.
+
+The list covers profile payloads only. A raw spawn (a payload with `cmd` and
+no `profile`) is governed by the orchestrator's own raw-spawn setting.
+
+The value is read at boot. After changing it in the plist, reload the job in
+full (bootout, then bootstrap); a kickstart or a hot code reload does not
+re-read the plist.
+
 ## Governed file writes: the allowed directories
 
-This applies only if the plist sets `UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE=1`.
+This applies if the plist or the selected environment file sets
+`UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE=1`.
 The shipped template does not.
 
 A `file_write` is accepted only under a directory named in
@@ -143,9 +186,15 @@ A `file_write` is accepted only under a directory named in
 writes are on and no directory is usable, and one for each entry it ignores
 (a relative path, `/`, or one it cannot resolve).
 
-List directories that hold data. A directory that holds code, hooks, service
+Create the approved data directories before deploying. The lease-plane deploy
+script checks the plist and selected environment file before restarting. With
+dispatch enabled, at least one root must resolve to an existing directory,
+including for dry runs. To disable writes, turn off both dispatch and commit.
+
+A directory that holds code, hooks, service
 definitions or credentials turns a file write back into host execution.
 
+Use absolute paths independent of the invoking shell and working directory.
 The value is read at boot. After changing it in the plist, reload the job in
 full (bootout, then bootstrap); a kickstart or a hot code reload does not
 re-read the plist.

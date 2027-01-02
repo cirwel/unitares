@@ -320,17 +320,6 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "idempotentHint": True,
         "openWorldHint": False,
     },
-    "search_knowledge_graph": {
-        # Every successful search appends a durable knowledge_read audit row,
-        # so it is neither read-only nor idempotent — and it is NOT deprecated:
-        # tool_meta records it STABLE and search_shared_memory's own migration
-        # note routes callers here for the raw payload.
-        "title": "Search Knowledge Graph (Raw)",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": False,
-    },
     "leave_note": {
         # Adds one open note; deletes and overwrites nothing.
         "title": "Leave Shared Note",
@@ -361,16 +350,6 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "consult": {
         # Reaches an advisory model and posts an EISV accounting update.
         "title": "Advisory Model Consultation",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    },
-    "call_model": {
-        # Each successful call advances the caller's EISV monitor as an energy
-        # spend (model_inference.py:542), which is why a stateless-looking
-        # model call is not read-only.
-        "title": "Standard Advisory Model Call",
         "readOnlyHint": False,
         "destructiveHint": False,
         "idempotentHint": False,
@@ -459,6 +438,14 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         # Each new state announcement, per-pair coherence report or boundary
         # contract replaces the previous one.
         "title": "CIRS Coordination Protocol",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "file_claim": {
+        # override ends another agent's claim; a repeated claim moves its expiry.
+        "title": "File Claims",
         "readOnlyHint": False,
         "destructiveHint": True,
         "idempotentHint": False,
@@ -568,6 +555,17 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "destructiveHint": False,
         "idempotentHint": False,
         "openWorldHint": False,
+    },
+    "agent_mail": {
+        # Reads the mailbox Worker over HTTPS, which is what makes it
+        # openWorld. It never acknowledges, so reading changes nothing there,
+        # and both actions are pre_onboard so an unproven call mints no
+        # identity here before the handler refuses it.
+        "title": "Agent Mailbox (read-only)",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
     },
 }
 

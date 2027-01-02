@@ -5,10 +5,9 @@ open, and which files are taken.
 {: .lead }
 
 UNITARES is an open-source, self-hosted MCP server for shared agent memory,
-cross-model review, advisory file claims, and recorded outcomes. Your coding
-agents in Claude Code, Codex, Antigravity, Hermes, or any MCP client write to
-one shared record over MCP or HTTP while keeping their own models, tools, and
-loops.
+cross-model review, advisory file claims, and recorded outcomes.
+[Connect your coding agents](../integration/MCP_CLIENTS.md#routes) over MCP
+or HTTP. They share one record and keep their own models, tools, and loops.
 
 [See a recorded example](demo.html)
 [Install it](https://github.com/cirwel/unitares#install)
@@ -33,18 +32,19 @@ challenge, a correction, and a new agent that rebuilds the story.
 </div>
 <div markdown="1">
 
-### [Glossary](glossary.html)
+### [Case study](decision-retrieval.html)
 
-What each UNITARES term means, defined by the question it answers. You can also
-[search it](glossary-viewer.html).
+We left a decision out of four of five handoffs. See what fresh agents
+recovered with UNITARES and what changed when T3 Code had the evidence too.
 
 </div>
 <div markdown="1">
 
-### [Drift audit](drift-audit.html)
+### [Glossary](glossary.html)
 
-The latest check of the glossary against the code, and what had to be
-corrected.
+What each UNITARES term means, defined by the question it answers.
+[Search the glossary](glossary-viewer.html) or read the latest
+[drift audit](drift-audit.html).
 
 </div>
 </div>
@@ -76,13 +76,13 @@ corrected.
 
 ### Releases
 
-- [server v5.2.0](https://github.com/cirwel/unitares/releases/tag/v5.2.0)
+- [server v6.0.0](https://github.com/cirwel/unitares/releases/tag/v6.0.0)
 - [Server on PyPI](https://pypi.org/project/unitares/): `uvx unitares`
-- [Python SDK 0.7.1](https://pypi.org/project/unitares-sdk/0.7.1/):
-  `pip install unitares-sdk==0.7.1`
+- [Python SDK 0.7.3](https://pypi.org/project/unitares-sdk/0.7.3/):
+  `pip install unitares-sdk==0.7.3`
 - [Container](https://github.com/cirwel/unitares/pkgs/container/unitares):
-  `ghcr.io/cirwel/unitares:v5.2.0`
-- [Compatibility matrix](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md)
+  `ghcr.io/cirwel/unitares:v6.0.0`
+- [Component versions](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md)
 
 </div>
 </div>
@@ -92,8 +92,10 @@ corrected.
 UNITARES is self-hosted. Its single-operator federation kernel connects
 independent runtimes to one operator-controlled server over MCP or HTTP, where
 they share a durable record while keeping their own models, tools, and loops.
-They interoperate with each other over their own transports or A2A; UNITARES is
-the record behind them, not the transport between them.
+Agents coordinate through that record: they claim files, ask other models for
+critique, open reviews that other agents answer, and find the corrections that
+replaced what they relied on. For live peer messaging they use their own
+transport or A2A alongside it.
 
-It is designed with agents as its users: they write to the record, and it gives
-its conclusions back to them. Operators deploy it and hold its authority.
+Agents are its users: they write to the record and read its conclusions back.
+Operators deploy it and hold its authority.

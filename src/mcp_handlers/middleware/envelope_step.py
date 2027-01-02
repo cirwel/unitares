@@ -422,8 +422,31 @@ def _append_more_results(
             continue
         row: Dict[str, Any] = {"discovery_id": discovery_id}
         row.update(
-            _lift(item, "type", "status", "retrieval_tier", "imported_memory", "resolution_notes")
+            _lift(
+                item,
+                "type",
+                "status",
+                "retrieval_tier",
+                "imported_memory",
+                "closure_class",
+                "closure_standard",
+                "verification_stale",
+                "verification_state",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
+                "resolution_notes",
+            )
         )
+        successor = item.get("superseded_by")
+        if isinstance(successor, list):
+            successor = successor[0] if successor else None
+        if successor:
+            row["superseded_by"] = str(successor)
         # "open" alone would present a corrected row as current.
         corrections = item.get("corrected_by")
         if isinstance(corrections, list) and corrections:
@@ -502,6 +525,15 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "verification_stale",
+                "verification_state",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
                 "open_latest_note",
                 "resolution_notes",
             )
@@ -910,6 +942,10 @@ def _raw_governance_policy(
     response_mode = str(
         arguments.get("response_mode") or "lean"
     ).strip().lower()
+    if isinstance((payload or {}).get("discovery"), dict):
+        # Single-discovery detail lookup via search_shared_memory(discovery_id=...):
+        # discovery/details/pagination are lifted directly onto the envelope.
+        return response_mode == "full", None
     return response_mode == "full", _SEARCH_FULL_MODE_HINT
 
 
@@ -1200,9 +1236,13 @@ def build_experience_envelope(
     # raw_governance_hint, as a bounded sync_state does; response_options
     # reports the tier whenever a non-default one is served.
     bounded_metrics = friendly_name == "check_working_state" and not include_raw
+    is_knowledge_details = (
+        friendly_name == "search_shared_memory"
+        and isinstance(source_payload.get("discovery"), dict)
+    )
     options = (
         None
-        if bounded_sync or bounded_metrics or lean_search
+        if bounded_sync or bounded_metrics or lean_search or is_knowledge_details
         else _response_options(friendly_name, source_payload, arguments)
     )
 
@@ -1220,7 +1260,7 @@ def build_experience_envelope(
         next_action = (
             "Save agent_uuid and client_session_id, then check in with "
             "sync_state(response_text='...', complexity=0.5, "
-            "client_session_id=...) as you work."
+            "client_session_id=...) at milestones (a handoff, a revised belief)."
         )
         state_summary = _lift(
             payload,
@@ -1630,6 +1670,51 @@ def build_experience_envelope(
                     "resolution_notes='...')."
                 )
 
+    elif (
+        canonical_name == "knowledge"
+        and friendly_name == "search_shared_memory"
+        and isinstance(source_payload.get("discovery"), dict)
+    ):
+        # Single-discovery detail lookup via search_shared_memory(discovery_id=...):
+        # return the finding record directly without search-list budgeting.
+        discovery = source_payload["discovery"]
+        envelope["discovery"] = discovery
+        if source_payload.get("details") is not None:
+            envelope["details"] = source_payload["details"]
+        if source_payload.get("resolution_notes_hint") is not None:
+            envelope["resolution_notes_hint"] = _friendly_action_hint(
+                source_payload["resolution_notes_hint"]
+            )
+        target_id = discovery.get("id") or (arguments or {}).get("discovery_id") or "..."
+        pagination = source_payload.get("pagination")
+        if isinstance(pagination, dict):
+            pagination = dict(pagination)
+            if pagination.get("has_more"):
+                next_offset = pagination.get("next_offset")
+                pagination["hint"] = _friendly_action_hint(
+                    f"Continue with knowledge(action='details', discovery_id='{target_id}', "
+                    f"offset={next_offset}) or pass a larger length there."
+                )
+            envelope["pagination"] = pagination
+        if isinstance(pagination, dict) and pagination.get("has_more"):
+            offset = pagination.get("offset", 0)
+            shown = pagination.get("length", 0)
+            total = pagination.get("total_length", offset + shown)
+            next_offset = pagination.get("next_offset")
+            next_action = (
+                f"Showing chars {offset}-{offset + shown} of {total} for '{target_id}'. "
+                f"Continue with knowledge(action='details', discovery_id='{target_id}', "
+                f"offset={next_offset}), or revise with "
+                f"knowledge(action='update', discovery_id='{target_id}', status='resolved', "
+                "resolution_notes='...')."
+            )
+        else:
+            next_action = (
+                f"Full details loaded for '{target_id}'. Revise with "
+                f"knowledge(action='update', discovery_id='{target_id}', status='resolved', "
+                "resolution_notes='...') when needed."
+            )
+
     elif canonical_name == "knowledge":
         is_knowledge_search = True
         candidates = source_payload.get("results") or source_payload.get("discoveries") or []
@@ -1675,6 +1760,7 @@ def build_experience_envelope(
             "operator_used",
             "low_confidence",
             "search_degraded",
+            "annotations_incomplete",
             "tag_filter_dropped",
             # Present only when a queryless listing left imported memory out;
             # the hint names the two ways to read that lane.
@@ -1979,6 +2065,8 @@ def build_experience_envelope(
         "resolution_notes_hint",
         "search_degraded",
         "search_degraded_message",
+        "annotations_incomplete",
+        "annotations_incomplete_reason",
         "knowledge_surfacing_degraded",
     ):
         value = source_payload.get(key)
@@ -2072,7 +2160,8 @@ def build_experience_envelope(
         # An unbound metrics read (no tier hint) has nothing more to fetch
         # at any tier until the caller binds.
         if friendly_name in _COMPACT_READ_ALIASES and not (
-            friendly_name == "check_working_state" and raw_hint is None
+            (friendly_name == "check_working_state" or is_knowledge_details)
+            and raw_hint is None
         ):
             envelope["raw_governance_available"] = True
         if raw_hint:
@@ -2095,7 +2184,11 @@ def build_experience_envelope(
         _drop_routine_proceed_duplicates(envelope)
     if canonical_name == "process_agent_update":
         _drop_all_clear_status(envelope)
-    bounded_search =friendly_name == "search_shared_memory" and not include_raw
+    bounded_search = (
+        friendly_name == "search_shared_memory"
+        and not include_raw
+        and not isinstance(source_payload.get("discovery"), dict)
+    )
     bounded_start = friendly_name == "start_session" and not include_raw
     if bounded_search:
         # Preview the separately bounded extra rows to reserve coaching only
@@ -2184,6 +2277,14 @@ async def _apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, 
         payload = json.loads(result[0].text)
         if not isinstance(payload, dict):
             return result
+        # A receipt_only or reconciled answer is already small, and its
+        # assessment status/result is what was asked for. The envelope would
+        # drop that status, and would tell a caller whose check-in was not
+        # found to keep its receipt.
+        if name == "process_agent_update" and (
+            payload.get("receipt_only") is True or payload.get("reconciled") is True
+        ):
+            return _refusal_with_friendly_tool(payload, invoked, result)
         checkpoint_error = (
             name == "process_agent_update"
             and "checkpoint" in _harvest_payload(payload)

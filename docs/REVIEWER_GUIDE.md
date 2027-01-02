@@ -2,7 +2,7 @@
 
 **Created:** May 23, 2026
 
-**Last Updated:** October 26, 2026
+**Last Updated:** December 29, 2026
 
 **Status:** Active
 
@@ -79,21 +79,25 @@ a proposal alone does not establish shipment.
 
 | Mechanism | Public entry points | Where to verify |
 |---|---|---|
-| Process identity and declared lineage | `start_session`, `identity` | [`identity/`](../src/mcp_handlers/identity/), [identity contract](ontology/identity.md) |
+| Process identity and declared lineage | `start_session`, `identity` | [`identity/`](../src/mcp_handlers/identity/), [identity contract](ontology/identity.md#operational-contract) |
 | Durable findings and retrieval | `store_finding`, `update_finding`, `search_shared_memory`, `knowledge` reads | [`knowledge/handlers.py`](../src/mcp_handlers/knowledge/handlers.py), [knowledge schema](../db/postgres/knowledge_schema.sql) |
 | Governed review | `request_review`, `dialectic` | [Review handlers](../src/mcp_handlers/dialectic/handlers.py), [protocol and resolution constraints](../src/dialectic_protocol.py) |
 | Outcomes and prediction binding | `record_result` | [Outcome handler](../src/mcp_handlers/observability/outcome_events.py), [captured binding](guides/AGENT_SESSION_WALKTHROUGH.md#6-grade-the-check-in-against-what-happened) |
 | Reconstruction | Knowledge and review reads, `export`, operator-gated `observe(action="outcome_evidence")` | [Capabilities and read boundaries](CAPABILITIES_AND_DEPLOYMENT.md#start-with-the-core-workflow), [export implementation](../src/mcp_handlers/introspection/export.py) |
 | Behavioral state and policy | `sync_state`, `check_working_state`, `self_recovery` | [Deployed EISV computation](EISV_COMPUTATION.md), [architecture](UNIFIED_ARCHITECTURE.md) |
 
-The [interface contract](INTERFACE_CONTRACT.md) maps workflow names to canonical
+The [interface contract](INTERFACE_CONTRACT.md#what-v1-guarantees) maps workflow names to canonical
 tools. Discover names with `list_tools(lite=true)` and schemas with
 `describe_tool`; use `use_tool` for tools omitted from the initial progressive
-listing. Legacy aliases have transport-specific support. Full-text search is
-the Docker default (semantic search there requires `docker-compose.full.yml`; `uvx unitares` includes it); the `age`
-knowledge backend (on by default in Compose; `postgres` when unset on source or
-Glama installs) provides replacement-link and response-chain traversal. Neither
-a tool listing nor a successful review request proves a complete deployment.
+listing. Legacy aliases have transport-specific support. PostgreSQL
+(`UNITARES_KNOWLEDGE_BACKEND=postgres`) is the sole canonical knowledge backend
+across Compose, Glama, Homebrew, and local installs, storing findings, tags,
+and supersession/response edges in relational tables (Apache AGE is retired;
+legacy `age` settings alias to `postgres`). Fresh installs configure pure-NumPy
+semantic search out of the box (falling back to PostgreSQL full-text search
+when offline or disabled), while `docker-compose.full.yml` adds optional
+`bge-m3` with `pgvector` HNSW. Neither a tool listing nor a successful review
+request proves a complete deployment.
 
 ## Fast path: three minutes
 
@@ -143,7 +147,7 @@ what remains open. The current trust boundary is one operator and its explicitly
 trusted issuer; independent cross-operator verification remains a research goal.
 
 For deeper review, use the [evaluation index](EVALUATION_INDEX.md), public
-[paper](https://doi.org/10.5281/zenodo.19647159),
+[EISV paper (v6, Feb–Apr 2026 study)](https://doi.org/10.5281/zenodo.19647159),
 [reproducibility kit](https://github.com/CIRWEL/unitares-repro-v6),
 [embodied testbed](https://github.com/CIRWEL/anima-mcp), and
 [trajectory dataset and benchmarks](https://github.com/CIRWEL/eisv-lumen).
@@ -170,7 +174,7 @@ python3 -m pytest tests/test_ablation_negative_controls.py \
 ```
 
 **With deployment data or the reproducibility kit**, first read the
-[outcome-grounding stop rule](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md)
+[outcome-grounding stop rule](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#summary)
 and [design audit](ontology/falsification-design-system-audit-2026-08-23.md).
 Between registered reads, only the support inventory is permitted here; it does
 not expose discrimination:
@@ -184,12 +188,14 @@ The matrix command and its 12 overall rows are preserved in the
 [frozen 2026-08-09 read](operations/eisv-ablation-frozen-2026-08-09.md).
 Running that command again still exposes outcome discrimination even with the
 same cutoff; it is not reviewer hygiene. Use synthetic unit tests for the
-lane/exclusion contract. The fixed 2026-12-01 decision command belongs only to
-the registered execution, with all interim-access disclosures. Its October 15
-amendment limits eligible data to before `2026-10-15T13:45Z`; the scheduled date
-and cluster threshold remain unchanged. Describe that read as **amended after
-interim exposure**, not as clean single-read blinding. A support shortfall closes
-it as inconclusive, not as a measured null.
+lane/exclusion contract. The registered outcome-grounding read originally
+scheduled for 2026-12-01 was amended on October 15 (limiting eligible data to
+before `2026-10-15T13:45Z`) and on November 3 (run date), ran on 2026-11-03,
+and closed as `INCONCLUSIVE` for insufficient eligible evidence without testing
+EISV ([result](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#result-2026-11-03)).
+Describe that read as **amended after interim exposure**, not as clean
+single-read blinding; its scheduled track is closed and reopening requires a
+new premise, not more rows.
 
 ### What the frozen read establishes
 

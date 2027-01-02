@@ -20,6 +20,39 @@ from src.report_excerpt import make_report_excerpt, scrub_credentials
 
 logger = get_logger(__name__)
 ASSESSOR = "eisv-sync-v1"
+COMPLETION_MEANS = "state_and_delivery_committed; post_update_effects_best_effort"
+
+_TRANSIENT_SQLSTATE_CLASSES = frozenset({"08", "40", "53", "57", "58"})
+
+
+def is_transient_db_error(exc: BaseException) -> bool:
+    """True for transient DB/network/timeout failures (never deterministic constraint/data errors)."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, OSError):
+        import errno as _errno
+        err_no = getattr(exc, "errno", None)
+        if err_no in (
+            None,
+            _errno.ECONNREFUSED,
+            _errno.ECONNRESET,
+            _errno.ECONNABORTED,
+            _errno.ETIMEDOUT,
+            _errno.EHOSTUNREACH,
+            _errno.ENETUNREACH,
+            _errno.EPIPE,
+        ):
+            return True
+    try:
+        import asyncpg as _asyncpg
+        if isinstance(exc, (_asyncpg.InterfaceError, _asyncpg.InternalClientError)):
+            return True
+        if isinstance(exc, _asyncpg.PostgresError):
+            sqlstate = str(getattr(exc, "sqlstate", "") or "")
+            return len(sqlstate) >= 2 and sqlstate[:2] in _TRANSIENT_SQLSTATE_CLASSES
+    except Exception:
+        pass
+    return False
 
 # Versioned caller semantics, captured before inference, dampening or mutable
 # monitor reads. Only the HMAC is stored; these are NOT assessor replay inputs.
@@ -87,19 +120,233 @@ class CheckpointBoundaryStop(ValueError):
         self.replay = replay
 
 
+class CheckpointAssessmentReconciled(ValueError):
+    """Internal signal: a reclaimed delivery already had core.agent_state and was reconciled."""
+
+
+class CheckpointAssessmentCommitError(ValueError):
+    """Transient DB failure/timeout during the durable commit barrier.
+
+    Inherits from ValueError (matching CheckpointBoundaryStop and
+    CheckpointAssessmentReconciled) so execute_locked_update re-raises it
+    unwrapped to update_workflow_service instead of wrapping it into a generic
+    Exception that would mark the delivery permanently failed. The delivery
+    stays ``started`` for lease-expired reclaim and live ``monitors[agent_id]``
+    remains unmutated.
+    """
+
+
+async def _build_assessment_result_payload(
+    db, *, agent_id: str, identity_id: int, checkpoint_id: str,
+) -> dict | None:
+    """Read-only projection of persisted state + advertised prediction for one checkpoint."""
+    get_state = getattr(db, "get_agent_state_by_checkpoint_id", None)
+    if not callable(get_state):
+        return None
+    try:
+        state = await get_state(
+            identity_id=identity_id, checkpoint_id=checkpoint_id, agent_id=agent_id,
+        )
+    except TypeError:
+        state = await get_state(identity_id=identity_id, checkpoint_id=checkpoint_id)
+    if state is None:
+        return None
+    sj = state.state_json if isinstance(state.state_json, dict) else {}
+    prediction_id = None
+    get_pred = getattr(db, "get_checkpoint_advertised_prediction", None)
+    if callable(get_pred):
+        try:
+            pred = await get_pred(agent_id=agent_id, checkpoint_id=checkpoint_id)
+            if isinstance(pred, dict):
+                prediction_id = pred.get("prediction_id")
+        except Exception as exc:
+            logger.debug("Checkpoint prediction lookup skipped for %s: %s", checkpoint_id, exc)
+    recorded_at = state.recorded_at
+    if hasattr(recorded_at, "astimezone"):
+        from datetime import timezone as _tz
+        recorded_at_str = recorded_at.astimezone(_tz.utc).isoformat()
+    elif hasattr(recorded_at, "isoformat"):
+        recorded_at_str = recorded_at.isoformat()
+    else:
+        recorded_at_str = str(recorded_at) if recorded_at is not None else None
+    risk_score = sj.get("risk_score")
+    if risk_score is not None:
+        try:
+            risk_score = float(risk_score)
+        except (TypeError, ValueError):
+            risk_score = None
+    return {
+        "status": "completed",
+        "checkpoint_id": checkpoint_id,
+        "state_id": state.state_id,
+        "verdict": sj.get("verdict"),
+        "action": sj.get("action"),
+        "risk_score": risk_score,
+        "coherence": float(state.coherence),
+        "E": float(state.energy),
+        "I": float(state.integrity),
+        "S": float(state.entropy),
+        "V": float(state.void),
+        "regime": state.regime,
+        "prediction_id": prediction_id,
+        "recorded_at": recorded_at_str,
+    }
+
+
 async def accept_before_assessment(ctx) -> None:
     """Called by the authenticated service after its existing admission gates."""
     from src.db import get_db
 
-    await _accept_checkpoint(ctx)
+    await _accept_checkpoint(ctx, allow_reclaim_check=True, initial_assessor=ASSESSOR)
     db = get_db()
-    ctx.checkpoint_assessment = await db.claim_checkpoint_assessment(
-        checkpoint_id=ctx.checkpoint_receipt.checkpoint_id, assessor=ASSESSOR,
-    )
-    if not ctx.checkpoint_assessment.claimed:
+    receipt = ctx.checkpoint_receipt
+
+    if receipt.replayed:
+        get_delivery = getattr(db, "get_checkpoint_delivery", None)
+        if not callable(get_delivery):
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_REPLAY",
+                "Returning the original accepted checkpoint; assessment was not repeated.",
+                replay=True,
+            )
+        delivery = await get_delivery(
+            checkpoint_id=receipt.checkpoint_id, assessor=ASSESSOR,
+        )
+        can_reclaim = (
+            isinstance(delivery, dict)
+            and (
+                (delivery.get("status") == "started" and delivery.get("lease_expired") is True)
+                or delivery.get("status") == "pending"
+            )
+        )
+        if not can_reclaim:
+            # If the delivery already completed atomically in PostgreSQL before
+            # an earlier process crashed (prior to publishing the monitor /
+            # saving its JSON snapshot), heal a stale in-memory monitor from DB
+            # before returning the idempotent replay receipt.
+            if isinstance(delivery, dict) and delivery.get("status") == "completed":
+                from src.agent_monitor_state import (
+                    mark_agent_needs_db_reconcile,
+                    reconcile_monitor_from_db,
+                )
+
+                monitors_dict = getattr(getattr(ctx, "mcp_server", None), "monitors", None)
+                existing_mon = (
+                    monitors_dict.get(ctx.agent_id)
+                    if isinstance(monitors_dict, dict)
+                    else None
+                )
+                mon_may_be_behind = (
+                    existing_mon is None
+                    or getattr(existing_mon, "_needs_db_reconcile", False) is True
+                    or getattr(existing_mon, "_needs_hydration", False) is True
+                    or getattr(existing_mon, "_needs_startup_db_sync", False) is True
+                    or getattr(existing_mon, "_last_committed_checkpoint_id", None) != receipt.checkpoint_id
+                )
+                if mon_may_be_behind:
+                    reconciled_ok = await reconcile_monitor_from_db(
+                        ctx.agent_id,
+                        monitors_dict=monitors_dict if isinstance(monitors_dict, dict) else None,
+                        checkpoint_id=receipt.checkpoint_id,
+                        only_if_stale=True,
+                    )
+                    if not reconciled_ok:
+                        if existing_mon is not None:
+                            existing_mon._needs_db_reconcile = True
+                        mark_agent_needs_db_reconcile(ctx.agent_id)
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_REPLAY",
+                "Returning the original accepted checkpoint; assessment was not repeated.",
+                replay=True,
+            )
+        ctx.checkpoint_assessment = await db.claim_checkpoint_assessment(
+            checkpoint_id=receipt.checkpoint_id,
+            assessor=ASSESSOR,
+            allow_reclaim=True,
+        )
+    else:
+        ctx.checkpoint_assessment = await db.claim_checkpoint_assessment(
+            checkpoint_id=receipt.checkpoint_id, assessor=ASSESSOR,
+        )
+
+    claim = ctx.checkpoint_assessment
+    predecessor_seq = getattr(claim, "blocked_by_predecessor_seq", None)
+    if predecessor_seq is not None:
+        raise CheckpointBoundaryStop(
+            "CHECKPOINT_PREDECESSOR_PENDING",
+            f"Earlier checkpoint seq={predecessor_seq} has an unresolved assessment delivery; "
+            "complete or reclaim it before assessing later checkpoints.",
+        )
+
+    if not claim.claimed:
+        if receipt.replayed:
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_REPLAY",
+                "Returning the original accepted checkpoint; assessment was not repeated.",
+                replay=True,
+            )
         raise CheckpointBoundaryStop(
             "CHECKPOINT_ASSESSMENT_NOT_CLAIMED",
             "Checkpoint accepted; this request did not acquire assessment delivery. No assessment was repeated.",
+        )
+
+    ctx.recovery_reclaim = bool(getattr(claim, "reclaimed", False))
+    if getattr(claim, "reconciled_predecessor_state", False):
+        # An abandoned expired predecessor already had a committed core.agent_state
+        # row and was finalized to 'completed'; force DB reconciliation before
+        # stepping the current checkpoint so in-memory state stays aligned.
+        from src.agent_monitor_state import mark_agent_needs_db_reconcile
+
+        monitors_dict = getattr(getattr(ctx, "mcp_server", None), "monitors", None)
+        existing_mon = monitors_dict.get(ctx.agent_id) if isinstance(monitors_dict, dict) else None
+        if existing_mon is not None:
+            existing_mon._needs_db_reconcile = True
+        mark_agent_needs_db_reconcile(ctx.agent_id)
+    existing_state_id = getattr(claim, "existing_state_id", None)
+    if existing_state_id is not None:
+        # Post-state-commit crash reconciliation: core.agent_state already holds
+        # the assessed row for this checkpoint_id. Confirm the attempt_generation
+        # fence in PostgreSQL FIRST before touching monitors[agent_id] or disk,
+        # so a fenced/cancelled worker can never clobber live state.
+        from src.agent_monitor_state import (
+            mark_agent_needs_db_reconcile,
+            reconcile_monitor_from_db,
+        )
+        from src.state_persistence import StatePersistenceReceipt
+
+        ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(existing_state_id)
+        finished = await finish_checkpoint_assessment(ctx)
+        if getattr(ctx, "checkpoint_assessment_fenced", False):
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_ASSESSMENT_FENCED",
+                "Assessment delivery generation was superseded during reconciliation.",
+            )
+        if not finished:
+            monitors_dict = getattr(getattr(ctx, "mcp_server", None), "monitors", None)
+            existing_mon = monitors_dict.get(ctx.agent_id) if isinstance(monitors_dict, dict) else None
+            if existing_mon is not None:
+                existing_mon._needs_db_reconcile = True
+            mark_agent_needs_db_reconcile(ctx.agent_id)
+            raise CheckpointAssessmentCommitError(
+                "Checkpoint assessment state exists, but completing its delivery "
+                "acknowledgement was interrupted; retry after lease expiry."
+            )
+        monitors_dict = getattr(getattr(ctx, "mcp_server", None), "monitors", None)
+        reconciled_ok = await reconcile_monitor_from_db(
+            ctx.agent_id,
+            monitors_dict=monitors_dict,
+            checkpoint_id=receipt.checkpoint_id,
+        )
+        ctx.monitor_reconciled = bool(reconciled_ok)
+        if not reconciled_ok:
+            if isinstance(monitors_dict, dict):
+                existing_mon = monitors_dict.get(ctx.agent_id)
+                if existing_mon is not None:
+                    existing_mon._needs_db_reconcile = True
+            mark_agent_needs_db_reconcile(ctx.agent_id)
+        ctx.checkpoint_reconciled = True
+        raise CheckpointAssessmentReconciled(
+            "Reconciled already-persisted checkpoint assessment state without re-running ODE/EMA."
         )
 
 
@@ -114,7 +361,25 @@ async def accept_checkpoint_only(ctx) -> None:
     await _accept_checkpoint(ctx)
 
 
-async def _accept_checkpoint(ctx) -> None:
+def _accepts_initial_assessor(fn: Any) -> bool:
+    """True when db.accept_checkpoint (or a mock side_effect) supports initial_assessor."""
+    import inspect
+
+    side_effect = getattr(fn, "side_effect", None)
+    target = side_effect if callable(side_effect) else fn
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "initial_assessor" or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
+
+
+async def _accept_checkpoint(
+    ctx, *, allow_reclaim_check: bool = False, initial_assessor: str | None = None,
+) -> None:
     """Commit the neutral checkpoint after admission; stop on replay or refusal."""
     from src.db import get_db
     from src.db.mixins.identity import CheckpointIdentityRefused
@@ -124,7 +389,7 @@ async def _accept_checkpoint(ctx) -> None:
         identity = await db.get_identity(ctx.agent_id)
         if identity is None:
             raise CheckpointBoundaryStop("CHECKPOINT_REFUSED", "No durable identity exists for this check-in.")
-        ctx.checkpoint_receipt = await db.accept_checkpoint(
+        accept_kwargs: dict[str, Any] = dict(
             agent_id=ctx.agent_id,
             identity_id=identity.identity_id,
             idempotency_key=ctx.checkpoint_key,
@@ -137,12 +402,27 @@ async def _accept_checkpoint(ctx) -> None:
             ),
             attempt_id=ctx.checkpoint_attempt_id,
         )
+        if initial_assessor is not None and _accepts_initial_assessor(db.accept_checkpoint):
+            accept_kwargs["initial_assessor"] = initial_assessor
+        ctx.checkpoint_receipt = await db.accept_checkpoint(**accept_kwargs)
     except CheckpointConflict as exc:
         raise CheckpointBoundaryStop(
             "CHECKPOINT_KEY_CONFLICT",
             "This idempotency key is already bound to different submitted check-in content.",
         ) from exc
     except CheckpointIdentityRefused as exc:
+        if exc.reason == "durable_status_mismatch":
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_REFUSED",
+                "Agent and identity statuses disagree. Ask the operator to reconcile the "
+                "lifecycle records and verify any holds before retrying sync_state.",
+            ) from exc
+        if exc.agent_status == exc.identity_status == "waiting_input":
+            from src.mcp_handlers.support.pause_ttl import WAITING_INPUT_GUIDANCE
+
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_REFUSED", f"Agent is waiting_input. {WAITING_INPUT_GUIDANCE}",
+            ) from exc
         raise CheckpointBoundaryStop("CHECKPOINT_REFUSED", "Durable identity is not active and consistent.") from exc
     except CheckpointBoundaryStop:
         raise
@@ -154,7 +434,7 @@ async def _accept_checkpoint(ctx) -> None:
             "Checkpoint acceptance could not be confirmed. Retry the same content with the same explicit idempotency key; without one, a retry may create another record.",
         ) from exc
 
-    if ctx.checkpoint_receipt.replayed:
+    if ctx.checkpoint_receipt.replayed and not allow_reclaim_check:
         # Reading the prior receipt never returns a current monitor's verdict,
         # prediction or metrics and never claims/delivers an assessment again.
         raise CheckpointBoundaryStop(
@@ -164,22 +444,97 @@ async def _accept_checkpoint(ctx) -> None:
         ctx.agent_state["_checkpoint_id"] = ctx.checkpoint_receipt.checkpoint_id
 
 
-async def finish_checkpoint_assessment(ctx, *, failed: bool = False) -> None:
+async def finish_checkpoint_assessment(ctx, *, failed: bool = False) -> bool:
     claim = getattr(ctx, "checkpoint_assessment", None)
     if claim is None or not claim.claimed:
-        return
+        return True
+    status = "failed" if failed else "completed"
+    current_status = getattr(ctx, "checkpoint_assessment_status", None)
+    if current_status == "completed":
+        return not failed
+    if current_status == "failed":
+        return failed
     from src.db import get_db
 
-    status = "failed" if failed else "completed"
+    expected_generation = getattr(claim, "attempt_generation", None)
+    ctx.checkpoint_assessment_fenced = False
     try:
-        confirmed = await get_db().finish_checkpoint_assessment(
-            checkpoint_id=claim.checkpoint_id, assessor=ASSESSOR,
-            claim_token=claim.claim_token, status=status,
-        )
-        ctx.checkpoint_assessment_status = status if confirmed else "unconfirmed"
+        db = get_db()
+        try:
+            confirmed = await db.finish_checkpoint_assessment(
+                checkpoint_id=claim.checkpoint_id,
+                assessor=ASSESSOR,
+                claim_token=claim.claim_token,
+                status=status,
+                expected_generation=expected_generation,
+            )
+        except TypeError:
+            confirmed = await db.finish_checkpoint_assessment(
+                checkpoint_id=claim.checkpoint_id,
+                assessor=ASSESSOR,
+                claim_token=claim.claim_token,
+                status=status,
+            )
+        if confirmed:
+            ctx.checkpoint_assessment_status = status
+            return True
+        ctx.checkpoint_assessment_fenced = True
+        ctx.checkpoint_assessment_status = "unconfirmed"
+        return False
     except Exception:
         logger.warning("Checkpoint assessment completion acknowledgement unavailable", exc_info=True)
         ctx.checkpoint_assessment_status = "unconfirmed"
+        return False
+
+
+async def checkpoint_reconciled_response(ctx):
+    """Reply after reconciling an abandoned delivery whose state row already committed."""
+    from src.db import get_db
+
+    receipt = ctx.checkpoint_receipt
+    monitor_reconciled = getattr(ctx, "monitor_reconciled", True)
+    payload = {
+        "success": True,
+        "agent_id": ctx.agent_id,
+        "reconciled": True,
+        "monitor_reconciled": bool(monitor_reconciled),
+        "checkpoint": checkpoint_response(ctx),
+        "assessment_repeated": False,
+        "next_action": (
+            "This check-in is recorded and its persisted assessment state has been "
+            "reconciled; do not send it again."
+            if monitor_reconciled
+            else (
+                "This check-in's persisted state and delivery completion are confirmed in "
+                "PostgreSQL, but in-memory monitor refresh failed transiently; the next "
+                "check-in will reconcile from PostgreSQL before advancing."
+            )
+        ),
+        "message": (
+            "Reconciled an abandoned checkpoint assessment delivery from its "
+            "already-persisted state row without re-running ODE/EMA."
+        ),
+    }
+    if not monitor_reconciled:
+        payload["warnings"] = [
+            "In-memory monitor refresh from PostgreSQL failed transiently; "
+            "mandatory reconciliation is armed for the next check-in."
+        ]
+    state_receipt = getattr(ctx, "state_persistence", None)
+    if state_receipt is not None:
+        payload["state_persistence"] = state_receipt.to_dict()
+    try:
+        result = await _build_assessment_result_payload(
+            get_db(),
+            agent_id=ctx.agent_id,
+            identity_id=receipt.identity_id,
+            checkpoint_id=receipt.checkpoint_id,
+        )
+        if result is not None:
+            payload["assessment_result"] = result
+    except Exception as exc:
+        logger.debug("Reconciled assessment_result lookup skipped: %s", exc)
+    return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
 
 
 def checkpoint_response(ctx) -> dict | None:
@@ -203,14 +558,22 @@ def checkpoint_response(ctx) -> dict | None:
         }
         return response
     claim = getattr(ctx, "checkpoint_assessment", None)
+    claim_active_or_blocked = (
+        claim is not None
+        and (
+            getattr(claim, "claimed", False)
+            or getattr(claim, "blocked_by_predecessor_seq", None) is not None
+        )
+    )
     response["assessment"] = {
         "assessor": ASSESSOR,
         "status": getattr(ctx, "checkpoint_assessment_status", None) or (
+            claim.status if claim_active_or_blocked else
             "not_repeated" if receipt.replayed else
             claim.status if claim is not None else "unconfirmed"
         ),
         "automatic_replay": False,
-        "completion_means": "execution_returned; effects_are_not_atomic",
+        "completion_means": COMPLETION_MEANS,
     }
     return response
 
@@ -231,6 +594,218 @@ def checkpoint_boundary_response(ctx, *, code: str, message: str, replay: bool =
     else:
         payload.update(error_code=code, error=message)
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+
+
+# What a lookup's answer means for the caller, by error code; None is "found".
+_LOOKUP_NEXT_ACTION = {
+    None: (
+        "This check-in is recorded; do not send it again. "
+        "No new assessment or policy decision is supplied."
+    ),
+    "CHECKPOINT_NOT_FOUND": (
+        "Send the check-in with the same idempotency_key and content. "
+        "If an earlier attempt may still be running, ask again first."
+    ),
+    "CHECKPOINT_KEY_CONFLICT": (
+        "This key belongs to other content. Repeat the lookup with the original "
+        "content, or use a new key for a new check-in."
+    ),
+    "CHECKPOINT_LOOKUP_KEY_REQUIRED": "Repeat the lookup with the check-in's idempotency_key.",
+    "CHECKPOINT_LOOKUP_UNAVAILABLE": "Repeat the lookup later.",
+}
+
+
+async def checkpoint_receipt_only_response(ctx):
+    """Answer ``receipt_only``: report an existing checkpoint, accept nothing.
+
+    Called once the caller's identity is resolved and proven, and before the
+    pause, lifecycle, loop and admission checks. A retry of a check-in that
+    was already accepted can be refused by those checks, and the handler's
+    time limit returns no receipt at all, so neither says whether the
+    checkpoint exists. This read does, for the caller's own identity and only
+    for the exact key and content it submits.
+
+    By default (``include_assessment_result=False``) the reply never carries a
+    verdict, metrics or a prediction id, and no assessment is claimed or
+    repeated. When ``include_assessment_result=True`` is explicitly requested,
+    a completed delivery attaches the persisted read-only ``assessment_result``
+    (from ``core.agent_state`` + advertised ``core.tactical_predictions``), and
+    an in-flight/pending delivery reports pending status without any synthetic
+    verdict.
+    """
+    from src.db import get_db
+
+    agent_id = ctx.agent_uuid
+    include_result = ctx.arguments.get("include_assessment_result") is True
+
+    def reply(
+        *,
+        success: bool,
+        checkpoint,
+        code: str | None = None,
+        message: str | None = None,
+        assessment_result: dict | None = None,
+        next_action: str | None = None,
+    ):
+        payload = {
+            "success": success, "agent_id": agent_id, "receipt_only": True,
+            "checkpoint": checkpoint, "assessment_repeated": False,
+            "next_action": next_action if next_action is not None else _LOOKUP_NEXT_ACTION[code],
+        }
+        if assessment_result is not None:
+            payload["assessment_result"] = assessment_result
+        if code is not None:
+            payload.update(error_code=code, error=message)
+        return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+
+    if ctx.checkpoint_key is None:
+        return reply(
+            success=False, checkpoint=None, code="CHECKPOINT_LOOKUP_KEY_REQUIRED",
+            message="receipt_only needs the idempotency_key the check-in was submitted with.",
+        )
+    assessment_result = None
+    custom_next_action = None
+    try:
+        db = get_db()
+        identity = await db.get_identity(agent_id)
+        receipt = None if identity is None else await db.lookup_checkpoint(
+            agent_id=agent_id, identity_id=identity.identity_id,
+            idempotency_key=ctx.checkpoint_key, request_payload=ctx.checkpoint_request,
+        )
+        if receipt is None:
+            return reply(
+                success=False, checkpoint=None, code="CHECKPOINT_NOT_FOUND",
+                message="No checkpoint exists for this identity, idempotency key and content.",
+            )
+        checkpoint = receipt.to_dict()
+        # The record comes first: the server may have had an assessor when the
+        # check-in was accepted and have none now.
+        status = await db.get_checkpoint_assessment_status(
+            checkpoint_id=receipt.checkpoint_id, assessor=ASSESSOR,
+        )
+        if status is None and getattr(ctx, "checkin_assessor", None) == "none":
+            effective_status = "not_requested"
+            checkpoint["assessment"] = {
+                "assessor": "none", "status": effective_status, "automatic_replay": False,
+            }
+        else:
+            effective_status = status or "not_claimed"
+            checkpoint["assessment"] = {
+                "assessor": ASSESSOR, "status": effective_status,
+                "automatic_replay": False,
+                "completion_means": COMPLETION_MEANS,
+            }
+        if include_result:
+            if effective_status == "completed":
+                persisted = await _build_assessment_result_payload(
+                    db,
+                    agent_id=agent_id,
+                    identity_id=identity.identity_id,
+                    checkpoint_id=receipt.checkpoint_id,
+                )
+                if persisted is not None:
+                    assessment_result = persisted
+                    custom_next_action = (
+                        "This check-in is recorded and its persisted assessment result "
+                        "is attached; do not send it again."
+                    )
+                else:
+                    assessment_result = {
+                        "status": "unavailable",
+                        "checkpoint_id": receipt.checkpoint_id,
+                        "hint": (
+                            "Assessment completed, but no persisted core.agent_state row "
+                            "is linked to this checkpoint_id."
+                        ),
+                    }
+            elif effective_status in ("pending", "started"):
+                lease_expires_iso: str | None = None
+                if effective_status == "started":
+                    get_delivery = getattr(db, "get_checkpoint_delivery", None)
+                    if callable(get_delivery):
+                        try:
+                            d_info = await get_delivery(
+                                checkpoint_id=receipt.checkpoint_id, assessor=ASSESSOR,
+                            )
+                            raw_lease = (
+                                d_info.get("lease_expires_at")
+                                if isinstance(d_info, dict)
+                                else None
+                            )
+                            if raw_lease is not None:
+                                lease_expires_iso = (
+                                    raw_lease.isoformat()
+                                    if hasattr(raw_lease, "isoformat")
+                                    else str(raw_lease)
+                                )
+                        except Exception:
+                            lease_expires_iso = None
+                if effective_status == "pending":
+                    pending_hint = (
+                        "Assessment delivery is pending and has not been claimed yet. "
+                        "Retry with the same idempotency_key now to claim and run assessment, "
+                        "or poll receipt_only=true with include_assessment_result=true."
+                    )
+                elif lease_expires_iso is not None:
+                    pending_hint = (
+                        "Assessment is still in progress. Poll receipt_only=true with "
+                        "include_assessment_result=true again shortly, or retry with the "
+                        "same idempotency_key after lease_expires_at if stalled."
+                    )
+                else:
+                    pending_hint = (
+                        "Assessment is still in progress. Poll receipt_only=true with "
+                        "include_assessment_result=true again shortly."
+                    )
+                assessment_result = {
+                    "status": "pending",
+                    "delivery_status": effective_status,
+                    "checkpoint_id": receipt.checkpoint_id,
+                    "hint": pending_hint,
+                }
+                if lease_expires_iso is not None:
+                    assessment_result["lease_expires_at"] = lease_expires_iso
+                custom_next_action = (
+                    "This check-in is recorded with a pending delivery. Retry with the "
+                    "same idempotency_key to claim assessment, or poll with receipt_only=true "
+                    "and include_assessment_result=true; no synthetic verdict is supplied."
+                    if effective_status == "pending"
+                    else (
+                        "This check-in is recorded and its assessment is still in progress. "
+                        "Poll again with receipt_only=true and include_assessment_result=true "
+                        "for the completed result; no synthetic verdict is supplied."
+                    )
+                )
+            else:
+                assessment_result = {
+                    "status": effective_status,
+                    "checkpoint_id": receipt.checkpoint_id,
+                    "hint": (
+                        "This server recorded the checkpoint without an assessor; "
+                        "no assessment result exists."
+                        if effective_status == "not_requested"
+                        else "No completed assessment result exists for this checkpoint."
+                    ),
+                }
+    except CheckpointConflict:
+        return reply(
+            success=False, checkpoint=None, code="CHECKPOINT_KEY_CONFLICT",
+            message="This idempotency key is already bound to different submitted check-in content.",
+        )
+    except Exception:
+        # Nothing is known either way. Not "not found": the caller would take
+        # that as permission to treat the check-in as never accepted.
+        logger.warning("Checkpoint receipt lookup unavailable", exc_info=True)
+        return reply(
+            success=False, checkpoint=None, code="CHECKPOINT_LOOKUP_UNAVAILABLE",
+            message="The checkpoint ledger could not be read. Nothing is known about this check-in; ask again.",
+        )
+    return reply(
+        success=True,
+        checkpoint=checkpoint,
+        assessment_result=assessment_result,
+        next_action=custom_next_action,
+    )
 
 
 def checkpoint_recorded_response(ctx):

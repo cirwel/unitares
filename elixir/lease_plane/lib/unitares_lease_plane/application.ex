@@ -73,6 +73,22 @@ defmodule UnitaresLeasePlane.Application do
       System.get_env("UNITARES_GOVERNED_EFFECT_EXECUTE_AGENT_SPAWN") == "1"
     )
 
+    # Launch profiles a governed agent_spawn may name. Unset means the one
+    # profile the in-repo producer sends; set means exactly the names listed.
+    spawn_profiles =
+      UnitaresLeasePlane.GovernedEffect.SpawnProfiles.parse(
+        System.get_env("UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES")
+      )
+
+    Application.put_env(:lease_plane, :governed_effect_spawn_profiles, spawn_profiles)
+
+    for warning <-
+          UnitaresLeasePlane.GovernedEffect.SpawnProfiles.boot_warnings(
+            Application.get_env(:lease_plane, :execute_agent_spawn_enabled, false),
+            spawn_profiles
+          ),
+        do: Logger.warning(warning)
+
     # file_write execute (first reversible surface). TWO flags, both fail-closed:
     # _ENABLED gates the dispatch; _COMMIT gates the real write (dry-run when off).
     Application.put_env(
@@ -231,7 +247,7 @@ defmodule UnitaresLeasePlane.Application do
     with {:ok, pid} <- Supervisor.start_link(children, opts) do
       # After everything else is up, and never able to fail this start: the
       # check-in intake is a temporary child that the lease plane can run
-      # without. Off unless UNITARES_CHECKIN_INTAKE=1.
+      # without. Off unless UNITARES_CHECKIN_INTAKE is `1`, `drain`, or `observe`.
       UnitaresLeasePlane.CheckinIntake.start_under(pid)
       {:ok, pid}
     end

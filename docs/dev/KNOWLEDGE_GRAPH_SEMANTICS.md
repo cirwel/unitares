@@ -21,10 +21,11 @@ builds on it. All actions route through the consolidated `knowledge(...)` tool
    `knowledge_read` event.
 3. **B responds** — `knowledge(action="store", discovery_type="note",
    response_to={"discovery_id": ..., "response_type": "answer"},
-   summary=...)` → a new discovery linked back via `response_to_id`. Traversing
-   the chain (`details` with `include_response_chain=true`) requires the AGE
-   backend (`UNITARES_KNOWLEDGE_BACKEND=age`, the compose default); on the
-   `postgres` backend only the relational `response_to_id` link exists.
+   summary=...)` → a new discovery linked back via `response_to_id` and
+   `knowledge.discovery_edges` (`edge_type='responds_to'`). Traversing the chain
+   (`details` with `include_response_chain=true`) runs directly on the unified
+   PostgreSQL backend (`UNITARES_KNOWLEDGE_BACKEND=postgres`, no Apache AGE
+   required).
 
 > Write discipline (see the shared agent contract, `AGENTS.md` / `CLAUDE.md`,
 > "Strict Identity"): **search before writing.**
@@ -44,9 +45,12 @@ knowledge(action="details", discovery_id="...", response_mode="lean")
 
 `compact` trims repeated caller identity metadata while retaining the ordinary
 discovery diagnostics. `lean` is a genuinely smaller search shape: each result
-keeps only id, one-line summary, type/status/severity, bounded tags, lifecycle
-warnings, and one relevance score. Detail previews, score maps, writer identity,
-and discovery provenance stay behind `compact`/`full` or a targeted details read.
+keeps only id, one-line summary, type/status/severity, bounded tags, writer
+attribution (`by`, `writer`, `_agent_id`), lifecycle/trust signals
+(`superseded_by`, `replacement_state`, `corrected_by`, `closure_class`,
+`closure_standard`, `verification_stale`, `annotations_incomplete`), and one
+relevance score. Detail previews, score maps, and full discovery provenance
+stay behind `compact`/`full` or a targeted details read.
 
 Search content has three retrieval tiers, surfaced in every search response as
 `discovery_retrieval_options`:
@@ -125,18 +129,120 @@ validate membership only, not the transition. Treat the lifecycle as advisory.
   chains. Response types: `extend`, `question`, `disagree`, `support`,
   `answer`, `follow_up`, `correction`, `elaboration`, `supersedes`.
   A `correction` or `supersedes` reply leaves the parent's status alone, so
-  search, listings and details report it on the parent as `corrected_by`
-  (newest first), on either backend. A reply that was itself superseded,
-  disputed or marked wont_fix is left out.
-- `discovery_edges` — graph edges (AGE backend only).
+  search, listings, exports and details report active corrections on the parent
+  as `corrected_by` (newest first). If a correction was itself superseded via
+  `knowledge.discovery_edges`, resolution follows its `supersedes` chain to the
+  active replacement; it does not collapse nested `correction` replies (which
+  may retract rather than refine an earlier correction). Corrections closed with
+  `closure_class` in `{obsolete, duplicate, not_reproducible}` or
+  `status="wont_fix"` are excluded; `disputed` corrections surface under
+  `contested_corrections`. New corrections stamp `target_claim_sha256` against
+  the parent's primary claim text so later in-place parent edits surface
+  `correction_target_state="modified_since_correction"`.
+- `knowledge.discovery_edges` — canonical PostgreSQL edge table storing
+  `related`, `responds_to`, and `supersedes` edges.
 - **supersession** — marks the old row `status="superseded"` and records a
-  `supersedes` edge to the successor. Via store (`supersedes=<old_id>`) the old
-  row's status is set to `superseded` automatically; via update
-  (`superseded_by=<new_id>`) the caller must also pass `status="superseded"`.
-  On both paths the edge recording is best-effort and depends on the AGE
-  backend being active. The `knowledge(action="supersede")` action requires the AGE
-  backend and refuses otherwise; there the edge is the primary effect and the
-  status flip is best-effort.
+  `supersedes` edge from the successor to the old row in
+  `knowledge.discovery_edges`. Via store
+  (`supersedes=<old_id>`) and `knowledge(action="supersede")` the edge and status
+  flip are written in PostgreSQL; via update (`superseded_by=<new_id>`) the
+  caller must also pass `status="superseded"`. Reopening a row (`status="open"`)
+  clears its closure pair and soft-retires incoming `supersedes` edges in place
+  (`metadata.inactive_on_reopen = true`, recording `reopened_at` and
+  `reopened_by` under the supersession advisory lock so edge provenance is
+  preserved). On read, `superseded_by` fetches the reachable active
+  `supersedes` subgraph via a single-column `reach(node_id)` CTE (`O(V_sub +
+  E_sub)`) and runs reverse-Kahn sink peeling in Python (`O(V_sub + E_sub)`
+  cycle detection) to resolve active terminal replacements ordered
+  newest-first, setting `replacement_state` (`single`, `multiple` with
+  `active_replacements`, `contested` with `contested_replacements`,
+  `no_active_successor`, `unlinked`, or `incomplete`). When lookup times out,
+  errors, or encounters a cycle, affected rows and the response carry
+  `annotations_incomplete=true` instead of silently appearing clean.
+- **verified closures** — if a later edit mutates the claim text (`summary` or
+  `details`, ignoring only server-formatted ISO-timestamped `Resolution notes`
+  appends) of an already-`fix_verified` row without re-verifying, the pre-edit
+  claim's `verified_claim_sha256` is preserved in `closure_evidence` and reads
+  surface `verification_stale=true`
+  (`verification_state="claim_modified_after_verification"`).
+
+## Checking graph integrity
+
+Run [kg_integrity.py](../../scripts/diagnostics/kg_integrity.py) from the
+repository root. It uses `DB_POSTGRES_URL` or localhost port 5432, database
+`governance`. Each run reads all statuses and epochs in one PostgreSQL
+`REPEATABLE READ READ ONLY` transaction. The report goes to stdout as JSON.
+It has no repair mode. The default output omits discovery IDs, text, tags
+and vectors. Use `--sample-ids 10` for bounded local investigation.
+
+```bash
+python3 scripts/diagnostics/kg_integrity.py
+python3 scripts/diagnostics/kg_integrity.py --model bge-m3 --check-content 12
+python3 scripts/diagnostics/kg_integrity.py --compare-age
+```
+
+Keep the timestamped reports in restricted storage to compare successive
+runs for the **same database and model**. A zero exit code means collection
+completed. Exit 2 indicates a failed snapshot, an unavailable requested
+comparison or invalid arguments. Review the reported differences separately.
+A deployment can have known historical exceptions. Never suppress new rows
+just because the total matches a previous count.
+
+- **Links.** Check row-declared links against SQL edges and inspect missing
+  endpoints and disagreeing response types. Current supersession counts
+  exclude edges retired on reopen. The legacy comparison includes those
+  edges because they are still stored. The report uses the
+  [reconciliation helper](../../scripts/diagnostics/reconcile_supersedes_edges.py)
+  with active SQL edges to separate superseded rows with only a typed reply
+  from rows with neither an incoming edge nor a reply. Check targets in
+  other statuses separately.
+  The [retirement decision, section 5](../proposals/active/age-projection-retirement-v0.md)
+  preserves the historical unlinked cohort. A related link alone cannot
+  identify a successor.
+- **Tags.** Search and concept extraction read `knowledge.discoveries.tags`.
+  Check distinct (discovery ID, tag) pairs against `knowledge.discovery_tags`
+  in both directions. A discovery can have missing and extra pairs at once.
+- **Concepts.** [ConceptExtractor](../../src/concept_extraction.py) groups tags,
+  takes the union of their discoveries and derives relations from shared
+  members. Check whether missing memberships concern discoveries created
+  after the corresponding concept was updated. Repeat after the next
+  extraction before diagnosing persistent drift.
+- **Embeddings.** Inspect `--model numpy` for pinned local MiniLM,
+  `--model minilm` for Sentence Transformers MiniLM, or `--model bge-m3`.
+  The default follows the diagnostic process's environment. Counts separate
+  missing vectors, label mismatches, orphan rows and older timestamps.
+  Changes to status alone can advance a discovery's timestamp.
+  `--check-content N` takes up to N matching vectors, older timestamps first
+  and then most recently updated discoveries within each group. After closing
+  the transaction it re-encodes the serving input (summary, newline, bounded
+  details) using cached local weights. Inspect the median and maximum cosine
+  distance and invalid-vector count. Larger distances mean less agreement.
+  Token truncation, model revisions and numerical variation limit what can be
+  inferred about edits. The sample is targeted and gives no corpus-wide stale
+  rate. The default run loads no model.
+
+### Decision, implementation and deployment evidence
+
+1. **Decision.** The [AGE retirement record](../proposals/active/age-projection-retirement-v0.md)
+   explains the intended architecture and the separate restore and removal checks.
+2. **Merged behavior.** The [factory](../../src/knowledge_graph.py) selects
+   PostgreSQL. [Migration 089](../../db/postgres/migrations/089_knowledge_postgres_parity.sql)
+   creates SQL concept tables. The extractor regenerates them from the current
+   corpus and embeddings. It can produce different clusters from a historical run.
+3. **Deployment.** Check `health_check(lite=false)` under `checks.knowledge_graph`
+   for the running backend and `retrieval_config.embedding_model`. Verify
+   `pg_extension` and the tables on that same deployment separately. A
+   retired extension may still be installed.
+
+Before physical removal, use `--compare-age [SCHEMA]` to inspect retained
+label tables via SQL (default `DB_AGE_GRAPH` or `governance_graph`).
+Missing labels make that comparison unavailable. Inspect counts of
+legacy-only discovery and concept IDs, changed labels and tag sets, exact
+memberships, coverage of distinct discoveries and unresolved endpoints. Compare unordered concept
+pairs separately from their strengths because either orientation may be
+stored. Equal totals can conceal different members. Preserve the legacy
+snapshot until differences are accounted for and the separate metadata,
+backup and restore checks in the retirement record are complete.
 
 ## Usage / read auditing
 

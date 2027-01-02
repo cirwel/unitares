@@ -1,0 +1,1 @@
+- **docs:** the README link for what EISV does and does not measure now opens the contract's doctrine section instead of the whole 7,600-word contract. The SDK README, which is also the PyPI page, keeps a short workspace-brief guide and links the full reference, now in `agents/sdk/WORKSPACE_BRIEFS.md`. The first-hop documents that had no word budget now have one.

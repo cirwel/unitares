@@ -182,6 +182,44 @@ def mode_filtered_server_class(base: type) -> type:
 
             ll.create_initialization_options = _mode_aware_init_options
 
+            # MCP 2.x modern Streamable HTTP clients discover server metadata
+            # via `server/discover`, which reads `ll.instructions` directly and
+            # skips `create_initialization_options()`. Wrap `server/discover`
+            # when registered so `/mcp/full/` and `?mode=full|progressive`
+            # deliver mode-accurate instructions on both handshake `initialize`
+            # and modern `server/discover`.
+            request_handlers = getattr(ll, "_request_handlers", None)
+            add_handler = getattr(ll, "add_request_handler", None)
+            discover_entry = (
+                request_handlers.get("server/discover")
+                if isinstance(request_handlers, dict)
+                else None
+            )
+            base_discover = getattr(discover_entry, "handler", None)
+            discover_params_type = getattr(discover_entry, "params_type", None)
+            if (
+                callable(base_discover)
+                and discover_params_type is not None
+                and callable(add_handler)
+            ):
+                async def _mode_aware_discover(ctx: Any, params: Any) -> Any:
+                    result = await base_discover(ctx, params)
+                    if (
+                        get_request_advertisement_mode() is not None
+                        and getattr(ll, "instructions", None) == initial_instructions
+                    ):
+                        return _with_instructions(
+                            result,
+                            tool_modes.build_server_instructions(effective_tool_mode()),
+                        )
+                    return result
+
+                add_handler(
+                    "server/discover",
+                    discover_params_type,
+                    _mode_aware_discover,
+                )
+
         async def list_tools(self, *args: Any, **kwargs: Any):
             listed = await super().list_tools(*args, **kwargs)
             try:

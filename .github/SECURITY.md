@@ -47,6 +47,11 @@ surface, it is treated as privileged:
   ceilings and content-hash reversibility/recovery. A `file_write` must also land
   under a directory listed in `UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`, which is
   empty by default.
+- **Launch profiles are listed.** An `agent_spawn` that names a launch profile is
+  forwarded only when `UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES` lists the profile.
+  Unset, the list is `dialectic.reviewer` alone; set to empty, no profile is
+  forwarded. The list covers profile payloads; a raw spawn is governed by the
+  orchestrator's own raw-spawn setting.
 - **In scope.** Bypassing any of those gates to commit an unsanctioned effect is a
   security issue — please report it. A `file_write` that lands outside the listed
   directories counts.

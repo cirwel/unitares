@@ -6,10 +6,11 @@ name: Promote Release
 # GHCR latest to the verified server digest without rebuilding; `pin` pushes a
 # branch that advances PUBLISHED_VERSION. The releasing agent opens that
 # branch's PR and queues it (GITHUB_TOKEN cannot open pull requests in this
-# repository by setting). No person approves the promotion: until 2026-12-22 a
-# required reviewer on a `release-promotion` environment did, after these same
-# checks had passed, and saw nothing they had not (operator, 2026-12-22,
-# KG 2026-12-22T08:41:36.525445+00:00).
+# repository by setting). No person approves the promotion. A required
+# reviewer on a `release-promotion` environment once did, after these same
+# checks had passed, and saw nothing they had not; the operator dropped that
+# gate for good on 2026-12-31 (KG 2026-12-31T10:53:42.807027+00:00). Do not
+# reinstate it without the operator.
 #
 # The lease-plane and database images are verified but never tagged `latest`.
 # The tagged docker-compose.yml already names them by the release tag
@@ -105,7 +106,23 @@ jobs:
             echo "PUBLISHED_VERSION is already $published; $RELEASE_TAG is not ahead of it." >&2
             exit 1
           fi
-          echo "source_sha=$(git rev-list -n 1 "$RELEASE_TAG")" >> "$GITHUB_OUTPUT"
+          source_sha=$(git rev-list -n 1 "$RELEASE_TAG")
+          first_parents=$(git rev-list --first-parent HEAD)
+          if ! grep -qxF -- "$source_sha" <<< "$first_parents"; then
+            echo "$RELEASE_TAG ($source_sha) is not on master's first-parent history." >&2
+            exit 1
+          fi
+          if git rev-parse --verify --quiet "refs/tags/v$published" >/dev/null \
+            && ! git merge-base --is-ancestor "refs/tags/v$published" "$source_sha"; then
+            echo "$RELEASE_TAG ($source_sha) does not descend from published release v$published." >&2
+            exit 1
+          fi
+          tagged_version=$(git show "$RELEASE_TAG:VERSION" | tr -d '[:space:]')
+          if [ "$tagged_version" != "$VERSION" ]; then
+            echo "$RELEASE_TAG declares VERSION=$tagged_version, expected $VERSION." >&2
+            exit 1
+          fi
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
 
       - name: Select the native-bootstrap Python interpreter from the release tag
         id: native_bootstrap_python
@@ -142,9 +159,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
-          if [ "$draft" != "false" ]; then
-            echo "$RELEASE_TAG has no published release page." >&2
+          release_meta=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)
+          draft=$(jq -r .isDraft <<< "$release_meta")
+          prerelease=$(jq -r .isPrerelease <<< "$release_meta")
+          if [ "$draft" != "false" ] || [ "$prerelease" != "false" ]; then
+            echo "$RELEASE_TAG must be a published non-prerelease GitHub release (isDraft=$draft, isPrerelease=$prerelease)." >&2
             exit 1
           fi
 
@@ -397,9 +416,11 @@ jobs:
           # A job-specific re-run can reuse verify outputs for 30 days. Re-read
           # every mutable pointer immediately before touching latest.
           scripts/ci/release_promotion_freshness.sh promote
-          draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
-          if [ "$draft" != "false" ]; then
-            echo "$RELEASE_TAG no longer has a published release page." >&2
+          release_meta=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)
+          draft=$(jq -r .isDraft <<< "$release_meta")
+          prerelease=$(jq -r .isPrerelease <<< "$release_meta")
+          if [ "$draft" != "false" ] || [ "$prerelease" != "false" ]; then
+            echo "$RELEASE_TAG no longer has a published non-prerelease GitHub release (isDraft=$draft, isPrerelease=$prerelease)." >&2
             exit 1
           fi
           gh attestation verify "oci://$REGISTRY/$IMAGE_NAME@$DIGEST" \
@@ -474,9 +495,11 @@ jobs:
           POSTGRES_DIGEST: ${{ needs.verify.outputs.postgres_digest }}
         run: |
           scripts/ci/release_promotion_freshness.sh pin
-          draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
-          if [ "$draft" != "false" ]; then
-            echo "$RELEASE_TAG no longer has a published release page." >&2
+          release_meta=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)
+          draft=$(jq -r .isDraft <<< "$release_meta")
+          prerelease=$(jq -r .isPrerelease <<< "$release_meta")
+          if [ "$draft" != "false" ] || [ "$prerelease" != "false" ]; then
+            echo "$RELEASE_TAG no longer has a published non-prerelease GitHub release (isDraft=$draft, isPrerelease=$prerelease)." >&2
             exit 1
           fi
           gh attestation verify "oci://$REGISTRY/$IMAGE_NAME@$DIGEST" \

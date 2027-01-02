@@ -79,6 +79,7 @@ from src.wave3a_beam_proxy import proxy_to_beam as _wave3a_proxy_to_beam
 from src.services.tool_usage_recorder import (
     build_tool_usage_payload,
     classify_tool_result,
+    is_inferred_identity_refusal,
     record_tool_usage,
     resolve_dispatch_bound_agent_id,
     resolve_minted_agent_id,
@@ -323,13 +324,16 @@ def get_tool_wrapper(tool_name: str):
                     # If sanitation itself unexpectedly failed, the raw kwargs
                     # are not safe for attribution.  Still emit an anonymous
                     # error row rather than trusting a forged handoff.
-                    agent_id = (
-                        resolve_dispatch_bound_agent_id(kwargs)
-                        if dispatch_metadata_sanitized
-                        else None
-                    )
-                    if result is not None:
-                        agent_id = resolve_minted_agent_id(tool_name, agent_id, result)
+                    if is_inferred_identity_refusal(error_type):
+                        agent_id = None
+                    else:
+                        agent_id = (
+                            resolve_dispatch_bound_agent_id(kwargs)
+                            if dispatch_metadata_sanitized
+                            else None
+                        )
+                        if result is not None:
+                            agent_id = resolve_minted_agent_id(tool_name, agent_id, result)
                     record_tool_usage(
                         tool_name=tool_name,
                         agent_id=agent_id,
@@ -569,7 +573,6 @@ TOOLS_NEEDING_SESSION_INJECTION = call_set(
         "identity",
         "process_agent_update",
         "get_governance_metrics",
-        "search_knowledge_graph",
         "leave_note",
         "mark_response_complete",
         "dialectic",

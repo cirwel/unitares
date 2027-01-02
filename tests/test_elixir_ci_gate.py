@@ -77,6 +77,9 @@ SUITES = (
         ([".github/workflows/elixir-tests.yml"], True),
         (["scripts/ci/elixir_paths_changed.py"], True),
         (["scripts/ci/elixir_gate.py"], True),
+        (["scripts/ops/deploy-lease-plane.sh"], True),
+        (["scripts/dev/test-deploy-lease-plane.sh"], True),
+        (["scripts/dev/plistbuddy-fixture.py"], True),
         # The launch-profile clients the agent_orchestrator suite runs.
         (["src/mcp_handlers/support/claude_cli_client.py"], True),
         (["src/mcp_handlers/support/codex_app_server_client.py"], True),
