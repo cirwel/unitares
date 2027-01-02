@@ -683,7 +683,7 @@ deploy_lib_apply_env_overlay() {
 
 deploy_lib_restart_service() {
   local tag="$1" domain="$2" label="$3" plist="$4"
-  local state_dir sidecar cur_sha old_sha attempt err missing force known_unloaded
+  local state_dir sidecar cur_sha old_sha attempt err missing force refuse_unloaded known_unloaded
   state_dir="${UNITARES_DEPLOY_STATE_DIR:-$HOME/.unitares/deploy-state}"
   sidecar="$state_dir/${label}.plist.sha256"
   cur_sha="$(_deploy_lib_sha256 "$plist" 2>/dev/null || true)"
@@ -691,10 +691,12 @@ deploy_lib_restart_service() {
   # Set by deploy_lib_apply_env_overlay when it changed the plist this run:
   # reload whatever the sidecar says (it may not have been writable).
   force="${DEPLOY_LIB_FORCE_RELOAD:-0}"
-  # Consume the overlay's one-restart request before any return path. A
-  # deploy sweep can restart another service in this same shell, including
-  # one with no overlay, and must not carry this service's reload into it.
-  unset DEPLOY_LIB_FORCE_RELOAD
+  # Optional caller policy for operator-gated services (e.g. wave3a-handlers):
+  # refuse rather than bootstrap when the job is not loaded in launchd.
+  refuse_unloaded="${DEPLOY_LIB_REFUSE_UNLOADED:-0}"
+  # Consume both one-restart requests before any return path. A deploy sweep
+  # can restart another service in this same shell and must not inherit them.
+  unset DEPLOY_LIB_FORCE_RELOAD DEPLOY_LIB_REFUSE_UNLOADED
 
   # Migration cutovers deliberately boot out both dialectic writers before
   # applying schema.  A subsequent normal deploy is the documented startup
@@ -704,6 +706,10 @@ deploy_lib_restart_service() {
   # not make kickstart valid for a known-unloaded job.
   known_unloaded=0
   if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
+    if [[ "$refuse_unloaded" == 1 ]]; then
+      echo "[$tag] REFUSING: $label is not loaded in launchd — refusing to bootstrap an operator-gated service." >&2
+      return 1
+    fi
     known_unloaded=1
   fi
 
@@ -739,8 +745,20 @@ deploy_lib_restart_service() {
     echo "[$tag] restarting $label via RELOAD (plist CHANGED since last deploy restart — kickstart would silently keep the old definition)"
 
     # A bootout refusal (launchd declining) is not fatal by itself — the
-    # observed loaded-state below decides which path we are on.
-    launchctl bootout "$domain/$label" 2>/dev/null || true
+    # observed loaded-state below decides which path we are on. Under
+    # refuse_unloaded=1, however, a failed bootout when the job is already gone
+    # means the operator unloaded it before we could reload — refuse rather than
+    # silently re-bootstrapping it.
+    if [[ "$refuse_unloaded" == 1 ]]; then
+      if ! launchctl bootout "$domain/$label" 2>/dev/null; then
+        if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
+          echo "[$tag] REFUSING: $label was unloaded before reload — refusing to bootstrap an operator-gated service." >&2
+          return 1
+        fi
+      fi
+    else
+      launchctl bootout "$domain/$label" 2>/dev/null || true
+    fi
 
     # launchd tears the job down ASYNCHRONOUSLY: `print` keeps reporting it
     # (state = SIGTERMed) for seconds, and a bootstrap issued into that window
