@@ -78,7 +78,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from merge_loss_common import (
     degraded,
@@ -92,6 +92,11 @@ GUARD = "merge-content-check"
 EVENT_PAGES = 3  # 100 events/page; the API retains ~300 either way
 PR_COMMIT_PAGES = 3  # the PR commits endpoint returns at most 250
 TIMELINE_PAGES = 30  # safety cap; hitting it fails closed (no suppression)
+# GitHub's PushEvent and PR timeline timestamps can skew by ~1–2s across
+# endpoints; require a clear positive gap before trusting that a force-push
+# strictly postdates `last_push` (e.g. a force-reset to ancestor C followed
+# immediately by a normal push D that was dropped in a #1610 race).
+FORCE_PUSH_SKEW_MARGIN = timedelta(seconds=10)
 _SHA40 = re.compile(r"^[0-9a-fA-F]{40}$")
 
 GhError = (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError)
@@ -199,9 +204,12 @@ def superseded_by_force_push(
     - reads until an empty page (`not events`, since redacted timeline items
       can shorten a non-final page below 100; hitting TIMELINE_PAGES fails
       closed),
-    - requires `pushed_ts < fp_ts <= merged_ts`, a 40-hex `commit_id` distinct
-      from `last_push` (guards against ±1–2s PushEvent/timeline clock skew on
-      the same push), and containment of `commit_id` in `head_sha`.
+    - requires `fp_ts - pushed_ts > FORCE_PUSH_SKEW_MARGIN` (10s, guarding
+      against live-observed ±1–2s PushEvent/timeline clock skew not only on
+      the same push but also when a force-reset to an ancestor is followed
+      immediately by a dropped normal push) and `fp_ts <= merged_ts`,
+    - requires a 40-hex `commit_id` distinct from `last_push` and containment
+      of `commit_id` in `head_sha`.
     """
     pushed_ts = _parse_ts(pushed_at)
     merged_ts = _parse_ts(merged_at)
@@ -251,7 +259,7 @@ def superseded_by_force_push(
         return None
     fp_ts, _, fp_at, fp_sha = best
     if (
-        fp_ts <= pushed_ts
+        fp_ts - pushed_ts <= FORCE_PUSH_SKEW_MARGIN
         or fp_ts > merged_ts
         or fp_sha is None
         or fp_sha == last_push.lower()

@@ -806,10 +806,8 @@ def test_content_check_degrades_when_diverged_push_superseded_by_ancestor_force_
 
 
 def test_content_check_still_fires_when_diverged_push_is_dropped_force_push_with_skew(guard_env):
-    # Live GitHub skew: timeline `head_ref_force_pushed.created_at` can be 1-2s
-    # AFTER `PushEvent.created_at` for the same push. When that force-push was
-    # itself dropped (not merged), `fp_sha == last_push` must still fire without
-    # issuing a redundant second compare.
+    # Even if timeline skew exceeds FORCE_PUSH_SKEW_MARGIN for the same push,
+    # `fp_sha == last_push` still rejects suppression without a redundant compare.
     env, data, summary = guard_env
     head = "c" * 40
     dropped_fp = "d" * 40
@@ -822,7 +820,7 @@ def test_content_check_still_fires_when_diverged_push_is_dropped_force_push_with
         "commits": [{"sha": dropped_fp, "commit": {"message": "dropped force-push"}}],
     }))
     (data / "timeline_70.json").write_text(json.dumps([
-        _force_push_event(dropped_fp.upper(), "2027-01-01T07:04:47Z"),  # +1s skew
+        _force_push_event(dropped_fp.upper(), "2027-01-01T07:05:30Z"),  # >10s later, same SHA
     ]))
     proc = run_guard(
         "merge_content_check.py", env,
@@ -833,6 +831,43 @@ def test_content_check_still_fires_when_diverged_push_is_dropped_force_push_with
     log = calls(data)
     assert "issues/70/timeline" in log
     assert log.count(f"compare/{head}...{dropped_fp}") == 1
+    assert "issue create" in log
+    assert "CONTENT MISSING" in summary.read_text()
+
+
+def test_content_check_still_fires_when_ancestor_force_push_falls_within_skew_window(guard_env):
+    # Codex P1 regression: branch was at H, force-reset to ancestor C, then
+    # normally pushed to D (diverging from H). Stale H merges so D is genuinely
+    # missing, but C's timeline timestamp carries +2s skew over D's PushEvent.
+    # Because C != D and C is contained in H, SHA inequality alone would miss
+    # this; FORCE_PUSH_SKEW_MARGIN (10s) must preserve the alarm.
+    env, data, summary = guard_env
+    head = "c" * 40
+    ancestor_c = "1" * 40
+    dropped_d = "d" * 40
+    (data / "events_page1.json").write_text(json.dumps(
+        [_push_event("claude/reset-then-push", dropped_d, "2027-01-01T07:00:00Z")]
+    ))
+    (data / f"compare_{head}...{dropped_d}.json").write_text(json.dumps({
+        "status": "diverged",
+        "html_url": "cmp",
+        "commits": [{"sha": dropped_d, "commit": {"message": "dropped child of C"}}],
+    }))
+    (data / f"compare_{head}...{ancestor_c}.json").write_text(json.dumps({
+        "status": "behind", "commits": [],
+    }))
+    (data / "timeline_75.json").write_text(json.dumps([
+        _force_push_event(ancestor_c, "2027-01-01T07:00:02Z"),  # +2s skew <= 10s margin
+    ]))
+    proc = run_guard(
+        "merge_content_check.py", env,
+        PR_NUMBER=75, HEAD_BRANCH="claude/reset-then-push", HEAD_SHA=head,
+        PR_CREATED_AT="2027-01-01T06:00:00Z", MERGED_AT="2027-01-01T08:00:00Z",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    log = calls(data)
+    assert "issues/75/timeline" in log
+    assert f"compare/{head}...{ancestor_c}" not in log
     assert "issue create" in log
     assert "CONTENT MISSING" in summary.read_text()
 
@@ -920,6 +955,7 @@ def test_content_check_still_fires_when_newest_force_push_has_null_commit_id(gua
         "naive_fp_ts",
         "fp_before_push",
         "fp_equal_push",
+        "fp_at_skew_margin_boundary",
         "post_merge_fp_only",
         "pre_merge_then_post_merge_fp",
         "missing_merged_at",
@@ -970,6 +1006,10 @@ def test_content_check_force_push_suppression_fails_closed(guard_env, case):
     elif case == "fp_equal_push":
         (data / "timeline_73.json").write_text(json.dumps([
             _force_push_event(head, "2027-01-01T06:00:00Z"),
+        ]))
+    elif case == "fp_at_skew_margin_boundary":
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(head, "2027-01-01T06:00:10Z"),  # exactly 10s == margin
         ]))
     elif case == "post_merge_fp_only":
         (data / "timeline_73.json").write_text(json.dumps([
