@@ -33,7 +33,7 @@ same catalog through `list_tools(lite=true)`.
 | Write a finding | `store_finding` (search first) | `leave_note` *(hidden)* for a quick note, sharing `knowledge(action="note")`'s handler |
 | Revise a finding | `update_finding` *(hidden)* | `knowledge(action="update" \| "supersede" \| "promote")` *(hidden)* |
 | Notice changes to relevant findings | *knowledge_changes* on the next successful proved call | `knowledge(action="notices")` *(hidden)* reads/replays the bounded inbox; acknowledge exact revision UUIDs or mute. No wake or predecessor-inbox inheritance; requires migration 074. |
-| Ask another model for advice | `consult` | Use `delegate_inference` only for CLI controls such as a custom timeout. Legacy `call_model` is deprecated. Both are hidden. See [Model calls](#model-calls). |
+| Ask another model for advice | `consult` | Legacy `call_model` and `delegate_inference` are deprecated (still callable for legacy callers; `consult` covers `model`/`models` and `timeout_s`). See [Model calls](#model-calls). |
 | Check which model hosts can answer | `list_inference_hosts` *(hidden)* | Use `describe_inference_host` *(hidden)* for one host's supported calls and constraints. |
 | Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (*get*, *list*, *thesis*, *antithesis*, *synthesis*, *reassign*); operators use *reconcile_effect* only when a terminal decision's runtime effect needs inspection or repair |
 | Lift a pause on yourself | `self_recovery` (*check*, then *quick* or *review*) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
@@ -60,8 +60,8 @@ record**. Privacy narrows the first.
 |---|---|---|
 | Advice from whatever is configured, local only | `consult` (defaults: `effort="standard"`, `privacy="local"`) | `purpose` is `answer`, `critique`, `summarize` or `generate`. Writes an audit row with keyed hashes, not text (`_record_consultation`, `src/mcp_handlers/support/consultation.py`) |
 | Advice from a strong model of another family | `consult(effort="thorough", privacy="cloud_allowed")` | Needs the operator's agent-orchestrator extension (off by default). The server picks the host from the `consult.thorough` job (the operator's inference hosts file; without an order, only one eligible available host can be selected): it skips the caller's own family, inferred from transport signals, and takes the first available host, reporting the rest in `skipped` with a reason code (`_thorough_plan`, `_caller_family`). Set `host_id` to select a specific existing host instead |
-| Advice from 2 or 3 model families at once | `consult(host_ids=[...], privacy="cloud_allowed")` | Name 2 or 3 distinct CLI hosts. Each runs as a pinned consult in parallel, with its own audit record linked by `council_id`, and answers separately under `members`. Nothing combines or ranks the answers. One member failing leaves the others (`status: "partial"`) (`_handle_council`) |
-| A specific subscription CLI: Claude, Codex, Antigravity, Hermes, Muse, Grok or OpenCode | `consult(host_id=..., privacy="cloud_allowed")` | Pin `claude:host-adapter`, `codex:host-adapter`, `antigravity:host-adapter`, `hermes:host-adapter`, `muse:host-adapter`, `grok:host-adapter` or `opencode:host-adapter`; `allow_degraded` must stay false. No alternate host is tried. `delegate_inference` remains available for raw model/timeout controls |
+| Advice from 2 or 3 model families at once | `consult(host_ids=[...], models={...}, privacy="cloud_allowed")` | Name 2 or 3 distinct CLI hosts. Optional `models` maps each `host_id` to a model within that host's family (`opencode:host-adapter` stays pinned to the operator's free DeepSeek model). Each runs as a pinned consult in parallel, with its own audit record linked by `council_id`, and answers separately under `members`. Nothing combines or ranks the answers. One member failing leaves the others (`status: "partial"`) (`_handle_council`) |
+| A specific subscription CLI: Claude, Codex, Antigravity, Hermes, Muse, Grok or OpenCode | `consult(host_id=..., model=..., privacy="cloud_allowed")` | Pin `claude:host-adapter`, `codex:host-adapter`, `antigravity:host-adapter`, `hermes:host-adapter`, `muse:host-adapter`, `grok:host-adapter` or `opencode:host-adapter`; `allow_degraded` must stay false. Optional `model` selects within that host's own family (`opencode:host-adapter` stays pinned to the operator's free DeepSeek model). No alternate host is tried. Legacy `delegate_inference` is deprecated (kept callable for legacy SDK and raw `timeout_s`) |
 | Advice from a specific HTTP host | `consult(host_id=...)` | Pin `ollama:local` or `hf:router`; HF requires `privacy="cloud_allowed"`. No fallback. |
 | Advice from a specific local model | `consult(brief=..., model=...)` | Choose an installed ID. See [local model examples](../guides/CONSULT.md) for optional hints in the MCP schema. |
 | A raw completion on a local or Hugging Face host | `consult(effort='standard')`; `call_model` *(hidden, deprecated 2026-10-16, removal no earlier than 2026-12-02)* only for HF model selection, temperature or max_tokens control | `provider` `auto`/`ollama`/`hf`, or `host_id` from `list_inference_hosts`; only hosts whose `accepts_host_id_from` includes `call_model` (local Ollama, HF router) are accepted |
@@ -175,7 +175,9 @@ checked against `describe_tool` and the schemas; anything not checked says so.
    which excludes the inferred caller family and may try another peer.
 
 Nothing to close: `consult` opens no review. For a verdict on the record,
-see (f). Raw model and timeout controls remain on hidden `delegate_inference`.
+see (f). Pass `model="..."` with `host_id` (or `models={...}` with `host_ids`)
+to pick a model within each host's own family; legacy `delegate_inference` is
+deprecated (kept callable for raw `timeout_s`).
 
 ### (b) Grade an earlier check-in
 

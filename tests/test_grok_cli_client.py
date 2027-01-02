@@ -189,6 +189,7 @@ def test_timed_out_grok_probe_is_retried_on_resolve(monkeypatch):
         return types.SimpleNamespace(returncode=0)
 
     monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setattr(ha, "_find_standalone_grok_cli", lambda **_kwargs: None)
     monkeypatch.setattr(subprocess, "run", _probe)
     ha._GROK_SDK_PROBE_CACHE.clear()
     assert ha.grok_sdk_available() is False
@@ -228,6 +229,7 @@ def test_grok_client_refuses_a_result_that_used_tools(monkeypatch):
 
 def test_direct_mode_does_not_require_grok_cli_when_profiles_flag_is_set(monkeypatch):
     monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setattr(ha, "_find_standalone_grok_cli", lambda **_kwargs: None)
     monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
     monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: True)
     monkeypatch.setattr(ha, "grok_sdk_available", lambda *args, **kwargs: True)
@@ -237,6 +239,7 @@ def test_direct_mode_does_not_require_grok_cli_when_profiles_flag_is_set(monkeyp
 
 def test_profile_mode_requires_grok_cli_override(monkeypatch):
     monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setattr(ha, "_find_standalone_grok_cli", lambda **_kwargs: None)
     monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
     monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: False)
     monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
@@ -336,6 +339,8 @@ def test_ollama_lookup_does_not_probe_the_grok_sdk(monkeypatch):
         probed["count"] += 1
         return real(*args, **kwargs)
 
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setattr(ha, "_find_standalone_grok_cli", lambda **_kwargs: None)
     monkeypatch.setenv("UNITARES_HOST_ADAPTER_ENABLED", "1")
     monkeypatch.setenv("AGENT_ORCHESTRATOR_BEARER_TOKEN", "tok")
     monkeypatch.setattr(ha, "grok_sdk_available", _count)
@@ -391,4 +396,298 @@ def test_grok_host_family_schema_and_profile():
     assert req["profile"] == "host.grok"
     _cli, shell_command, family = ha._HOST_COMMANDS["grok:host-adapter"]
     assert family == "xai_grok"
-    assert shell_command == 'exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null'
+    assert '"$HA_GROK_CLIENT"' in shell_command
+    assert '"$HA_CLI" -I' in shell_command
+    assert '"$HA_PYTHON" -I' in shell_command
+
+
+def test_standalone_grok_cli_discovery_works_in_profile_mode(monkeypatch, tmp_path):
+    fake_grok = tmp_path / "grok"
+    fake_grok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_grok.chmod(0o755)
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: False)
+    monkeypatch.setattr(ha, "_find_standalone_grok_cli", lambda **_kwargs: str(fake_grok))
+    probed = {"count": 0}
+    monkeypatch.setattr(
+        ha, "grok_sdk_available",
+        lambda *args, **kwargs: (probed.__setitem__("count", probed["count"] + 1) or False),
+    )
+    assert ha.resolve_host_cli("grok:host-adapter") == str(fake_grok)
+    assert probed["count"] == 0
+
+
+def test_standalone_grok_cli_override_skips_sdk_probe(monkeypatch, tmp_path):
+    fake_grok = tmp_path / "grok"
+    fake_grok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_grok.chmod(0o755)
+    monkeypatch.setenv("UNITARES_GROK_CLI", str(fake_grok))
+    probed = {"count": 0}
+    monkeypatch.setattr(
+        ha, "grok_sdk_available",
+        lambda *args, **kwargs: (probed.__setitem__("count", probed["count"] + 1) or False),
+    )
+    assert ha.resolve_host_cli("grok:host-adapter") == str(fake_grok)
+    assert probed["count"] == 0
+
+
+def _write_fake_grok_cli(tmp_path, body: str):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    cli = tmp_path / "grok"
+    cli.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+    cli.chmod(0o755)
+    return cli
+
+
+def test_grok_client_standalone_cli_isolates_home_denies_tools_and_parses_json(tmp_path):
+    real_home = tmp_path / "real_home"
+    (real_home / ".grok" / "rules").mkdir(parents=True)
+    (real_home / ".grok" / "auth.json").write_text('{"token":"ok"}\n', encoding="utf-8")
+    (real_home / ".grok" / "rules" / "secret.md").write_text("do not load", encoding="utf-8")
+    (real_home / ".claude").mkdir()
+    (real_home / ".claude" / "CLAUDE.md").write_text("do not load", encoding="utf-8")
+
+    cli = _write_fake_grok_cli(
+        tmp_path,
+        """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+pfile = args[args.index("--prompt-file") + 1]
+prompt = Path(pfile).read_text(encoding="utf-8")
+iso_home = Path(os.environ["HOME"])
+report = {
+    "argv": args,
+    "prompt": prompt,
+    "home": str(iso_home),
+    "has_auth": (iso_home / ".grok" / "auth.json").is_file(),
+    "has_rules": (iso_home / ".grok" / "rules").exists(),
+    "has_claude": (iso_home / ".claude").exists(),
+    "config": (iso_home / ".grok" / "config.toml").read_text(encoding="utf-8"),
+    "env_keys": sorted(os.environ),
+    "cwd": os.getcwd(),
+}
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "stopReason": "end_turn",
+    "num_turns": 1,
+    "duration_ms": 321,
+    "session_id": "sess-grok-1",
+    "result": json.dumps(report),
+    "usage": {
+        "input_tokens": 100,
+        "output_tokens": 25,
+        "cache_read_input_tokens": 50,
+        "reasoning_tokens": 10,
+        "total_tokens": 185,
+    },
+    "modelUsage": {"grok-4.7": {"inputTokens": 100, "outputTokens": 25, "modelCalls": 1}},
+}, indent=2))
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run({
+        "HA_CLI": str(cli),
+        "HA_PROMPT": "--help check this",
+        "HA_MODEL": "grok-4.7",
+        "HOME": str(real_home),
+        "XAI_API_KEY": "must-not-pass",
+        "CURSOR_API_KEY": "must-not-pass",
+        "AGENT_ORCHESTRATOR_BEARER_TOKEN": "must-not-pass",
+    }, out=out, err=err)
+    assert rc == 0, err.getvalue()
+    envelope = json.loads(out.getvalue())
+    assert envelope["schema"] == gc.RESULT_SCHEMA
+    assert envelope["status"] == "SUCCESS"
+    assert envelope["model"] == "grok-4.7"
+    assert envelope["provider"] == "xai"
+    assert envelope["session_id"] == "sess-grok-1"
+    assert envelope["duration_ms"] == 321
+    assert envelope["tokens"]["total"] == 185
+    report = json.loads(envelope["response"])
+    assert report["prompt"].startswith("--help check this")
+    assert "Do not run commands" in report["prompt"]
+    assert report["home"] != str(real_home)
+    assert report["has_auth"] is True
+    assert report["has_rules"] is False
+    assert report["has_claude"] is False
+    assert "mcps = false" in report["config"]
+    for forbidden in ("XAI_API_KEY", "CURSOR_API_KEY", "AGENT_ORCHESTRATOR_BEARER_TOKEN"):
+        assert forbidden not in report["env_keys"]
+    for rule in gc.CLI_DENY_RULES:
+        assert rule in report["argv"]
+    assert "--max-turns" in report["argv"]
+    assert "--disable-web-search" in report["argv"]
+    assert "--no-memory" in report["argv"]
+    assert "--no-subagents" in report["argv"]
+    assert "--sandbox" in report["argv"]
+    assert not os.path.exists(report["cwd"])
+
+
+def test_grok_client_standalone_cli_rejects_tool_or_error_stop_reason(tmp_path):
+    cli = _write_fake_grok_cli(
+        tmp_path,
+        """
+import json
+print(json.dumps({
+    "type": "result",
+    "subtype": "error",
+    "is_error": True,
+    "stopReason": "max_turn_requests",
+    "num_turns": 1,
+    "result": "I tried to read /etc/hosts",
+    "modelUsage": {"grok-4.7": {"modelCalls": 1}},
+}))
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run({"HA_CLI": str(cli), "HA_PROMPT": "advise"}, out=out, err=err)
+    assert rc == 1
+    envelope = json.loads(out.getvalue())
+    assert envelope["status"] == "ERROR"
+    assert "max_turn_requests" in envelope["error"]
+    assert envelope["response"] == ""
+
+
+def test_grok_client_standalone_cli_times_out_cleanly(tmp_path):
+    cli = _write_fake_grok_cli(tmp_path, "import time; time.sleep(10)")
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run(
+        {"HA_CLI": str(cli), "HA_PROMPT": "advise", "HA_TIMEOUT_S": "1"},
+        out=out, err=err,
+    )
+    assert rc == 124
+    envelope = json.loads(out.getvalue())
+    assert envelope["status"] == "ERROR"
+    assert "timed out" in envelope["error"]
+
+
+def test_grok_isolated_home_symlinks_auth_and_disables_codex_compat(tmp_path):
+    from pathlib import Path
+
+    real_home = tmp_path / "real_home"
+    (real_home / ".grok").mkdir(parents=True)
+    auth = real_home / ".grok" / "auth.json"
+    auth.write_text('{"token":"live"}', encoding="utf-8")
+    root = tmp_path / "run"
+    root.mkdir()
+    home = gc.isolated_home(str(root), str(real_home))
+    auth_link = Path(home) / ".grok" / "auth.json"
+    assert auth_link.is_symlink()
+    assert auth_link.resolve() == auth.resolve()
+    cfg = (Path(home) / ".grok" / "config.toml").read_text(encoding="utf-8")
+    assert "[compat.codex]" in cfg and "sessions = false" in cfg
+
+
+def test_grok_parse_cli_json_preserves_outer_envelope_with_leading_banner():
+    banner_and_json = (
+        "[warn] telemetry {ignored\n"
+        + json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "stopReason": "end_turn",
+            "num_turns": 1,
+            "result": "outer-answer",
+            "modelUsage": {
+                "grok-4.7": {"inputTokens": 100, "outputTokens": 20, "modelCalls": 1}
+            },
+        }, indent=2)
+        + "\n"
+    )
+    parsed = gc.parse_cli_json(banner_and_json)
+    assert parsed["result"] == "outer-answer"
+    assert "modelUsage" in parsed
+
+
+def test_grok_client_surfaces_provider_error_message_without_stderr(tmp_path):
+    cli = _write_fake_grok_cli(
+        tmp_path,
+        """
+import json, sys
+print(json.dumps({"type": "error", "message": "quota exceeded on account"}))
+sys.exit(1)
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run({"HA_CLI": str(cli), "HA_PROMPT": "advise"}, out=out, err=err)
+    assert rc == 1
+    envelope = json.loads(out.getvalue())
+    assert envelope["status"] == "ERROR"
+    assert "quota exceeded on account" in envelope["error"]
+
+
+def test_grok_client_rejects_sandbox_warning_and_multi_model_calls(tmp_path):
+    warn_cli = _write_fake_grok_cli(
+        tmp_path / "warn",
+        """
+import json, sys
+sys.stderr.write("warning: sandbox disabled on this host\\n")
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "stopReason": "end_turn",
+    "num_turns": 1,
+    "result": "ok",
+    "modelUsage": {"grok-4.7": {"modelCalls": 1}},
+}))
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run({"HA_CLI": str(warn_cli), "HA_PROMPT": "advise"}, out=out, err=err)
+    assert rc == 1
+    env_warn = json.loads(out.getvalue())
+    assert env_warn["status"] == "ERROR"
+    assert "sandbox" in env_warn["error"].lower()
+
+    multi_cli = _write_fake_grok_cli(
+        tmp_path / "multi",
+        """
+import json
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "stopReason": "end_turn",
+    "num_turns": 1,
+    "result": "ok",
+    "modelUsage": {"grok-4.7": {"modelCalls": 2}},
+}))
+""",
+    )
+    out2, err2 = io.StringIO(), io.StringIO()
+    rc2 = gc.run({"HA_CLI": str(multi_cli), "HA_PROMPT": "advise"}, out=out2, err=err2)
+    assert rc2 == 1
+    env_multi = json.loads(out2.getvalue())
+    assert env_multi["status"] == "ERROR"
+    assert "2 model calls" in env_multi["error"]
+
+
+def test_grok_profile_mode_ignores_path_only_binary(monkeypatch, tmp_path):
+    from src.mcp_handlers.support import host_adapter as ha
+
+    path_cli = tmp_path / "bin" / "grok"
+    path_cli.parent.mkdir(parents=True)
+    path_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    path_cli.chmod(0o755)
+
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: False)
+    monkeypatch.setattr(ha.shutil, "which", lambda name: str(path_cli) if name == "grok" else None)
+    monkeypatch.setattr(ha.Path, "home", classmethod(lambda cls: tmp_path / "empty_home"))
+    monkeypatch.setattr(
+        ha,
+        "_is_executable",
+        lambda p: os.path.abspath(p) == str(path_cli),
+    )
+
+    # Profile mode only searches the deterministic dirs orchestrator-profiles.py uses.
+    assert ha._resolve_grok_python() is None
+    # Non-profile mode still finds a PATH-only grok binary.
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "0")
+    assert ha._resolve_grok_python() == str(path_cli)

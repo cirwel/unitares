@@ -139,6 +139,13 @@ def test_family_inference_uses_token_boundaries_for_xai_and_muse():
     assert ic._infer_family_from_model("amuse-wonder") == "unknown"
     assert ic._infer_family_from_model("grok4") == "xai"
     assert ic._infer_family_from_model("x_ai/beta") == "xai"
+    assert ic.infer_family_from_model("opus") == "anthropic"
+    assert ic.infer_family_from_model("sonnet[1m]") == "anthropic"
+    assert ic.infer_family_from_model("haiku") == "anthropic"
+    assert ic.infer_family_from_model("fable") == "anthropic"
+    assert ic.infer_family_from_model("o3") == "openai"
+    assert ic.infer_family_from_model("o4-mini") == "openai"
+    assert ic.infer_family_from_model("metal") == "unknown"
 
 
 def test_grok_and_muse_default_family_follow_env_override_unless_declared(tmp_path):
@@ -374,3 +381,14 @@ def test_describe_names_settings_that_have_no_effect():
         "jobs:\n  pr_review: { prefer: ['claude:host-adapter'] }\n")
     assert "nothing reads the pr_review job yet" in out
     assert "declared (external:) hosts cannot be called yet" in out
+
+
+@pytest.mark.parametrize("ambiguous", [
+    "claude-gpt-5",
+    "gemini-opus",
+    "antigravity/claude-opus-5-6",
+    "grok-deepseek-r1",
+    "meta-glm-5",
+])
+def test_infer_family_from_model_fails_closed_on_ambiguous_multi_family_names(ambiguous):
+    assert ic.infer_family_from_model(ambiguous) == "unknown"

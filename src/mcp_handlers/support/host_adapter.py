@@ -164,11 +164,14 @@ _HOST_COMMANDS = {
         "meta_muse",
     ),
     "grok:host-adapter": (
-        "python3",
-        # The client owns the empty workspace and a tools=[] Grok Build SDK
-        # run; see grok_cli_client.py. HA_CLI is the interpreter that can
-        # import cursor_sdk, which may differ from the server's HA_PYTHON.
-        'exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null',
+        "grok",
+        # The client runs the standalone `grok` CLI in an isolated HOME with
+        # explicit --deny rules (preferred), or falls back to `cursor_sdk` when
+        # HA_CLI points at a Python interpreter; see grok_cli_client.py.
+        'case "$(basename "$HA_CLI")" in '
+        'python|python[0-9._-]*) exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null ;; '
+        '*) exec "$HA_PYTHON" -I "$HA_GROK_CLIENT" </dev/null ;; '
+        'esac',
         "xai_grok",
     ),
     "opencode:host-adapter": (
@@ -401,24 +404,64 @@ def grok_sdk_available(python: Optional[str] = None, *, force: bool = False) -> 
     return available
 
 
+def _is_python_executable(path: str) -> bool:
+    """Whether ``path`` names a Python interpreter rather than a standalone CLI."""
+    base = os.path.basename(path).lower()
+    if base == "python":
+        return True
+    return base.startswith("python") and len(base) > 6 and base[6] in "0123456789.-_"
+
+
+def _find_standalone_grok_cli(*, allow_path: bool = True) -> Optional[str]:
+    """Locate an installed standalone ``grok`` CLI executable, if present.
+
+    When ``allow_path`` is False (launch-profile mode), searches only the same
+    deterministic directories ``scripts/ops/orchestrator-profiles.py`` checks so
+    server readiness matches generated profiles instead of drifting on ``PATH``.
+    """
+    if allow_path:
+        discovered = shutil.which("grok")
+        if discovered and _is_executable(discovered):
+            return os.path.abspath(discovered)
+    candidates = [
+        Path.home() / ".local" / "bin" / "grok",
+        Path.home() / ".grok" / "bin" / "grok",
+        Path("/opt/homebrew/bin/grok"),
+        Path("/usr/local/bin/grok"),
+    ]
+    for candidate in candidates:
+        candidate_text = str(candidate)
+        if _is_executable(candidate_text):
+            return os.path.abspath(candidate_text)
+    return None
+
+
 def _resolve_grok_python(*, retry_timeout: bool = False) -> Optional[str]:
-    """Grok consult runs through cursor_sdk, not a grok CLI binary."""
+    """Resolve the standalone ``grok`` CLI first, else a ``cursor_sdk`` Python."""
     override = _configured_cli_override("grok:host-adapter")
     if override:
         expanded = os.path.expanduser(override)
         if not os.path.isabs(expanded):
             return None
         expanded = os.path.abspath(expanded)
-        if _is_executable(expanded) and grok_sdk_available(
+        if not _is_executable(expanded):
+            return None
+        if not _is_python_executable(expanded):
+            return expanded
+        if grok_sdk_available(
             expanded,
             force=retry_timeout and grok_sdk_probe_timed_out(expanded),
         ):
             return expanded
         return None
-    if orchestrator_profiles_enabled() and not direct_runner.runs_directly():
-        # Profile mode runs the interpreter baked into host.grok. Without an
-        # override the server cannot see that interpreter, so it must be named.
-        # Direct mode never uses host.grok, even if the profiles flag is set.
+    profile_mode = orchestrator_profiles_enabled() and not direct_runner.runs_directly()
+    standalone = _find_standalone_grok_cli(allow_path=not profile_mode)
+    if standalone is not None:
+        return standalone
+    if profile_mode:
+        # Profile mode with SDK fallback runs the interpreter baked into
+        # host.grok. Without a standalone grok CLI or an override, the server
+        # cannot see that interpreter, so it must be named.
         return None
     if grok_sdk_available(force=retry_timeout and grok_sdk_probe_timed_out()):
         return os.path.abspath(sys.executable)
@@ -525,8 +568,8 @@ HOST_ADAPTER_EXTENSION_NOTE = (
     "orchestrator, which the default install does not start. It serves "
     "delegate_inference and consult(effort='thorough'). An operator turns it "
     "on by running the orchestrator, setting UNITARES_HOST_ADAPTER_ENABLED=1 "
-    "and AGENT_ORCHESTRATOR_BEARER_TOKEN, putting an authenticated CLI on PATH, "
-    "and, for Grok, making cursor_sdk importable under -I."
+    "and AGENT_ORCHESTRATOR_BEARER_TOKEN, putting an authenticated CLI on PATH "
+    "(for Grok, the standalone grok CLI or cursor_sdk importable under -I)."
 )
 
 
@@ -1671,13 +1714,13 @@ async def invoke_host_adapter(
                 )
             elif orchestrator_profiles_enabled() and not direct_runner.runs_directly():
                 error = (
-                    "UNITARES_GROK_CLI must name the interpreter that runs host.grok "
-                    "when launch profiles are enabled"
+                    "grok CLI not found and UNITARES_GROK_CLI must name the "
+                    "interpreter that runs host.grok when launch profiles are enabled"
                 )
             else:
                 error = (
-                    "cursor_sdk is not importable under -I by the server Python; "
-                    "install cursor-sdk or set UNITARES_GROK_CLI to an interpreter that can"
+                    "grok CLI not found and cursor_sdk is not importable under -I by the "
+                    "server Python; install grok or cursor-sdk, or set UNITARES_GROK_CLI"
                 )
         else:
             error = f"CLI '{cli}' not found or not executable; set {override}"

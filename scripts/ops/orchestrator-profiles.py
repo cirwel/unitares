@@ -300,6 +300,14 @@ def _python_imports_cursor_sdk(python: str) -> bool:
         return False
 
 
+def _is_python_executable(path: str) -> bool:
+    """Whether ``path`` names a Python interpreter rather than a standalone CLI."""
+    base = os.path.basename(path).lower()
+    if base == "python":
+        return True
+    return base.startswith("python") and len(base) > 6 and base[6] in "0123456789.-_"
+
+
 def find_cli(name: str, override: str, home: str, *, hermes_home: str = "") -> str | None:
     """The CLI's own path (a symlink stays a symlink), or None."""
     if override:
@@ -314,6 +322,8 @@ def find_cli(name: str, override: str, home: str, *, hermes_home: str = "") -> s
             if hh.is_absolute():
                 search_dirs.append(hh / "hermes-agent" / ".hermes" / "bin")
         search_dirs.append(Path(home) / ".hermes" / "hermes-agent" / ".hermes" / "bin")
+    elif name == "grok":
+        search_dirs.append(Path(home) / ".grok" / "bin")
     search_dirs.extend((Path(home) / ".local" / "bin", Path("/opt/homebrew/bin"),
                         Path("/usr/local/bin"), Path("/usr/bin")))
     for directory in search_dirs:
@@ -412,15 +422,16 @@ def opencode_profile(*, repo_root: str, python: str, cli: str, user: str,
 
 def grok_profile(*, repo_root: str, python: str, cli: str, user: str,
                  default_model: str | None = None) -> dict[str, Any]:
-    # Grok consult uses cursor_sdk in the interpreter named by cli, which may
-    # differ from the shared profile Python. The client is launched with -I,
-    # so discovery must probe that same interpreter with -I. CURSOR_API_KEY is
-    # not inherited; a saved Grok Build login is enough when the SDK can see it.
+    # Grok consult runs the standalone `grok` CLI via the shared Python client
+    # (preferred), or falls back to cursor_sdk when `cli` is a Python
+    # interpreter (which may differ from the shared profile Python).
+    # CURSOR_API_KEY / XAI_API_KEY are not inherited.
     fixed: dict[str, str] = {}
     if default_model:
         fixed["HA_DEFAULT_MODEL"] = default_model
+    runner_python = cli if _is_python_executable(cli) else python
     return host_profile(
-        repo_root=repo_root, python=cli, client=GROK_CLIENT, cli=cli, user=user,
+        repo_root=repo_root, python=runner_python, client=GROK_CLIENT, cli=cli, user=user,
         inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"],
         fixed=fixed, prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
 
@@ -903,20 +914,30 @@ def main(argv: list[str] | None = None) -> int:
         grok_candidate = Path(os.path.expanduser(grok_override))
         if not grok_candidate.is_absolute():
             raise SystemExit(f"the grok CLI override must be an absolute path: {grok_override}")
-        grok_python = os.path.abspath(grok_candidate)
+        grok_path = os.path.abspath(grok_candidate)
+        if not _executable(Path(grok_path)):
+            found["grok"] = None
+        elif _is_python_executable(grok_path):
+            found["grok"] = grok_path if _python_imports_cursor_sdk(grok_path) else None
+        else:
+            found["grok"] = grok_path
     else:
-        grok_python = python
-    found["grok"] = grok_python if _python_imports_cursor_sdk(grok_python) else None
+        standalone_grok = find_cli("grok", "", account.pw_dir)
+        if standalone_grok is not None:
+            found["grok"] = standalone_grok
+        elif _python_imports_cursor_sdk(python):
+            found["grok"] = python
+            print(
+                "orchestrator-profiles: host.grok uses "
+                f"{python}; set UNITARES_GROK_CLI to that interpreter "
+                "before enabling launch profiles",
+                file=sys.stderr,
+            )
+        else:
+            found["grok"] = None
     if found["grok"] is None:
-        print("orchestrator-profiles: cursor_sdk not importable; host.grok omitted",
-              file=sys.stderr)
-    elif not grok_override:
-        print(
-            "orchestrator-profiles: host.grok uses "
-            f"{grok_python}; set UNITARES_GROK_CLI to that interpreter "
-            "before enabling launch profiles",
-            file=sys.stderr,
-        )
+        print("orchestrator-profiles: no grok CLI found and cursor_sdk not importable; "
+              "host.grok omitted", file=sys.stderr)
 
     roots = council_roots(args.council_root, account.pw_dir)
     if not roots:

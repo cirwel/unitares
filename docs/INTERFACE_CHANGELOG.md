@@ -1479,3 +1479,9 @@ Adds `muse:host-adapter` and `grok:host-adapter` to `consult`, `delegate_inferen
 ## 3.16.0 (2027-01-01)
 
 Adds `opencode:host-adapter` (hosted DeepSeek). `consult.thorough` may list seven hosts. An extra eligible peer can make unnamed thorough calls return `CONSULT_HOST_SELECTION_REQUIRED` or `INFERENCE_HOST_SELECTION_REQUIRED`.
+
+## 3.17.0 (2027-01-01)
+
+`consult` accepts `model` on a pinned thorough CLI `host_id`, adds optional `models` (`{host_id: model}` map) on `host_ids` calls—each restricted to the host's configured model family (`opencode:host-adapter` remains pinned to the operator's free DeepSeek model)—and adds optional `timeout_s` (5–420s per-attempt wait cap across standard, thorough, and parallel `host_ids` calls). `grok:host-adapter` supports the standalone `grok` CLI in an isolated temporary home with explicit `--deny` tool/MCP confinement (keeping `cursor_sdk` as fallback). `delegate_inference` is deprecated in favour of `consult` (staying callable for legacy SDK callers and 100k raw prompts), and `describe_inference_host`'s `invocation.recommended_tool` now recommends `consult` over deprecated lanes.
+
+Compatibility: additive on `consult` (`models` and `timeout_s` optional, `model` expanded to pinned CLI hosts; existing `host_id`/`host_ids` calls unchanged); `delegate_inference` remains registered and callable. `consult`'s `input_schema_sha256` and `surface_sha256` move; 3.x clients pinning schema hashes should re-pin.

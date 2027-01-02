@@ -105,7 +105,7 @@ edits that changed no edge.
 | `config` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/admin.py ConfigParams` | 15s | — |
 | `consult` | `src/mcp_handlers/support/consultation.py handle_consult` | `src/mcp_handlers/schemas/core.py ConsultParams` | 480s | — |
 | `dashboard` | `src/mcp_handlers/admin/dashboard.py handle_dashboard` | `src/mcp_handlers/schemas/dashboard.py DashboardParams` | 15s | — |
-| `delegate_inference` | `src/mcp_handlers/support/delegated_inference.py handle_delegate_inference` | `src/mcp_handlers/schemas/core.py DelegateInferenceParams` | 480s | — |
+| `delegate_inference` | `src/mcp_handlers/support/delegated_inference.py handle_delegate_inference` | `src/mcp_handlers/schemas/core.py DelegateInferenceParams` | 480s | deprecated→`consult` |
 | `describe_inference_host` | `src/mcp_handlers/support/model_inference.py handle_describe_inference_host` | `src/mcp_handlers/schemas/core.py DescribeInferenceHostParams` | 5s | identity=pre_onboard |
 | `describe_tool` | `src/mcp_handlers/introspection/tool_introspection.py handle_describe_tool` | `src/mcp_handlers/schemas/admin.py DescribeToolParams` | 10s | identity=pre_onboard |
 | `detect_stuck_agents` | `src/mcp_handlers/lifecycle/stuck.py handle_detect_stuck_agents` | `src/mcp_handlers/schemas/lifecycle.py DetectStuckAgentsParams` | 15s | identity=pre_onboard |

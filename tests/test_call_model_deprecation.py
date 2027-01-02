@@ -76,3 +76,16 @@ def test_consult_local_examples_are_opt_in_and_only_documentation(monkeypatch):
     assert model("off") == {}
     assert advertised_input_schema("call_model", schema)["properties"]["model"] == {"description": "Full"}
     assert "local model" in TOOL_SUMMARIES["consult"]
+
+
+def test_delegate_inference_is_deprecated_in_favour_of_consult():
+    assert "delegate_inference" in get_tool_registry()
+    assert is_tool_deprecated("delegate_inference")
+    assert get_tool_metadata("delegate_inference")["superseded_by"] == "consult"
+    block = describe_tool_deprecation_block("delegate_inference")
+    assert block is not None
+    assert block["superseded_by"] == "consult"
+    assert "consult(" in block["migration"]
+    assert "deprecated" in TOOL_SUMMARIES["delegate_inference"].lower()
+    assert "consult(" in TOOL_SUMMARIES["delegate_inference"]
+    assert "Use delegate_inference for model" not in TOOL_DESCRIPTIONS["consult"]
