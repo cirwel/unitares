@@ -120,7 +120,7 @@ record**. Privacy narrows the first.
   Malformed output remains a failure; an exit code of zero alone does not
   establish a complete answer or trigger peer failover.
 - **The hosts file can stop the two HTTP hosts.** With `enabled: false` on
-  `hf:router` or `ollama:local`, `consult` and `call_model` do not use it, by any
+  `hf:router` or `ollama:local`, `consult` does not use it, by any
   route, and discovery shows it unavailable. If the file does not load,
   `hf:router` and a configured endpoint that classifies external are refused,
   because the server cannot tell whether they were switched off. The local reviewer and other internal local callers do not read this

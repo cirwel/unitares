@@ -718,8 +718,8 @@ def host_for_routed_provider(provider: str) -> dict[str, Any]:
         privacy_class="unknown",
         cost_class="unknown",
         implementation_status="unregistered",
-        # This branch only runs on a provider call_model already routed, so it is
+        # This branch only runs on a provider consult already routed, so it is
         # reachable by construction even though the catalog does not list it.
-        accepts_host_id_from=["call_model"],
+        accepts_host_id_from=["consult"],
         notes="Provider was routed but is not registered in the inference host catalog.",
     ).to_dict()

@@ -241,9 +241,10 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     delegate_requirement = get_call_identity_requirement("delegate_inference", {})
     consult_requirement = get_call_identity_requirement("consult", {})
     gate: Dict[str, Any] = {
-        # Preserve the original scalar fields for older clients while exposing
-        # the complete per-tool map for hosts routed outside call_model.
-        "tool": "call_model",
+        # Point the scalar at consult now that call_model is pruned (4.0.0),
+        # while keeping tool_authoritative=False and recommended_tool for
+        # per-host routing clarity.
+        "tool": "consult",
         # Says out loud what the scalar above is: a frozen default, not a
         # routing answer. Without this a caller cannot tell the two apart.
         "tool_authoritative": False,
@@ -476,7 +477,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                 "workflow": [
                     "1. Install: pip install openai",
                     "2. Restart MCP server",
-                    "3. Retry call_model tool"
+                    "3. Retry consult tool"
                 ]
             }
         )
@@ -653,7 +654,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                         "1. Get free token: https://huggingface.co/settings/tokens",
                         "2. Set: export HF_TOKEN=your_token",
                         "3. Restart MCP server",
-                        "4. Retry call_model tool"
+                        "4. Retry consult tool"
                     ]
                 }
             )
@@ -741,7 +742,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                         "workflow": [
                             "1. Install & run Ollama: ollama serve (recommended - free, local)",
                             "2. Or get HF token: https://huggingface.co/settings/tokens",
-                            "3. Retry call_model tool"
+                            "3. Retry consult tool"
                         ]
                     }
                 )

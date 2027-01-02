@@ -57,3 +57,40 @@ def test_internal_search_handler_still_importable_for_the_router():
     from src.mcp_handlers.knowledge.handlers import handle_search_knowledge_graph
 
     assert callable(handle_search_knowledge_graph)
+
+
+import json
+import pytest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retired_name", "expected_target"),
+    [
+        ("search_knowledge_graph", "knowledge"),
+        ("call_model", "consult"),
+    ],
+)
+async def test_describe_tool_refuses_retired_names(retired_name, expected_target):
+    from src.mcp_handlers.introspection.tool_introspection import handle_describe_tool
+
+    result = await handle_describe_tool({"tool_name": retired_name})
+    payload = json.loads(result[0].text)
+    assert payload.get("success") is False
+    assert payload.get("error_code") == "TOOL_NOT_FOUND"
+    assert expected_target in str(payload.get("recovery") or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired_name", RETIRED)
+async def test_use_tool_and_dispatch_refuse_retired_names(retired_name):
+    from src.mcp_handlers import dispatch_tool
+    from src.mcp_handlers.introspection.tool_introspection import handle_use_tool
+
+    use_res = await handle_use_tool({"tool_name": retired_name, "arguments": {}})
+    use_payload = json.loads(use_res[0].text)
+    assert use_payload.get("success") is False
+
+    disp_res = await dispatch_tool(retired_name, {})
+    disp_payload = json.loads(disp_res[0].text)
+    assert disp_payload.get("success") is False

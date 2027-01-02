@@ -296,9 +296,10 @@ class TestInvocationRoutingDisclosure:
 
     @pytest.mark.asyncio
     async def test_describe_recommends_consult_for_host_adapters(self):
-        """With delegate_inference deprecated in favour of consult, discovery
-        recommends consult for every CLI host adapter while keeping the frozen
-        legacy `invocation.tool` scalar untouched."""
+        """With call_model pruned (4.0.0) and delegate_inference deprecated in
+        favour of consult, discovery points both `invocation.recommended_tool`
+        and `invocation.tool` at consult while keeping `tool_authoritative`
+        explicitly false."""
         from src.mcp_handlers.support.model_inference import handle_describe_inference_host
 
         for host_id in ("codex:host-adapter", "claude:host-adapter"):
@@ -306,8 +307,7 @@ class TestInvocationRoutingDisclosure:
             parsed = _parse_text_content(result)
 
             assert parsed["invocation"]["recommended_tool"] == "consult", host_id
-            # The legacy scalar is preserved verbatim, and labelled.
-            assert parsed["invocation"]["tool"] == "call_model", host_id
+            assert parsed["invocation"]["tool"] == "consult", host_id
             assert parsed["invocation"]["tool_authoritative"] is False, host_id
 
     @pytest.mark.asyncio
