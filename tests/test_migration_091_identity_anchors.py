@@ -4468,3 +4468,116 @@ async def test_session_cache_get_redis_only_guards_hung_redis_with_timeout():
     hung_client.get = _hang_get
     with patch("src.cache.session_cache.get_redis", AsyncMock(return_value=hung_client)):
         assert await sc.get_redis_only("hung-read", timeout=0.05) is None
+
+
+@pytest.mark.asyncio
+async def test_live_pg_unhealable_fallback_evicts_under_refresh_activity_false(monkeypatch):
+    """Codex [P1] (74dd1f73c): under strict centralized middleware
+    (refresh_activity=False), a cold-process unhealable failed-rebind fallback
+    (prior_pg_agent_uuid=None) MUST fail closed on Call 1 with zero PG writes
+    AND evict the unhealable local fallback so Call 2 cleanly resolves PG's
+    live owner instead of locking out retries for SESSION_TTL."""
+    from datetime import datetime, timedelta, timezone
+    from src.cache.session_cache import (
+        _fallback_cache,
+        _observed_pg_rows,
+        bind_in_memory_fallback,
+        get_in_memory_fallback,
+    )
+    from src.mcp_handlers.identity import resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+
+    sk = f"mcp-unhealable-mw-{uuid.uuid4().hex[:8]}"
+    owner_a = str(uuid.uuid4())
+    owner_b = str(uuid.uuid4())
+    exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            assert await backend.upsert_session_binding(sk, owner_a, expires_at=exp) == "inserted"
+            # Seed cold-process failed rebind for B with NO prior PG coords.
+            bind_in_memory_fallback(
+                sk,
+                owner_b,
+                pg_write_failed=True,
+                prior_pg_snapshot=(None, None),
+            )
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(shared, "_session_identities", {}):
+                # Call 1 (middleware path: refresh_activity=False): fails closed
+                # without mutating PG, AND evicts the unhealable local fallback.
+                res1 = await resolution.resolve_session_identity(
+                    sk, resume=True, refresh_activity=False,
+                )
+                assert res1.get("resume_failed") is True
+                assert res1.get("reason") == "pg_lookup_exception"
+                assert get_in_memory_fallback(sk) is None
+                pg_after_1 = await backend.get_session_binding(sk)
+                assert pg_after_1 is not None and str(pg_after_1["agent_uuid"]) == owner_a
+
+                # Call 2 (still refresh_activity=False): cleanly resolves PG owner A!
+                res2 = await resolution.resolve_session_identity(
+                    sk, resume=True, refresh_activity=False,
+                )
+                assert not res2.get("resume_failed"), res2
+                assert res2["agent_uuid"] == owner_a
+        finally:
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+
+
+@pytest.mark.asyncio
+async def test_session_cache_redis_methods_guard_hung_redis_with_timeout(monkeypatch):
+    """Grok [P2] (74dd1f73c): every Redis await in SessionCache (bind, get,
+    unbind, get_by_agent_id, health_check) is guarded with asyncio.wait_for."""
+    import asyncio
+    from src.cache import session_cache
+    from src.cache.session_cache import SessionCache, _fallback_cache
+
+    monkeypatch.setattr(session_cache, "_REDIS_OP_TIMEOUT", 0.05)
+    monkeypatch.setattr(session_cache, "_REDIS_SCAN_TIMEOUT", 0.05)
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "0")
+
+    sc = SessionCache()
+    _fallback_cache.clear()
+
+    async def _hang(*_args, **_kwargs):
+        await asyncio.sleep(5.0)
+
+    hung_client = MagicMock()
+    hung_client.get = _hang
+    hung_client.setex = _hang
+    hung_client.delete = _hang
+    hung_client.scan = _hang
+    hung_client.ping = _hang
+
+    try:
+        # Hung get_redis() falls back cleanly across all 5 methods.
+        with patch("src.cache.session_cache.get_redis", side_effect=_hang):
+            assert await sc.bind("sk-hang", "agent-1") is True
+            assert (await sc.get("sk-hang"))["agent_id"] == "agent-1"
+            assert await sc.get_by_agent_id("agent-1") == "sk-hang"
+            hc = await sc.health_check()
+            assert hc["backend"] == "memory"
+            assert await sc.unbind("sk-hang") is True
+
+        # Hung redis command calls also bound cleanly within timeout.
+        with patch("src.cache.session_cache.get_redis", AsyncMock(return_value=hung_client)):
+            assert await sc.bind("sk-cmd-hang", "agent-2") is True
+            assert (await sc.get("sk-cmd-hang"))["agent_id"] == "agent-2"
+            assert await sc.get_by_agent_id("agent-2") == "sk-cmd-hang"
+            hc2 = await sc.health_check()
+            assert hc2["backend"] == "redis"
+            assert hc2["status"] == "error"
+            assert await sc.unbind("sk-cmd-hang") is True
+    finally:
+        _fallback_cache.clear()

@@ -2174,12 +2174,17 @@ async def resolve_session_identity(
                     from src.cache.session_cache import reconcile_pg_binding_with_fallback
                     # Always inspect read-only first (heal=False) so fingerprint
                     # checks and caller-proof admission complete BEFORE any
-                    # durable PostgreSQL recovery write runs.
+                    # durable PostgreSQL recovery write runs. Keep
+                    # allow_evict_unhealable=True even when refresh_activity=False:
+                    # evicting a permanently un-healable cold-process local
+                    # fallback performs zero PG writes, still fails closed on
+                    # this call (pg_lookup_exception), and prevents a 24h
+                    # lockout under strict centralized middleware where
+                    # admission never runs after a failed lookup.
                     reconciled_binding, pg_source = await reconcile_pg_binding_with_fallback(
                         session_key,
                         pg_binding,
                         heal=False,
-                        allow_evict_unhealable=refresh_activity,
                     )
                     if pg_source == "pg_lookup_exception":
                         pg_binding = None

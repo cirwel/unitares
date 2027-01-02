@@ -1,8 +1,11 @@
 # UNITARES Governance — Docker Compose
 #
-# One-command quickstart for local evaluation:
+# One-command fresh quickstart for local evaluation:
 #
 #   docker compose up
+#
+# Upgrading an existing pre-cutover Redis stack: use `./scripts/unitares update`
+# (applies migrations and migrates/retires legacy Redis state before starting).
 #
 # Then point an MCP client at http://localhost:8767/mcp/ and call start_session().
 #

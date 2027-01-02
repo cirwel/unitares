@@ -23,6 +23,8 @@ logger = get_logger(__name__)
 
 _SESSION_UNBOUND_TOMBSTONE_UUID = "00000000-0000-0000-0000-000000000000"
 _REDIS_TOMBSTONE_SCRUB_TIMEOUT = 0.25
+_REDIS_OP_TIMEOUT = 1.0
+_REDIS_SCAN_TIMEOUT = 2.0
 
 _PG_SESSION_OP_TIMEOUT = 2.0
 # Callers such as src/mcp_handlers/identity/handlers.py:729 wrap
@@ -779,13 +781,17 @@ class SessionCache:
             "bind_count": 1,
         }
 
-        # Try Redis first
-        redis = await get_redis()
+        # Try Redis first (guard every Redis await with asyncio.wait_for)
+        try:
+            redis = await asyncio.wait_for(get_redis(), timeout=_REDIS_OP_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Redis bind connection failed ({type(e).__name__})")
+            redis = None
         if redis is not None:
             try:
                 key = f"{SESSION_PREFIX}{session_id}"
                 # Check if already bound (increment bind_count)
-                existing = await redis.get(key)
+                existing = await asyncio.wait_for(redis.get(key), timeout=_REDIS_OP_TIMEOUT)
                 if existing:
                     try:
                         existing_data = json.loads(existing)
@@ -793,7 +799,10 @@ class SessionCache:
                     except (json.JSONDecodeError, TypeError):
                         pass
                 from config.governance_config import GovernanceConfig
-                await redis.setex(key, GovernanceConfig.SESSION_TTL_SECONDS, json.dumps(data))
+                await asyncio.wait_for(
+                    redis.setex(key, GovernanceConfig.SESSION_TTL_SECONDS, json.dumps(data)),
+                    timeout=_REDIS_OP_TIMEOUT,
+                )
                 # Also update in-memory cache without erasing failed-PG-rebind metadata
                 _fallback_cache[session_id] = _merge_pg_write_failed_meta(
                     session_id,
@@ -983,12 +992,17 @@ class SessionCache:
                     return None
                 return _format_pg_binding_for_cache(effective)
 
-        # Try Redis (primary in rollback mode; rolling-upgrade read-through when PG is primary)
-        redis = await get_redis()
+        # Try Redis (primary in rollback mode; rolling-upgrade read-through when PG is primary;
+        # guard every Redis await with asyncio.wait_for)
+        try:
+            redis = await asyncio.wait_for(get_redis(), timeout=_REDIS_OP_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Redis get connection failed ({type(e).__name__})")
+            redis = None
         if redis is not None:
             try:
                 key = f"{SESSION_PREFIX}{session_id}"
-                data = await redis.get(key)
+                data = await asyncio.wait_for(redis.get(key), timeout=_REDIS_OP_TIMEOUT)
                 if data:
                     result = json.loads(data)
                     if pg_primary:
@@ -1125,12 +1139,16 @@ class SessionCache:
                 ):
                     removed = True
 
-        # Best-effort remove from optional Redis cache
-        redis = await get_redis()
+        # Best-effort remove from optional Redis cache (bounded by asyncio.wait_for)
+        try:
+            redis = await asyncio.wait_for(get_redis(), timeout=_REDIS_OP_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Redis unbind connection failed ({type(e).__name__})")
+            redis = None
         if redis is not None:
             try:
                 key = f"{SESSION_PREFIX}{session_id}"
-                result = await redis.delete(key)
+                result = await asyncio.wait_for(redis.delete(key), timeout=_REDIS_OP_TIMEOUT)
                 if result > 0:
                     removed = True
             except Exception as e:
@@ -1158,17 +1176,24 @@ class SessionCache:
         Returns:
             Session ID if found, None otherwise
         """
-        # Try Redis first (using SCAN to avoid blocking)
-        redis = await get_redis()
+        # Try Redis first (using SCAN to avoid blocking; bounded by asyncio.wait_for)
+        try:
+            redis = await asyncio.wait_for(get_redis(), timeout=_REDIS_OP_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Redis reverse lookup connection failed ({type(e).__name__})")
+            redis = None
         if redis is not None:
             try:
                 cursor = 0
                 while True:
-                    cursor, keys = await redis.scan(
-                        cursor, match=f"{SESSION_PREFIX}*", count=100
+                    cursor, keys = await asyncio.wait_for(
+                        redis.scan(cursor, match=f"{SESSION_PREFIX}*", count=100),
+                        timeout=_REDIS_SCAN_TIMEOUT,
                     )
                     for key in keys:
-                        data = await redis.get(key)
+                        data = await asyncio.wait_for(
+                            redis.get(key), timeout=_REDIS_OP_TIMEOUT
+                        )
                         if data:
                             try:
                                 parsed = json.loads(data)
@@ -1195,16 +1220,21 @@ class SessionCache:
         Returns:
             Dict with backend, status, and stats
         """
-        redis = await get_redis()
+        try:
+            redis = await asyncio.wait_for(get_redis(), timeout=_REDIS_OP_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Redis health check connection failed ({type(e).__name__})")
+            redis = None
         if redis is not None:
             try:
-                await redis.ping()
+                await asyncio.wait_for(redis.ping(), timeout=_REDIS_OP_TIMEOUT)
                 # Count session keys
                 cursor = 0
                 count = 0
                 while True:
-                    cursor, keys = await redis.scan(
-                        cursor, match=f"{SESSION_PREFIX}*", count=100
+                    cursor, keys = await asyncio.wait_for(
+                        redis.scan(cursor, match=f"{SESSION_PREFIX}*", count=100),
+                        timeout=_REDIS_SCAN_TIMEOUT,
                     )
                     count += len(keys)
                     if cursor == 0:

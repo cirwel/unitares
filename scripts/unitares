@@ -1196,13 +1196,28 @@ cmd_start() {
             fi
         fi
     fi
+    if [ "$pre_apply_dis_rc" -eq 0 ]; then
+        local pre_redis_cfg_rc=0
+        _redis_endpoint_configured || pre_redis_cfg_rc=$?
+        if [ "$pre_redis_cfg_rc" -eq 1 ]; then
+            echo "error: UNITARES_SESSION_MIRROR_APPLY=0 (Redis-primary rollback) requires Redis to be configured." >&2
+            echo "       Set REDIS_URL=redis://redis:6379/0 (or an external REDIS_URL / REDIS_SENTINEL_HOSTS)" >&2
+            echo "       alongside UNITARES_SESSION_MIRROR_APPLY=0, or remove UNITARES_SESSION_MIRROR_APPLY=0" >&2
+            echo "       to run in PostgreSQL-primary mode." >&2
+            return 1
+        elif [ "$pre_redis_cfg_rc" -ne 0 ]; then
+            echo "error: could not determine effective governance-mcp Redis endpoint settings from 'docker compose config --format json'; refusing to start." >&2
+            return 1
+        fi
+    fi
     if [ "$pre_apply_dis_rc" -eq 1 ] && [ "$is_fresh_stack" -eq 0 ]; then
         if [ "$has_unretired_legacy_redis" -eq 1 ]; then
             echo "error: unretired legacy Redis container or storage detected while optional Redis is detached." >&2
             echo "       Refusing to start governance-mcp in PostgreSQL-primary mode before migrating/retiring legacy Redis state." >&2
             echo "       Run './scripts/unitares update' (recommended) to migrate and cleanly retire Redis," >&2
             echo "       or manually quiesce writers, run scripts/migration/migrate_redis_to_postgres.py --delete-migrated" >&2
-            echo "       and remove the legacy redis container/volume, or opt back in with REDIS_URL / UNITARES_SESSION_MIRROR_APPLY=0." >&2
+            echo "       and remove the legacy redis container/volume, or roll back to Redis-primary with" >&2
+            echo "       REDIS_URL=redis://redis:6379/0 and UNITARES_SESSION_MIRROR_APPLY=0." >&2
             return 1
         elif [ "$pre_redis_opt_rc" -eq 0 ]; then
             # Pre-existing stack starting in PG-primary mode WITH optional Redis
@@ -1216,13 +1231,23 @@ cmd_start() {
                 echo "error: PostgreSQL has not been reconciled from Redis for PG-primary sessions (core.runtime_state session_primary_mode != 'postgres_reconciled')." >&2
                 echo "       Refusing to start governance-mcp with Redis attached before reconciliation." >&2
                 echo "       Run './scripts/unitares update' (recommended), or quiesce writers and run" >&2
-                echo "       scripts/migration/migrate_redis_to_postgres.py, or set UNITARES_SESSION_MIRROR_APPLY=0" >&2
-                echo "       for Redis-primary rollback." >&2
+                echo "       scripts/migration/migrate_redis_to_postgres.py, or set REDIS_URL=redis://redis:6379/0" >&2
+                echo "       with UNITARES_SESSION_MIRROR_APPLY=0 for Redis-primary rollback." >&2
                 return 1
             fi
         fi
     fi
-    _compose up -d --wait "$@" || return $?
+    local local_redis_profile_rc=0
+    _compose_uses_local_redis_service || local_redis_profile_rc=$?
+    if [ "$local_redis_profile_rc" -gt 1 ]; then
+        echo "error: could not determine whether governance-mcp targets the Compose redis service from 'docker compose config --format json'; refusing to start." >&2
+        return 1
+    fi
+    if [ "$local_redis_profile_rc" -eq 0 ]; then
+        _compose --profile redis up -d --wait "$@" || return $?
+    else
+        _compose up -d --wait "$@" || return $?
+    fi
     local has_age="" has_age_preload=""
     if has_age=$(_db_has_age_extension) && [ "$has_age" = "f" ] \
         && has_age_preload=$(_db_has_age_preload) && [ "$has_age_preload" = "f" ]; then
@@ -2867,6 +2892,126 @@ sys.exit(1)
     return "$py_rc"
 }
 
+_redis_endpoint_configured() {
+    # Returns:
+    #   0 -> governance-mcp has Redis actually enabled (matches src/cache/redis_client.py:
+    #        explicit truthy REDIS_ENABLED, or non-empty REDIS_URL/REDIS_SENTINEL_HOSTS
+    #        without falsy REDIS_ENABLED)
+    #   1 -> Redis is disabled/unconfigured inside governance-mcp
+    #   2 -> could not resolve effective governance-mcp environment (fail closed)
+    local compose_json py_rc=0
+    if ! compose_json=$(_compose config --format json 2>/dev/null); then
+        return 2
+    fi
+    printf '%s' "$compose_json" | python3 -c '
+import json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+services = data.get("services")
+if not isinstance(services, dict):
+    sys.exit(2)
+svc = services.get("governance-mcp")
+if not isinstance(svc, dict):
+    sys.exit(2)
+
+raw_env = svc.get("environment")
+env: dict[str, str] = {}
+if raw_env is None:
+    pass
+elif isinstance(raw_env, dict):
+    for k, v in raw_env.items():
+        if isinstance(k, str):
+            env[k] = "" if v is None else str(v)
+elif isinstance(raw_env, list):
+    for item in raw_env:
+        if not isinstance(item, str):
+            continue
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+        else:
+            env[item] = ""
+else:
+    sys.exit(2)
+
+raw_enabled = env.get("REDIS_ENABLED", "").strip().lower()
+if raw_enabled:
+    sys.exit(1 if raw_enabled in ("0", "false", "no", "off") else 0)
+if env.get("REDIS_URL", "").strip() or env.get("REDIS_SENTINEL_HOSTS", "").strip():
+    sys.exit(0)
+sys.exit(1)
+' || py_rc=$?
+    return "$py_rc"
+}
+
+_compose_uses_local_redis_service() {
+    # Returns:
+    #   0 -> governance-mcp enables Redis AND REDIS_URL targets the Compose
+    #        `redis` service (so `docker compose --profile redis up` is required)
+    #   1 -> Compose `redis` profile is not needed (Redis disabled or external URL)
+    #   2 -> could not resolve effective governance-mcp environment (fail closed)
+    local compose_json py_rc=0
+    if ! compose_json=$(_compose config --format json 2>/dev/null); then
+        return 2
+    fi
+    printf '%s' "$compose_json" | python3 -c '
+import json, sys
+from urllib.parse import urlparse
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+services = data.get("services")
+if not isinstance(services, dict):
+    sys.exit(2)
+svc = services.get("governance-mcp")
+if not isinstance(svc, dict):
+    sys.exit(2)
+
+raw_env = svc.get("environment")
+env: dict[str, str] = {}
+if raw_env is None:
+    pass
+elif isinstance(raw_env, dict):
+    for k, v in raw_env.items():
+        if isinstance(k, str):
+            env[k] = "" if v is None else str(v)
+elif isinstance(raw_env, list):
+    for item in raw_env:
+        if not isinstance(item, str):
+            continue
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+        else:
+            env[item] = ""
+else:
+    sys.exit(2)
+
+raw_enabled = env.get("REDIS_ENABLED", "").strip().lower()
+if raw_enabled in ("0", "false", "no", "off"):
+    sys.exit(1)
+url = env.get("REDIS_URL", "").strip()
+if url:
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        sys.exit(1)
+    if (parsed.hostname or "").lower() == "redis":
+        sys.exit(0)
+sys.exit(1)
+' || py_rc=$?
+    return "$py_rc"
+}
+
 _session_mirror_apply_disabled() {
     # Returns:
     #   0 -> UNITARES_SESSION_MIRROR_APPLY is explicitly disabled (0/false/no/off)
@@ -3067,16 +3212,31 @@ _build_and_start_updated_stack() {
     # upgraded container launches) can cleanly revert Phase-1 PG copies and
     # roll back to the prior Redis-backed release. Only after the build
     # succeeds do we trip the point-of-no-return fence and launch containers
-    # with '--no-build --wait'.
+    # with '--no-build --wait'. Attach '--profile redis' whenever effective
+    # governance-mcp REDIS_URL targets the Compose `redis` service.
+    local local_redis_profile_rc=0
+    _compose_uses_local_redis_service || local_redis_profile_rc=$?
+    if [ "$local_redis_profile_rc" -gt 1 ]; then
+        echo "error: could not determine whether governance-mcp targets the Compose redis service from 'docker compose config --format json'; refusing to start updated stack." >&2
+        return 1
+    fi
     if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" = "1" ] || [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
         if ! _compose build; then
             return 1
         fi
         _mark_legacy_redis_cutover_started
-        _compose up -d --no-build --wait
+        if [ "$local_redis_profile_rc" -eq 0 ]; then
+            _compose --profile redis up -d --no-build --wait
+        else
+            _compose up -d --no-build --wait
+        fi
         return $?
     fi
-    _compose up -d --build --wait
+    if [ "$local_redis_profile_rc" -eq 0 ]; then
+        _compose --profile redis up -d --build --wait
+    else
+        _compose up -d --build --wait
+    fi
 }
 
 _refuse_legacy_redis_rollback() {
@@ -3599,8 +3759,22 @@ _migrate_legacy_redis_state() {
         local apply_dis_rc=0
         _session_mirror_apply_disabled || apply_dis_rc=$?
         if [ "$apply_dis_rc" -eq 0 ]; then
-            # Staying Redis-primary (UNITARES_SESSION_MIRROR_APPLY=0): invalidate
-            # PostgreSQL reconciliation marker + host stamps so restoring
+            local redis_cfg_rc=0
+            _redis_endpoint_configured || redis_cfg_rc=$?
+            if [ "$redis_cfg_rc" -eq 1 ]; then
+                LEGACY_REDIS_MIGRATION_FAILED=1
+                echo "error: UNITARES_SESSION_MIRROR_APPLY=0 (Redis-primary rollback) requires Redis to be configured." >&2
+                echo "       Set REDIS_URL=redis://redis:6379/0 (or an external REDIS_URL / REDIS_SENTINEL_HOSTS)" >&2
+                echo "       alongside UNITARES_SESSION_MIRROR_APPLY=0, or remove UNITARES_SESSION_MIRROR_APPLY=0" >&2
+                echo "       to migrate into PostgreSQL-primary mode." >&2
+                return 1
+            elif [ "$redis_cfg_rc" -ne 0 ]; then
+                LEGACY_REDIS_MIGRATION_FAILED=1
+                echo "error: could not determine effective governance-mcp Redis endpoint settings from 'docker compose config --format json'; refusing to skip legacy Redis reconciliation." >&2
+                return 1
+            fi
+            # Staying Redis-primary (UNITARES_SESSION_MIRROR_APPLY=0 + Redis configured):
+            # invalidate PostgreSQL reconciliation marker + host stamps so restoring
             # PostgreSQL-primary later re-reconciles Redis -> PG.
             _db_clear_pg_primary_reconciled || :
             rm -f "$(_legacy_redis_retired_stamp_file)" "$pg_reconciled_stamp"

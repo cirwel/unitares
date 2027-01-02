@@ -2026,6 +2026,8 @@ _REDIS_HELPER_SED = (
     "/^_recover_same_target_migration_failure()/,/^}/p;"
     "/^_rollback_code()/,/^}/p;"
     "/^_redis_is_opted_in()/,/^}/p;"
+    "/^_redis_endpoint_configured()/,/^}/p;"
+    "/^_compose_uses_local_redis_service()/,/^}/p;"
     "/^_session_mirror_apply_disabled()/,/^}/p;"
     "/^_compose_effective_redis_env()/,/^}/p;"
     "/^_legacy_redis_pending_prune_file()/,/^}/p;"
@@ -2904,7 +2906,7 @@ _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
     optin_cfgs = [
         (True, {"services": {"governance-mcp": {"environment": {"REDIS_URL": "redis://redis:6379/0", "REDIS_ENABLED": ""}}}}),
         (True, {"services": {"governance-mcp": {"environment": ["REDIS_SENTINEL_HOSTS=s1:26379,s2:26379", "REDIS_ENABLED="]}}}),
-        (False, {"services": {"governance-mcp": {"environment": {"UNITARES_SESSION_MIRROR_APPLY": "0"}}}}),
+        (False, {"services": {"governance-mcp": {"environment": {"UNITARES_SESSION_MIRROR_APPLY": "0", "REDIS_URL": "redis://redis:6379/0"}}}}),
     ]
     for idx, (needs_stamp, cfg) in enumerate(optin_cfgs):
         cfg_json = json.dumps(cfg, separators=(",", ":"))
@@ -4184,6 +4186,7 @@ _compose() {{
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         "build governance-mcp") return 0 ;;
         "build") return 0 ;;
+        "--profile redis up -d --no-build --wait") return 1 ;;
         "up -d --no-build --wait") return 1 ;;
         run*migrate_redis_to_postgres.py*)
             printf '{{"total_scanned":1,"total_migrated":0,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
@@ -4209,7 +4212,7 @@ fi
     assert "REFUSING automatic code rollback" in out.stderr
     calls = log.read_text(encoding="utf-8")
     assert "\nbuild\n" in f"\n{calls}"
-    assert "up -d --no-build --wait" in calls
+    assert "--profile redis up -d --no-build --wait" in calls
     assert "stop governance-mcp lease-plane" in calls
     assert "GIT_CALLED" not in calls
 
@@ -4287,7 +4290,7 @@ UP_DONE=0
 PG_MARKER="absent"
 _compose() {{
     case "$*" in
-        "up -d --wait"*) UP_DONE=1; return 0 ;;
+        "--profile redis up -d --wait"*|"up -d --wait"*) UP_DONE=1; return 0 ;;
         "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
         "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
         "exec -T postgres-age psql "*"INSERT INTO core.runtime_state"*) PG_MARKER="postgres_reconciled"; return 0 ;;
@@ -4517,7 +4520,7 @@ _compose() {{
         "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
         "--profile redis ps -a --services") printf 'governance-mcp\\nredis\\n'; return 0 ;;
         "up -d --wait postgres-age") return 0 ;;
-        "up -d --wait"*) return 0 ;;
+        "--profile redis up -d --wait"*|"up -d --wait"*) return 0 ;;
         "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
     esac
     return 0
@@ -4537,8 +4540,9 @@ echo "ALLOWED_RC=$?"
     assert "not been reconciled from Redis" in r2.stderr
     refused_calls = log_refused.read_text(encoding="utf-8").splitlines()
     assert "up -d --wait postgres-age" in refused_calls
+    assert "--profile redis up -d --wait" not in refused_calls
     assert "up -d --wait" not in refused_calls
-    assert "up -d --wait" in log_allowed.read_text(encoding="utf-8").splitlines()
+    assert "--profile redis up -d --wait" in log_allowed.read_text(encoding="utf-8").splitlines()
 
     # 3. Pre-start rollback with reconciled_marker_written=true + overwritten_conflicts>0:
     #    LEGACY_REDIS_ROLLBACK_BLOCKED stays 0 before compose up AND _revert_legacy_redis_migration
@@ -7272,3 +7276,149 @@ _rollback_code "{repo}" v1.0.0 "{v1_sha}" v2.0.0
     assert "Rolling the code back to v1.0.0" in res_c.stderr
     assert head_c == v1_sha
     assert "compose up -d --build --wait" in trace_c
+
+
+def test_apply_zero_without_redis_fails_closed_and_local_redis_url_attaches_profile(tmp_path):
+    """Grok [P1] #2 + [P2] #6 (74dd1f73c):
+    1. UNITARES_SESSION_MIRROR_APPLY=0 WITHOUT Redis configured (empty REDIS_URL
+       and REDIS_SENTINEL_HOSTS) MUST fail closed in both cmd_start and
+       _migrate_legacy_redis_state rather than starting degraded-local.
+    2. REDIS_URL=redis://redis:6379/0 (even with COMPOSE_PROFILES unset)
+       automatically passes `--profile redis` in cmd_start and
+       _build_and_start_updated_stack so the Compose redis container starts.
+    3. External REDIS_URL=redis://external-redis:6379/0 does NOT pass
+       `--profile redis`."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_r48\n")
+
+    apply0_no_redis_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    local_redis_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    external_redis_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://external-redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    empty_vol_cfg = json.dumps(
+        {"name": "unitares_r48", "services": {"redis": {}}, "volumes": {}},
+        separators=(",", ":"),
+    )
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+
+    state_dir = tmp_path / "state"
+    log_bad = tmp_path / "bad.log"
+    log_local = tmp_path / "local.log"
+    log_ext = tmp_path / "ext.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS COMPOSE_PROFILES UNITARES_SESSION_MIRROR_APPLY
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+
+# 1. APPLY=0 without Redis configured -> fails closed in cmd_start & _migrate_legacy_redis_state!
+CUR_CFG='{apply0_no_redis_cfg}'
+CUR_LOG="{log_bad}"
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "config --format json") printf '%s\\n' "$CUR_CFG"; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start 2>"{tmp_path}/r48_start_err.txt"
+echo "START_BAD_RC=$?"
+_migrate_legacy_redis_state 2>"{tmp_path}/r48_mig_err.txt"
+echo "MIG_BAD_RC=$?"
+
+# 2. APPLY=0 + REDIS_URL=redis://redis:6379/0 (COMPOSE_PROFILES unset) -> passes --profile redis!
+CUR_CFG='{local_redis_cfg}'
+CUR_LOG="{log_local}"
+cmd_start
+echo "START_LOCAL_RC=$?"
+_build_and_start_updated_stack
+echo "BUILD_LOCAL_RC=$?"
+
+# 3. APPLY=0 + external REDIS_URL -> does NOT pass --profile redis!
+CUR_CFG='{external_redis_cfg}'
+CUR_LOG="{log_ext}"
+cmd_start
+echo "START_EXT_RC=$?"
+_build_and_start_updated_stack
+echo "BUILD_EXT_RC=$?"
+'''
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    assert "START_BAD_RC=1" in res.stdout
+    assert "MIG_BAD_RC=1" in res.stdout
+    assert "START_LOCAL_RC=0" in res.stdout
+    assert "BUILD_LOCAL_RC=0" in res.stdout
+    assert "START_EXT_RC=0" in res.stdout
+    assert "BUILD_EXT_RC=0" in res.stdout
+
+    # No compose up when APPLY=0 lacks Redis, and clear error messages emitted.
+    bad_calls = log_bad.read_text(encoding="utf-8")
+    assert "up -d" not in bad_calls
+    assert "requires Redis to be configured" in (tmp_path / "r48_start_err.txt").read_text(encoding="utf-8")
+    assert "requires Redis to be configured" in (tmp_path / "r48_mig_err.txt").read_text(encoding="utf-8")
+
+    # Local Compose redis URL passes --profile redis on both start and update.
+    local_lines = log_local.read_text(encoding="utf-8").splitlines()
+    assert "--profile redis up -d --wait" in local_lines
+    assert "--profile redis up -d --build --wait" in local_lines
+
+    # External Redis URL skips --profile redis.
+    ext_lines = log_ext.read_text(encoding="utf-8").splitlines()
+    assert "up -d --wait" in ext_lines
+    assert "up -d --build --wait" in ext_lines
+    assert not any(line.startswith("--profile redis up ") for line in ext_lines)

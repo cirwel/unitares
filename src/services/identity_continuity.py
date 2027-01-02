@@ -141,7 +141,10 @@ def _apply_migration_091_warning(status: Dict[str, Any], missing_091: list[str])
     missing_csv = ", ".join(missing_091)
     msg = (
         f"PostgreSQL migration 091_identity_anchors.sql is not applied "
-        f"(missing {missing_csv}); apply db/postgres/migrations/091_identity_anchors.sql."
+        f"(missing {missing_csv}); apply db/postgres/migrations/091_identity_anchors.sql. "
+        f"If upgrading from a pre-cutover Redis-primary stack, stop writers and run "
+        f"'./scripts/unitares update' (Docker Compose) or apply 091_identity_anchors.sql "
+        f"and run scripts/migration/migrate_redis_to_postgres.py."
     )
     status["status"] = "warning"
     status["reason"] = "migration_091_missing"
