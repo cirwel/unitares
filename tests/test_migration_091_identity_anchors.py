@@ -4561,14 +4561,17 @@ async def test_session_cache_redis_methods_guard_hung_redis_with_timeout(monkeyp
     hung_client.ping = _hang
 
     try:
-        # Hung get_redis() falls back cleanly across all 5 methods.
+        # Hung get_redis() falls back cleanly across all 5 methods; under APPLY=0
+        # rollback, unbind() evicts local fallback but fails closed (False) because
+        # authoritative Redis deletion timed out.
         with patch("src.cache.session_cache.get_redis", side_effect=_hang):
             assert await sc.bind("sk-hang", "agent-1") is True
             assert (await sc.get("sk-hang"))["agent_id"] == "agent-1"
             assert await sc.get_by_agent_id("agent-1") == "sk-hang"
             hc = await sc.health_check()
             assert hc["backend"] == "memory"
-            assert await sc.unbind("sk-hang") is True
+            assert await sc.unbind("sk-hang") is False
+            assert "sk-hang" not in _fallback_cache
 
         # Hung redis command calls also bound cleanly within timeout.
         with patch("src.cache.session_cache.get_redis", AsyncMock(return_value=hung_client)):
@@ -4578,7 +4581,8 @@ async def test_session_cache_redis_methods_guard_hung_redis_with_timeout(monkeyp
             hc2 = await sc.health_check()
             assert hc2["backend"] == "redis"
             assert hc2["status"] == "error"
-            assert await sc.unbind("sk-cmd-hang") is True
+            assert await sc.unbind("sk-cmd-hang") is False
+            assert "sk-cmd-hang" not in _fallback_cache
     finally:
         _fallback_cache.clear()
 
