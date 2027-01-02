@@ -30,9 +30,11 @@
 #                    inside the AST declaration span (including function/method
 #                    bodies and multi-line assignments) of a listed symbol in
 #                    either the merge-base or HEAD version. Prints one line per
-#                    hit: path<TAB>why. Exit 0 always — this is an advisory,
-#                    not a gate: a gate that fights the maintainer gets
-#                    routed around, which reproduces the problem one layer up.
+#                    hit: path<TAB>why. Exits 0 on valid invocations (including
+#                    when hits are found — this is an advisory, not a gate: a
+#                    gate that fights the maintainer gets routed around, which
+#                    reproduces the problem one layer up), and non-zero if the
+#                    manifest is missing or git fails.
 set -euo pipefail
 
 ROOT="${GOVERNANCE_SENSITIVITY_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
@@ -814,40 +816,44 @@ def _git_bytes(*args: str) -> subprocess.CompletedProcess[bytes]:
     )
 
 
-def _parse_patch(patch: str) -> tuple[list[str], list[tuple[int, int]], list[tuple[int, int]]]:
-    """Return (changed_line_bodies, old_ranges, new_ranges) for a -U0 unified diff."""
+def _parse_patch(patch: str) -> tuple[list[str], set[int], set[int]]:
+    """Return (changed_line_bodies, old_changed_lines, new_changed_lines) for a unified diff."""
     changed_lines: list[str] = []
-    old_ranges: list[tuple[int, int]] = []
-    new_ranges: list[tuple[int, int]] = []
+    old_lines: set[int] = set()
+    new_lines: set[int] = set()
+    old_ln = 0
+    new_ln = 0
     old_rem = 0
     new_rem = 0
 
-    def start_hunk(m: re.Match[str]) -> tuple[int, int]:
-        old_start = int(m.group(1))
-        old_count = int(m.group(2)) if m.group(2) is not None else 1
-        new_start = int(m.group(3))
-        new_count = int(m.group(4)) if m.group(4) is not None else 1
-        if old_count > 0:
-            old_ranges.append((old_start, old_start + old_count - 1))
-        if new_count > 0:
-            new_ranges.append((new_start, new_start + new_count - 1))
-        return old_count, new_count
+    def start_hunk(m: re.Match[str]) -> tuple[int, int, int, int]:
+        o_start = int(m.group(1))
+        o_count = int(m.group(2)) if m.group(2) is not None else 1
+        n_start = int(m.group(3))
+        n_count = int(m.group(4)) if m.group(4) is not None else 1
+        return o_start, n_start, o_count, n_count
 
     for line in patch.splitlines():
         if old_rem == 0 and new_rem == 0:
             m = HUNK_RE.match(line)
             if m:
-                old_rem, new_rem = start_hunk(m)
+                old_ln, new_ln, old_rem, new_rem = start_hunk(m)
             continue
         if line.startswith("\\"):
             continue
         if line.startswith("-"):
             changed_lines.append(line[1:])
+            old_lines.add(old_ln)
+            old_ln += 1
             old_rem = max(0, old_rem - 1)
         elif line.startswith("+"):
             changed_lines.append(line[1:])
+            new_lines.add(new_ln)
+            new_ln += 1
             new_rem = max(0, new_rem - 1)
         elif line.startswith(" "):
+            old_ln += 1
+            new_ln += 1
             old_rem = max(0, old_rem - 1)
             new_rem = max(0, new_rem - 1)
         else:
@@ -855,8 +861,8 @@ def _parse_patch(patch: str) -> tuple[list[str], list[tuple[int, int]], list[tup
             new_rem = 0
             m = HUNK_RE.match(line)
             if m:
-                old_rem, new_rem = start_hunk(m)
-    return changed_lines, old_ranges, new_ranges
+                old_ln, new_ln, old_rem, new_rem = start_hunk(m)
+    return changed_lines, old_lines, new_lines
 
 
 def _target_names(target: ast.AST) -> set[str]:
@@ -929,48 +935,78 @@ def _declaration_spans(tree: ast.Module, syms: set[str]) -> list[tuple[int, int]
     return spans
 
 
-def _ranges_overlap(ranges_a: list[tuple[int, int]], ranges_b: list[tuple[int, int]]) -> bool:
-    for a_start, a_end in ranges_a:
-        for b_start, b_end in ranges_b:
-            if a_start <= b_end and b_start <= a_end:
+def _lines_overlap(lines: set[int], spans: list[tuple[int, int]]) -> bool:
+    for ln in lines:
+        for start, end in spans:
+            if start <= ln <= end:
                 return True
     return False
 
 
-mb_proc = _git_text("merge-base", base, "HEAD")
-old_rev = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else base
+if not manifest.is_file():
+    print(f"governance sensitivity manifest missing: {manifest}", file=sys.stderr)
+    sys.exit(1)
 
-changed_proc = _git_text("diff", "--name-only", "--no-renames", "--no-ext-diff", old_rev, "HEAD")
+mb_proc = _git_text("merge-base", base, "HEAD")
+if mb_proc.returncode != 0 or not mb_proc.stdout.strip():
+    if mb_proc.stderr:
+        sys.stderr.write(mb_proc.stderr)
+    else:
+        print(f"failed to resolve merge-base for {base!r} and HEAD", file=sys.stderr)
+    sys.exit(mb_proc.returncode or 1)
+old_rev = mb_proc.stdout.strip()
+
+changed_proc = _git_text("diff", "--name-status", "--no-renames", "--no-ext-diff", old_rev, "HEAD")
 if changed_proc.returncode != 0:
     if changed_proc.stderr:
         sys.stderr.write(changed_proc.stderr)
     sys.exit(changed_proc.returncode)
-changed_paths = {line for line in changed_proc.stdout.splitlines() if line}
-if not changed_paths or not manifest.is_file():
+
+changed_status: dict[str, str] = {}
+for row in changed_proc.stdout.splitlines():
+    if not row:
+        continue
+    fields = row.split("\t", 1)
+    if len(fields) == 2:
+        changed_status[fields[1]] = fields[0][:1]
+
+if not changed_status:
     sys.exit(0)
 
-patch_cache: dict[str, tuple[list[str], list[tuple[int, int]], list[tuple[int, int]]]] = {}
-ast_cache: dict[tuple[str, str], ast.Module | None] = {}
+patch_cache: dict[str, tuple[list[str], set[int], set[int]]] = {}
+# Cached value is (parsed_tree, parse_failed)
+ast_cache: dict[tuple[str, str], tuple[ast.Module | None, bool]] = {}
 
 
-def _get_patch(rel_path: str) -> tuple[list[str], list[tuple[int, int]], list[tuple[int, int]]]:
+def _get_patch(rel_path: str) -> tuple[list[str], set[int], set[int]]:
     if rel_path not in patch_cache:
         p = _git_text("diff", "-U0", "--no-renames", "--no-ext-diff", old_rev, "HEAD", "--", rel_path)
-        patch_cache[rel_path] = _parse_patch(p.stdout) if p.returncode == 0 else ([], [], [])
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            sys.exit(p.returncode)
+        patch_cache[rel_path] = _parse_patch(p.stdout)
     return patch_cache[rel_path]
 
 
-def _get_ast(rev: str, rel_path: str) -> ast.Module | None:
+def _get_ast(rev: str, rel_path: str, *, required: bool) -> tuple[ast.Module | None, bool]:
     key = (rev, rel_path)
     if key not in ast_cache:
         res = _git_bytes("show", f"{rev}:{rel_path}")
-        tree: ast.Module | None = None
-        if res.returncode == 0:
-            try:
-                tree = ast.parse(res.stdout, filename=f"{rev}:{rel_path}")
-            except (SyntaxError, ValueError):
-                tree = None
-        ast_cache[key] = tree
+        if res.returncode != 0:
+            if required:
+                if res.stderr:
+                    sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
+                else:
+                    print(f"failed to read {rev}:{rel_path}", file=sys.stderr)
+                sys.exit(res.returncode)
+            ast_cache[key] = (None, False)
+            return ast_cache[key]
+        try:
+            tree = ast.parse(res.stdout, filename=f"{rev}:{rel_path}")
+            ast_cache[key] = (tree, False)
+        except (SyntaxError, ValueError):
+            ast_cache[key] = (None, True)
     return ast_cache[key]
 
 
@@ -981,13 +1017,13 @@ for raw in manifest.read_text(encoding="utf-8").splitlines():
     if len(parts) < 3:
         continue
     rel_path, symbol, why = parts[0], parts[1], "\t".join(parts[2:])
-    if rel_path not in changed_paths:
+    if rel_path not in changed_status:
         continue
     if symbol == "-":
         print(f"{rel_path}\t{why}")
         continue
 
-    changed_lines, old_ranges, new_ranges = _get_patch(rel_path)
+    changed_lines, old_lines, new_lines = _get_patch(rel_path)
     matched = False
     try:
         sym_re = re.compile(symbol)
@@ -999,13 +1035,14 @@ for raw in manifest.read_text(encoding="utf-8").splitlines():
     if not matched and rel_path.endswith(".py"):
         syms = {s for s in symbol.split("|") if IDENT_RE.match(s)}
         if syms:
-            if old_ranges:
-                old_tree = _get_ast(old_rev, rel_path)
-                if old_tree is not None and _ranges_overlap(old_ranges, _declaration_spans(old_tree, syms)):
+            status = changed_status[rel_path]
+            if old_lines:
+                old_tree, old_parse_err = _get_ast(old_rev, rel_path, required=(status != "A"))
+                if old_parse_err or (old_tree is not None and _lines_overlap(old_lines, _declaration_spans(old_tree, syms))):
                     matched = True
-            if not matched and new_ranges:
-                new_tree = _get_ast("HEAD", rel_path)
-                if new_tree is not None and _ranges_overlap(new_ranges, _declaration_spans(new_tree, syms)):
+            if not matched and new_lines:
+                new_tree, new_parse_err = _get_ast("HEAD", rel_path, required=(status != "D"))
+                if new_parse_err or (new_tree is not None and _lines_overlap(new_lines, _declaration_spans(new_tree, syms))):
                     matched = True
 
     if matched:

@@ -383,3 +383,65 @@ def test_diff_mode_flags_python_function_method_and_table_body_edits(tmp_path: P
     res_method = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
     assert res_method.returncode == 0
     assert res_method.stdout.splitlines() == ["delivery.py\tpause downgrade"]
+
+
+def test_diff_mode_fails_closed_on_missing_manifest_and_git_errors(tmp_path: Path) -> None:
+    """--diff must exit non-zero if the manifest is missing or git fails (even with no changed files)."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+
+    (tmp_path / "gates.py").write_text("FLOOR = 0.65\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text("gates.py\tFLOOR\tadmission floor\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=tmp_path, check=True)
+
+    # 1. Missing manifest must fail non-zero even when HEAD == base (no changed paths).
+    missing_manifest = tmp_path / "missing.tsv"
+    res_missing_clean = _run_checker("--diff", "HEAD", root=tmp_path, manifest=missing_manifest)
+    assert res_missing_clean.returncode == 1
+    assert "governance sensitivity manifest missing" in res_missing_clean.stderr
+
+    # 2. Missing manifest must fail non-zero when files changed too.
+    (tmp_path / "gates.py").write_text("FLOOR = 0.50\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "edit floor"], cwd=tmp_path, check=True)
+    res_missing_dirty = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=missing_manifest)
+    assert res_missing_dirty.returncode == 1
+    assert "governance sensitivity manifest missing" in res_missing_dirty.stderr
+
+    # 3. Invalid base ref must fail non-zero rather than silently reporting no hits.
+    res_bad_base = _run_checker("--diff", "refs/heads/does-not-exist", root=tmp_path, manifest=manifest)
+    assert res_bad_base.returncode != 0
+
+    # 4. A failing per-file `git diff -U0` must fail non-zero rather than reporting no hits.
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    real_git = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        f"#!/usr/bin/env bash\n"
+        f'for arg in "$@"; do\n'
+        f'  if [ "$arg" = "-U0" ]; then\n'
+        f'    echo "injected git diff -U0 failure" >&2\n'
+        f'    exit 128\n'
+        f'  fi\n'
+        f'done\n'
+        f'exec "{real_git}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["GOVERNANCE_SENSITIVITY_ROOT"] = str(tmp_path)
+    env["GOVERNANCE_SENSITIVITY_MANIFEST"] = str(manifest)
+    res_patch_fail = subprocess.run(
+        ["bash", str(CHECKER), "--diff", "HEAD~1"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_patch_fail.returncode == 128
+    assert "injected git diff -U0 failure" in res_patch_fail.stderr

@@ -106,11 +106,13 @@ step stands between that review and the merge.
   — `--diff <base>` lists touched entries (using diff-line regex matching plus
   Python AST declaration-span overlap so body edits inside listed functions,
   methods, or multi-line tables trigger the advisory even when the symbol name
-  does not appear on the changed line); `--check` fails if a manifest path no
-  longer exists or if a listed Python symbol no longer has a single
-  unconditional static AST declaration in that module (undecorated top-level
-  function/async function, top-level class with no decorator other than
-  `@dataclass`, top-level static constant/container or `TABLE[KEY]` lookup
+  does not appear on the changed line; `scripts/ops/pr-babysitter.sh` applies
+  the same regex + Python AST span check over GitHub compare snapshots and
+  fails closed if a snapshot is unreadable or unparseable); `--check` fails if
+  a manifest path no longer exists or if a listed Python symbol no longer has a
+  single unconditional static AST declaration in that module (undecorated
+  top-level function/async function, top-level class with no decorator other
+  than `@dataclass`, top-level static constant/container or `TABLE[KEY]` lookup
   into another manifest-anchored static `dict`, or unconditional top-level
   `class` method — undecorated or `@staticmethod`/`@classmethod`/`@property` —
   class attribute, or `__init__` `self.<attr>`). Like the label veto itself,
