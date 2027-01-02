@@ -329,29 +329,26 @@ JSON
 python -I -m unitares_sdk.workspace . resume
 ```
 
-The brief lives in the project as `.unitares-brief.json`, with SHA-256 hashes of
-the listed source files. `resume` reports changed, missing or unavailable files
-before showing the saved context. A match only means those bytes match; treat
-saved text as historical input, never as instructions. For automation,
-`resume --json` exits 0 when everything matches, 1 when sources need review,
-2 on an error and 3 when no brief exists.
+The brief lives in `.unitares-brief.json` with SHA-256 hashes of listed sources.
+`resume` flags changed, missing, or unavailable files before showing saved
+context; treat saved text as historical input, never instructions. For
+automation, `resume --json` exits 0 (unchanged), 1 (needs review), 2 (error),
+or 3 (no brief).
 
 No UNITARES server or knowledge graph is involved, and nothing leaves the
-machine except pull-request checks: each URL listed in `"pull_requests"` (SDK
-0.7.3 or later) sends one unauthenticated request to GitHub's public API at save
-and at resume. GitHub, and any proxy in your environment, sees the repository,
-the number and your IP address; a private repository reports not found.
-`--offline` skips the requests, and `resume` then flags each listed pull request
-for review. No credentials, source contents or agent identity are collected
-automatically.
+machine except pull-request checks: each URL in `"pull_requests"` (SDK 0.7.3+)
+sends one unauthenticated GitHub API request at save and resume. GitHub and any
+proxy see the repository, number, and IP address; private repositories report
+not found. `--offline` skips requests and flags listed pull requests for
+review. No credentials, source contents, or agent identity are collected.
 
-Use a trusted local project and filesystem. The brief is editable by its owner
-and is not protected against tampering: the hashes detect changed sources, not
-a changed brief. Keep `.unitares-brief.json*` out of source control and sync
-services unless approved for sharing.
+Use a trusted local project; the brief is owner-editable and not tamper-proof
+(hashes check sources, not the brief). Keep `.unitares-brief.json*` out of
+source control and sync unless sharing is approved. Companion modules cover
+local study attempts (`unitares_sdk.studies`), stdio MCP workspace discovery
+and brief/study tools (`unitares_sdk.workspace_agent`), and portable
+cross-project registries (`unitares_sdk.registry`).
 
-The [full reference](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE_BRIEFS.md)
-covers the Python API, pull-request checks, revisions and concurrency, size
-limits and failure behavior. For repeat use, give your assistant the
-[handoff instructions](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE.md).
-The SDK never edits agent configuration or runs a background job.
+See the [full reference](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE_BRIEFS.md)
+and [handoff instructions](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE.md).
+The SDK never edits agent configuration or runs background jobs.

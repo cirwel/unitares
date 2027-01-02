@@ -1,0 +1,1 @@
+- **sdk, docs:** Bump `unitares-sdk` to `0.8.0` (consolidating `studies`, `workspace_agent`, `registry`, and pruned duplicate client alias spellings) and link local Workspace briefs from `README.md`, `docs/manual/01-overview.md`, and `agents/sdk/README.md`.
