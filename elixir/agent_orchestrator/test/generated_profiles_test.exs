@@ -103,11 +103,29 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
                                               "output_tokens": 5, "cached_tokens": 0,
                                               "reasoning_tokens": 0}]}}))
     """,
-    # Grok's client talks to cursor_sdk, not HA_CLI. The stand-in is unused
-    # unless a later test injects the SDK; the profile still has to load.
+    # Grok's standalone CLI JSON result; the prompt arrives via --prompt-file.
     "host.grok" => """
-    import sys
-    sys.exit(0)
+    import json, os, sys
+    args = sys.argv[1:]
+    qpath = args[args.index("--prompt-file") + 1]
+    with open(qpath, encoding="utf-8") as fh:
+        prompt_text = fh.read()
+    model = args[args.index("--model") + 1]
+    report = {"prompt": prompt_text, "argv": args,
+              "env": sorted(os.environ), "cwd": os.getcwd(),
+              "home": os.environ.get("HOME")}
+    print(json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "stopReason": "end_turn",
+        "num_turns": 1,
+        "duration_ms": 42,
+        "session_id": "sess-grok",
+        "result": json.dumps(report),
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        "modelUsage": {model: {"inputTokens": 10, "outputTokens": 5, "modelCalls": 1}}
+    }))
     """,
     "host.opencode" => """
     import json, os, sys
@@ -239,6 +257,11 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
         |> Map.put("cmd", python)
         |> Map.put("args", ["-I", Path.join(@support, client)])
         |> put_in(["env", "set", "HA_CLI"], shim)
+        |> then(fn p ->
+          if name == "host.grok",
+            do: put_in(p, ["env", "set", "HA_GROK_TRANSPORT"], "cli"),
+            else: p
+        end)
       end)
     end)
   end
@@ -769,6 +792,32 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       refute "META_API_KEY" in report["env"]
       refute "ANTHROPIC_API_KEY" in report["env"]
       refute "AGENT_ORCHESTRATOR_BEARER_TOKEN" in report["env"]
+      refute File.exists?(report["cwd"])
+    end
+
+    test "host.grok passes prompt via --prompt-file in isolated HOME with tools denied" do
+      result =
+        run_profile("host.grok", %{"HA_PROMPT" => "--help inspect", "HA_TIMEOUT_S" => "20"})
+
+      assert result["exit_status"] == 0
+      envelope = result["output"] |> Enum.join() |> Jason.decode!()
+      assert envelope["schema"] == "unitares.grok_cli_result.v1"
+      assert envelope["status"] == "SUCCESS"
+      assert envelope["model"] == "grok-4.7"
+      assert envelope["provider"] == "xai"
+      assert envelope["tokens"]["total"] == 15
+      report = Jason.decode!(envelope["response"])
+      assert String.starts_with?(report["prompt"], "--help inspect")
+      assert "--prompt-file" in report["argv"]
+      assert "--deny" in report["argv"]
+      assert "Read(*)" in report["argv"]
+      assert "mcp__*" in report["argv"]
+      assert "--sandbox" in report["argv"]
+      refute "--help inspect" in report["argv"]
+      refute "CURSOR_API_KEY" in report["env"]
+      refute "ANTHROPIC_API_KEY" in report["env"]
+      refute "AGENT_ORCHESTRATOR_BEARER_TOKEN" in report["env"]
+      refute report["home"] == System.get_env("HOME")
       refute File.exists?(report["cwd"])
     end
 

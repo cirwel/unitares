@@ -4,7 +4,7 @@ description: >
   Use when an agent is interacting with UNITARES for the first time, needs to
   onboard, check in, or recover from an applied lifecycle hold. Covers the full
   agent lifecycle from session start through check-ins to recovery.
-last_verified: "2026-12-30"
+last_verified: "2027-01-01"
 freshness_days: 14
 source_files:
   - unitares/commands/closeout.md
@@ -40,6 +40,7 @@ source_files:
   - unitares/src/interface_contract.py
   - unitares/src/tool_meta.py
   - unitares/src/tool_modes.py
+  - unitares/src/workspace_bridge.py
   - unitares/src/tool_mode_listing.py
   - unitares/src/mcp_handlers/introspection/tool_introspection.py
   - unitares/src/schema_brief.py
@@ -50,12 +51,12 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-12-30
+**Last Updated:** 2027-01-02
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.16.0` on 2027-01-01.
+contract `4.1.0` on 2027-01-02.
 
 1. **Keep process identity honest.** If your host has not bound this process,
    call `start_session(force_new=true)` once and reuse its `client_session_id`
@@ -237,12 +238,13 @@ legacy controller feedback. On a no-assessor server, ownership and status decide
 
 ## MCP Tools Overview
 
-MCP, REST, and stdio start with a **14-tool progressive surface**. Use
-`list_tools(lite=true)` for the contract version and full name index,
-`describe_tool(tool_name=..., action=...)` for full parameter text, and
-`use_tool(tool_name=..., arguments={...})` for omitted tools.
-`UNITARES_TOOL_ADVERTISEMENT=full` advertises all 53 schemas (45 registered + 8
-workflow aliases); legacy `GOVERNANCE_TOOL_MODE` is ignored.
+Server default — **14-tool progressive surface**.
+`list_tools(lite=true)` gives contract version and server index,
+`describe_tool(tool_name=..., action=...)` full parameter text and
+`use_tool(tool_name=..., arguments={...})` omitted tools.
+`UNITARES_TOOL_ADVERTISEMENT=full` lists 53 schemas (45 registered + 8
+aliases). `GOVERNANCE_TOOL_MODE` is ignored.
+Stdio `--workspace` adds local tools. Call `workspace_status` directly.
 
 - **Advertised by default (14 tools — call directly):**
   `start_session`, `identity`, `sync_state`, `check_working_state`,

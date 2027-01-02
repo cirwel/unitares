@@ -87,6 +87,14 @@ def test_defaults_without_a_file_name():
     ("version: 1\njobs:\n  pr_review: { mode: first_answer, prefer: [codex:host-adapter] }\n", "jobs.pr_review.mode", "collect_families"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, codex:host-adapter] }\n", "jobs.consult.thorough.prefer", "twice"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [external:acme/nope] }\n", "jobs.consult.thorough.prefer", "declared nowhere"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: codex:host-adapter }\n",
+     "jobs.consult.thorough.explicit_only", "list"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: [claude:host-adapter] }\n",
+     "jobs.consult.thorough.explicit_only", "prefer"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: [codex:host-adapter, codex:host-adapter] }\n",
+     "jobs.consult.thorough.explicit_only", "twice"),
+    ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter], explicit_only: [] }\n",
+     "jobs.dialectic_reviewer", "unknown field"),
     ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
      " hf:router] }\n", "jobs.dialectic_reviewer.prefer", "at most 3"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
@@ -131,6 +139,13 @@ def test_family_inference_uses_token_boundaries_for_xai_and_muse():
     assert ic._infer_family_from_model("amuse-wonder") == "unknown"
     assert ic._infer_family_from_model("grok4") == "xai"
     assert ic._infer_family_from_model("x_ai/beta") == "xai"
+    assert ic.infer_family_from_model("opus") == "anthropic"
+    assert ic.infer_family_from_model("sonnet[1m]") == "anthropic"
+    assert ic.infer_family_from_model("haiku") == "anthropic"
+    assert ic.infer_family_from_model("fable") == "anthropic"
+    assert ic.infer_family_from_model("o3") == "openai"
+    assert ic.infer_family_from_model("o4-mini") == "openai"
+    assert ic.infer_family_from_model("metal") == "unknown"
 
 
 def test_grok_and_muse_default_family_follow_env_override_unless_declared(tmp_path):
@@ -350,6 +365,14 @@ def test_describe_does_not_say_routing_ignores_the_file():
     assert "note:" not in out
 
 
+def test_describe_distinguishes_explicit_only_hosts_from_automatic_order():
+    out = _described("version: 1\njobs:\n  consult.thorough:\n"
+                     "    prefer: [claude:host-adapter, codex:host-adapter]\n"
+                     "    explicit_only: [claude:host-adapter]\n")
+    assert "job consult.thorough (first_answer): codex:host-adapter" in out
+    assert "explicit only: claude:host-adapter" in out
+
+
 def test_describe_names_settings_that_have_no_effect():
     out = _described(
         "version: 1\nhosts:\n"
@@ -358,3 +381,14 @@ def test_describe_names_settings_that_have_no_effect():
         "jobs:\n  pr_review: { prefer: ['claude:host-adapter'] }\n")
     assert "nothing reads the pr_review job yet" in out
     assert "declared (external:) hosts cannot be called yet" in out
+
+
+@pytest.mark.parametrize("ambiguous", [
+    "claude-gpt-5",
+    "gemini-opus",
+    "antigravity/claude-opus-5-6",
+    "grok-deepseek-r1",
+    "meta-glm-5",
+])
+def test_infer_family_from_model_fails_closed_on_ambiguous_multi_family_names(ambiguous):
+    assert ic.infer_family_from_model(ambiguous) == "unknown"

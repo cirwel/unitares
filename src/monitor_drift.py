@@ -83,9 +83,13 @@ def compute_drift_vector(
     Returns (drift_vector, agent_drift_norm), where agent_drift_norm is the
     norm of the self-report as telemetry, not an input to the vector.
     """
-    # A simulation clone carries a private baseline copy so it never touches
-    # the shared LRU cache (see UNITARESMonitor.simulate_update).
-    agent_baseline = getattr(monitor, '_simulation_baseline', None) or get_agent_baseline(monitor.agent_id)
+    # Simulation and P3 staged clones carry a private baseline copy so they
+    # never mutate the shared LRU cache before commit.
+    agent_baseline = (
+        getattr(monitor, '_simulation_baseline', None)
+        or getattr(monitor, '_staged_baseline', None)
+        or get_agent_baseline(monitor.agent_id)
+    )
 
     # Get calibration error (tactical confidence-outcome mismatch) if available.
     calibration_error = None

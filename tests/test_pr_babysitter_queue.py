@@ -68,6 +68,19 @@ if [ "$1" = "api" ]; then
       cat "$d/comments_$n.txt" 2>/dev/null
       exit 0 ;;
     */contents/*)
+      req="${2#*/contents/}"
+      ref="${req##*?ref=}"
+      cpath="${req%%\?*}"
+      safe="${cpath//\//__}"
+      if [ -f "$d/contents_${ref}_${safe}" ]; then
+        base64 < "$d/contents_${ref}_${safe}" | tr -d '\n'; echo
+        exit 0
+      fi
+      if [ -f "$d/contents_${safe}" ]; then
+        base64 < "$d/contents_${safe}" | tr -d '\n'; echo
+        exit 0
+      fi
+      [ "$cpath" = "scripts/dev/governance_sensitivity_manifest.tsv" ] || exit 1
       [ -f "$d/manifest_remote.tsv" ] || exit 1
       base64 < "$d/manifest_remote.tsv" | tr -d '\n'; echo
       exit 0 ;;
@@ -1535,6 +1548,62 @@ def test_a_pending_review_holds_the_order(tmp_path: Path) -> None:
     assert "review=PENDING" in out
 
 
+@pytest.mark.parametrize("checks", [[], [_check("review", "", status="QUEUED")]])
+def test_required_wait_yields_then_recovers_in_order(tmp_path: Path, checks: list[dict]) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    waiting = [_pr(1, review=None, checks=checks), _pr(2)]
+    for _ in range(5):
+        assert _run(tmp_path, waiting, timelines=timelines)[0] == []
+    obs = tmp_path / "obs.jsonl"
+    for _ in range(2):
+        calls, out = _run(tmp_path, waiting, timelines=timelines, PR_QUEUE_OBSERVATIONS_FILE=str(obs))
+        assert any(json.loads(line).get("reason_key") == "required-wait" for line in obs.read_text().splitlines())
+        assert calls == [_arm(2)]
+        assert "trying next PR" in out
+    assert _run(tmp_path, [_pr(1), _pr(2)], timelines=timelines)[0] == [_arm(1)]
+    assert _run(tmp_path, waiting, timelines=timelines)[0] == []
+
+
+@pytest.mark.parametrize("renew", ["head", "label", "retry", "parked"])
+def test_required_wait_is_scoped_to_approval_and_head(tmp_path: Path, renew: str) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    compares = {"aaa": CHANGE_A, "bbb": CHANGE_A_REBASED}
+    waiting = [_pr(1, head="aaa", review=None), _pr(2)]
+    journal = tmp_path / "state" / "approvals.unreadable"
+    journal.parent.mkdir()
+    journal.write_text(f"required-wait-1 aaa:{timelines[1][-1]['created_at']}\n" * 5)
+    if renew in ("retry", "parked"):
+        state = "FAILURE" if renew == "retry" else "ACTION_REQUIRED"
+        _run(tmp_path, [_pr(1, head="aaa", review=state)], timelines=timelines, compares=compares)
+    else:
+        if renew == "label":
+            timelines[1] = _timeline(10)
+        else:
+            waiting[0] = _pr(1, head="bbb", review=None)
+        calls, out = _run(tmp_path, waiting, timelines=timelines, compares=compares)
+        assert calls == [] and "#1 waiting on review=MISSING" in out
+    waiting[0] = _pr(1, head="aaa", review=None)
+    calls, out = _run(tmp_path, waiting, timelines=timelines, compares=compares)
+    assert calls == [] and "#1 waiting on review=MISSING" in out
+
+
+def test_behind_failure_does_not_reset_an_unrelated_required_wait(tmp_path: Path) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    journal = tmp_path / "state" / "approvals.unreadable"
+    journal.parent.mkdir()
+    journal.write_text(f"required-wait-1 sha1:{timelines[1][-1]['created_at']}\n" * 5)
+    behind = _pr(1, state="BEHIND", review=None, checks=[_check("test", "FAILURE")])
+    calls, out = _run(tmp_path, [behind, _pr(2)], timelines=timelines)
+    assert "review=MISSING after 6 observations" in out
+    assert calls == [_arm(2)]
+
+
+def test_required_wait_holds_on_journal_error(tmp_path: Path) -> None:
+    (tmp_path / "state" / "approvals.unreadable").mkdir(parents=True)
+    calls, out = _run(tmp_path, [_pr(1, review=None), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)})
+    assert calls == [] and "could not record" in out
+
+
 def test_review_is_advisory_by_default(tmp_path: Path) -> None:
     # Empty PR_QUEUE_REQUIRED_CHECKS (the script's default): an unreviewed
     # (NEUTRAL) PR is still armed.
@@ -1848,6 +1917,125 @@ def test_a_symbol_entry_matches_only_changed_lines(tmp_path: Path) -> None:
         _manifest(d, "f\tRISK_APPROVE_THRESHOLD\trisk line")
         calls, _ = _run(d, [_pr(1, head="aaa")], compares={"aaa": compare})
         assert calls == expected, sub
+
+
+def test_python_function_body_edit_is_caught_by_queue_ast_check(tmp_path: Path) -> None:
+    """Parity with check_governance_sensitivity.sh --diff: body edits inside a listed Python function are sensitive even without the symbol name on changed lines or a label."""
+    old_py = (
+        "ADMISSION_WEIGHT_FLOOR = 0.65\n"
+        "\n"
+        "def calibration_admission_refusals(weight: float, conf: float | None) -> list[str]:\n"
+        "    reasons: list[str] = []\n"
+        "    if conf is None:\n"
+        "        reasons.append('no_confidence')\n"
+        "    if weight < ADMISSION_WEIGHT_FLOOR:\n"
+        "        reasons.append('below_floor')\n"
+        "    return reasons\n"
+        "\n"
+        "def unrelated_helper() -> int:\n"
+        "    return 1\n"
+    )
+    hit_py = old_py.replace("    if conf is None:\n        reasons.append('no_confidence')\n", "")
+    miss_py = old_py.replace("    return 1\n", "    return 2\n")
+    bad_syntax_py = old_py + "\ndef broken(:\n"
+
+    # 1. Deleting a refusal condition inside calibration_admission_refusals (no symbol name on changed lines)
+    #    must be caught as sensitive — never armed under delegation=0 and never promoted as ready-when-validated.
+    d_hit = tmp_path / "hit"
+    d_hit.mkdir()
+    _manifest(d_hit, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    gh_hit = d_hit / "gh"
+    gh_hit.mkdir(parents=True)
+    (gh_hit / "contents_master_src__calibration_delivery.py").write_text(old_py)
+    (gh_hit / "contents_aaa_src__calibration_delivery.py").write_text(hit_py)
+    hit_patch = (
+        "@@ -3,7 +3,5 @@ def calibration_admission_refusals(weight: float, conf: float | None) -> list[st\n"
+        " def calibration_admission_refusals(weight: float, conf: float | None) -> list[str]:\n"
+        "     reasons: list[str] = []\n"
+        "-    if conf is None:\n"
+        "-        reasons.append('no_confidence')\n"
+        "     if weight < ADMISSION_WEIGHT_FLOOR:\n"
+        "         reasons.append('below_floor')\n"
+        "     return reasons\n"
+    )
+    calls, out = _run(
+        d_hit,
+        [_pr(1, head="aaa")],
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b1", hit_patch))},
+    )
+    assert calls == []
+    assert "governance-sensitive surface (src/calibration_delivery.py)" in out
+
+    # Also verify a ready-when-validated draft with that same body edit is NOT promoted
+    # even when delegation is enabled and review_policy covers the path.
+    d_decl = tmp_path / "declared_hit"
+    d_decl.mkdir()
+    _manifest(d_decl, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    _review_policy(d_decl, "src/calibration_delivery.py")
+    gh_decl = d_decl / "gh"
+    gh_decl.mkdir(parents=True)
+    (gh_decl / "contents_master_src__calibration_delivery.py").write_text(old_py)
+    (gh_decl / "contents_aaa_src__calibration_delivery.py").write_text(hit_py)
+    calls_decl, out_decl = _run(
+        d_decl,
+        [_declared(head="aaa", body="Classification: fix\n")],
+        timelines={1: _declaration(declared_min_ago=DAY + 60, pushed_min_ago=DAY + 90)},
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b1", hit_patch))},
+        PR_QUEUE_SENSITIVE_DELEGATED="1",
+    )
+    assert calls_decl == []
+    assert "declared ready but touches a governance-sensitive surface" in out_decl
+
+    # 2. Editing an unrelated helper outside listed symbol spans in the same .py file is NOT sensitive.
+    d_miss = tmp_path / "miss"
+    d_miss.mkdir()
+    _manifest(d_miss, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    gh_miss = d_miss / "gh"
+    gh_miss.mkdir(parents=True)
+    (gh_miss / "contents_master_src__calibration_delivery.py").write_text(old_py)
+    (gh_miss / "contents_aaa_src__calibration_delivery.py").write_text(miss_py)
+    miss_patch = (
+        "@@ -10,3 +10,3 @@\n"
+        " \n"
+        " def unrelated_helper() -> int:\n"
+        "-    return 1\n"
+        "+    return 2\n"
+    )
+    calls_miss, _ = _run(
+        d_miss,
+        [_pr(1, head="aaa")],
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b2", miss_patch))},
+    )
+    assert calls_miss == [_arm(1, "aaa")]
+
+    # 3. Unreadable file snapshot from GitHub contents API fails closed (not armed, no false sensitive notice).
+    d_unreadable = tmp_path / "unreadable"
+    d_unreadable.mkdir()
+    _manifest(d_unreadable, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    calls_unr, out_unr = _run(
+        d_unreadable,
+        [_pr(1, head="aaa")],
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b3", miss_patch))},
+    )
+    assert calls_unr == []
+    assert "file contents could not be read for AST check" in out_unr
+
+    # 4. SyntaxError in touched manifest .py file fails closed as sensitive.
+    d_syntax = tmp_path / "syntax"
+    d_syntax.mkdir()
+    _manifest(d_syntax, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    gh_syn = d_syntax / "gh"
+    gh_syn.mkdir(parents=True)
+    (gh_syn / "contents_master_src__calibration_delivery.py").write_text(old_py)
+    (gh_syn / "contents_aaa_src__calibration_delivery.py").write_text(bad_syntax_py)
+    syn_patch = "@@ -12,0 +13,2 @@\n+\n+def broken(:\n"
+    calls_syn, out_syn = _run(
+        d_syntax,
+        [_pr(1, head="aaa")],
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b4", syn_patch))},
+    )
+    assert calls_syn == []
+    assert "governance-sensitive surface (src/calibration_delivery.py)" in out_syn
 
 
 def test_a_sensitive_file_with_no_patch_fails_closed(tmp_path: Path) -> None:
@@ -3861,6 +4049,71 @@ def test_unqueued_attention_replaces_old_blockers_without_adopting(tmp_path: Pat
         assert row["category"] == "needs_owner" and row["stage"] == "unqueued"
         assert row["adoptable_candidate"] is False
         assert row["last_substantive_activity_at"] is None
+
+
+@pytest.mark.parametrize(
+    "body,labels,family",
+    [
+        ("Model: grok-4.7\nUNITARES agent: 11111111-2222-4333-8444-555555555555\n", (), "xai"),
+        ("Model: x-ai/grok-4.7\n", (), "xai"),
+        ("Model: glm-5.3\n", (), "zhipu"),
+        ("Model: deepseek-v3\n", (), "deepseek"),
+        ("Model: muse-spark-1.3\n", (), "meta"),
+        ("Model: unavailable\n", ("agent/grok",), "xai"),
+        ("Model: o3-mini\n", (), "openai"),
+        ("", ("not agent/claude",), "unclassified"),
+        ("", (), "unclassified"),
+    ],
+)
+def test_observation_classifies_counted_author_families(
+    tmp_path: Path, body: str, labels: tuple[str, ...], family: str
+) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pr = dict(_pr(1, draft=True, labels=labels, body=body), updatedAt=_iso(48 * 60))
+    pr["headRefName"] = "grok/family-fix"
+    del pr["statusCheckRollup"]
+    _run(tmp_path, [pr], PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    _tick, obs = _read_obs(obs_file)
+    assert obs[0]["author_family"] == family
+    assert obs[0]["head_ref"] == "grok/family-fix"
+
+
+def test_observation_falls_back_when_author_family_helper_fails(tmp_path: Path) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real_python = shutil.which("python3")
+    assert real_python is not None
+    wrapper = bindir / "python3"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        "for arg in \"$@\"; do\n"
+        "  case \"$arg\" in\n"
+        "    *queue_author_family.py) exit 1 ;;\n"
+        "  esac\n"
+        "done\n"
+        f'exec "{real_python}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    obs_file = tmp_path / "obs.jsonl"
+    pr = dict(
+        _pr(
+            1,
+            draft=True,
+            labels=("agent/gpt",),
+            body="Model: grok-4.7\n",
+        ),
+        updatedAt=_iso(48 * 60),
+    )
+    del pr["statusCheckRollup"]
+    _run(
+        tmp_path,
+        [pr],
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PATH=f"{bindir}{os.pathsep}{tmp_path / 'gh'}{os.pathsep}{os.environ['PATH']}",
+    )
+    _tick, obs = _read_obs(obs_file)
+    # Helper success would record xai. The previous jq rule maps agent/gpt to openai.
+    assert obs[0]["author_family"] == "openai"
 
 
 def test_unqueued_attention_clears_retargeted_and_operator_prs(tmp_path: Path) -> None:

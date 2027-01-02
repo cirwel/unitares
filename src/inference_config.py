@@ -50,7 +50,7 @@ JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
 JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 7}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
-    "cannot_read_project",
+    "cannot_read_project", "explicit_only",
 )
 
 # Builtins stay in code (proposal 2.2); the file may switch one off, set its
@@ -120,6 +120,12 @@ class JobEntry:
     name: str
     mode: str
     prefer: tuple[str, ...]
+    explicit_only: tuple[str, ...] = ()
+
+    @property
+    def automatic_order(self) -> tuple[str, ...]:
+        """Keep explicit pins in the job, outside all automatic attempts."""
+        return tuple(host for host in self.prefer if host not in self.explicit_only)
 
 
 @dataclass(frozen=True)
@@ -142,33 +148,49 @@ class LoadResult:
     path: str | None = None
 
 
-def _infer_family_from_model(value: str) -> str:
-    """Infer a known model family from a configured model or provider name."""
-    lowered = value.strip().lower().replace("_", "-")
+_MODEL_BRACKET_SUFFIX_RE = re.compile(r"\[[^\]]+\]$")
+_ANTHROPIC_ALIAS_TOKENS = frozenset({"opus", "sonnet", "haiku", "fable"})
+
+
+def infer_family_from_model(value: str) -> str:
+    """Infer a known model family from a configured model or provider name.
+
+    Fails closed to ``"unknown"`` when zero or more than one known family
+    matches (for example an ambiguous cross-family identifier such as
+    ``claude-gpt-5`` or ``antigravity/claude-opus``).
+    """
+    lowered = _MODEL_BRACKET_SUFFIX_RE.sub("", value.strip().lower()).replace("_", "-")
     if not lowered:
         return "unknown"
     alpha_tokens = {tok for tok in re.split(r"[^a-z]+", lowered) if tok}
-    if any(tok in lowered for tok in ("anthropic", "claude")):
-        return "anthropic"
+    matches: list[str] = []
+    if any(tok in lowered for tok in ("anthropic", "claude")) or (
+        alpha_tokens & _ANTHROPIC_ALIAS_TOKENS
+    ):
+        matches.append("anthropic")
     if any(tok in lowered for tok in ("openai", "gpt", "codex")) or re.search(
         r"(?:^|[/:\-_])o[134](?:$|[/:\-_.\d])", lowered
     ):
-        return "openai"
-    if any(tok in lowered for tok in ("google", "gemini", "gemma")):
-        return "google"
-    if any(tok in lowered for tok in ("meta", "llama")):
-        return "meta"
+        matches.append("openai")
+    if any(tok in lowered for tok in ("google", "gemini", "gemma", "antigravity")):
+        matches.append("google")
+    if "llama" in lowered or (alpha_tokens & {"meta", "muse"}):
+        matches.append("meta")
     if any(tok in lowered for tok in ("zhipu", "glm", "z-ai", "zai", "chatglm")):
-        return "zhipu"
+        matches.append("zhipu")
     if "grok" in alpha_tokens or "xai" in alpha_tokens or re.search(
         r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])", lowered
     ):
-        return "xai"
-    if "muse" in alpha_tokens:
-        return "meta"
+        matches.append("xai")
     if "deepseek" in alpha_tokens:
-        return "deepseek"
+        matches.append("deepseek")
+    if len(matches) == 1:
+        return matches[0]
     return "unknown"
+
+
+# Backwards-compatible private alias kept for internal callers/tests.
+_infer_family_from_model = infer_family_from_model
 
 
 _BUILTIN_MODEL_ENV: Mapping[str, str] = {
@@ -362,7 +384,10 @@ def _parse_job(name: str, raw: Any, hosts: Mapping[str, HostEntry]) -> JobEntry:
     if name not in JOB_MODES:
         raise InferenceConfigError(where, f"unknown job; jobs are {', '.join(JOB_MODES)}")
     body = _require_mapping(raw, where)
-    _unknown_fields(body, {"mode", "prefer"}, where)
+    fields = {"mode", "prefer"}
+    if name == "consult.thorough":
+        fields.add("explicit_only")
+    _unknown_fields(body, fields, where)
     mode = body.get("mode", JOB_MODES[name])
     if mode != JOB_MODES[name]:
         raise InferenceConfigError(f"{where}.mode", f"this job's mode is {JOB_MODES[name]}")
@@ -377,7 +402,15 @@ def _parse_job(name: str, raw: Any, hosts: Mapping[str, HostEntry]) -> JobEntry:
     for host_id in prefer:
         if host_id not in hosts:
             raise InferenceConfigError(f"{where}.prefer", f"names {host_id!r}, which is declared nowhere")
-    return JobEntry(name, mode, tuple(prefer))
+    explicit_only = body.get("explicit_only", [])
+    if not isinstance(explicit_only, list) or not all(isinstance(h, str) for h in explicit_only):
+        raise InferenceConfigError(f"{where}.explicit_only", "expected a list of host ids")
+    if len(set(explicit_only)) != len(explicit_only):
+        raise InferenceConfigError(f"{where}.explicit_only", "lists a host twice")
+    for host_id in explicit_only:
+        if host_id not in prefer:
+            raise InferenceConfigError(f"{where}.explicit_only", f"{host_id!r} is absent from prefer")
+    return JobEntry(name, mode, tuple(prefer), tuple(explicit_only))
 
 
 def _parse_projects(raw: Any) -> tuple[str, ...]:
@@ -533,7 +566,10 @@ def describe(result: LoadResult) -> list[str]:
         state = "" if host.enabled else ", disabled"
         lines.append(f"host {host.host_id}: {host.kind}, family {host.family}{extra}{state}")
     for job in config.jobs.values():
-        lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
+        order = " -> ".join(job.automatic_order) or "no automatic hosts"
+        lines.append(f"job {job.name} ({job.mode}): {order}")
+        if job.explicit_only:
+            lines.append(f"  explicit only: {', '.join(job.explicit_only)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
     lines.append("projects listed for consult hosts to read: " + (", ".join(

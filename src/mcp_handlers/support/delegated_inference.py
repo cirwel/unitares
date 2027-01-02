@@ -235,7 +235,7 @@ async def run_delegated_inference(
                 # Use its first supported, enabled entry; availability is
                 # checked below, so a failure never silently changes providers.
                 candidates = [
-                    hid for hid in job.prefer if hid in reachable
+                    hid for hid in job.automatic_order if hid in reachable
                     and config.hosts[hid].enabled
                     and hid not in host_adapter_disabled_hosts()
                 ]
@@ -249,24 +249,22 @@ async def run_delegated_inference(
                 ]
                 host_id = candidates[0] if len(candidates) == 1 else None
             if not candidates:
-                # Nothing to choose between: report the missing host rather
-                # than a selection that passing host_id could not satisfy.
                 needs_extension = not host_adapter_lane_configured() and any(
                     item.get("extension") == HOST_ADAPTER_EXTENSION
                     for item in reachable.values()
                 )
+                hint = "Configure and enable a host listed by list_inference_hosts."
+                if needs_extension:
+                    hint = host_adapter_note()
+                elif job and job.explicit_only:
+                    hint = "Pass host_id for an enabled explicit-only host or configure an automatic host."
                 return InferenceOutcome.failed(
-                    "No enabled, configured and available inference host can "
-                    "serve delegate_inference",
+                    "No inference host is eligible for automatic delegation",
                     code="INFERENCE_HOST_UNAVAILABLE",
                     category="system_error",
                     details={"reason": "no_eligible_host"},
                     recovery={
-                        "action": (
-                            "Use consult(effort='standard') for the local lane. "
-                            + (host_adapter_note() if needs_extension else
-                               "Configure and enable a host listed by list_inference_hosts.")
-                        ),
+                        "action": "Use consult(effort='standard') for the local lane. " + hint,
                         "related_tools": ["consult", "list_inference_hosts"],
                     },
                 )
@@ -646,7 +644,17 @@ async def run_delegated_inference(
     )
 
 
-@mcp_tool("delegate_inference", timeout=480.0)
+# Deprecated 2027-01-01 in favour of consult(host_id=..., privacy='cloud_allowed'),
+# which now supports per-call model selection (model=... for a pinned CLI host,
+# models={...} for host_ids) and optional timeout_s (5-420s) on the same
+# run_delegated_inference lane. Kept callable for legacy SDK callers and 100k
+# raw prompts.
+@mcp_tool(
+    "delegate_inference",
+    timeout=480.0,
+    deprecated=True,
+    superseded_by="consult",
+)
 async def handle_delegate_inference(
     arguments: Dict[str, Any],
 ) -> Sequence[TextContent]:

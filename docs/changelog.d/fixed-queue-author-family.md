@@ -1,0 +1,1 @@
+- **queue:** classify Grok, GLM, DeepSeek and Muse author families from Model signatures, keep `grok/` unmapped, and preserve OpenAI o-series attribution (#3889).

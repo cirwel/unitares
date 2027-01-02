@@ -2458,7 +2458,7 @@ def _authorize_supersede_notes(
                             f"'discovery_id': '{old_id}', 'response_type': "
                             "'supersedes'})."
                         ),
-                        "related_tools": ["knowledge", "search_knowledge_graph"],
+                        "related_tools": ["knowledge", "search_shared_memory"],
                     },
                 )
             )
