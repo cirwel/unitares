@@ -464,7 +464,11 @@ async def test_late_workflow_failure_preserves_both_receipts_without_repeating_e
         result = await _run(harness)
     assert result["success"] is False
     assert result["checkpoint"]["status"] == "accepted"
-    assert result["checkpoint"]["assessment"]["status"] == "failed"
+    # P3 commit-before-monitor-mutation commits core.agent_state and marks
+    # assessment delivery 'completed' inside the lock before response building,
+    # so a late response-formatting error preserves the truthful 'completed'
+    # status rather than overwriting it with 'failed'.
+    assert result["checkpoint"]["assessment"]["status"] == "completed"
     assert result["state_persistence"]["state_id"] == 123
     assert "decision" not in result
     retry = _harness(ledger)

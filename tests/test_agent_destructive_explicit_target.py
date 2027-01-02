@@ -671,7 +671,7 @@ def test_rest_prebind_still_defaults_other_calls_to_the_caller(name, arguments, 
         ("knowledge", {"action": "search", "tags": ["operator-decision"]}),
         ("knowledge", {"action": "details", "discovery_id": "d"}),
         ("knowledge", {"kwargs": {"action": "search", "query": "x"}}),
-        ("search_knowledge_graph", {"query": "x"}),
+        ("search_shared_memory", {"query": "x"}),
     ],
 )
 def test_rest_prebind_leaves_a_browsable_read_unfiltered(name, arguments, path, monkeypatch):

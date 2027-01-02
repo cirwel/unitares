@@ -280,7 +280,7 @@ async def test_update_still_running_on_the_executor_loop_commits_after_the_timeo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tool_name", ["get_discovery_details", "search_knowledge_graph", "health_check"]
+    "tool_name", ["get_discovery_details", "search_shared_memory", "health_check"]
 )
 async def test_read_tool_timeout_keeps_the_retry_recovery(tool_name):
     @mcp_tool(tool_name, timeout=0.05, register=False)
@@ -1156,7 +1156,6 @@ def _sleeper():
         ("store_knowledge_graph", {"action": "store"}, ("write", "knowledge", "store")),
         ("supersede_discovery", {}, ("write", "knowledge", "supersede")),
         ("get_discovery_details", {}, ("read", "knowledge", "details")),
-        ("search_knowledge_graph", {}, ("read", "search_knowledge_graph", None)),
         ("leave_note", {}, ("write", "leave_note", None)),
         ("knowledge", {"action": "note"}, ("write", "knowledge", "note")),
         ("knowledge", {"action": "update"}, ("write", "knowledge", "update")),
