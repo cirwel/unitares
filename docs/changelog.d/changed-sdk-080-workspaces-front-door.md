@@ -1,1 +1,1 @@
-- **sdk, docs:** Bump `unitares-sdk` to `0.8.0` (consolidating `studies`, `workspace_agent`, `registry`, and pruned duplicate client alias spellings), add front-door Workspace brief links in `README.md` and `docs/manual/01-overview.md`, and add the companion-module overview and tightened Workspace brief reference in `agents/sdk/README.md`.
+- **sdk, docs:** Bump `unitares-sdk` to `0.8.0` for the post-`0.7.3` `studies`, `workspace_agent`, `registry`, and alias-cleanup additions on `master`, and link local Workspace briefs from the front-door docs.
