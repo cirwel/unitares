@@ -6,6 +6,8 @@ and attrition tables before any performance estimate.
 
 from __future__ import annotations
 
+import hmac
+import re
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -360,6 +362,24 @@ def routing_missing(frozen: Mapping[str, Any] | None, reason: str) -> list[dict[
             for host in ROUTING_HOSTS]
 
 
+def _route_digest(fields: dict, digest: str) -> tuple[bytes | None, str] | None:
+    """Return comparable evidence only. Bare <property>_sha256 implies SHA-256."""
+    prefix, _, hexadecimal = digest.rpartition(":")
+    scheme = fields.get("hash_scheme", prefix or "sha256")
+    if prefix and prefix != scheme:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", hexadecimal):
+        return None
+    if scheme == "sha256":
+        return None, hexadecimal
+    # The consultation record uses a caller-held hex key. Only use material
+    # retained with this in-window record, never a current or inferred key.
+    key = fields.get("hash_key")
+    if scheme == "hmac-sha256" and isinstance(key, str) and re.fullmatch(r"[0-9a-fA-F]{64}", key):
+        return bytes.fromhex(key), hexadecimal
+    return None
+
+
 def _route_state(rows: list[tuple[str, dict]], prop: str, host: str) -> str:
     # Count corroborating sources, never duplicate rows from one export.
     actual, declared = {
@@ -371,22 +391,30 @@ def _route_state(rows: list[tuple[str, dict]], prop: str, host: str) -> str:
               if isinstance(fields.get(key), str) and fields[key]}
     if prop == "served_host":
         values.add(("request", host))
-    digests = set()
+    has_digest = False
+    digests = {}
     if prop in ("decision_text", "rationale"):
-        key = prop + "_sha256"
-        digests = {(src, f[key]) for src, f in rows if isinstance(f.get(key), str) and f[key]}
-    if len({v for _, v in values}) > 1 or len({v for _, v in digests}) > 1:
+        for source, fields in rows:
+            digest = fields.get(prop + "_sha256")
+            if isinstance(digest, str) and digest:
+                has_digest = True
+                evidence = _route_digest(fields, digest)
+                if evidence is not None:
+                    digests.setdefault(evidence, set()).add(source)
+    # Different keys (including unkeyed SHA-256) produce incomparable hashes.
+    if len({v for _, v in values}) > 1 or len({key for key, _ in digests}) < len(digests):
         return "contradicted"
     if not values:
-        return "present_unverified" if digests else "missing"
+        return "present_unverified" if has_digest else "missing"
     if not any(isinstance(f.get(actual), str) and f[actual] for _, f in rows):
         return "missing"
     verified = len({src for src, _ in values}) > 1
-    for source, digest in digests:
+    for (key, digest), sources in digests.items():
         for other, value in values:
-            if sha256_text(value) != digest:
+            expected = sha256_text(value) if key is None else hmac.digest(key, value.encode("utf-8"), "sha256").hex()
+            if not hmac.compare_digest(expected, digest):
                 return "contradicted"
-            if source != other:
+            if sources - {other}:
                 verified = True
     return "verified" if verified else "present_unverified"
 

@@ -26,7 +26,7 @@ class Study:
         self.tmp = tmp_path
         self.repo, self.info = three_author_repo(tmp_path / "repo")
         self.archive = empty_archive(tmp_path / "archive")
-        self.stub, self.plan = write_stub(tmp_path / "stub")
+        self.stub, self.plan = write_stub(tmp_path / "stub", monkeypatch=monkeypatch)
         self.config_doc = study_config(lane_configs(self.stub, tmp_path / "sandbox", tmp_path / "realhome"))
         self.config = tmp_path / "config.json"
         self.config.write_text(json.dumps(self.config_doc))
@@ -166,6 +166,10 @@ def test_full_study_happy_path(study, capsys):
     preflight = {f: load_json_file(study.private / "preflight" / f"capability-{f}.json")
                  for f in ("anthropic", "google", "openai")}
     assert all(r["lane"] == "open" for r in preflight.values())
+    for family, cfg in enrollment["family_config"].items():
+        capture = study.private / "preflight" / commands.canary_id(family, "capture")
+        assert cfg["env_names"] == load_json_file(capture / "env-names.json")
+        assert ("SSH_CONNECTION" in cfg["env_names"]) == (family == "google")
     assert preflight["openai"]["canaries"]["capture"]["provenance_class"] == "requested_only"
     assert study.run() == 0
     assert study.run() == 1  # an unresumed second run refuses the used ledger
@@ -676,23 +680,6 @@ def test_demonstrated_leakage_after_scoring_invalidates_and_reclassifies(study):
     assert released[target]["status"] == "leakage" and released[target]["reclassified_from"] == "valid"
 
 
-class AdvancingClock(FakeClock):
-    """Wall time that advances with real time from a fixed start."""
-
-    def __init__(self, start) -> None:
-        super().__init__(start)
-        import time
-
-        self._origin = time.monotonic()
-        self._start = start
-
-    def now(self):
-        import time
-        from datetime import timedelta
-
-        return self._start + timedelta(seconds=time.monotonic() - self._origin)
-
-
 def test_start_receipt_and_ledger_share_deadline_decision(study, monkeypatch):
     study.prepare()
     before = study.clock.current
@@ -740,14 +727,21 @@ def test_deadline_charge_before_first_start_is_resumable(study, monkeypatch, led
 def test_absolute_deadline_ends_inference_during_a_wave(study, monkeypatch):
     study.prepare()
     set_plan(study.plan, {f: {"review": "hang"} for f in ("anthropic", "google", "openai")})
-    from datetime import timedelta
+    # The stub atomically records each call after reading its packet. Cross the
+    # deadline with all three processes active, independent of startup latency.
+    state = study.tmp / "stub" / "state.json"
+    before = json.loads(state.read_text())
 
-    # A deadline two seconds after the first start (the registered one is five hours later).
-    start = utc("2026-12-12T14:00Z")
-    monkeypatch.setattr(commands, "SCORED_DEADLINE", start + timedelta(seconds=2))
-    clock = AdvancingClock(start)
-    assert cli.main(["run", "--enrollment", str(study.enrollment), "--private", str(study.private)],
-                    clock=clock) == 0
+    def now():
+        counts = json.loads(state.read_text())
+        if all(counts.get(f"{family}:review", 0) > before.get(f"{family}:review", 0)
+               for family in ("anthropic", "google", "openai")):
+            return commands.SCORED_DEADLINE
+        return study.clock.current
+
+    with monkeypatch.context() as patch:
+        patch.setattr(study.clock, "now", now)
+        assert study.run() == 0
     store = CallStore(study.private / "score")
     schedule = load_json_file(study.out / "schedule-v0.json")
     first = [store.terminal(e["call_id"]) for e in schedule["review"][0]]
@@ -765,7 +759,16 @@ def test_absolute_deadline_ends_inference_during_a_wave(study, monkeypatch):
 def test_clustered_timeouts_are_released_reclassified(study, monkeypatch):
     study.prepare()
     set_plan(study.plan, {"anthropic": {"review": "hang"}})
-    monkeypatch.setattr(commands, "CALL_TIMEOUT_SECONDS", 1)
+    # Only the hanging stub should time out. Keep the normal startup budget
+    # for the other two lanes, including the Codex confinement probes.
+    run = lanes.run_process
+
+    def short_timeout(lane, *args, **kwargs):
+        if lane.family == "anthropic":
+            kwargs["timeout_seconds"] = 1
+        return run(lane, *args, **kwargs)
+
+    monkeypatch.setattr(lanes, "run_process", short_timeout)
     assert study.run() == 0
     store = CallStore(study.private / "score")
     private_statuses = {store.terminal(c)["status"] for c in scoring.schedule_ids(

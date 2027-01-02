@@ -1337,13 +1337,16 @@ def _family_config(lane: lanes.Lane, private: Path) -> dict[str, Any]:
     record = load_json_file(private / "preflight" / f"capability-{lane.family}.json")
     capture = record["canaries"]["capture"]
     cfg = lane.config
+    env_names = {*cfg["env"], "HOME", "TMPDIR"}
+    if lane.family == "google":
+        env_names.add("SSH_CONNECTION")  # agy_env also prepends the shim to the existing PATH.
     argv_template = {"anthropic": lanes.claude_argv(cfg["executable"]),
                      "openai": lanes.codex_argv(cfg["executable"], ["<lane-args>"], "<empty-workdir>",
                                                 "<private-last-file>"),
                      "google": lanes.gemini_argv(cfg["executable"], "<whole-message>", cfg["effort_flag"])}
     return {
         "cli": CLI_NAMES[lane.family], "version": cfg["version"], "binary_sha256": cfg["sha256"],
-        "argv": argv_template[lane.family], "env_names": sorted({*cfg["env"], "HOME", "TMPDIR"}),
+        "argv": argv_template[lane.family], "env_names": sorted(env_names),
         "auth_class": cfg["auth_class"], "requested_model": PINS[lane.family],
         "effective_model": capture.get("effective_model"),
         "provenance_class": capture.get("provenance_class"),

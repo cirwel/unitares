@@ -337,7 +337,16 @@ sys.exit(0)
 '''
 
 
-def write_stub(directory: Path, plan: dict[str, Any] | None = None) -> tuple[Path, Path]:
+def write_stub(directory: Path, plan: dict[str, Any] | None = None, *, monkeypatch=None) -> tuple[Path, Path]:
+    from scripts.eval.cross_review_study import lanes
+
+    # Stub CLIs have no surviving children. Keep their receipts independent of
+    # host process-table permissions. Live recovery tests supply their own groups.
+    def stub_ps(*args):
+        return "1 1 S\n" if args[0] == "-A" else f"stub-start-{args[-1]}\n"
+
+    if monkeypatch is not None:
+        monkeypatch.setattr(lanes, "_ps", stub_ps)
     directory.mkdir(parents=True, exist_ok=True)
     plan_path = directory / "plan.json"
     plan_path.write_text(json.dumps(plan or {}), encoding="utf-8")

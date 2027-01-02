@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -21,15 +23,19 @@ MATERIAL = "FILE F.py\n@@\nO1 N1 |  a = 1\nN2 | +b = a"
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
-    stub, plan = write_stub(tmp_path / "stub")
+def recovery(tmp_path):
+    return {"store": CallStore(tmp_path / "private" / "score"), "clock": FakeClock(utc("2026-12-11T12:00Z"))}
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch, recovery):
+    stub, plan = write_stub(tmp_path / "stub", monkeypatch=monkeypatch)
     configs = lane_configs(stub, tmp_path / "sandbox", tmp_path / "realhome")
     monkeypatch.setenv("HOME", str(tmp_path / "runnerhome"))
     monkeypatch.setattr(lanes.adapter("codex"), "admin_config_conflict", lambda paths=None: None)
     monkeypatch.setattr(lanes.adapter("antigravity"), "_auth_lock_path",
                         lambda: str(tmp_path / "agy-auth.lock"))
-    return {"stub": stub, "plan": plan, "configs": configs, "tmp": tmp_path,
-            "store": CallStore(tmp_path / "private" / "score"), "clock": FakeClock(utc("2026-12-11T12:00Z"))}
+    return {"stub": stub, "plan": plan, "configs": configs, "tmp": tmp_path, **recovery}
 
 
 def lane(env, family, **changes):
@@ -96,6 +102,41 @@ def test_codex_call_uses_lane_guards_and_last_message(env):
     last = argv[argv.index("--output-last-message") + 1]
     assert Path(last).parent == env["store"].call_dir("openai-call")
     assert argv[-1] == "-" and "--sandbox" not in argv
+
+
+@pytest.mark.parametrize("family", ["anthropic", "openai"])
+@pytest.mark.parametrize("fault", ["write", "close", "short"])
+def test_incomplete_stdin_rejects_valid_looking_reply(env, monkeypatch, family, fault):
+    popen = subprocess.Popen
+
+    def damaged_pipe(argv, **kwargs):
+        proc = popen(argv, **kwargs)
+        if kwargs.get("stdin") != subprocess.PIPE or argv[0] != str(env["stub"]):
+            return proc
+        pipe = proc.stdin
+
+        class FaultyInput:
+            def write(self, data):
+                count = pipe.write(data[:-1])
+                if fault == "write":
+                    raise BrokenPipeError("write failed")
+                return count if fault == "short" else len(data)
+
+            def close(self):
+                pipe.close()
+                if fault == "close":
+                    raise BrokenPipeError("close failed")
+
+        proc.stdin = FaultyInput()
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", damaged_pipe)
+    outcome = call(env, family)
+    assert validate_reviewer(outcome.extracted.final).valid
+    assert (outcome.receipt["status"], outcome.receipt["class"]) == ("runner_error", "infrastructure")
+    assert "stdin" in outcome.raw.runner_error
+    assert outcome.receipt["started"] and outcome.value is None
+    assert not (env["store"].call_dir(f"{family}-call") / "final.bin").exists()
 
 
 def test_codex_admin_configuration_refuses(env, monkeypatch):
@@ -374,9 +415,71 @@ def _started(env, call_id, family="anthropic"):
     return CallSpec(call_id, "review", family, "a" * 16, 1, True, "", validate_reviewer)
 
 
-def test_recovery_terminates_a_live_shebang_group_and_keeps_partial_bytes(env, tmp_path):
-    import subprocess
+@pytest.mark.parametrize("failure", ["missing", "blocked", "timeout", "nonzero", "empty", "malformed"])
+def test_recovery_requires_successful_process_inspection(recovery, monkeypatch, failure):
+    from scripts.eval.cross_review_study.core import write_json_file
+    from scripts.eval.cross_review_study.ledger import recover_interrupted
 
+    def failed_ps(argv, **kwargs):
+        if failure == "missing":
+            raise FileNotFoundError("ps")
+        if failure == "blocked":
+            raise PermissionError("ps")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5)
+        if failure == "nonzero":
+            return subprocess.CompletedProcess(argv, 1, "1 1 S\n", "incomplete")
+        return subprocess.CompletedProcess(argv, 0, "bad row" if failure == "malformed" else "", "")
+
+    monkeypatch.setattr(subprocess, "run", failed_ps)
+    spec = _started(recovery, "unknown")
+    store = recovery["store"]
+    write_json_file(store.call_dir("unknown") / "process.json", {"pgid": 123, "leader_start": "then"})
+    with pytest.raises(StudyError, match="ps"):
+        recover_interrupted(store, {"unknown": spec}, recovery["clock"])
+    assert store.terminal("unknown") is None
+    if failure != "malformed":
+        with pytest.raises(StudyError, match="ps"):
+            lanes.spawn_record(123, "stub")
+
+
+def test_recovery_requires_leader_identity_before_signalling(recovery, monkeypatch):
+    from scripts.eval.cross_review_study.core import write_json_file
+    from scripts.eval.cross_review_study.ledger import recover_interrupted
+
+    spec = _started(recovery, "unknown")
+    store = recovery["store"]
+    monkeypatch.setattr(lanes, "group_members", lambda pgid: [pgid])
+    monkeypatch.setattr(lanes, "terminate_group", lambda pgid: pytest.fail("unconfirmed group"))
+    write_json_file(store.call_dir("unknown") / "process.json", {"pgid": 123, "leader_start": None})
+    with pytest.raises(StudyError, match="leader"):
+        recover_interrupted(store, {"unknown": spec}, recovery["clock"])
+    assert store.terminal("unknown") is None
+    monkeypatch.setattr(lanes, "process_start_time", lambda pid: "later")
+    assert not lanes.owned_group_alive({"pgid": 123, "leader_start": "then"})
+
+
+def _observe_test_group(monkeypatch, proc, child=None):
+    # Sandboxes can deny ps. In that case observe just the known test processes.
+    try:
+        subprocess.run(["ps", "-p", str(os.getpid())], capture_output=True, check=True)
+    except PermissionError:
+        def snapshot(*args):
+            if args[0] != "-A":
+                return "test-start"
+            rows = ["1 1 S"]
+            if proc.poll() is None:
+                rows.append(f"{proc.pid} {proc.pid} S")
+            if child is not None:
+                try:
+                    rows.append(f"{child} {os.getpgid(child)} S")
+                except ProcessLookupError:
+                    pass
+            return "\n".join(rows)
+        monkeypatch.setattr(lanes, "_ps", snapshot)
+
+
+def test_recovery_terminates_a_live_shebang_group_and_keeps_partial_bytes(recovery, tmp_path, monkeypatch):
     from scripts.eval.cross_review_study.core import write_json_file
     from scripts.eval.cross_review_study.ledger import recover_interrupted
 
@@ -385,12 +488,13 @@ def test_recovery_terminates_a_live_shebang_group_and_keeps_partial_bytes(env, t
     script.chmod(0o755)
     proc = subprocess.Popen([str(script)], start_new_session=True)
     try:
-        spec = _started(env, "live")
-        call_dir = env["store"].call_dir("live")
+        _observe_test_group(monkeypatch, proc)
+        spec = _started(recovery, "live")
+        call_dir = recovery["store"].call_dir("live")
         write_json_file(call_dir / "process.json", lanes.spawn_record(proc.pid, str(script)))
         (call_dir / "stdout.bin").write_bytes(b"partial")
         assert lanes.owned_group_alive(json.loads((call_dir / "process.json").read_text()))
-        [receipt] = recover_interrupted(env["store"], {"live": spec}, env["clock"])
+        [receipt] = recover_interrupted(recovery["store"], {"live": spec}, recovery["clock"])
         assert proc.wait(timeout=15) is not None
         assert (receipt["status"], receipt["started"], receipt["end_utc"]) == ("interrupted", True, None)
         assert receipt["raw_inventory"]["stdout.bin"]["bytes"] == 7
@@ -399,21 +503,22 @@ def test_recovery_terminates_a_live_shebang_group_and_keeps_partial_bytes(env, t
             proc.kill()
 
 
-def test_recovery_terminates_an_orphaned_group_member(env):
-    import subprocess
-
+def test_recovery_terminates_an_orphaned_group_member(recovery, monkeypatch):
     from scripts.eval.cross_review_study.core import write_json_file
     from scripts.eval.cross_review_study.ledger import recover_interrupted
 
-    proc = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & echo started"], start_new_session=True,
+    proc = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & echo $!; read done"], start_new_session=True,
+                            stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE)
+    child = int(proc.stdout.readline())
+    _observe_test_group(monkeypatch, proc, child)
     record = lanes.spawn_record(proc.pid, "/bin/sh")
-    proc.stdout.readline()
+    proc.stdin.close()
     proc.wait(timeout=10)  # the leader exits; its child stays in the group
     assert lanes.group_members(proc.pid) and proc.pid not in lanes.group_members(proc.pid)
-    spec = _started(env, "orphan")
-    write_json_file(env["store"].call_dir("orphan") / "process.json", record)
-    [receipt] = recover_interrupted(env["store"], {"orphan": spec}, env["clock"])
+    spec = _started(recovery, "orphan")
+    write_json_file(recovery["store"].call_dir("orphan") / "process.json", record)
+    [receipt] = recover_interrupted(recovery["store"], {"orphan": spec}, recovery["clock"])
     assert receipt["status"] == "interrupted" and lanes.group_members(proc.pid) == []
 
 

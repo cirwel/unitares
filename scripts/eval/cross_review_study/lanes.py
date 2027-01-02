@@ -738,16 +738,21 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
             on_spawn(proc.pid)
         writer = None
         if stdin_bytes is not None:
+            stdin_error = "stdin delivery did not complete"
+
             def feed() -> None:
+                nonlocal stdin_error
                 try:
-                    proc.stdin.write(stdin_bytes)
-                except OSError:
-                    pass
-                finally:
                     try:
+                        if proc.stdin.write(stdin_bytes) != len(stdin_bytes):
+                            raise OSError("short write")
+                    finally:
                         proc.stdin.close()
-                    except OSError:
-                        pass
+                except OSError as exc:
+                    stdin_error = f"stdin delivery failed: {exc}"
+                else:
+                    stdin_error = None
+
             writer = threading.Thread(target=feed, daemon=True)
             writer.start()
         auth_state = None
@@ -791,6 +796,7 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
             clock.sleep(0.05)
         if writer is not None:
             writer.join(timeout=CLEANUP_SECONDS)
+            raw.runner_error = stdin_error
         code = proc.returncode
         if code is not None and code < 0:
             raw.signal = -code
@@ -830,15 +836,19 @@ def _json(value: Any) -> str:
 
 
 def _ps(*args: str) -> str:
-    proc = subprocess.run(["ps", *args], capture_output=True, text=True, check=False,
-                          env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    try:
+        proc = subprocess.run(["ps", *args], capture_output=True, text=True, timeout=CLEANUP_SECONDS,
+                              env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise StudyError(f"cannot confirm process state with ps: {exc}") from exc
+    if proc.returncode or not proc.stdout.strip():
+        raise StudyError(f"cannot confirm process state with ps (exit {proc.returncode})")
     return proc.stdout
 
 
-def process_start_time(pid: int) -> str | None:
-    """The kernel's start time of ``pid`` (``ps -o lstart``), or None if it is gone."""
-    out = _ps("-o", "lstart=", "-p", str(pid)).strip()
-    return out or None
+def process_start_time(pid: int) -> str:
+    """Require a start time for a newly spawned or observed live leader."""
+    return _ps("-o", "lstart=", "-p", str(pid)).strip()
 
 
 def group_members(pgid: int) -> list[int]:
@@ -846,7 +856,9 @@ def group_members(pgid: int) -> list[int]:
     members = []
     for line in _ps("-A", "-o", "pid=,pgid=,stat=").splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[1] == str(pgid) and not parts[2].startswith("Z"):
+        if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise StudyError("cannot confirm process state from malformed ps output")
+        if parts[1] == str(pgid) and not parts[2].startswith("Z"):
             members.append(int(parts[0]))
     return members
 
@@ -869,10 +881,10 @@ def owned_group_alive(info: Mapping[str, Any]) -> bool:
     members = group_members(pgid)
     if not members:
         return False
-    if pgid in members and info.get("leader_start"):
-        started = process_start_time(pgid)
-        if started is not None and started != info["leader_start"]:
-            return False
+    if not info.get("leader_start"):
+        raise StudyError(f"cannot confirm ownership of group {pgid} without leader start time")
+    if pgid in members and process_start_time(pgid) != info["leader_start"]:
+        return False
     return True
 
 

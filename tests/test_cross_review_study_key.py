@@ -37,7 +37,7 @@ class KeyEnv:
     def __init__(self, tmp_path, monkeypatch, repo) -> None:
         self.tmp = tmp_path
         self.repo = repo
-        self.stub, self.plan = write_stub(tmp_path / "stub")
+        self.stub, self.plan = write_stub(tmp_path / "stub", monkeypatch=monkeypatch)
         self.config = tmp_path / "config.json"
         self.config.write_text(json.dumps(study_config(lane_configs(self.stub, tmp_path / "sandbox",
                                                                     tmp_path / "realhome"))))

@@ -1267,6 +1267,38 @@ def test_routing_same_source_digest_can_contradict_but_not_verify(prop):
     assert state([("decision", value), ("durable", digest)], prop, "host") == "verified"
 
 
+@pytest.mark.parametrize("prop", ["decision_text", "rationale"])
+def test_routing_only_compares_reconstructable_digests(prop):
+    import hmac
+
+    from scripts.eval.cross_review_study import reporting
+    from scripts.eval.cross_review_study.core import sha256_text
+
+    text = "retained π\n"
+    key = "ab" * 32
+    mac = hmac.digest(bytes.fromhex(key), text.encode(), "sha256").hex()
+    name = prop + "_sha256"
+    keyed = {name: "hmac-sha256:" + mac}
+    plain = {name: sha256_text(text)}
+
+    def state(*rows):
+        return reporting._route_state(list(rows), prop, "host")
+
+    decision = ("decision", {prop: text})
+    for fields in (keyed, {**keyed, "hash_scheme": "hmac-sha256"}, {**keyed, "hash_key": "bad"},
+                   {name: mac, "hash_scheme": "hmac-sha256"}, {**plain, "hash_scheme": "unknown"},
+                   {name: "unknown:" + mac}, {**keyed, "hash_scheme": "sha256"}):
+        assert state(("durable", fields)) == "present_unverified"
+        assert state(decision, ("durable", fields)) == "present_unverified"
+        assert state(("decision", {prop: text, **fields})) == "present_unverified"
+        assert state(decision, ("durable", fields), ("receipt", plain)) == "verified"
+    retained = {**keyed, "hash_scheme": "hmac-sha256", "hash_key": key}
+    assert state(decision, ("durable", retained)) == "verified"
+    assert state(("decision", {prop: text, **retained})) == "present_unverified"
+    assert state(("decision", {prop: text.strip()}), ("durable", retained)) == "contradicted"
+    assert state(decision, ("durable", retained), ("receipt", plain)) == "verified"
+
+
 def test_routing_join_uses_independent_sources_and_limits_disclosure(tmp_path):
     from scripts.eval.cross_review_study import reporting
     from scripts.eval.cross_review_study.core import inventory_entry, sha256_text
