@@ -146,10 +146,10 @@ CALL_SITES: Dict[Tuple[str, str], Dict[str, object]] = {
         "writer": "session creation",
     },
     (LLM_ASSISTED, "_handle_llm_assisted_dialectic"): {
-        "calls": ("create_session_async",),
+        "calls": ("beam_create_session", "create_session_async"),
         "writer": (
-            "one-call LLM-assisted session creation; later writes delegate to the "
-            "shared transcript and terminal helpers"
+            "one-call LLM-assisted session creation (BEAM or Python fallback); "
+            "later writes delegate to the shared transcript and terminal helpers"
         ),
     },
     (PHASE_SUBMISSION, "_handle_submit_thesis"): {

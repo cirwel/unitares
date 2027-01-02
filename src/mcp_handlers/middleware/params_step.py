@@ -114,6 +114,8 @@ _VALIDATION_CONTEXT_KEYS = frozenset({
     "_mangled_s22_recovery_warnings",
     "_param_coercions",
     "_agent_uuid",
+    "trigger_source",
+    "_expected_pause_token",
     ALIAS_RESPONSE_MODE_KEY,
     SYNC_STATE_ALIAS_KEY,
 })

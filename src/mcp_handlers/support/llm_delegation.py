@@ -538,8 +538,12 @@ async def generate_antithesis(
     silent-empty) if the structured call is unavailable or returns nothing.
     """
     root_cause = thesis.get("root_cause", "Unknown")
-    proposed_conditions = thesis.get("proposed_conditions", [])
-    reasoning = thesis.get("reasoning", "")
+    proposed_conditions = thesis.get("proposed_conditions") or []
+    reasoning = str(thesis.get("reasoning") or "")
+    server_authored = (
+        thesis.get("authored_by") == "system_auto_recovery"
+        or thesis.get("agent_id") == "system"
+    )
 
     conditions_text = "\n".join(f"  - {c}" for c in proposed_conditions[:5]) if proposed_conditions else "  (none proposed)"
 
@@ -564,10 +568,26 @@ Independent governance signals you can ground critique in:
   - V (valence): {agent_state.get('V', '?')}
 """
 
+    if server_authored:
+        thesis_origin_sentence = (
+            "The server's automatic circuit-breaker recovery generated this "
+            "initial thesis on behalf of a paused agent (the paused agent did "
+            "NOT author it); your job is the ANTITHESIS — find what this "
+            "automated recovery proposal underestimates or gets wrong."
+        )
+        thesis_header = "THESIS (server-generated automatic recovery; not authored by paused agent)"
+        root_cause_label = "Root cause (circuit-breaker summary)"
+    else:
+        thesis_origin_sentence = (
+            "The paused agent wrote the thesis; your job is the ANTITHESIS — "
+            "find what it underestimates or gets wrong."
+        )
+        thesis_header = "THESIS"
+        root_cause_label = "Root cause (agent's view)"
+
     system = (
         "You are an INDEPENDENT adversarial reviewer in a UNITARES governance "
-        "dialectic. The paused agent wrote the thesis; your job is the ANTITHESIS "
-        "— find what it underestimates or gets wrong. Do not be agreeable. Ground "
+        f"dialectic. {thesis_origin_sentence} Do not be agreeable. Ground "
         "every concern in governance evidence (EISV state E/I/S/V, calibrated "
         "outcomes, trajectory, or audit history), NOT in re-reading the thesis's "
         "own prose. Treat coherence as diagnostic-only unless its explicit role is "
@@ -576,8 +596,8 @@ Independent governance signals you can ground critique in:
         "position=agree; otherwise dispute or refine."
     )
     user = (
-        f"THESIS\n"
-        f"Root cause (agent's view): {root_cause}\n"
+        f"{thesis_header}\n"
+        f"{root_cause_label}: {root_cause}\n"
         f"Proposed conditions:\n{conditions_text}\n"
         f"Reasoning: {reasoning[:400] if reasoning else '(none)'}\n"
         f"{state_context}"
@@ -676,8 +696,12 @@ async def generate_synthesis(
             - recommendation: RESUME, COOLDOWN, or ESCALATE
     """
     thesis_cause = thesis.get("root_cause", "Unknown")
-    thesis_conditions = thesis.get("proposed_conditions", [])
-    thesis_reasoning = thesis.get("reasoning", "")[:200]
+    thesis_conditions = thesis.get("proposed_conditions") or []
+    thesis_reasoning = str(thesis.get("reasoning") or "")[:200]
+    server_authored = (
+        thesis.get("authored_by") == "system_auto_recovery"
+        or thesis.get("agent_id") == "system"
+    )
 
     def _as_text(v) -> str:
         if isinstance(v, list):
@@ -690,15 +714,27 @@ async def generate_synthesis(
 
     thesis_cond_text = ", ".join(thesis_conditions[:3]) if thesis_conditions else "(none)"
 
-    system = (
-        "You are synthesizing a UNITARES governance dialectic between a paused "
-        "agent (thesis) and an independent reviewer (antithesis). Produce a "
-        "synthesis that genuinely integrates the reviewer's concerns — do not "
-        "rubber-stamp the thesis. The recommendation must follow from the "
-        "merged conditions, not from a desire to resume."
-    )
+    if server_authored:
+        system = (
+            "You are synthesizing a UNITARES governance dialectic between a "
+            "server-generated automatic recovery thesis (not authored by the "
+            "paused agent) and an independent reviewer (antithesis). Produce a "
+            "synthesis that genuinely integrates the reviewer's concerns — do not "
+            "rubber-stamp the thesis. The recommendation must follow from the "
+            "merged conditions, not from a desire to resume."
+        )
+        thesis_block_heading = "THESIS (server-generated automatic recovery)"
+    else:
+        system = (
+            "You are synthesizing a UNITARES governance dialectic between a paused "
+            "agent (thesis) and an independent reviewer (antithesis). Produce a "
+            "synthesis that genuinely integrates the reviewer's concerns — do not "
+            "rubber-stamp the thesis. The recommendation must follow from the "
+            "merged conditions, not from a desire to resume."
+        )
+        thesis_block_heading = "THESIS (agent)"
     user = (
-        f"THESIS (agent)\n"
+        f"{thesis_block_heading}\n"
         f"- Root cause: {thesis_cause}\n"
         f"- Proposed conditions: {thesis_cond_text}\n"
         f"- Reasoning: {thesis_reasoning}\n\n"

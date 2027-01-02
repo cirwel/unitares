@@ -78,6 +78,7 @@ from src.dialectic_db import (
 )
 from .actionability import (
     AutomatedTrigger,
+    SYSTEM_RECOVERY_ACTOR_ID,
     _beam_policy_error_code,
     _beam_policy_recovery,
     _ResolutionCommitResult,
@@ -135,6 +136,9 @@ async def _emit_dialectic_event(event_type: str, session, **payload_extra) -> No
             "session_type": getattr(session, "session_type", None),
             "awaiting_facilitation": getattr(session, "awaiting_facilitation", False),
         }
+        trigger_source = getattr(session, "trigger_source", None)
+        if trigger_source:
+            payload["trigger_source"] = trigger_source
         payload.update(payload_extra)
         await broadcaster_instance.broadcast_event(
             event_type,
@@ -707,10 +711,109 @@ async def _bind_pause_token(
     return bound
 
 
+def _beam_auto_recovery_refusal(arguments: Dict[str, Any]) -> Sequence[TextContent]:
+    """Fail-closed refusal when BEAM dialectic identity binding is enforced."""
+    return [error_response(
+        "Automated recovery refused because BEAM dialectic identity binding "
+        "is enforced and server-initiated recovery does not forge agent "
+        "identity proofs.",
+        error_code="DIALECTIC_IDENTITY_PROOF_INVALID",
+        error_category="governance_refusal",
+        recovery={
+            "action": (
+                "Run self_recovery(action='check') or open "
+                "dialectic(action='request') as the bound agent."
+            ),
+            "related_tools": ["self_recovery", "dialectic"],
+        },
+        arguments=arguments,
+    )]
+
+
+async def _check_automated_pause_freshness(
+    agent_uuid: str,
+    trigger_source: str,
+    *,
+    expected_pause_token: Optional[str] = None,
+    changed_reason: str = "pause_generation_changed",
+    arguments: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Sequence[TextContent]], Optional[Sequence[TextContent]]]:
+    """Verify the target's authoritative durable pause before acting automatically.
+
+    Reads ``read_authoritative_pause_binding`` directly so an out-of-band resume
+    or re-pause with a stale local cache yields a clean ``skipped: True`` rather
+    than a cache-vs-DB ``PAUSE_BINDING_UNAVAILABLE`` error.
+
+    Returns ``(binding, skip_response, error_response)`` — at most one of the
+    three is populated.
+    """
+    from src.agent_storage import read_authoritative_pause_binding
+
+    try:
+        binding = await read_authoritative_pause_binding(agent_uuid)
+    except Exception as exc:
+        logger.warning(
+            "Could not verify authoritative pause state for automated recovery (%s)",
+            type(exc).__name__,
+        )
+        return None, None, [error_response(
+            "The agent's authoritative pause state could not be verified, so "
+            "automated recovery did not proceed.",
+            error_code="PAUSE_BINDING_UNAVAILABLE",
+            error_category="system_error",
+            recovery={
+                "action": "Retry after the agent and identity status stores agree.",
+                "related_tools": ["identity", "health_check"],
+            },
+            arguments=arguments,
+        )]
+
+    live_pause_token = binding.get("pause_token")
+    if (
+        binding.get("pause_effect_required") is not True
+        or not (isinstance(live_pause_token, str) and live_pause_token.strip())
+    ):
+        return None, success_response({
+            "success": True,
+            "skipped": True,
+            "skip_reason": "pause_not_active",
+            "reason": "Agent is no longer durably paused; automated recovery skipped.",
+            "agent_id": agent_uuid,
+            "trigger_source": trigger_source,
+            "initiated_by": SYSTEM_RECOVERY_ACTOR_ID,
+            "auth_mode": "in_process_automated_trigger",
+            "agent_credential_used": False,
+        }), None
+
+    if (
+        isinstance(expected_pause_token, str)
+        and expected_pause_token.strip()
+        and live_pause_token != expected_pause_token.strip()
+    ):
+        return None, success_response({
+            "success": True,
+            "skipped": True,
+            "skip_reason": changed_reason,
+            "reason": (
+                "Agent pause generation changed before automated recovery "
+                "committed; stale task skipped."
+            ),
+            "agent_id": agent_uuid,
+            "trigger_source": trigger_source,
+            "initiated_by": SYSTEM_RECOVERY_ACTOR_ID,
+            "auth_mode": "in_process_automated_trigger",
+            "agent_credential_used": False,
+        }), None
+
+    return binding, None, None
+
+
 def _recorded_trigger_source(arguments: Dict[str, Any]) -> str:
     supplied = arguments.get("trigger_source")
-    if isinstance(supplied, AutomatedTrigger) and str(supplied):
-        return str(supplied)
+    if type(supplied) is AutomatedTrigger:
+        source = str(supplied).strip()
+        if source:
+            return source
     return "manual"
 
 

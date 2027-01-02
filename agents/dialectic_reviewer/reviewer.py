@@ -278,6 +278,7 @@ class Thesis:
     reasoning: str = ""
     situation: str = ""  # free-text context about why the agent paused
     paused_agent_state: dict[str, Any] = field(default_factory=dict)
+    authored_by: Optional[str] = None  # "system" for server-generated auto-recovery thesis
 
     @classmethod
     def from_env(cls, env: Optional[dict[str, str]] = None) -> "Thesis":
@@ -329,14 +330,64 @@ class SessionNotReviewable(Exception):
     """The session record does not support a review; the reason says why."""
 
 
+#: Trigger sources authorized for a server-generated ("system") recovery thesis.
+_AUTOMATED_RECOVERY_TRIGGERS = frozenset({"circuit_breaker"})
+
+
+def _is_verified_system_recovery_thesis(
+    message: dict[str, Any],
+    *,
+    record: dict[str, Any],
+    evidence: dict[str, Any],
+    paused_agent_id: str,
+) -> bool:
+    """True only when server-owned session + message provenance agree that
+    ``system`` generated this automated recovery thesis for ``paused_agent_id``."""
+    trigger_source = record.get("trigger_source")
+    if trigger_source not in _AUTOMATED_RECOVERY_TRIGGERS:
+        return False
+    auto_init = evidence.get("auto_recovery_initiation")
+    if not (
+        isinstance(auto_init, dict)
+        and auto_init.get("schema") == "dialectic.auto_recovery.v1"
+        and auto_init.get("initiated_by") == "system"
+        and auto_init.get("trigger_source") == trigger_source
+        and auto_init.get("on_behalf_of_agent_id") == paused_agent_id
+        and auto_init.get("agent_credential_used") is False
+    ):
+        return False
+    if message.get("agent_id") != "system":
+        return False
+    metrics = message.get("observed_metrics")
+    prov = metrics.get("thesis_provenance") if isinstance(metrics, dict) else None
+    if not (
+        isinstance(prov, dict)
+        and prov.get("author_kind") == "server_automated_recovery"
+        and prov.get("authored_by") == "system"
+        and prov.get("trigger_source") == trigger_source
+        and prov.get("on_behalf_of_agent_id") == paused_agent_id
+        and prov.get("agent_authored") is False
+    ):
+        return False
+    init_token = auto_init.get("pause_token")
+    prov_token = prov.get("pause_token")
+    if (
+        not (isinstance(init_token, str) and init_token.strip())
+        or not (isinstance(prov_token, str) and prov_token.strip())
+        or init_token != prov_token
+    ):
+        return False
+    return True
+
+
 def thesis_from_session(session_id: str, record: Any) -> tuple["Thesis", Optional[str]]:
     """The thesis and the paused agent's id, from a ``dialectic get`` result.
 
     Refuses (SessionNotReviewable) rather than review on a partial record: a
     record for another session, a session not awaiting its reviewer, no thesis
-    from the paused agent, or pause evidence missing or of another schema.
-    The reviewer slot itself is still enforced by the server when the
-    antithesis is filed."""
+    from the paused agent (or verified server-generated automated recovery), or
+    pause evidence missing or of another schema. The reviewer slot itself is
+    still enforced by the server when the antithesis is filed."""
     if not isinstance(record, dict) or record.get("session_id") != session_id:
         raise SessionNotReviewable("the server returned no record for this session")
     if record.get("phase") != "antithesis":
@@ -347,15 +398,24 @@ def thesis_from_session(session_id: str, record: Any) -> tuple["Thesis", Optiona
     paused = record.get("paused_agent_id") or record.get("paused_agent")
     if not isinstance(paused, str) or not paused or paused == "unknown":
         raise SessionNotReviewable("the session names no paused agent")
-    transcript = record.get("transcript")
-    theses = [m for m in transcript if isinstance(m, dict) and m.get("phase") == "thesis"
-              and m.get("agent_id") == paused] if isinstance(transcript, list) else []
-    if not theses:
-        raise SessionNotReviewable("the transcript holds no thesis from the paused agent")
-    thesis_message = theses[-1]
     evidence = record.get("paused_agent_state")
     if not isinstance(evidence, dict) or evidence.get("schema") != PAUSE_EVIDENCE_SCHEMA:
         raise SessionNotReviewable("the session carries no server-captured pause evidence")
+    transcript = record.get("transcript")
+    theses = [
+        m for m in transcript
+        if isinstance(m, dict)
+        and m.get("phase") == "thesis"
+        and (
+            m.get("agent_id") == paused
+            or _is_verified_system_recovery_thesis(
+                m, record=record, evidence=evidence, paused_agent_id=paused
+            )
+        )
+    ] if isinstance(transcript, list) else []
+    if not theses:
+        raise SessionNotReviewable("the transcript holds no thesis from the paused agent")
+    thesis_message = theses[-1]
 
     conditions = thesis_message.get("proposed_conditions") or []
     if not isinstance(conditions, list):
@@ -374,6 +434,9 @@ def thesis_from_session(session_id: str, record: Any) -> tuple["Thesis", Optiona
             reasoning=str(thesis_message.get("reasoning") or ""),
             situation="\n".join(situation),
             paused_agent_state=evidence,
+            authored_by=(
+                "system" if thesis_message.get("agent_id") == "system" else None
+            ),
         ),
         paused,
     )
@@ -435,12 +498,28 @@ def build_review_prompt(thesis: Thesis) -> str:
         if thesis.paused_agent_state
         else "(not provided)"
     )
+    if thesis.authored_by == "system":
+        intro = (
+            "You are an INDEPENDENT reviewer in a dialectic governance process. "
+            "The server's automatic circuit-breaker recovery generated the thesis "
+            "and proposed conditions below on behalf of a paused AI agent (the "
+            "paused agent did NOT author this thesis). Your job is to genuinely "
+            "evaluate the proposal — NOT to rubber-stamp it. Disagreeing is a "
+            "valid, expected outcome when the root-cause analysis is shallow or "
+            "the conditions don't address the root cause."
+        )
+        reasoning_heading = "SYSTEM AUTO-RECOVERY REASONING (not authored by paused agent)"
+    else:
+        intro = (
+            "You are an INDEPENDENT reviewer in a dialectic governance process. A paused "
+            "AI agent has proposed conditions under which it should resume work. Your job "
+            "is to genuinely evaluate the proposal — NOT to rubber-stamp it. Disagreeing is "
+            "a valid, expected outcome when the root-cause analysis is shallow, the "
+            "conditions don't address the root cause, or the agent is rationalizing."
+        )
+        reasoning_heading = "AGENT'S REASONING"
     return (
-        "You are an INDEPENDENT reviewer in a dialectic governance process. A paused "
-        "AI agent has proposed conditions under which it should resume work. Your job "
-        "is to genuinely evaluate the proposal — NOT to rubber-stamp it. Disagreeing is "
-        "a valid, expected outcome when the root-cause analysis is shallow, the "
-        "conditions don't address the root cause, or the agent is rationalizing.\n\n"
+        f"{intro}\n\n"
         f"PAUSED AGENT'S SITUATION:\n{thesis.situation or '(not provided)'}\n\n"
         "SERVER-CAPTURED GOVERNANCE RECORD AT SESSION OPEN "
         "(bounded to decision-relevant fields; primary measurements may derive "
@@ -450,7 +529,7 @@ def build_review_prompt(thesis: Thesis) -> str:
         "determine what the server actually decided.\n\n"
         f"PROPOSED ROOT CAUSE:\n{thesis.root_cause or '(none)'}\n\n"
         f"PROPOSED RESUMPTION CONDITIONS:\n{conditions}\n\n"
-        f"AGENT'S REASONING:\n{thesis.reasoning or '(none)'}\n\n"
+        f"{reasoning_heading}:\n{thesis.reasoning or '(none)'}\n\n"
         "Respond with STRICT JSON only, no prose outside it:\n"
         "{\n"
         '  "agrees": true | false,\n'

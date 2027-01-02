@@ -191,6 +191,10 @@ _CONDITIONAL_REQUIREMENTS = {
             "with reviewer_mode='llm' and always hands a root_cause built from "
             "reason or issue_description, falling back to a fixed string"
         ),
+        "proposed_conditions": (
+            "refused by the llm-assisted reviewer only when "
+            "reviewer_mode='llm' and session_type='recovery'"
+        ),
     },
     ("dialectic", "reconcile_effect"): {
         "reason": (

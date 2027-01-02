@@ -12,6 +12,7 @@ import re
 import json
 import time
 import asyncio
+import contextvars
 from typing import Any, Awaitable, Callable, Dict, Optional
 from collections import deque
 from dataclasses import dataclass
@@ -826,11 +827,26 @@ async def _apply_auto_save_effects(
             try:
                 auto_recovery = _auto_dialectic_recovery_enabled()
                 if auto_recovery and durable_pause_applied:
-                    task = loop.create_task(_auto_initiate_dialectic_recovery(agent_id, decision_reason))
+                    # Run in an isolated ContextVar context so background recovery
+                    # never borrows or replays the paused agent's request binding
+                    # or BEAM identity attestation proof.
+                    coro = _auto_initiate_dialectic_recovery(
+                        agent_id,
+                        decision_reason,
+                        expected_pause_token=cache_pause_token,
+                    )
+                    try:
+                        task = contextvars.Context().run(loop.create_task, coro)
+                    except Exception:
+                        coro.close()
+                        raise
                     _background_tasks.add(task)
                     task.add_done_callback(_background_tasks.discard)
                     result["auto_recovery_initiated"] = True
-                    result["auto_recovery_note"] = "Dialectic recovery auto-initiated (self-governance mode)"
+                    result["auto_recovery_note"] = (
+                        "Dialectic recovery scheduled "
+                        "(in-process server trigger, no agent credential used)"
+                    )
                 elif auto_recovery:
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = (
@@ -927,80 +943,146 @@ async def execute_admitted_update_async(
     return result
 
 
-async def _auto_initiate_dialectic_recovery(agent_id: str, reason: str) -> None:
+def _parse_auto_recovery_response(result: Any) -> Dict[str, Any]:
+    """Extract the JSON envelope from a dialectic handler TextContent response."""
+    if not isinstance(result, list) or not result:
+        return {}
+    try:
+        text = result[0].text if hasattr(result[0], "text") else ""
+        parsed = json.loads(text) if text else {}
+        return parsed if isinstance(parsed, dict) else {}
+    except (json.JSONDecodeError, AttributeError, KeyError, TypeError):
+        return {}
+
+
+async def _auto_initiate_dialectic_recovery(
+    agent_id: str,
+    reason: str,
+    *,
+    expected_pause_token: Optional[str] = None,
+) -> None:
     """
     SELF-GOVERNANCE: Auto-initiate dialectic recovery for paused agents.
 
-    Tries peer review first. If no peers are available, falls back to
-    LLM-assisted dialectic (Ollama) as synthetic reviewer.
+    Authorizes through an in-process ``AutomatedTrigger("circuit_breaker")``
+    instead of reading a plaintext ``meta.api_key`` or borrowing the paused
+    agent's request ContextVars. Tries peer review first (opening in THESIS
+    phase without forging a thesis); if no peers are available, runs
+    LLM-assisted dialectic with a server-authored (``system``) recovery thesis.
     """
     await asyncio.sleep(2)
 
-    try:
-        from src.mcp_handlers.dialectic.handlers import (
-            AutomatedTrigger,
-            handle_request_dialectic_review,
-        )
-        from src.mcp_handlers.dialectic.reviewer import select_reviewer
+    # Defense in depth for direct callers: execute the recovery body in a fresh
+    # ContextVar context so no ambient caller session/proof variables can leak.
+    async def _run_isolated() -> None:
+        try:
+            from src.mcp_handlers.dialectic.beam_resolve_client import (
+                dialectic_identity_enforced,
+            )
+            from src.mcp_handlers.dialectic.handlers import (
+                AutomatedTrigger,
+                handle_request_dialectic_review,
+            )
+            from src.mcp_handlers.dialectic.reviewer import select_reviewer
 
-        logger.info(f"Auto-initiating dialectic recovery for paused agent '{agent_id}'")
+            if dialectic_identity_enforced():
+                logger.warning(
+                    "Auto-recovery refused for '%s': BEAM dialectic identity "
+                    "binding is enforced and server-initiated recovery does "
+                    "not forge agent identity proofs",
+                    agent_id,
+                )
+                return
 
-        meta = agent_metadata.get(agent_id)
-        api_key = meta.api_key if meta else None
+            logger.info(f"Auto-initiating dialectic recovery for paused agent '{agent_id}'")
 
-        if not api_key:
-            logger.warning(f"Cannot auto-initiate dialectic for '{agent_id}': no API key")
-            return
+            # Wave 2 audit: force=True dropped per PR #350 precedent. Reviewer
+            # selection scans the in-memory fleet; cache is fresh enough.
+            await load_metadata_async()
+            reviewer = await select_reviewer(
+                paused_agent_id=agent_id,
+                metadata=agent_metadata,
+            )
 
-        # Wave 2 audit: force=True dropped per PR #350 precedent. Reviewer
-        # selection scans the in-memory fleet; cache is fresh enough.
-        await load_metadata_async()
-        reviewer = await select_reviewer(
-            paused_agent_id=agent_id,
-            metadata=agent_metadata,
-        )
-
-        if reviewer:
-            logger.info(f"Peer reviewer '{reviewer[:8]}...' found for '{agent_id}', using peer dialectic")
-            result = await handle_request_dialectic_review({
+            common_args: Dict[str, Any] = {
                 "agent_id": agent_id,
                 "reason": f"Auto-recovery: {reason}",
-                "api_key": api_key,
+                "session_type": "recovery",
                 "trigger_source": AutomatedTrigger("circuit_breaker"),
-                "reviewer_mode": "auto",
+            }
+            if expected_pause_token:
+                common_args["_expected_pause_token"] = expected_pause_token
+
+            if reviewer:
+                logger.info(f"Peer reviewer '{reviewer[:8]}...' found for '{agent_id}', using peer dialectic")
+                result = await handle_request_dialectic_review({
+                    **common_args,
+                    "reviewer_mode": "auto",
+                })
+                content = _parse_auto_recovery_response(result)
+                if content.get("skipped") is True:
+                    logger.info(
+                        "Peer auto-recovery skipped for '%s' (%s)",
+                        agent_id,
+                        content.get("skip_reason") or content.get("reason") or "skipped",
+                    )
+                elif content.get("success") is False:
+                    logger.warning(
+                        "Peer auto-recovery refused/failed for '%s' (error_code=%s): %s",
+                        agent_id,
+                        content.get("error_code") or "unknown",
+                        content.get("error") or "no error detail",
+                    )
+                else:
+                    logger.info(
+                        "Peer dialectic opened for '%s' (session_id=%s)",
+                        agent_id,
+                        content.get("session_id") or "unknown",
+                    )
+                return
+
+            logger.info(f"No peer reviewers available for '{agent_id}', using LLM-assisted dialectic")
+
+            proposed_conditions = []
+            monitor = monitors.get(agent_id)
+            if monitor and hasattr(monitor, 'state'):
+                state = monitor.state
+                if hasattr(state, 'S') and state.S > 1.0:
+                    proposed_conditions.append("Reduce task complexity")
+                if hasattr(state, 'V') and abs(state.V) > 0.5:
+                    proposed_conditions.append("Rebalance energy-integrity ratio")
+            if not proposed_conditions:
+                proposed_conditions = ["Review and adjust approach", "Reduce scope if needed"]
+
+            result = await handle_request_dialectic_review({
+                **common_args,
+                "reviewer_mode": "llm",
+                "root_cause": reason,
+                "proposed_conditions": proposed_conditions,
+                "reasoning": (
+                    "Circuit breaker triggered. Server-initiated automatic recovery "
+                    "requested LLM-assisted dialectic (authored by system, not paused agent)."
+                ),
             })
-            logger.info(f"Peer dialectic initiated for '{agent_id}'")
-            return
 
-        logger.info(f"No peer reviewers available for '{agent_id}', using LLM-assisted dialectic")
-
-        proposed_conditions = []
-        monitor = monitors.get(agent_id)
-        if monitor and hasattr(monitor, 'state'):
-            state = monitor.state
-            if hasattr(state, 'S') and state.S > 1.0:
-                proposed_conditions.append("Reduce task complexity")
-            if hasattr(state, 'V') and abs(state.V) > 0.5:
-                proposed_conditions.append("Rebalance energy-integrity ratio")
-        if not proposed_conditions:
-            proposed_conditions = ["Review and adjust approach", "Reduce scope if needed"]
-
-        result = await handle_request_dialectic_review({
-            "agent_id": agent_id,
-            "reason": f"Auto-recovery: {reason}",
-            "api_key": api_key,
-            "trigger_source": AutomatedTrigger("circuit_breaker"),
-            "reviewer_mode": "llm",
-            "root_cause": reason,
-            "proposed_conditions": proposed_conditions,
-            "reasoning": "Circuit breaker triggered. Auto-recovery attempting LLM-assisted dialectic.",
-        })
-
-        if isinstance(result, list) and len(result) > 0:
-            try:
-                text = result[0].text if hasattr(result[0], 'text') else ""
-                content = json.loads(text) if text else {}
-                recommendation = content.get("recommendation", "").upper()
+            content = _parse_auto_recovery_response(result)
+            if content:
+                if content.get("skipped") is True:
+                    logger.info(
+                        "LLM auto-recovery skipped for '%s' (%s)",
+                        agent_id,
+                        content.get("skip_reason") or content.get("reason") or "skipped",
+                    )
+                    return
+                recommendation = str(content.get("recommendation") or "").upper()
+                if content.get("success") is False and not recommendation:
+                    logger.warning(
+                        "LLM auto-recovery refused/failed for '%s' (error_code=%s): %s",
+                        agent_id,
+                        content.get("error_code") or "unknown",
+                        content.get("error") or "no error detail",
+                    )
+                    return
 
                 if recommendation == "RESUME":
                     # The dialectic handler owns the durable resolution effect,
@@ -1030,19 +1112,36 @@ async def _auto_initiate_dialectic_recovery(agent_id: str, reason: str) -> None:
                     logger.info(f"Agent '{agent_id}' in cooldown after LLM dialectic — stuck-detector will handle later")
                 else:
                     logger.warning(f"Agent '{agent_id}' needs human attention — LLM dialectic: {recommendation}")
-            except (json.JSONDecodeError, AttributeError, KeyError) as e:
-                logger.warning(f"Could not parse dialectic result for auto-action: {e}")
 
-    except Exception as e:
-        logger.error(f"Failed to auto-initiate dialectic recovery for '{agent_id}': {e}")
-        # Safety net: if all dialectic paths failed (no peers, LLM down, DB error),
-        # check whether the agent's state is safe enough to auto-resume rather than
-        # leaving it paused indefinitely. This prevents single-agent deployments
-        # from getting permanently stuck when Ollama is unavailable.
-        await _safety_net_resume(agent_id, reason=str(e))
+        except Exception as e:
+            logger.error(f"Failed to auto-initiate dialectic recovery for '{agent_id}': {e}")
+            # Safety net: if all dialectic paths failed (no peers, LLM down, DB error),
+            # check whether the agent's state is safe enough to auto-resume rather than
+            # leaving it paused indefinitely. This prevents single-agent deployments
+            # from getting permanently stuck when Ollama is unavailable.
+            await _safety_net_resume(
+                agent_id,
+                reason=str(e),
+                expected_pause_token=expected_pause_token,
+            )
+
+    coro = _run_isolated()
+    try:
+        task = contextvars.Context().run(
+            asyncio.get_running_loop().create_task, coro
+        )
+    except Exception:
+        coro.close()
+        raise
+    await task
 
 
-async def _safety_net_resume(agent_id: str, reason: str) -> None:
+async def _safety_net_resume(
+    agent_id: str,
+    reason: str,
+    *,
+    expected_pause_token: Optional[str] = None,
+) -> None:
     """Auto-resume a paused agent if its EISV state is safe, as a last resort.
 
     Thresholds mirror the fallback recovery path: risk < 0.60 and no active
@@ -1057,16 +1156,30 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
         if not meta or meta.status != "paused":
             return
 
-        expected_pause_token = getattr(meta, "paused_at", None)
+        live_pause_token = getattr(meta, "paused_at", None)
         if (
-            not isinstance(expected_pause_token, str)
-            or not expected_pause_token.strip()
+            not isinstance(live_pause_token, str)
+            or not live_pause_token.strip()
         ):
             logger.warning(
                 "Agent '%s' has no durable pause token; safety-net resume refused",
                 agent_id,
             )
             return
+
+        if (
+            isinstance(expected_pause_token, str)
+            and expected_pause_token.strip()
+            and live_pause_token != expected_pause_token.strip()
+        ):
+            logger.info(
+                "Agent '%s' pause generation changed before safety-net resume; "
+                "refusing stale task",
+                agent_id,
+            )
+            return
+
+        effective_pause_token = live_pause_token
 
         monitor = monitors.get(agent_id)
         if not monitor or not hasattr(monitor, 'state'):
@@ -1100,7 +1213,7 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
 
                 resume = await agent_storage.resume_agent_if_pause_token(
                     agent_id,
-                    expected_pause_token=expected_pause_token,
+                    expected_pause_token=effective_pause_token,
                     dialectic_condition_additions=[],
                     lifecycle_event=lifecycle_event,
                 )
@@ -1126,7 +1239,7 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
             # holds the same pause generation. A newer local pause wins.
             if (
                 getattr(meta, "status", None) == "paused"
-                and getattr(meta, "paused_at", None) == expected_pause_token
+                and getattr(meta, "paused_at", None) == effective_pause_token
             ):
                 meta.status = "active"
                 meta.paused_at = None
