@@ -22,6 +22,7 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
     :checkin_intake_dir,
     :checkin_intake_start_error,
     :checkin_intake_max_arguments_bytes,
+    :checkin_intake_drain_timeout_ms,
     :checkin_intake_parked_escalation_seconds,
     :checkin_intake_max_bytes,
     :checkin_intake_reserve_bytes
@@ -866,8 +867,11 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       # Idempotent on repeated calls.
       assert {200, %{"ok" => true, "draining" => true}} = call(:post, "/v1/checkin-intake/drain")
 
-      # New submits are refused immediately with 503 intake_draining.
+      # New submits (unkeyed or with a new key) are refused immediately with 503 intake_draining.
       assert {503, %{"error" => "intake_draining"}} = submit("agent-a", %{"response_text" => "no"})
+
+      assert {503, %{"error" => "intake_draining"}} =
+               submit("agent-a", %{"response_text" => "no", "idempotency_key" => "fresh-key"})
 
       # Downstream recovers: held item drains to completion while still draining.
       :atomics.put(gate, 1, 1)
@@ -878,6 +882,73 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       assert status["state"] == "draining"
       assert status["draining"] == true
       assert status["journal"]["pending"] == 0
+    end
+
+    test "idempotent retry of an already-stored caller key still returns duplicate 202 during drain",
+         %{parent: parent, dir: dir} do
+      on(dir)
+
+      park_b = fn item ->
+        if item.queue_key == "agent-b",
+          do:
+            {:ok, 200,
+             %{"success" => true, "result" => %{"success" => false, "error_code" => "AGENT_PAUSED"}}},
+          else: {:error, :failed_connect}
+      end
+
+      start(parent, deliver: park_b)
+
+      report_a = %{"response_text" => "already held", "idempotency_key" => "k-held"}
+      report_b = %{"response_text" => "parked held", "idempotency_key" => "k-parked"}
+      assert {202, first_a} = submit("agent-a", report_a)
+      assert {202, %{"intake_id" => id_b}} = submit("agent-b", report_b)
+      assert_receive {:checkin_intake_settled, ^id_b, {:parked, "AGENT_PAUSED"}}, 2_000
+
+      capture_log(fn ->
+        assert {200, %{"ok" => true, "draining" => true}} = call(:post, "/v1/checkin-intake/drain")
+      end)
+
+      # Retrying the already-stored pending report returns its duplicate receipt.
+      assert {202, retry_a} = submit("agent-a", report_a)
+      assert retry_a["duplicate"] == true
+      assert retry_a["intake_id"] == first_a["intake_id"]
+      assert retry_a["ordinal"] == first_a["ordinal"]
+
+      # Same key with different content is still a conflict (no write).
+      assert {409, %{"error" => "key_conflict"}} =
+               submit("agent-a", %{report_a | "response_text" => "mutated"})
+
+      # Parked resubmission (which would write a new arrival) is refused during drain.
+      assert {503, %{"error" => "intake_draining"}} = submit("agent-b", report_b)
+
+      # New caller key is refused during drain.
+      assert {503, %{"error" => "intake_draining"}} =
+               submit("agent-a", %{"response_text" => "brand new", "idempotency_key" => "k-new"})
+    end
+
+    test "POST /v1/checkin-intake/drain returns 503 intake_unavailable if journal barrier times out",
+         %{parent: parent, dir: dir} do
+      on(dir)
+      Application.put_env(:lease_plane, :checkin_intake_drain_timeout_ms, 50)
+      start(parent, deliver: fn _ -> {:error, :failed_connect} end)
+      :sys.suspend(CheckinIntake.journal())
+
+      try do
+        capture_log(fn ->
+          assert {503, %{"ok" => false, "error" => "intake_unavailable"}} =
+                   call(:post, "/v1/checkin-intake/drain")
+        end)
+
+        # Admission-blocking flag stays set so new unkeyed submits are still blocked.
+        assert CheckinIntake.draining?()
+        assert {503, %{"error" => "intake_draining"}} = submit("a", %{"response_text" => "x"})
+      after
+        :sys.resume(CheckinIntake.journal())
+      end
+
+      # Once the journal is responsive again, repeating drain confirms the barrier.
+      assert {200, %{"ok" => true, "draining" => true, "state" => "draining"}} =
+               call(:post, "/v1/checkin-intake/drain")
     end
 
     test "GET /v1/checkin-intake/export exports pending and parked entries with credentials redacted and without mutating",

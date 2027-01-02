@@ -80,6 +80,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   @default_max_export_bytes 2 * 1024 * 1024
   @max_clear_fence_reason_bytes 200
 
+  # OTP `:disk_log` internal format prefixes each record with an 8-byte header
+  # (`size` + `magic`), plus a 16-byte MD5 digest (24 bytes total) whenever
+  # the serialized term is >= 65,528 bytes (`?MAX_CHUNK_SIZE - ?HEADERSZ`).
+  @disk_log_small_header_bytes 8
+  @disk_log_big_header_bytes 24
+  @disk_log_big_term_threshold 65_528
+
   def default_max_bytes, do: @default_max_bytes
   def default_reserve_bytes, do: @default_reserve_bytes
   def settlement_bytes, do: @settlement_bytes
@@ -346,13 +353,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   end
 
   @impl true
-  def handle_call({:append, _attrs}, _from, %{draining: true} = state) do
-    {:reply, {:error, :draining}, state}
-  end
-
   def handle_call({:append, attrs}, from, state) do
     with {:ok, attrs} <- validate(attrs),
          :new <- lookup(state, attrs),
+         :ok <- check_not_draining(state),
          :ok <- check_integrity(state) do
       item = %{
         id: attrs.id,
@@ -590,7 +594,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # replay takes as replacing the parked one. It keeps the time the report
   # first arrived.
   defp resubmit(state, from, attrs, entry) do
-    with :ok <- check_integrity(state) do
+    with :ok <- check_not_draining(state),
+         :ok <- check_integrity(state) do
       %{item: held} = parked = Map.fetch!(state.parked, entry.ordinal)
       item = %{held | ordinal: state.next_ordinal, payload: attrs.payload}
       record = {:v1, :accept, state.next_n, item}
@@ -1246,6 +1251,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
+  defp check_not_draining(%{draining: true}), do: {:error, :draining}
+  defp check_not_draining(_), do: :ok
+
   defp check_integrity(%{integrity: :ok}), do: :ok
   defp check_integrity(_), do: {:error, :integrity}
 
@@ -1767,5 +1775,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
-  defp record_bytes(record), do: :erlang.external_size(record) + 8
+  defp record_bytes(record) do
+    size = :erlang.external_size(record)
+
+    header =
+      if size >= @disk_log_big_term_threshold,
+        do: @disk_log_big_header_bytes,
+        else: @disk_log_small_header_bytes
+
+    size + header
+  end
 end

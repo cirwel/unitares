@@ -83,6 +83,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   @default_max_arguments_bytes 262_144
   @default_parked_escalation_seconds 7 * 86_400
   @status_timeout_ms 1_000
+  @default_drain_timeout_ms 15_000
   @max_clear_fence_reason_bytes 200
 
   # Credential key pattern redacted from exported `payload` arguments so
@@ -421,44 +422,50 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   """
   @spec submit(map()) :: {:ok, map()} | {:error, term()}
   def submit(params) when is_map(params) do
-    cond do
-      is_nil(Process.whereis(@journal)) ->
-        {:error, :not_running}
+    if is_nil(Process.whereis(@journal)) do
+      {:error, :not_running}
+    else
+      with {:ok, queue_key} <- queue_key(params),
+           {:ok, arguments} <- arguments(params),
+           :ok <- check_proof(arguments),
+           {:ok, key, origin} <- effective_key(arguments),
+           :ok <- check_draining_for_origin(origin),
+           {:ok, canonical} <- canonical(arguments),
+           :ok <- check_size(canonical),
+           {:ok, content} <- canonical(Map.drop(arguments, @not_content)) do
+        id =
+          case origin do
+            :caller ->
+              "k-" <> hex(:crypto.hash(:sha256, [<<byte_size(queue_key)::32>>, queue_key, key]))
 
-      draining?() ->
-        {:error, :draining}
+            :generated ->
+              "g-" <> hex(:crypto.strong_rand_bytes(24))
+          end
 
-      true ->
-        with {:ok, queue_key} <- queue_key(params),
-             {:ok, arguments} <- arguments(params),
-             :ok <- check_proof(arguments),
-             {:ok, key, origin} <- effective_key(arguments),
-             {:ok, canonical} <- canonical(arguments),
-             :ok <- check_size(canonical),
-             {:ok, content} <- canonical(Map.drop(arguments, @not_content)) do
-          id =
-            case origin do
-              :caller ->
-                "k-" <> hex(:crypto.hash(:sha256, [<<byte_size(queue_key)::32>>, queue_key, key]))
+        attrs = %{
+          id: id,
+          key: key,
+          queue_key: queue_key,
+          digest: hex(:crypto.hash(:sha256, content)),
+          payload: %{"arguments" => arguments}
+        }
 
-              :generated ->
-                "g-" <> hex(:crypto.strong_rand_bytes(24))
-            end
-
-          attrs = %{
-            id: id,
-            key: key,
-            queue_key: queue_key,
-            digest: hex(:crypto.hash(:sha256, content)),
-            payload: %{"arguments" => arguments}
-          }
-
-          append(attrs, origin)
-        end
+        append(attrs, origin)
+      end
     end
   end
 
   def submit(_params), do: {:error, {:invalid, "body must be an object"}}
+
+  # During drain, unkeyed submissions can never match an already-stored report,
+  # so refuse them immediately. Caller-keyed submissions proceed to the journal
+  # lookup so an idempotent retry of an already-stored report still receives its
+  # duplicate receipt while any new write or parked resubmission is refused.
+  defp check_draining_for_origin(:generated) do
+    if draining?(), do: {:error, :draining}, else: :ok
+  end
+
+  defp check_draining_for_origin(:caller), do: :ok
 
   defp append(attrs, origin, retry? \\ true) do
     case Journal.append(@journal, attrs) do
@@ -616,8 +623,12 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   Switches a running delivering intake into drain mode: new submissions are
   refused with `:draining` while the forwarder keeps running to drain held
   pending items. Idempotent when already draining.
+
+  Preserves the admission-blocking flag immediately and waits for the journal
+  to acknowledge the drain barrier before returning `{:ok, status}`. Returns
+  `{:error, :unavailable}` if the journal cannot confirm the barrier.
   """
-  @spec drain() :: {:ok, map()} | {:error, :off | :not_running}
+  @spec drain() :: {:ok, map()} | {:error, :off | :not_running | :unavailable}
   def drain do
     cond do
       not enabled?() ->
@@ -638,9 +649,20 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
         # Serialize the drain transition through the journal so no in-flight
         # submit can append after drain/0 reports remaining pending counts.
-        _ = ask(fn j -> Journal.set_draining(j, true, @status_timeout_ms) end, @journal)
+        # Only report success once the journal acknowledges the barrier.
+        timeout =
+          Application.get_env(:lease_plane, :checkin_intake_drain_timeout_ms) ||
+            @default_drain_timeout_ms
 
-        {:ok, status()}
+        try do
+          case Journal.set_draining(@journal, true, timeout) do
+            :ok -> {:ok, status()}
+            {:error, _reason} -> {:error, :unavailable}
+          end
+        catch
+          :exit, {:noproc, _} -> {:error, :not_running}
+          :exit, _reason -> {:error, :unavailable}
+        end
     end
   end
 

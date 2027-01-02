@@ -1382,6 +1382,38 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
       stop(j)
     end
 
+    test "large records (>= 65,528 bytes) account for 24-byte OTP disk_log framing exactly",
+         %{dir: dir} do
+      max_bytes = 300_000
+      j = start(dir, max_bytes: max_bytes, reserve_bytes: 0)
+      big = %{"response_text" => String.duplicate("a", 70_000)}
+
+      accepted =
+        for n <- 1..10,
+            match?({:ok, _}, Journal.append(j, item(n, %{payload: big}))),
+            do: "id-#{n}"
+
+      assert length(accepted) >= 3
+      assert {:error, :full} = Journal.append(j, item(99, %{payload: big}))
+
+      stats = Journal.stats(j)
+      actual_before_settle = File.stat!(path(dir)).size
+      assert actual_before_settle == stats.bytes
+
+      detail = String.duplicate("r", 256)
+
+      for id <- accepted do
+        assert :ok = Journal.settle(j, id, {:parked, detail})
+        assert :ok = Journal.settle(j, id, {:accepted_unassessed, detail})
+      end
+
+      final_stats = Journal.stats(j)
+      actual_after_settle = File.stat!(path(dir)).size
+      assert actual_after_settle == final_stats.bytes
+      assert actual_after_settle <= max_bytes
+      stop(j)
+    end
+
     test "compaction physically reclaims disk space across multi-cycle long-running churn",
          %{dir: dir} do
       j = start(dir)
@@ -1520,11 +1552,20 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
       stop(j)
     end
 
-    test "set_draining serializes append refusal inside the journal", %{dir: dir} do
+    test "set_draining serializes append refusal inside the journal while allowing idempotent duplicates",
+         %{dir: dir} do
       j = start(dir)
       {:ok, 1} = Journal.append(j, item(1))
+      {:ok, 2} = Journal.append(j, item(2))
+      :ok = Journal.settle(j, "id-2", {:parked, "AGENT_PAUSED"})
       assert :ok = Journal.set_draining(j, true)
+      # New items and parked resubmissions are refused while draining.
+      assert {:error, :draining} = Journal.append(j, item(3))
       assert {:error, :draining} = Journal.append(j, item(2))
+      # Retrying an already-stored item with matching digest returns duplicate,
+      # and mismatched content returns id_conflict, without writing to disk.
+      assert {:ok, :duplicate, 1} = Journal.append(j, item(1))
+      assert {:error, :id_conflict} = Journal.append(j, item(1, %{digest: "other"}))
       # Settlements and reads still work while draining.
       assert :ok = Journal.settle(j, "id-1", {:delivered, "cp-1"})
       assert Journal.pending(j) == []
