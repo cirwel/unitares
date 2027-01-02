@@ -461,7 +461,7 @@ together with [`scripts/ops/check_governance_backup_health.sh`](../../scripts/op
 
 **A backup that has never been restored is a hypothesis.** Do one restore
 drill per deployment on fresh volumes:
-1. Restore the PostgreSQL SQL dump (see *PostgreSQL + Apache AGE restore notes* below)
+1. Restore the PostgreSQL SQL dump (see *PostgreSQL restore notes* below)
    and unpack `governance_data_<timestamp>.tar.gz` into `/app/data` (`secrets/`).
 2. *(Only if Redis is opted in and `redis_<timestamp>.rdb` was captured)* Because
    `docker-compose.yml` runs `redis-server --appendonly yes` (and Redis 7+
@@ -476,16 +476,19 @@ drill per deployment on fresh volumes:
    history (and `docker compose --profile redis exec -T redis redis-cli DBSIZE`
    when Redis is enabled).
 
-### PostgreSQL + Apache AGE restore notes
+### PostgreSQL restore notes
 
 When restoring a `pg_dump` from a source cluster onto a fresh PostgreSQL
-cluster or container:
+cluster or container (stock PostgreSQL 18 + optional `pgvector`; Apache AGE is
+retired in 6.0+):
 
 1. **Source roles:** if the source cluster owned objects or granted read access
    to local roles that do not exist on the target cluster, either pre-create
    those roles (`CREATE ROLE <name>;`) before `psql -f` or restore with
    `--no-owner --no-acl`.
-2. **Apache AGE catalog OID drift:** `pg_dump` copies the source database's
+2. **Legacy pre-6.0 Apache AGE dumps only (`ag_catalog` OID drift):** if you are
+   restoring an unmigrated pre-6.0 dump onto a legacy AGE-enabled cluster
+   before dropping the `age` extension, `pg_dump` copies the source database's
    literal `pg_namespace` OID into `ag_catalog.ag_graph.graphid` and
    `ag_catalog.ag_label.graph`, while `CREATE SCHEMA governance_graph` on the
    target cluster allocates a new namespace OID. `GraphMixin` automatically

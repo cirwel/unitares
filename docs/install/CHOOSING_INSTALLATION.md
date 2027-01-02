@@ -1,28 +1,40 @@
 # Choose one primary UNITARES installation
 
-The one-command install starts a local server with its own PostgreSQL
-database and file lease service. The Docker stack adds Redis and a separate
-lease service. Choose one primary installation per machine
-and connect clients to its endpoint. Installing a second copy does not migrate
-the first copy's data or switch its clients.
+There is one UNITARES server; configuration switches and Compose overlays turn
+optional parts on or off rather than creating separate editions. The one-command
+install (`uvx unitares`) starts the local server with its own embedded
+PostgreSQL database, semantic search, and file lease service. The Docker
+Compose stack runs PostgreSQL, the server, and the separate lease plane in
+containers (with Redis strictly opt-in via `--profile redis`). Choose one
+primary installation per machine and connect clients to its endpoint.
+Installing a second copy does not migrate the first copy's data or switch its
+clients.
 
 ## Available paths
 
 - **One command, recommended on your own machine:** `uvx unitares`, on macOS or
   Linux (including WSL). Follow the
   [installation manual](../manual/02-install.md#on-your-own-machine).
-- **Homebrew preview, for Apple Silicon desktop Macs:** the published
-  [cirwel/unitares tap](https://github.com/cirwel/homebrew-unitares) installs the
-  native server, lease plane, PostgreSQL 17 with AGE/pgvector, and Redis. Docker
-  is not required. Follow the tap's install and first-time database steps, then
-  the [native setup guide](HOMEBREW_SETUP.md). Services run in the Homebrew
-  owner's logged-in macOS account. Intel macOS and Linux are outside this preview.
-- **Docker Compose:** recommended for a server other machines connect to, and for CI. It
-  runs the services together and keeps data in Docker volumes. Follow the
+- **Docker Compose, recommended on a shared server or CI:** runs PostgreSQL,
+  the lease plane, and the server together and keeps data in Docker volumes
+  (optional overlays: `docker-compose.core.yml` turns off check-in scoring and
+  the lease plane; `docker-compose.full.yml` adds `bge-m3` with `pgvector`
+  HNSW; `--profile redis` adds the optional Redis cache). Follow the
   [installation manual](../manual/02-install.md#on-a-server).
-- **Native source checkout:** the advanced operator/developer path, maintained
-  in the [source install playbook](PLAYBOOK.md). Its manual extension builds
-  and Python environment are separate from the packaged Homebrew installation.
+- **Homebrew preview (advanced native `launchd` path for Apple Silicon Macs):**
+  the published [cirwel/unitares tap](https://github.com/cirwel/homebrew-unitares)
+  installs the native server, lease plane, and PostgreSQL 17 (`pgcrypto` and
+  `pg_trgm`, plus optional `pgvector` and optional Redis; Apache AGE is
+  retired) without Docker. New desktop Mac users should prefer `uvx unitares`
+  above unless they specifically want standalone `launchd` services; follow the
+  tap's first-time database steps and [native setup guide](HOMEBREW_SETUP.md)
+  when provisioning or maintaining a native Homebrew install. Services run in
+  the Homebrew owner's logged-in macOS account. Intel macOS and Linux are
+  outside this preview.
+- **Native source checkout:** the advanced contributor/developer path for
+  working on UNITARES itself, maintained in the
+  [source install playbook](PLAYBOOK.md). Its manual extension builds and
+  Python environment are separate from the packaged Homebrew installation.
 
 Homebrew provides package installation, private configuration, native service
 control and an explicit coordinated updater. Fresh database creation/bootstrap
@@ -117,20 +129,20 @@ unitares stop --homebrew
 This controls the current macOS user's local Homebrew installation. The
 formulae, a private `$(brew --prefix)/etc/unitares/native.env`, and the database
 must already be configured. Startup checks port ownership, starts missing
-PostgreSQL/Redis services, verifies the installed package's schema without
+PostgreSQL (and Redis when configured in `native.env`) services, verifies the installed package's schema without
 applying migrations, then starts the lease plane and server and checks deep
 health. Existing services are reused. `--check` reports the plan without
 changing services; it does not claim that an offline database passed its schema
 check.
 
-Stop shuts down the server and lease plane and leaves PostgreSQL/Redis running.
+Stop shuts down the server and lease plane and leaves PostgreSQL (and Redis, if running) running.
 If startup fails, only writers newly started by that invocation are stopped;
 shared dependencies and pre-existing writers are retained. Inspect the error
 and logs before retrying. Neither start nor stop upgrades packages, creates a
 database, changes configuration, or runs migrations.
 
-This initial native path supports local PostgreSQL on 5432, Redis on 6379, and
-the packaged server on 8767. Both writers must name the same database with an
+This native path uses local PostgreSQL on 5432, the packaged server on 8767,
+the lease plane on 8788, and optional Redis on 6379 when configured. Both writers must name the same database with an
 explicit URL-encoded username and password. Configure the lease-plane port
 consistently in its bind setting and both client URLs. Configuration values
 must be single-line literal shell assignments, optionally quoted; shell

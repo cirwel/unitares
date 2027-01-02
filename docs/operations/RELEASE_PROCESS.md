@@ -169,7 +169,8 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
   version tag (`vX.Y.Z`) and never tagged `latest`.
 - **Native Bootstrap Acceptance:** The required `test (3.12)` check and
   `Promote Release` both run `native-bootstrap.yml`, which extracts the candidate
-  source archive, runs bare-metal bootstrap against PostgreSQL with AGE/pgvector,
+  source archive, runs bare-metal bootstrap against PostgreSQL (`pgcrypto` and
+  `pg_trgm`, plus optional `pgvector`; Apache AGE retired),
   verifies migration checksums from 062 onward, and tests interrupted-migration
   recovery via `apply_migrations.py`. Homebrew packaging requires its own
   installed-artifact acceptance in the tap using `scripts/ci/bootstrap_acceptance.py`.

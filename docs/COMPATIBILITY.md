@@ -27,6 +27,7 @@ what is true, and what future release notes must verify.
 |---|---|
 | UNITARES | Project and server product name. |
 | `unitares` | PyPI distribution of the server and its command (`uvx unitares`). Command-only, not a library API: only `unitares` is importable, and its internals are not public. |
+| `unitares-trial` | Minimal standalone SQLite stdio helper bundled in the `unitares` distribution for isolated 6-tool exercises; not a separate product edition (regular local installs run `uvx unitares`). |
 | `governance-mcp` | Pre-PyPI distribution name (never published to PyPI). |
 | `unitares-sdk` / `unitares_sdk` | PyPI distribution and import package for client and resident integrations. |
 | `unitares-governance` | Installable Claude Code/Codex plugin name, and legacy MCP server key in client settings. |

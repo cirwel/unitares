@@ -130,12 +130,14 @@ and [Security posture](06-operating.md#63-security-posture). To update, see
 
 ## Other ways
 
-- **Homebrew, on an Apple Silicon Mac (preview):** the
-  [tap](https://github.com/cirwel/homebrew-unitares#first-time-setup) and its
-  [setup guide](../install/HOMEBREW_SETUP.md).
 - **Docker without cloning by hand:** [`scripts/install/launch.sh`](../../scripts/install/launch.sh)
   makes and starts a release checkout in `~/.unitares/stack`, or in
   `UNITARES_STACK_DIR`.
+- **Homebrew, on an Apple Silicon Mac (advanced native `launchd` preview):** for
+  standalone native services without Docker (new desktop Mac installs should
+  use `uvx unitares` above): the
+  [tap](https://github.com/cirwel/homebrew-unitares#first-time-setup) and its
+  [setup guide](../install/HOMEBREW_SETUP.md).
 - **From source:** the [playbook](../install/PLAYBOOK.md), for working on UNITARES itself.
 
 Use one install per machine. A second one does not bring the first one's data

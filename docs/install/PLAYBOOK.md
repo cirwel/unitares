@@ -1,9 +1,12 @@
 # UNITARES Advanced Bare-Metal Install Playbook (macOS)
 
-> **This is the advanced source-checkout path.** For packaged Apple Silicon
-> Mac installations, use the [public Homebrew preview](https://github.com/cirwel/homebrew-unitares)
-> and its first-time setup steps. For containers, use the manual's
-> [Docker quickstart](../manual/02-install.md#on-a-server). Do not apply
+> **This is the advanced source-checkout path for working on UNITARES itself.**
+> For a regular desktop install on macOS or Linux, use the one-command install
+> (`uvx unitares`) in the [installation manual](../manual/02-install.md#on-your-own-machine).
+> For containers or shared servers, use the
+> [Docker quickstart](../manual/02-install.md#on-a-server). For packaged native
+> `launchd` services on Apple Silicon Macs, see the optional
+> [Homebrew preview](https://github.com/cirwel/homebrew-unitares). Do not apply
 > this page's manual extension builds or pip commands inside a Homebrew keg.
 
 **Goal:** take a blank macOS install to a state where the governance MCP server is serving on `http://localhost:8767`, an MCP client can perform a check-in successfully, and the dashboard is reachable.
