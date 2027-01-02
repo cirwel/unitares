@@ -109,15 +109,146 @@ def test_redact_strips_password(doctor):
     assert "@localhost:5432/governance" in redacted
 
 
+def test_redis_continuity_passes_when_unconfigured(doctor, monkeypatch):
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+    monkeypatch.setattr(doctor, "_redis_env_file_candidates", lambda repo_root=None: [])
+    monkeypatch.setattr(doctor, "_probe_unconfigured_local_redis_legacy_keys", lambda: [])
+    result = doctor.check_redis_continuity("")
+    assert result.status == doctor.Status.PASS
+    assert "optional" in result.message.lower()
+
+
+def test_redis_continuity_warns_when_unconfigured_local_redis_holds_legacy_keys(doctor, monkeypatch):
+    """Round-34 Claude [P3] #4: bare-metal source upgraders with an unconfigured
+    populated local Redis (127.0.0.1:6379) get a WARN naming REDIS_URL and
+    migrate_redis_to_postgres.py --delete-migrated; empty/unreachable or
+    explicit REDIS_ENABLED=0 stays PASS without probing."""
+    import types
+
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+    monkeypatch.setattr(doctor, "_redis_env_file_candidates", lambda repo_root=None: [])
+
+    probe_calls: list[tuple] = []
+
+    class _FakeRedis:
+        def __init__(self, **kwargs):
+            probe_calls.append(("init", kwargs.get("host"), kwargs.get("port")))
+            self.closed = False
+
+        def scan(self, cursor=0, match=None, count=100):
+            if match == "session:*":
+                return (0, ["session:mcp-legacy-1"])
+            return (0, [])
+
+        def close(self):
+            self.closed = True
+
+    fake_redis_mod = types.ModuleType("redis")
+    fake_redis_mod.Redis = _FakeRedis
+    monkeypatch.setitem(sys.modules, "redis", fake_redis_mod)
+
+    # 1. Populated unconfigured local Redis -> WARN with migration & opt-in commands.
+    warn = doctor.check_redis_continuity("")
+    assert warn.status == doctor.Status.WARN
+    assert "127.0.0.1:6379" in warn.message
+    assert "session:*" in warn.message
+    assert "REDIS_URL=redis://localhost:6379/0" in warn.detail
+    assert "scripts/migration/migrate_redis_to_postgres.py --delete-migrated" in warn.detail
+    assert probe_calls == [("init", "127.0.0.1", 6379)]
+
+    # 2. Explicit REDIS_ENABLED=0 -> PASS immediately WITHOUT probing local Redis!
+    probe_calls.clear()
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    disabled = doctor.check_redis_continuity("")
+    assert disabled.status == doctor.Status.PASS
+    assert probe_calls == []
+
+    # 3. Unreachable local Redis (connection error) -> PASS cleanly.
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+
+    class _ClosedRedis:
+        def __init__(self, **kwargs):
+            pass
+
+        def scan(self, cursor=0, match=None, count=100):
+            raise ConnectionRefusedError("connection refused")
+
+        def close(self):
+            pass
+
+    fake_redis_mod.Redis = _ClosedRedis
+    closed_res = doctor.check_redis_continuity("")
+    assert closed_res.status == doctor.Status.PASS
+    assert "optional" in closed_res.message.lower()
+
+
+def test_redis_continuity_skips_legacy_warning_when_env_file_configures_redis(
+    doctor, monkeypatch, tmp_path
+):
+    """Round-35 Claude [P3] #2: when native.env (or project .env) configures
+    Redis (or explicitly disables it), a populated local Redis must NOT emit
+    a false '--delete-migrated' warning when the current shell omits REDIS_URL."""
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+
+    probed = {"called": False}
+
+    def _fail_if_probed():
+        probed["called"] = True
+        return ["session:*"]
+
+    monkeypatch.setattr(doctor, "_probe_unconfigured_local_redis_legacy_keys", _fail_if_probed)
+
+    # 1. native.env configures REDIS_URL -> PASS referencing native.env, no false migration warning.
+    native_env = tmp_path / "native.env"
+    native_env.write_text("REDIS_URL=redis://127.0.0.1:6379/0 # keep redis attached\n")
+    monkeypatch.setattr(doctor, "_redis_env_file_candidates", lambda repo_root=None: [native_env])
+    res_native = doctor.check_redis_continuity("")
+    assert res_native.status == doctor.Status.PASS
+    assert str(native_env) in res_native.message
+    assert "--delete-migrated" not in (res_native.message + (res_native.detail or ""))
+    assert probed["called"] is False
+
+    # 2. native.env explicitly sets REDIS_ENABLED=0 -> PASS without probing.
+    native_env.write_text("REDIS_ENABLED=0 # explicitly off\nREDIS_URL=redis://127.0.0.1:6379/0\n")
+    res_disabled = doctor.check_redis_continuity("")
+    assert res_disabled.status == doctor.Status.PASS
+    assert "explicitly disabled" in res_disabled.message.lower()
+    assert probed["called"] is False
+
+    # 3. Project .env configures REDIS_SENTINEL_HOSTS -> PASS referencing .env.
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("export REDIS_SENTINEL_HOSTS=sentinel1:26379\n")
+    monkeypatch.setattr(doctor, "_redis_env_file_candidates", lambda repo_root=None: [dotenv])
+    res_dotenv = doctor.check_redis_continuity("")
+    assert res_dotenv.status == doctor.Status.PASS
+    assert str(dotenv) in res_dotenv.message
+    assert probed["called"] is False
+
+
+def test_redis_continuity_passes_when_explicitly_disabled(doctor, monkeypatch):
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    result = doctor.check_redis_continuity("redis://localhost:6379/0")
+    assert result.status == doctor.Status.PASS
+    assert "optional" in result.message.lower()
+
+
 def test_redis_continuity_warns_when_cli_is_missing(doctor, monkeypatch):
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
     monkeypatch.setattr(doctor.shutil, "which", lambda _: None)
     result = doctor.check_redis_continuity("redis://localhost:6379/0")
     assert result.status == doctor.Status.WARN
-    assert "production session continuity" in result.message
-    assert "degraded local-only" in result.detail
+    assert "optional Redis cache" in result.message
+    assert "PostgreSQL remains authoritative" in result.detail
 
 
 def test_redis_continuity_passes_without_exposing_credentials(doctor, monkeypatch):
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
     captured = {}
 
     class Proc:
@@ -143,7 +274,53 @@ def test_redis_continuity_passes_without_exposing_credentials(doctor, monkeypatc
     assert "redis://cache.example:6380/2" in result.message
 
 
+def test_redis_continuity_warns_when_pg_runtime_state_unreconciled(doctor, monkeypatch):
+    """Round-37 Claude [P2]: when Redis is configured & reachable and APPLY=1,
+    unitares_doctor warns if PostgreSQL core.runtime_state exists without
+    session_primary_mode='postgres_reconciled' (silent when reconciled or APPLY=0)."""
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    pg_out = {"stdout": "absent\n"}
+
+    def _fake_run(cmd, **kwargs):
+        if cmd[0] == "redis-cli":
+            return SimpleNamespace(returncode=0, stdout="PONG\n", stderr="")
+        if cmd[0] == "psql":
+            return SimpleNamespace(returncode=0, stdout=pg_out["stdout"], stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(doctor.subprocess, "run", _fake_run)
+
+    # 1. PG core.runtime_state has session_primary_mode absent -> WARN!
+    warn = doctor.check_redis_continuity(
+        "redis://localhost:6379/0", db_url="postgresql://localhost:5432/governance"
+    )
+    assert warn.status == doctor.Status.WARN
+    assert "not yet reconciled" in warn.message
+    assert "migrate_redis_to_postgres.py" in warn.detail
+
+    # 2. PG core.runtime_state has postgres_reconciled -> PASS!
+    pg_out["stdout"] = "postgres_reconciled\n"
+    ok = doctor.check_redis_continuity(
+        "redis://localhost:6379/0", db_url="postgresql://localhost:5432/governance"
+    )
+    assert ok.status == doctor.Status.PASS
+
+    # 3. APPLY=0 rollback -> PASS without warning even when absent!
+    pg_out["stdout"] = "absent\n"
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    rb = doctor.check_redis_continuity(
+        "redis://localhost:6379/0", db_url="postgresql://localhost:5432/governance"
+    )
+    assert rb.status == doctor.Status.PASS
+
+
 def test_redis_continuity_warns_when_ping_fails(doctor, monkeypatch):
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+
     class Proc:
         returncode = 1
         stdout = ""
@@ -153,8 +330,101 @@ def test_redis_continuity_warns_when_ping_fails(doctor, monkeypatch):
     monkeypatch.setattr(doctor.subprocess, "run", lambda *args, **kwargs: Proc())
     result = doctor.check_redis_continuity("redis://localhost:6379/0")
     assert result.status == doctor.Status.WARN
-    assert "degraded local-only" in result.message
+    assert "PostgreSQL remains authoritative" in result.message
     assert "connection refused" in result.detail
+
+
+def test_redis_continuity_sentinel_only_probes_master(doctor, monkeypatch):
+    """Round-13 Codex #1: REDIS_SENTINEL_HOSTS alone enables Redis and must
+    probe Sentinel (PASS on ping success, WARN on error — never reporting
+    'Redis not configured'); explicit REDIS_ENABLED=0 still disables it."""
+    import types
+
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "sentinel1:26379,sentinel2")
+    monkeypatch.setenv("REDIS_SENTINEL_MASTER", "unitares-ha")
+
+    seen: dict[str, object] = {}
+
+    class _FakeMaster:
+        def __init__(self, should_fail: bool):
+            self.should_fail = should_fail
+            self.closed = False
+
+        def ping(self):
+            if self.should_fail:
+                raise ConnectionError("sentinel unreachable")
+            return True
+
+        def close(self):
+            self.closed = True
+
+    def _install_fake_sentinel(*, should_fail: bool):
+        class _FakeSentinel:
+            def __init__(self, sentinels, **kwargs):
+                seen["sentinels"] = sentinels
+                seen["sentinel_kwargs"] = kwargs
+
+            def master_for(self, service_name, **kwargs):
+                seen["service_name"] = service_name
+                seen["master_kwargs"] = kwargs
+                master = _FakeMaster(should_fail)
+                seen["master"] = master
+                return master
+
+        fake_mod = types.ModuleType("redis.sentinel")
+        fake_mod.Sentinel = _FakeSentinel
+        fake_pkg = types.ModuleType("redis")
+        fake_pkg.sentinel = fake_mod
+        monkeypatch.setitem(sys.modules, "redis", fake_pkg)
+        monkeypatch.setitem(sys.modules, "redis.sentinel", fake_mod)
+
+    # 1. Reachable Sentinel master -> PASS with Sentinel summary (NOT "not configured").
+    _install_fake_sentinel(should_fail=False)
+    ok = doctor.check_redis_continuity("")
+    assert ok.status == doctor.Status.PASS
+    assert "Sentinel" in ok.message
+    assert "master=unitares-ha" in ok.message
+    assert "not configured" not in ok.message.lower()
+    assert seen["sentinels"] == [("sentinel1", 26379), ("sentinel2", 26379)]
+    assert seen["service_name"] == "unitares-ha"
+    assert seen["master"].closed is True
+
+    # 2. Unreachable Sentinel master -> WARN (never silently PASS).
+    _install_fake_sentinel(should_fail=True)
+    warn = doctor.check_redis_continuity("")
+    assert warn.status == doctor.Status.WARN
+    assert "Sentinel" in warn.message
+    assert "PostgreSQL remains authoritative" in warn.message
+    assert "sentinel unreachable" in warn.detail
+
+    # 3. Explicit REDIS_ENABLED=0 overrides REDIS_SENTINEL_HOSTS (matches redis_client.py).
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    disabled = doctor.check_redis_continuity("")
+    assert disabled.status == doctor.Status.PASS
+    assert "not configured" in disabled.message.lower()
+
+
+def test_redis_continuity_sentinel_invalid_hosts_and_cli_fallback(doctor, monkeypatch):
+    """Malformed REDIS_SENTINEL_HOSTS warns; ImportError falls back to redis-cli."""
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_MASTER", raising=False)
+
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "sentinel1:notaport")
+    bad = doctor.check_redis_continuity("")
+    assert bad.status == doctor.Status.WARN
+    assert "invalid REDIS_SENTINEL_HOSTS" in bad.message
+
+    # Simulate missing python `redis` package -> falls back to redis-cli.
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "sentinel1:26379")
+    monkeypatch.setitem(sys.modules, "redis", None)
+    monkeypatch.setitem(sys.modules, "redis.sentinel", None)
+    monkeypatch.setattr(doctor.shutil, "which", lambda _: None)
+    no_cli = doctor.check_redis_continuity("")
+    assert no_cli.status == doctor.Status.WARN
+    assert "cannot be probed" in no_cli.message
 
 
 def test_check_pid_file_warns_on_stale_pid_when_service_active(doctor, monkeypatch, tmp_path):

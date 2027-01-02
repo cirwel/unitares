@@ -27,16 +27,17 @@ unitares setup --homebrew --provision-db --apply
 
 The first command prints the plan without changing files, services or databases.
 The second verifies the installed PostgreSQL 17 package (and optional
-`pgvector` when present) and the selected cluster, starts PostgreSQL and Redis
-if needed, and creates a dedicated `unitares` login and database. The
-application login is **not a superuser**. The local administrator installs the
-required standard extensions (`pgcrypto`, `pg_trgm`, plus `vector` when
-available) and strips any legacy `age` entry from `session_preload_libraries`
-for that role/database (preserving any other configured libraries). Setup
-bootstraps as the application role, checks migrations and performs a relational
-verification probe before publishing `native.env` with a generated password,
-installation ID, and `UNITARES_EMBEDDING_RUNTIME=numpy`. Server and lease-plane
-writers remain stopped. After successful provisioning, run:
+`pgvector` when present) and the selected cluster, starts PostgreSQL (plus
+Redis when opted in) if needed, and creates a dedicated `unitares` login and
+database. The application login is **not a superuser**. The local administrator
+installs the required standard extensions (`pgcrypto`, `pg_trgm`, plus `vector`
+when available) and strips any legacy `age` entry from
+`session_preload_libraries` for that role/database (preserving any other
+configured libraries). Setup bootstraps as the application role, checks
+migrations and performs a relational verification probe before publishing
+`native.env` with a generated password, installation ID, and
+`UNITARES_EMBEDDING_RUNTIME=numpy`. Server and lease-plane writers remain
+stopped. After successful provisioning, run:
 
 ```sh
 unitares start --homebrew --check
@@ -46,11 +47,12 @@ unitares start --homebrew
 Provisioning refuses existing configuration, a shell `DB_POSTGRES_URL`, an
 existing role or database, active writers, foreign port owners, and an active
 Docker `postgres-age`. If Docker is installed, its inventory must be readable.
-Redis database 0 must be empty; setup atomically records an installation marker
-there so a fresh PostgreSQL database cannot be paired with existing identity
-state. Resume accepts only that marker until provisioning is complete. Setup
-never adopts or deletes existing data, edits cluster-wide PostgreSQL
-configuration, rotates existing credentials, or clears Redis. Dependencies
+When Redis is opted in, the configured Redis database must be empty; setup
+atomically records an installation marker there so a fresh PostgreSQL database
+cannot be paired with existing identity state. Resume accepts only that marker
+until provisioning is complete. Setup never adopts or deletes existing data,
+edits cluster-wide PostgreSQL configuration, rotates existing credentials, or
+clears Redis. Dependencies
 started by setup remain running if a later step fails.
 
 The private `$(brew --prefix)/var/unitares/native-setup.json` journal retains
@@ -80,8 +82,9 @@ a secret environment and add `--non-interactive`; do not put credentials in
 command arguments or shell history.
 
 Both writers receive the same database URL and one generated lease bearer.
-Redis uses localhost:6379, the server localhost:8767 and the lease plane
-localhost:8788. Model endpoint, model ID and resident roster start empty.
+Optional Redis (when enabled) uses localhost:6379; the server uses
+localhost:8767 and the lease plane localhost:8788. Model endpoint, model ID
+and resident roster start empty.
 Ollama is optional. Setup refuses competing port owners and custom service
 environments so an existing Docker/Colima installation cannot be mistaken for
 the native services.

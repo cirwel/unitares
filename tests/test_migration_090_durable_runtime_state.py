@@ -68,26 +68,25 @@ def test_migration_090_and_schema_sql_mirror_both_tables(snippet):
 
 
 def test_migration_090_defers_unwired_identity_anchors_table():
-    """core.identity_anchors belongs in PR 3B alongside its reader/writer."""
+    """Migration 090 itself did not create core.identity_anchors (that moved to migration 091)."""
     assert "identity_anchors" not in MIGRATION.read_text(encoding="utf-8")
-    assert "identity_anchors" not in SCHEMA.read_text(encoding="utf-8")
 
 
-def test_migration_090_and_schema_sql_cleanup_match_and_guard_optional_tables():
+def test_migration_090_and_schema_sql_cleanup_guard_optional_tables():
     mig_body = _cleanup_fn_body(MIGRATION.read_text(encoding="utf-8"))
     schema_body = _cleanup_fn_body(SCHEMA.read_text(encoding="utf-8"))
-    assert schema_body == mig_body
-    assert "DELETE FROM core.sessions" in mig_body
-    for table in (
-        "core.session_bindings",
-        "core.onboard_pins",
-        "core.oauth_state",
-        "core.provider_cooldowns",
-    ):
-        assert f"to_regclass('{table}') IS NOT NULL" in mig_body
-        assert f"DELETE FROM {table}" in mig_body
-    # Permanent session_bindings rows (expires_at IS NULL) must never be reaped.
-    assert "expires_at IS NOT NULL AND expires_at < now()" in mig_body
+    for body in (mig_body, schema_body):
+        assert "DELETE FROM core.sessions" in body
+        for table in (
+            "core.session_bindings",
+            "core.onboard_pins",
+            "core.oauth_state",
+            "core.provider_cooldowns",
+        ):
+            assert f"to_regclass('{table}') IS NOT NULL" in body
+            assert f"DELETE FROM {table}" in body
+        # Permanent session_bindings rows (expires_at IS NULL) must never be reaped.
+        assert "expires_at IS NOT NULL AND expires_at < now()" in body
 
 
 def test_mcp_server_wires_postgres_oauth_store_with_redis_fallback():
@@ -417,4 +416,186 @@ async def test_live_pg_cleanup_expired_sessions_reaps_and_handles_missing_tables
             await conn.execute(
                 "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
                 [bind_exp, bind_live, bind_perm],
+            )
+
+
+@pytest.mark.asyncio
+async def test_postgres_oauth_store_durable_tombstone_prevents_resurrection_across_restart():
+    """Round-2 Codex #3 + Round-12 Codex #1: When fallback_redis.delete() fails,
+    PostgresOAuthStore.delete() upserts a durable PG tombstone (_OAUTH_TOMBSTONE)
+    for BOTH live PG-owned keys AND legacy Redis-only keys absent from PG so
+    that even across a fresh process restart and Redis recovery, get() still
+    returns None (never resurrecting the deleted/consumed token), while set()
+    later overwrites the tombstone cleanly. Legacy Redis-only keys still return
+    False so callers keep fail-closed alerting."""
+    from src.oauth_provider import OAuthStateStore, PostgresOAuthStore, _OAUTH_TOMBSTONE
+
+    class _FlakyRedisStore(OAuthStateStore):
+        def __init__(self):
+            self.data: dict[str, str] = {}
+            self.fail_delete = False
+
+        async def get(self, key: str) -> str | None:
+            return self.data.get(key)
+
+        async def set(self, key: str, value: str, ttl: int) -> bool:
+            self.data[key] = value
+            return True
+
+        async def delete(self, *keys: str) -> bool:
+            if self.fail_delete:
+                return False
+            for k in keys:
+                self.data.pop(k, None)
+            return True
+
+    pg_rows: dict[str, tuple[str, float]] = {}
+
+    class _FakeConn:
+        async def execute(self, sql, *args, timeout=None):
+            pg_rows[args[0]] = (args[1], time.monotonic() + int(args[2]))
+            return "INSERT 0 1"
+
+        async def fetchval(self, sql, *args, timeout=None):
+            entry = pg_rows.get(args[0])
+            if entry is None or entry[1] <= time.monotonic():
+                return None
+            return entry[0]
+
+        async def fetch(self, sql, *args, timeout=None):
+            now = time.monotonic()
+            sql_upper = sql.lstrip().upper()
+            if sql_upper.startswith("WITH PRIOR") or sql_upper.startswith("INSERT"):
+                keys, tombstone, ttl_seconds = args[0], args[1], int(args[2])
+                out = []
+                for k in keys:
+                    entry = pg_rows.get(k)
+                    existed_live = (
+                        entry is not None and entry[1] > now and entry[0] != tombstone
+                    )
+                    new_exp = max(entry[1], now + ttl_seconds) if entry is not None else now + ttl_seconds
+                    pg_rows[k] = (tombstone, new_exp)
+                    out.append({"key": k, "existed_live": existed_live})
+                return out
+            deleted = []
+            for k in args[0]:
+                if k in pg_rows:
+                    pg_rows.pop(k)
+                    deleted.append({"key": k})
+            return deleted
+
+    class _FakeDB:
+        @asynccontextmanager
+        async def acquire(self, timeout=None):
+            yield _FakeConn()
+
+    fallback = _FlakyRedisStore()
+    fallback.data["refresh:dual"] = '{"old":"redis"}'
+    fallback.data["refresh:redis_only"] = '{"legacy":"only"}'
+    store = PostgresOAuthStore(fallback_redis=fallback)
+    store._db = lambda: _FakeDB()
+
+    # 1. Dual-stored key written to PG while Redis cleanup fails -> old copy survives in Redis.
+    fallback.fail_delete = True
+    assert await store.set("refresh:dual", '{"new":"pg"}', 300) is True
+    assert fallback.data["refresh:dual"] == '{"old":"redis"}'
+
+    # 2. delete() during Redis outage converts PG row into durable tombstone and returns True.
+    assert await store.delete("refresh:dual") is True
+    assert pg_rows["refresh:dual"][0] == _OAUTH_TOMBSTONE
+    assert await store.get("refresh:dual") is None
+
+    # 3. Simulate full server restart (brand-new PostgresOAuthStore instance) + Redis recovery:
+    #    stale Redis copy is STILL there, yet get() MUST return None (zero resurrection)!
+    fallback.fail_delete = False
+    restarted_store = PostgresOAuthStore(fallback_redis=fallback)
+    restarted_store._db = lambda: _FakeDB()
+    assert await restarted_store.get("refresh:dual") is None
+
+    # 4. A subsequent set() cleanly overwrites the tombstone.
+    assert await restarted_store.set("refresh:dual", '{"reissued":"pg"}', 300) is True
+    assert await restarted_store.get("refresh:dual") == '{"reissued":"pg"}'
+
+    # 5. Round-12 Codex #1: legacy Redis-only key absent from PG still returns
+    #    False when Redis delete fails, AND persists a durable PG tombstone so a
+    #    brand-new PostgresOAuthStore after restart cannot resurrect it!
+    assert "refresh:redis_only" not in pg_rows
+    fallback.fail_delete = True
+    assert await restarted_store.delete("refresh:redis_only") is False
+    assert pg_rows["refresh:redis_only"][0] == _OAUTH_TOMBSTONE
+
+    fallback.fail_delete = False
+    post_restart_store = PostgresOAuthStore(fallback_redis=fallback)
+    post_restart_store._db = lambda: _FakeDB()
+    assert await post_restart_store.get("refresh:redis_only") is None
+
+
+@pytest.mark.asyncio
+async def test_postgres_oauth_store_live_pg_tombstone_blocks_redis_only_resurrection():
+    """Execute the real PostgreSQL tombstone upsert CTE against governance_test
+    for both a PG-owned key and a Redis-only key absent from PG, then confirm a
+    fresh PostgresOAuthStore cannot resurrect the Redis-only key after restart."""
+    from src.oauth_provider import OAuthStateStore, PostgresOAuthStore, _OAUTH_TOMBSTONE
+
+    tag = uuid.uuid4().hex[:12]
+    pg_key = f"rt:tomb-pg-{tag}"
+    redis_only_key = f"rt:tomb-redis-only-{tag}"
+
+    class _FlakyRedis(OAuthStateStore):
+        def __init__(self):
+            self.data = {
+                pg_key: '{"stale":"redis"}',
+                redis_only_key: '{"legacy":"redis-only"}',
+            }
+            self.fail_delete = True
+
+        async def get(self, key: str) -> str | None:
+            return self.data.get(key)
+
+        async def set(self, key: str, value: str, ttl: int) -> bool:
+            self.data[key] = value
+            return True
+
+        async def delete(self, *keys: str) -> bool:
+            if self.fail_delete:
+                return False
+            for k in keys:
+                self.data.pop(k, None)
+            return True
+
+    fallback = _FlakyRedis()
+
+    async with _live_test_db_conn() as conn:
+        try:
+            backend = _DirectAsyncpgBackend(conn)
+            store = PostgresOAuthStore(fallback_redis=fallback)
+            store._db = lambda: backend
+
+            assert await store.set(pg_key, '{"live":"pg"}', 300) is True
+            # Live PG key tombstoned cleanly -> True
+            assert await store.delete(pg_key) is True
+            # Legacy Redis-only key absent from PG -> False AND durable tombstone persisted!
+            assert await store.delete(redis_only_key) is False
+
+            pg_val = await conn.fetchval(
+                "SELECT value FROM core.oauth_state WHERE key = $1 AND expires_at > now()",
+                pg_key,
+            )
+            ro_val = await conn.fetchval(
+                "SELECT value FROM core.oauth_state WHERE key = $1 AND expires_at > now()",
+                redis_only_key,
+            )
+            assert pg_val == _OAUTH_TOMBSTONE
+            assert ro_val == _OAUTH_TOMBSTONE
+
+            # Fresh PostgresOAuthStore (simulated restart) + Redis recovery -> zero resurrection!
+            fallback.fail_delete = False
+            restarted = PostgresOAuthStore(fallback_redis=fallback)
+            restarted._db = lambda: backend
+            assert await restarted.get(pg_key) is None
+            assert await restarted.get(redis_only_key) is None
+        finally:
+            await conn.execute(
+                "DELETE FROM core.oauth_state WHERE key = ANY($1::text[])",
+                [pg_key, redis_only_key],
             )

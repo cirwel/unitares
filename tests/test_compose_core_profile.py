@@ -140,6 +140,64 @@ def test_core_profile_turns_on_no_dev_fleet_machinery():
     }
 
 
+def test_default_compose_makes_redis_opt_in(monkeypatch):
+    from config.governance_config import (
+        session_mirror_apply_enabled,
+        session_mirror_shadow_enabled,
+    )
+    from src.cache.redis_client import RedisConfig, is_redis_enabled
+
+    default = _services("docker-compose.yml")
+    assert default["redis"]["profiles"] == ["redis"]
+    assert "redis" not in default["governance-mcp"]["depends_on"]
+    env = default["governance-mcp"]["environment"]
+    assert env["REDIS_URL"] == "${REDIS_URL:-}"
+    # Empty default keeps Redis off when REDIS_URL is unset while letting
+    # REDIS_URL-only opt-in (--profile redis) enable Redis automatically.
+    assert env["REDIS_ENABLED"] == "${REDIS_ENABLED:-}"
+    # Sentinel configuration in .env must also reach governance-mcp cleanly.
+    assert env["REDIS_SENTINEL_HOSTS"] == "${REDIS_SENTINEL_HOSTS:-}"
+    assert env["REDIS_SENTINEL_MASTER"] == "${REDIS_SENTINEL_MASTER:-mymaster}"
+    # Session-mirror rollback flags are wired through with empty defaults so
+    # unset/.env-empty preserves default-ON while setting 0 reaches the container.
+    assert env["UNITARES_SESSION_MIRROR_APPLY"] == "${UNITARES_SESSION_MIRROR_APPLY:-}"
+    assert env["UNITARES_SESSION_MIRROR_SHADOW"] == "${UNITARES_SESSION_MIRROR_SHADOW:-}"
+
+    # Verify empty forwarded Sentinel vars stay disabled & preserve default master.
+    monkeypatch.setenv("REDIS_URL", "")
+    monkeypatch.setenv("REDIS_ENABLED", "")
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "")
+    monkeypatch.setenv("REDIS_SENTINEL_MASTER", "")
+    assert is_redis_enabled() is False
+    cfg_empty = RedisConfig()
+    assert cfg_empty.sentinel_hosts is None
+    assert cfg_empty.sentinel_master == "mymaster"
+
+    # Setting REDIS_SENTINEL_HOSTS alone enables Redis and forwards custom master.
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "sentinel1:26379,sentinel2:26379")
+    monkeypatch.setenv("REDIS_SENTINEL_MASTER", "unitares-prod")
+    assert is_redis_enabled() is True
+    cfg_sent = RedisConfig()
+    assert cfg_sent.sentinel_hosts == "sentinel1:26379,sentinel2:26379"
+    assert cfg_sent.sentinel_master == "unitares-prod"
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "")
+    assert session_mirror_apply_enabled() is True
+    assert session_mirror_shadow_enabled() is True
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "0")
+    assert session_mirror_apply_enabled() is False
+    assert session_mirror_shadow_enabled() is False
+
+
+def test_no_lease_plane_overlay_does_not_depend_on_profiled_redis():
+    overlay = _services(".github/minimal-core/no-lease-plane.yml")
+    depends = overlay["governance-mcp"]["depends_on"]
+    assert set(depends) == {"postgres-age"}
+
+
 def test_the_matrix_probe_measures_the_core_record():
     probe = (ROOT / "scripts/ci/minimal_core_probe.py").read_text()
     assert '"core_record"' in probe

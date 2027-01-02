@@ -717,13 +717,15 @@ def _keyed_shortcut_patches(resolution):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bound, resumed", [(VICTIM, True), (OTHER, False), (None, False)])
-async def test_a_keyed_id_degrades_to_its_verified_redis_binding(keyed, bound, resumed):
+async def test_a_keyed_id_degrades_to_its_verified_redis_binding(keyed, monkeypatch, bound, resumed):
     """With the identity store down, a keyed id resumes from a Redis binding
     only when its tag verifies for the bound agent; otherwise it is refused
     as retryable, never resumed as whoever the binding names."""
     from contextlib import ExitStack
 
     from src.mcp_handlers.identity import resolution
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
 
     csid = make_client_session_id(VICTIM)
     with ExitStack() as stack:
@@ -757,7 +759,7 @@ async def test_a_keyed_resume_slides_its_binding_ttl(keyed):
         result = await resolution.resolve_session_identity(csid, resume=True)
 
     assert result["agent_uuid"] == VICTIM
-    refresh.assert_awaited_once_with(csid)
+    refresh.assert_awaited_once_with(csid, expected_agent_uuid=VICTIM)
 
 
 @pytest.mark.asyncio
@@ -771,12 +773,14 @@ async def test_a_cache_hit_survives_a_failed_status_recheck(keyed):
 
 
 @pytest.mark.asyncio
-async def test_the_redis_binding_reader_parses_a_session_cache_entry(keyed):
+async def test_the_redis_binding_reader_parses_a_session_cache_entry(keyed, monkeypatch):
     """_get_redis() is the SessionCache, whose get() returns the decoded dict
     PATH 1 also reads; the keyed reader takes its agent and fingerprint."""
     from types import SimpleNamespace
 
     from src.mcp_handlers.identity import resolution
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
 
     cache = SimpleNamespace(get=AsyncMock(return_value={"agent_id": VICTIM, "bind_ip_ua": "fp-a"}))
     csid = make_client_session_id(VICTIM)

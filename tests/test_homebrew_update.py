@@ -685,6 +685,173 @@ def test_check_is_read_only_and_does_not_refresh_tap(updater, monkeypatch, capsy
     assert not updater.state_dir.exists()
 
 
+def test_reconcile_redis_if_needed_runs_migration_skips_reconciled_and_handles_rollback(
+    updater, monkeypatch
+):
+    """Round-37 Claude [P2] #1 + Round-39 Codex [P2]:
+    NativeUpdater.reconcile_redis_if_needed() verifies quiescence and runs
+    migrate_redis_to_postgres.py (no --delete-migrated, DB_POSTGRES_URL in env)
+    when Redis is configured and PG is unreconciled, skips without calling
+    verify_quiesced when reconciled, fails closed on exit 4 (conflict) vs exit 3
+    (generic pre-commit error), clears marker on APPLY=0, and records marker
+    when crossing migration 091 without Redis."""
+    py = updater.brew.prefix / "opt/unitares/libexec/venv/bin/python"
+    script = updater.brew.app / "scripts/migration/migrate_redis_to_postgres.py"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text("#!/bin/sh\n")
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("# stub\n")
+
+    updater.brew.redis_configured = True
+    updater.brew.runtime_env = {
+        "DB_POSTGRES_URL": "postgresql://u:secret@127.0.0.1:5432/governance",
+        "REDIS_URL": "redis://127.0.0.1:6379/0",
+    }
+
+    run_calls = []
+
+    def _fake_run(cmd, env=None, timeout=None):
+        run_calls.append((cmd, env))
+        return SimpleNamespace(returncode=run_rc["val"], stdout="{}", stderr=run_rc["err"])
+
+    run_rc = {"val": 0, "err": ""}
+    marker_val = {"v": "absent"}
+    quiesced_calls = []
+    monkeypatch.setattr(update, "run", _fake_run)
+    monkeypatch.setattr(updater, "_database_value", lambda _sql: marker_val["v"])
+    monkeypatch.setattr(updater, "verify_quiesced", lambda: quiesced_calls.append(True))
+    monkeypatch.delenv("UNITARES_PREFER_REDIS_MIGRATION", raising=False)
+    monkeypatch.delenv("UNITARES_PREFER_POSTGRES_MIGRATION", raising=False)
+
+    # 1. Unreconciled + Redis configured -> verifies quiescence + runs no-delete migrate_redis_to_postgres.py with secret in env only!
+    updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert len(quiesced_calls) == 1
+    assert len(run_calls) == 1
+    cmd, env = run_calls[0]
+    assert str(script) in cmd
+    assert "--delete-migrated" not in cmd
+    assert "--json" in cmd
+    assert "secret" not in " ".join(cmd)
+    assert env["DB_POSTGRES_URL"] == "postgresql://u:secret@127.0.0.1:5432/governance"
+    assert env["REDIS_URL"] == "redis://127.0.0.1:6379/0"
+
+    # 2. Already reconciled -> skips migration AND verify_quiesced completely!
+    run_calls.clear()
+    quiesced_calls.clear()
+    marker_val["v"] = "postgres_reconciled"
+    updater.reconcile_redis_if_needed({"schema_before": 91, "schema_after": 91})
+    assert run_calls == []
+    assert quiesced_calls == []
+
+    # 3a. Exit 4 conflict -> Refusal naming PREFER_REDIS and PREFER_POSTGRES + --resume!
+    marker_val["v"] = "absent"
+    run_rc["val"] = 4
+    run_rc["err"] = "owner conflict"
+    with pytest.raises(update.Refusal, match="UNITARES_PREFER_REDIS_MIGRATION=1"):
+        updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+
+    # 3b. Exit 3 generic pre-commit error (e.g. Redis unreachable) -> Refusal WITHOUT suggesting PREFER_REDIS!
+    run_rc["val"] = 3
+    run_rc["err"] = "Redis did not become ready"
+    with pytest.raises(update.Refusal) as exc_info:
+        updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert "unitares update --resume" in str(exc_info.value)
+    assert "UNITARES_PREFER_REDIS_MIGRATION" not in str(exc_info.value)
+
+    # 4. APPLY=0 rollback -> clears core.runtime_state marker!
+    sql_calls = []
+    monkeypatch.setattr(updater, "_run_runtime_state_sql", lambda sql: sql_calls.append(sql))
+    updater.brew.runtime_env["UNITARES_SESSION_MIRROR_APPLY"] = "0"
+    updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert any("DELETE FROM core.runtime_state" in s for s in sql_calls)
+
+    # 5. No Redis configured + schema >= 91 (both classic 90->91 and out-of-order
+    #    091 applied on a DB already at MAX(version)=95) -> seeds postgres_reconciled!
+    sql_calls.clear()
+    updater.brew.redis_configured = False
+    updater.brew.runtime_env.pop("UNITARES_SESSION_MIRROR_APPLY", None)
+    updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert any("INSERT INTO core.runtime_state" in s for s in sql_calls)
+
+    sql_calls.clear()
+    updater.reconcile_redis_if_needed({"schema_before": 95, "schema_after": 95})
+    assert any("INSERT INTO core.runtime_state" in s for s in sql_calls)
+
+    # 6. Round-53 Grok [P3] #5: when brew exposes _session_mirror_apply_disabled()
+    #    (as real Homebrew does), stray shell UNITARES_SESSION_MIRROR_APPLY=0 in
+    #    runtime_env cannot clear the marker or bypass reconciliation!
+    sql_calls.clear()
+    updater.brew.runtime_env["UNITARES_SESSION_MIRROR_APPLY"] = "0"
+    updater.brew._session_mirror_apply_disabled = lambda: False
+    updater.reconcile_redis_if_needed({"schema_before": 95, "schema_after": 95})
+    assert not any("DELETE FROM core.runtime_state" in s for s in sql_calls)
+    assert any("INSERT INTO core.runtime_state" in s for s in sql_calls)
+
+
+@pytest.mark.parametrize("writers_were_running", [True, False])
+def test_verification_failed_acceptance_runs_redis_reconciliation_and_keeps_migrated_stage_on_conflict(
+    updater, monkeypatch, writers_were_running
+):
+    """Round-39 Codex [P2]: accepting a `verification_failed` identity-count
+    change MUST still run reconcile_redis_if_needed(state) BEFORE starting
+    writers or completing schema checks (for both writers_were_running=True and
+    False). On Refusal from reconciliation, stage stays 'migrated' so a follow-up
+    `unitares update --resume` retries reconciliation directly without re-running
+    apply_migrations() or requiring --accept-identity-change again."""
+    state = {
+        "journal_version": update.JOURNAL_VERSION,
+        "stage": "verification_failed",
+        "writers_were_running": writers_were_running,
+        "agent_count_before": 3,
+        "agent_count_after": 4,
+        "schema_before": 90,
+        "schema_after": 91,
+        "backup": "/private/backup.dump",
+        "target": _inventory(),
+        "config_sha256": _config_hash(updater),
+    }
+    events = []
+    written = []
+    should_conflict = {"v": True}
+
+    def _fake_reconcile(st):
+        events.append(("reconcile", st["stage"]))
+        if should_conflict["v"]:
+            raise update.Refusal("owner conflict; pass UNITARES_PREFER_REDIS_MIGRATION=1")
+
+    monkeypatch.setattr(updater.brew, "configure", lambda: None)
+    monkeypatch.setattr(updater, "verify_quiesced", lambda: events.append(("quiesced", None)))
+    monkeypatch.setattr(updater, "agent_count", lambda: 4)
+    monkeypatch.setattr(
+        updater,
+        "apply_migrations",
+        lambda: pytest.fail("apply_migrations must not re-run after verification_failed acceptance"),
+    )
+    monkeypatch.setattr(updater, "reconcile_redis_if_needed", _fake_reconcile)
+    monkeypatch.setattr(
+        updater, "write_journal", lambda value: written.append(dict(value))
+    )
+    updater.brew.start = lambda **kwargs: events.append(("start", kwargs))
+    updater.brew.check_schema = lambda: events.append(("check_schema", None))
+
+    # Attempt 1: accept identity change, but Redis reconciliation refuses on conflict.
+    with pytest.raises(update.Refusal, match="UNITARES_PREFER_REDIS_MIGRATION=1"):
+        updater.resume(state=state, accept_identity_change=True)
+    assert written[-1]["stage"] == "migrated"
+    assert not any(ev[0] in ("start", "check_schema") for ev in events)
+
+    # Attempt 2: plain `--resume` (NO --accept-identity-change!) retries reconciliation directly and completes.
+    should_conflict["v"] = False
+    events.clear()
+    assert updater.resume(state=dict(written[-1]), accept_identity_change=False) == 0
+    assert events[0] == ("reconcile", "migrated")
+    if writers_were_running:
+        assert events[1] == ("start", {"allow_update_stage": True})
+    else:
+        assert events[1] == ("check_schema", None)
+    assert written[-1]["stage"] == "complete"
+
+
 def test_failed_migration_records_resume_stage_and_never_starts(updater, monkeypatch):
     state = {
         "journal_version": update.JOURNAL_VERSION,

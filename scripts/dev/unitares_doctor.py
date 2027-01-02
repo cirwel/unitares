@@ -8,8 +8,8 @@ Usage:
     python3 scripts/dev/unitares_doctor.py --json
 
 Modes:
-    local      Checks needed for local adoption (postgres + schema + Redis
-               continuity + anchor dir). Sufficient for a fresh-machine
+    local      Checks needed for local adoption (postgres + schema + optional
+               Redis status + anchor dir). Sufficient for a fresh-machine
                bring-up where the agent client spawns governance directly.
     operator   Adds HTTP/launchd checks: governance port listening, PID file,
                LaunchAgent loaded, resident-agent plists, cloudflared sidecar.
@@ -228,24 +228,476 @@ def check_postgres_running(db_url: str) -> CheckResult:
                        f"`brew services start postgresql@17` on a Homebrew install")
 
 
-def check_redis_continuity(redis_url: str) -> CheckResult:
-    """Report whether production-grade session continuity is available.
+def _parse_sentinel_hosts(raw: str) -> list[tuple[str, int]]:
+    """Parse comma-separated REDIS_SENTINEL_HOSTS into (host, port) pairs."""
+    hosts: list[tuple[str, int]] = []
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        if entry.startswith("["):
+            bracket_end = entry.find("]")
+            if bracket_end == -1:
+                raise ValueError(f"invalid IPv6 sentinel host: {entry!r}")
+            host = entry[1:bracket_end].strip()
+            rest = entry[bracket_end + 1:].strip()
+            if not host:
+                raise ValueError(f"empty sentinel host: {entry!r}")
+            if not rest:
+                port = 26379
+            elif rest.startswith(":"):
+                port = int(rest[1:])
+            else:
+                raise ValueError(f"invalid IPv6 sentinel port: {entry!r}")
+        elif ":" in entry:
+            host, port_str = entry.rsplit(":", 1)
+            host = host.strip()
+            if not host:
+                raise ValueError(f"empty sentinel host: {entry!r}")
+            port = int(port_str.strip())
+        else:
+            host, port = entry, 26379
+        if port <= 0 or port > 65535:
+            raise ValueError(f"invalid sentinel port {port} for host {host!r}")
+        hosts.append((host, port))
+    if not hosts:
+        raise ValueError("no valid sentinel hosts configured")
+    return hosts
 
-    Redis absence is a warning rather than a hard failure because the server has
-    an explicit degraded local-only mode for demos. The wording must still make
-    clear that this is not the production continuity posture.
-    """
-    name, mode = "redis_continuity", "local"
+
+def _probe_redis_sentinel(
+    name: str,
+    mode: str,
+    raw_sentinel_hosts: str,
+    effective_url: str = "",
+) -> CheckResult:
+    """Probe Redis Sentinel master reachability without exposing credentials."""
+    try:
+        parsed_hosts = _parse_sentinel_hosts(raw_sentinel_hosts)
+    except ValueError as exc:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "optional Redis Sentinel configured with invalid REDIS_SENTINEL_HOSTS; PostgreSQL remains authoritative",
+            detail=str(exc),
+        )
+
+    master_name = os.environ.get("REDIS_SENTINEL_MASTER", "").strip() or "mymaster"
+    parsed_url = urllib.parse.urlsplit(effective_url) if effective_url else None
+    password = os.environ.get("REDIS_PASSWORD") or (
+        urllib.parse.unquote(parsed_url.password)
+        if parsed_url is not None and parsed_url.password
+        else None
+    )
+    raw_db = os.environ.get("REDIS_DB", "").strip()
+    if not raw_db and parsed_url is not None and parsed_url.path:
+        raw_db = parsed_url.path.lstrip("/").strip()
+    db_index: int | None = None
+    if raw_db:
+        try:
+            db_index = int(raw_db)
+        except ValueError:
+            db_index = None
+
+    try:
+        from redis.sentinel import Sentinel
+    except ImportError:
+        Sentinel = None
+
+    if Sentinel is not None:
+        master_client = None
+        try:
+            sentinel = Sentinel(
+                parsed_hosts,
+                socket_timeout=3.0,
+                socket_connect_timeout=3.0,
+            )
+            master_kwargs: dict[str, object] = {
+                "socket_timeout": 3.0,
+                "socket_connect_timeout": 3.0,
+            }
+            if password:
+                master_kwargs["password"] = password
+            if db_index is not None:
+                master_kwargs["db"] = db_index
+            master_client = sentinel.master_for(master_name, **master_kwargs)
+            if master_client.ping():
+                return CheckResult(
+                    name,
+                    mode,
+                    Status.PASS,
+                    f"optional Redis Sentinel cache reachable (master={master_name}, sentinels={len(parsed_hosts)})",
+                )
+            return CheckResult(
+                name,
+                mode,
+                Status.WARN,
+                "optional Redis Sentinel cache configured but ping returned falsy; PostgreSQL remains authoritative",
+            )
+        except Exception as exc:
+            return CheckResult(
+                name,
+                mode,
+                Status.WARN,
+                "optional Redis Sentinel cache configured but unavailable; PostgreSQL remains authoritative",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            if master_client is not None:
+                try:
+                    master_client.close()
+                except Exception:
+                    pass
+
+    # Fallback when the python `redis` package is unavailable: probe via redis-cli.
     if shutil.which("redis-cli") is None:
         return CheckResult(
             name,
             mode,
             Status.WARN,
-            "redis-cli not on PATH; install Redis for production session continuity",
-            detail="The server can boot only in degraded local-only mode without Redis.",
+            "neither python redis package nor redis-cli available; optional Redis Sentinel cache cannot be probed",
+            detail="PostgreSQL remains authoritative for durable session and identity state.",
         )
 
-    parsed = urllib.parse.urlsplit(redis_url)
+    last_err = ""
+    master_addr: tuple[str, str] | None = None
+    for host, port in parsed_hosts:
+        try:
+            proc = subprocess.run(
+                [
+                    "redis-cli", "-h", host, "-p", str(port),
+                    "SENTINEL", "get-master-addr-by-name", master_name,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = f"sentinel {host}:{port} timed out"
+            continue
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if proc.returncode == 0 and len(lines) >= 2:
+            master_addr = (lines[0], lines[1])
+            break
+        last_err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+
+    if master_addr is None:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "optional Redis Sentinel cache configured but unavailable; PostgreSQL remains authoritative",
+            detail=last_err or f"could not resolve sentinel master {master_name!r}",
+        )
+
+    mhost, mport = master_addr
+    cmd = ["redis-cli", "-h", mhost, "-p", mport, "--no-auth-warning"]
+    if db_index is not None:
+        cmd.extend(["-n", str(db_index)])
+    cmd.append("ping")
+    env = os.environ.copy()
+    if password:
+        env["REDISCLI_AUTH"] = password
+    try:
+        ping_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env)
+    except subprocess.TimeoutExpired:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "optional Redis Sentinel cache configured but master ping timed out; PostgreSQL remains authoritative",
+        )
+    if ping_proc.returncode == 0 and ping_proc.stdout.strip().upper() == "PONG":
+        return CheckResult(
+            name,
+            mode,
+            Status.PASS,
+            f"optional Redis Sentinel cache reachable (master={master_name}, sentinels={len(parsed_hosts)})",
+        )
+    return CheckResult(
+        name,
+        mode,
+        Status.WARN,
+        "optional Redis Sentinel cache configured but unavailable; PostgreSQL remains authoritative",
+        detail=(ping_proc.stderr or ping_proc.stdout).strip(),
+    )
+
+
+_LOCAL_LEGACY_REDIS_PATTERNS = (
+    "session:*",
+    "recent_onboard:*",
+    "unitares:oauth:*",
+    "oauth:*",
+    "identity_anchor:*",
+)
+
+
+def _probe_unconfigured_local_redis_legacy_keys(
+    host: str = "127.0.0.1",
+    port: int = 6379,
+    timeout: float = 0.3,
+) -> list[str]:
+    """Bounded probe of unconfigured local Redis (127.0.0.1:6379) for legacy UNITARES keys.
+
+    Returns the list of matched prefix patterns (empty when Redis is not
+    listening, unreachable, auth-protected, empty, or the redis package is
+    absent). Strictly bounded to <= ``timeout`` seconds so doctor stays fast.
+    """
+    try:
+        import redis
+    except ImportError:
+        return []
+
+    deadline = time.monotonic() + max(0.05, timeout)
+    client = None
+    found: list[str] = []
+    try:
+        remaining = max(0.05, deadline - time.monotonic())
+        client = redis.Redis(
+            host=host,
+            port=port,
+            db=0,
+            socket_connect_timeout=remaining,
+            socket_timeout=remaining,
+            decode_responses=True,
+        )
+        for pattern in _LOCAL_LEGACY_REDIS_PATTERNS:
+            if time.monotonic() >= deadline:
+                break
+            cursor = 0
+            for _ in range(10):
+                if time.monotonic() >= deadline:
+                    break
+                cursor, keys = client.scan(cursor=cursor, match=pattern, count=100)
+                if keys:
+                    found.append(pattern)
+                    break
+                if cursor == 0:
+                    break
+    except Exception:
+        return found
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return found
+
+
+def _redis_env_file_candidates(repo_root: Path | None = None) -> list[Path]:
+    """Return canonical native.env and project .env paths that may configure Redis."""
+    candidates: list[Path] = []
+    override = os.environ.get("UNITARES_NATIVE_ENV", "").strip()
+    if override:
+        candidates.append(Path(override))
+    candidates.extend([
+        Path.home() / ".config" / "unitares" / "native.env",
+        Path("/opt/homebrew/etc/unitares/native.env"),
+        Path("/usr/local/etc/unitares/native.env"),
+    ])
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent.parent
+    candidates.append(root / ".env")
+    # Deduplicate preserving order.
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        if p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    return deduped
+
+
+def _parse_env_file_redis_state(path: Path) -> str | None:
+    """Inspect a single env file for Redis configuration.
+
+    Returns:
+      - ``"disabled"`` if ``REDIS_ENABLED`` is explicitly off (0/false/no/off)
+      - ``"configured"`` if ``REDIS_ENABLED`` is on, or ``REDIS_URL`` /
+        ``REDIS_SENTINEL_HOSTS`` is non-empty
+      - ``None`` if the file does not exist, cannot be read, or does not configure Redis
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    env: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if key not in ("REDIS_ENABLED", "REDIS_URL", "REDIS_SENTINEL_HOSTS"):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif "#" in val:
+            # Strip unquoted inline comments (matching docker compose / shell env files).
+            for idx, ch in enumerate(val):
+                if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+                    val = val[:idx].rstrip()
+                    break
+        env[key] = val.strip()
+    raw_enabled = env.get("REDIS_ENABLED", "").lower()
+    if raw_enabled:
+        return "disabled" if raw_enabled in ("0", "false", "no", "off") else "configured"
+    if env.get("REDIS_URL") or env.get("REDIS_SENTINEL_HOSTS"):
+        return "configured"
+    return None
+
+
+def _configured_redis_env_file(repo_root: Path | None = None) -> tuple[Path, str] | None:
+    """Return ``(path, state)`` for the first canonical env file configuring or disabling Redis."""
+    for candidate in _redis_env_file_candidates(repo_root):
+        state = _parse_env_file_redis_state(candidate)
+        if state is not None:
+            return candidate, state
+    return None
+
+
+def _probe_pg_redis_reconciliation_warning(db_url: str) -> CheckResult | None:
+    """When Redis is configured and PG-primary sessions are enabled, warn if
+    PostgreSQL's ``core.runtime_state`` exists without ``session_primary_mode = 'postgres_reconciled'``.
+
+    Best-effort and silent (returns ``None``) when ``db_url`` is empty,
+    ``UNITARES_SESSION_MIRROR_APPLY=0``, ``psql`` is missing, or PostgreSQL is
+    unreachable / lacks ``core.runtime_state``.
+    """
+    effective_db_url = (db_url or "").strip()
+    if not effective_db_url or shutil.which("psql") is None:
+        return None
+    raw_apply = os.environ.get("UNITARES_SESSION_MIRROR_APPLY", "").strip().lower()
+    if raw_apply in ("0", "false", "no", "off"):
+        return None
+    query = (
+        "SELECT CASE WHEN to_regclass('core.runtime_state') IS NULL THEN 'no_table' "
+        "ELSE COALESCE((SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'), 'absent') END"
+    )
+    try:
+        proc = subprocess.run(
+            ["psql", effective_db_url, "-Atqc", query],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    if proc.stdout.strip() == "absent":
+        return CheckResult(
+            "redis_continuity",
+            "local",
+            Status.WARN,
+            "optional Redis cache is reachable, but PostgreSQL session_primary_mode is not yet reconciled",
+            detail=(
+                "Stop all UNITARES writers and run scripts/migration/migrate_redis_to_postgres.py "
+                "(or `./scripts/unitares update` / `unitares update --homebrew`) before serving "
+                "PG-primary traffic, or set UNITARES_SESSION_MIRROR_APPLY=0 for Redis-primary rollback."
+            ),
+        )
+    return None
+
+
+def check_redis_continuity(
+    redis_url: str = "",
+    *,
+    repo_root: Path | None = None,
+    db_url: str = "",
+) -> CheckResult:
+    """Report optional Redis cache status when configured.
+
+    PostgreSQL is the primary durable store for identities, session bindings,
+    onboard pins, identity anchors, OAuth state, and provider cooldowns. When
+    Redis is explicitly disabled (REDIS_ENABLED=0/false/no/off), report PASS
+    without probing. When Redis is completely unconfigured in the current shell,
+    check canonical ``native.env`` / ``.env`` files first so installs that
+    already configure Redis in an unloaded env file do not get a false
+    migration warning; otherwise perform a fast bounded probe of 127.0.0.1:6379
+    to alert bare-metal source upgraders if a populated local Redis still holds
+    legacy UNITARES keys. When Redis IS explicitly configured (via REDIS_URL,
+    REDIS_SENTINEL_HOSTS, or REDIS_ENABLED), probe reachability.
+    """
+    name, mode = "redis_continuity", "local"
+    raw_enabled = os.environ.get("REDIS_ENABLED", "").strip().lower()
+    explicitly_disabled = raw_enabled in ("0", "false", "no", "off")
+    explicitly_enabled = bool(raw_enabled) and not explicitly_disabled
+    effective_url = (redis_url or "").strip()
+    sentinel_hosts = os.environ.get("REDIS_SENTINEL_HOSTS", "").strip()
+
+    if explicitly_disabled:
+        return CheckResult(
+            name,
+            mode,
+            Status.PASS,
+            "Redis not configured (optional; PostgreSQL holds durable sessions, pins, anchors, OAuth, and cooldowns)",
+        )
+
+    if not effective_url and not sentinel_hosts and not explicitly_enabled:
+        env_file_hit = _configured_redis_env_file(repo_root)
+        if env_file_hit is not None:
+            env_path, env_state = env_file_hit
+            if env_state == "disabled":
+                return CheckResult(
+                    name,
+                    mode,
+                    Status.PASS,
+                    f"Redis explicitly disabled in {env_path} (optional; PostgreSQL holds durable runtime state)",
+                )
+            return CheckResult(
+                name,
+                mode,
+                Status.PASS,
+                f"Redis configured in {env_path} (not set in current shell); load that env file to probe live continuity",
+            )
+        legacy_patterns = _probe_unconfigured_local_redis_legacy_keys()
+        if legacy_patterns:
+            matched = ", ".join(legacy_patterns)
+            return CheckResult(
+                name,
+                mode,
+                Status.WARN,
+                f"populated local Redis detected at 127.0.0.1:6379 ({matched}) while Redis is now opt-in",
+                detail=(
+                    "Set REDIS_URL=redis://localhost:6379/0 to keep local Redis attached, "
+                    "or stop all UNITARES writers and run "
+                    "scripts/migration/migrate_redis_to_postgres.py --delete-migrated "
+                    "to migrate legacy keys into PostgreSQL (or set REDIS_ENABLED=0 to silence)."
+                ),
+            )
+        return CheckResult(
+            name,
+            mode,
+            Status.PASS,
+            "Redis not configured (optional; PostgreSQL holds durable sessions, pins, anchors, OAuth, and cooldowns)",
+        )
+
+    if sentinel_hosts:
+        sentinel_res = _probe_redis_sentinel(name, mode, sentinel_hosts, effective_url)
+        if sentinel_res.status == Status.PASS:
+            rec_warn = _probe_pg_redis_reconciliation_warning(db_url)
+            if rec_warn is not None:
+                return rec_warn
+        return sentinel_res
+
+    probe_url = effective_url or DEFAULT_REDIS_URL
+    if shutil.which("redis-cli") is None:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "redis-cli not on PATH; optional Redis cache is configured but cannot be probed",
+            detail="PostgreSQL remains authoritative for durable session and identity state.",
+        )
+
+    parsed = urllib.parse.urlsplit(probe_url)
     host = parsed.hostname or "localhost"
     host_for_url = f"[{host}]" if ":" in host else host
     port = parsed.port or 6379
@@ -260,20 +712,31 @@ def check_redis_continuity(redis_url: str) -> CheckResult:
     if parsed.password:
         env["REDISCLI_AUTH"] = urllib.parse.unquote(parsed.password)
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=5,
-        env=env,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "optional Redis cache configured but ping timed out; PostgreSQL remains authoritative",
+        )
     if proc.returncode == 0 and proc.stdout.strip().upper() == "PONG":
-        return CheckResult(name, mode, Status.PASS, f"reachable at {safe_url}")
+        rec_warn = _probe_pg_redis_reconciliation_warning(db_url)
+        if rec_warn is not None:
+            return rec_warn
+        return CheckResult(name, mode, Status.PASS, f"optional Redis cache reachable at {safe_url}")
     return CheckResult(
         name,
         mode,
         Status.WARN,
-        "Redis unavailable; identity continuity is degraded local-only",
+        "optional Redis cache configured but unavailable; PostgreSQL remains authoritative",
         detail=(proc.stderr or proc.stdout).strip(),
     )
 
@@ -1736,7 +2199,7 @@ def check_resident_agents(
 HOST_BINARIES: tuple[str, ...] = (
     "cloudflared",      # the tunnel that fronts /mcp for remote connectors
     "postgresql@17",    # primary store (CLAUDE.md Setup step 1)
-    "redis",            # de-facto session/identity store, not optional
+    "redis",            # optional acceleration cache
     "ollama",           # the free/self-hosted inference default
 )
 
@@ -4281,7 +4744,7 @@ def _model_alias_checks(repo_root: Path) -> list[Check]:
 def build_checks(
     repo_root: Path,
     db_url: str,
-    redis_url: str = DEFAULT_REDIS_URL,
+    redis_url: str = "",
 ) -> list[Check]:
     loaded_cache: dict[str, set[str]] = {}
 
@@ -4293,7 +4756,7 @@ def build_checks(
     return [
         Check("python_version", "local", check_python_version),
         Check("postgres_running", "local", lambda: check_postgres_running(db_url)),
-        Check("redis_continuity", "local", lambda: check_redis_continuity(redis_url)),
+        Check("redis_continuity", "local", lambda: check_redis_continuity(redis_url, repo_root=repo_root, db_url=db_url)),
         Check("governance_database", "local", lambda: check_governance_database(db_url)),
         Check("pg_extensions", "local", lambda: check_pg_extensions(db_url)),
         Check("schema_migrations", "local", lambda: check_schema_migrations(db_url, repo_root)),
@@ -4430,7 +4893,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="emit JSON instead of text")
     parser.add_argument("--no-color", action="store_true")
     parser.add_argument("--db-url", default=os.environ.get("DB_POSTGRES_URL", DEFAULT_DB_URL))
-    parser.add_argument("--redis-url", default=os.environ.get("REDIS_URL", DEFAULT_REDIS_URL))
+    parser.add_argument("--redis-url", default=os.environ.get("REDIS_URL", ""))
     parser.add_argument(
         "--attest", action="store_true",
         help="emit this database's schema attestation (digest + coverage) as "

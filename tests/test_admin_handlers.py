@@ -662,6 +662,7 @@ class TestHealthCheck:
                    new_callable=AsyncMock,
                    return_value={"status": "healthy", "backend": "postgres"}), \
              patch("src.cache.is_redis_available", return_value=False), \
+             patch("src.cache.is_redis_enabled", return_value=False), \
              patch("src.knowledge_graph.get_knowledge_graph",
                    new_callable=AsyncMock) as mock_kg:
 
@@ -676,14 +677,15 @@ class TestHealthCheck:
             assert "operator_summary" in data
             assert data["version"] == "test-1.0.0"
             assert data["status"] == "healthy"
+            assert "redis_cache" in data["operator_summary"]["not_configured_checks"]
 
     @pytest.mark.asyncio
-    async def test_health_check_reports_degraded_local_identity_continuity(
+    async def test_health_check_reports_postgres_primary_identity_continuity_without_redis(
         self,
         mock_mcp_server,
         patch_context_agent_id, tmp_path,
     ):
-        """Default health output should state when continuity is degraded-local."""
+        """Default health output reports postgres continuity and not_configured Redis."""
         mock_audit = MagicMock()
         # A real, writable log: the check verifies it can still be appended to.
         mock_audit.log_file = tmp_path / "audit_log.jsonl"
@@ -710,6 +712,7 @@ class TestHealthCheck:
                    new_callable=AsyncMock,
                    return_value={"status": "healthy", "backend": "postgres"}), \
              patch("src.cache.is_redis_available", return_value=False), \
+             patch("src.cache.is_redis_enabled", return_value=False), \
              patch("src.knowledge_graph.get_knowledge_graph",
                    new_callable=AsyncMock) as mock_kg:
 
@@ -721,18 +724,20 @@ class TestHealthCheck:
             data = await get_health_check_data({})
             assert data["status"] == "healthy"
             assert data["redis_present"] is False
-            assert data["identity_continuity_mode"] == "degraded-local"
+            assert data["identity_continuity_mode"] == "postgres"
             assert data["checks"]["redis_cache"]["present"] is False
-            assert data["checks"]["identity_continuity"]["mode"] == "degraded-local"
+            assert data["checks"]["redis_cache"]["status"] == "not_configured"
+            assert "redis_cache" in data["operator_summary"]["not_configured_checks"]
+            assert data["checks"]["identity_continuity"]["mode"] == "postgres"
             assert data["checks"]["identity_continuity"]["redis_present"] is False
 
     @pytest.mark.asyncio
-    async def test_health_check_reports_redis_identity_continuity(
+    async def test_health_check_reports_postgres_identity_continuity_with_optional_redis(
         self,
         mock_mcp_server,
         patch_context_agent_id, tmp_path,
     ):
-        """Health output should explicitly report Redis-backed continuity when available."""
+        """Health output reports postgres continuity with optional Redis present when available."""
         mock_audit = MagicMock()
         # A real, writable log: the check verifies it can still be appended to.
         mock_audit.log_file = tmp_path / "audit_log.jsonl"
@@ -772,6 +777,7 @@ class TestHealthCheck:
                    new_callable=AsyncMock,
                    return_value={"status": "healthy", "backend": "postgres"}), \
              patch("src.cache.is_redis_available", return_value=True), \
+             patch("src.cache.is_redis_enabled", return_value=True), \
              patch("src.cache.get_session_cache", return_value=session_cache), \
              patch("src.cache.get_distributed_lock", return_value=dist_lock), \
              patch("src.cache.get_redis", new_callable=AsyncMock, return_value=raw_redis), \
@@ -786,9 +792,9 @@ class TestHealthCheck:
             data = await get_health_check_data({})
             assert data["status"] == "healthy"
             assert data["redis_present"] is True
-            assert data["identity_continuity_mode"] == "redis"
+            assert data["identity_continuity_mode"] == "postgres"
             assert data["checks"]["redis_cache"]["present"] is True
-            assert data["checks"]["identity_continuity"]["mode"] == "redis"
+            assert data["checks"]["identity_continuity"]["mode"] == "postgres"
             assert data["checks"]["identity_continuity"]["redis_present"] is True
 
     @pytest.mark.asyncio
@@ -882,6 +888,7 @@ class TestHealthCheck:
                    new_callable=AsyncMock,
                    return_value={"status": "healthy", "backend": "postgres"}), \
              patch("src.cache.is_redis_available", return_value=True), \
+             patch("src.cache.is_redis_enabled", return_value=True), \
              patch("src.cache.get_session_cache", return_value=session_cache), \
              patch("src.cache.get_distributed_lock", return_value=dist_lock), \
              patch("src.cache.get_redis", new_callable=AsyncMock, return_value=raw_redis), \
@@ -891,10 +898,11 @@ class TestHealthCheck:
             data = await get_health_check_data({"lite": False})
 
         keys = data["checks"]["redis_cache"]["keys"]
-        assert keys["sessions"] == "10+", f"expected over-cap marker, got {keys['sessions']!r}"
-        assert keys["rate_limits"] == 3
-        assert keys["metadata"] == 5
-        assert keys["locks"] == 0
+        assert keys == {"sessions": "10+", "rate_limits": 3, "metadata": 5, "locks": 0}
+        assert data["checks"]["redis_cache"]["distributed_lock"] == {"status": "healthy", "backend": "redis"}
+        assert data["checks"]["redis_cache"]["features"] == [
+            "session_cache", "distributed_locking", "rate_limiting", "metadata_cache"
+        ]
 
     @pytest.mark.asyncio
     async def test_health_check_knowledge_graph_lifecycle_warning(self, mock_mcp_server, patch_context_agent_id):
@@ -1032,6 +1040,7 @@ class TestIssue165HealthCapabilitySplit:
              patch("src.db.get_db", return_value=mock_db), \
              patch("src.embeddings.SENTENCE_TRANSFORMERS_AVAILABLE", True), \
              patch("src.cache.is_redis_available", return_value=False), \
+             patch("src.cache.is_redis_enabled", return_value=False), \
              patch("src.services.runtime_queries._probe_lease_plane_boundary",
                    new_callable=AsyncMock, return_value={"status": "unavailable"}):
             data = await get_health_check_data({"lite": False})
@@ -1075,6 +1084,7 @@ class TestIssue165HealthCapabilitySplit:
                    new_callable=AsyncMock,
                    return_value={"status": "healthy", "backend": "postgres"}), \
              patch("src.cache.is_redis_available", return_value=False), \
+             patch("src.cache.is_redis_enabled", return_value=False), \
              patch("src.services.runtime_queries._probe_lease_plane_boundary",
                    new_callable=AsyncMock,
                    return_value={"status": "unavailable", "note": "no bearer configured"}):
@@ -2925,8 +2935,8 @@ class TestHealthCheckEdgeCases:
 
             from src.services.runtime_queries import get_health_check_data
             data = await get_health_check_data({})
-            # Redis cache should show unavailable or error
-            assert data["checks"]["redis_cache"]["status"] in ("unavailable", "error")
+            # Redis cache should show not_configured, unavailable, or error
+            assert data["checks"]["redis_cache"]["status"] in ("not_configured", "unavailable", "error")
 
     @pytest.mark.asyncio
     async def test_health_check_kg_error(self, mock_mcp_server, patch_context_agent_id):

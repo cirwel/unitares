@@ -9,6 +9,8 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 BACKUP_SCRIPT = ROOT / "scripts" / "ops" / "backup_compose.sh"
 HEALTH_SCRIPT = ROOT / "scripts" / "ops" / "check_governance_backup_health.sh"
@@ -18,11 +20,79 @@ def _write_fake_docker(bin_dir: Path, state_dir: Path) -> Path:
     fake_docker = bin_dir / "fake-docker"
     fake_docker.write_text(
         f"""#!/usr/bin/env python3
-import io, os, sys, tarfile
+import io, json, os, re, sys, tarfile
 from pathlib import Path
 
 state = Path({str(state_dir)!r})
 args = sys.argv[1:]
+
+if args[0] == "compose" and "config" in args and "--format" in args:
+    if os.environ.get("FAKE_COMPOSE_CONFIG_FAIL") == "1":
+        sys.stderr.write("compose config failed\\n")
+        sys.exit(1)
+    if "--profile" in args and os.environ.get("FAKE_REDIS_STORAGE_CONFIG_FAIL") == "1":
+        sys.stderr.write("compose profile config failed\\n")
+        sys.exit(1)
+    override_json = os.environ.get("FAKE_COMPOSE_CONFIG_JSON")
+    if override_json:
+        print(override_json)
+        sys.exit(0)
+    env_file = None
+    if "--env-file" in args:
+        env_file = args[args.index("--env-file") + 1]
+    file_vars = {{}}
+    if env_file and env_file != "/dev/null" and Path(env_file).is_file():
+        for raw_line in Path(env_file).read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^\\s*(?:export\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*=(.*)$", raw_line)
+            if not m:
+                continue
+            k, raw = m.group(1), m.group(2).lstrip()
+            if not raw or raw.startswith("#"):
+                file_vars[k] = ""
+            elif raw[0] in ("'", '"'):
+                q = raw[0]
+                end = raw.find(q, 1)
+                file_vars[k] = raw[1:end] if end != -1 else raw[1:]
+            else:
+                file_vars[k] = re.sub(r"\\s+#.*$", "", raw).strip()
+    resolved = {{}}
+    for k in ("REDIS_URL", "REDIS_SENTINEL_HOSTS", "REDIS_ENABLED", "UNITARES_SESSION_MIRROR_APPLY"):
+        if k in os.environ:
+            resolved[k] = os.environ[k]
+        elif k in file_vars:
+            resolved[k] = file_vars[k]
+        else:
+            resolved[k] = ""
+    payload = {{"name": "unitares", "services": {{"governance-mcp": {{"environment": resolved}}}}}}
+    if "--profile" in args:
+        payload["services"]["redis"] = {{
+            "volumes": [{{"type": "volume", "source": "redis-data", "target": "/data"}}]
+        }}
+        payload["volumes"] = {{"redis-data": {{"name": "unitares_redis-data"}}}}
+    print(json.dumps(payload))
+    sys.exit(0)
+
+if args[0] == "volume" and len(args) >= 3 and args[1] == "inspect":
+    vol_mode = os.environ.get("FAKE_REDIS_VOLUME_EXISTS", "0")
+    if vol_mode == "1":
+        print(json.dumps([{{"Name": args[2], "CreatedAt": "2026-12-27T01:00:00Z"}}]))
+        sys.exit(0)
+    if vol_mode == "err":
+        sys.stderr.write("Cannot connect to Docker daemon\\n")
+        sys.exit(1)
+    sys.stderr.write(f"Error: No such volume: {{args[2]}}\\n")
+    sys.exit(1)
+
+if args[0] == "inspect":
+    running_mode = os.environ.get("FAKE_REDIS_RUNNING", "true")
+    if running_mode == "missing":
+        sys.stderr.write("Error: No such object: unitares-redis\\n")
+        sys.exit(1)
+    if running_mode == "inspect_err":
+        sys.stderr.write("Cannot connect to Docker daemon\\n")
+        sys.exit(1)
+    print(running_mode)
+    sys.exit(0)
 
 if args[0] == "exec":
     idx = 1
@@ -34,6 +104,13 @@ if args[0] == "exec":
     container = args[idx]
     cmd = args[idx + 1 :]
     if cmd[0] == "pg_isready":
+        sys.exit(0)
+    if cmd[0] == "psql":
+        rec_mode = os.environ.get("FAKE_PG_RECONCILED", "0")
+        if rec_mode == "err":
+            sys.stderr.write("psql connection error\\n")
+            sys.exit(1)
+        print("postgres_reconciled" if rec_mode == "1" else "absent")
         sys.exit(0)
     if cmd[0] == "pg_dump":
         mode = os.environ.get("FAKE_PG_MODE", "ok")
@@ -139,8 +216,20 @@ def _run_backup(tmp_path: Path, extra_env: dict[str, str] | None = None) -> subp
         "BACKUP_KEEP_PLAINTEXT",
         "PURGE_PRIOR_PLAINTEXT",
         "BACKUP_SYNC_CMD",
+        "REDIS_URL",
+        "REDIS_SENTINEL_HOSTS",
+        "REDIS_ENABLED",
+        "UNITARES_SESSION_MIRROR_APPLY",
+        "COMPOSE_ENV_FILE",
+        "COMPOSE_PROJECT_DIR",
+        "FAKE_COMPOSE_CONFIG_FAIL",
+        "FAKE_COMPOSE_CONFIG_JSON",
+        "FAKE_REDIS_STORAGE_CONFIG_FAIL",
+        "FAKE_REDIS_VOLUME_EXISTS",
+        "FAKE_PG_RECONCILED",
     ):
         env.pop(key, None)
+    env["COMPOSE_ENV_FILE"] = str(tmp_path / "nonexistent.env")
     if extra_env:
         env.update(extra_env)
 
@@ -473,3 +562,368 @@ def test_backup_compose_rejects_failing_sync_cmd_in_plaintext_mode(tmp_path: Pat
     backup_dir = tmp_path / "backups"
     assert list(backup_dir.glob("governance_*.sql.gz")) == []
     assert _run_health(backup_dir).returncode != 0
+
+
+def test_backup_compose_skips_optional_redis_when_container_absent_or_reconciled(tmp_path: Path):
+    """When Redis is not deployed (container + storage absent) OR stopped/lingering
+    storage has already been reconciled into PostgreSQL (session_primary_mode=
+    'postgres_reconciled'), backup_compose.sh skips Redis cleanly and emits a
+    verified PG + data backup + 2-entry manifest."""
+    for label, extra in (
+        ("absent_container_and_volume", {"FAKE_REDIS_RUNNING": "missing", "FAKE_REDIS_MODE": "err"}),
+        (
+            "stopped_container_reconciled",
+            {"FAKE_REDIS_RUNNING": "false", "FAKE_PG_RECONCILED": "1", "FAKE_REDIS_MODE": "err"},
+        ),
+        (
+            "lingering_volume_reconciled",
+            {
+                "FAKE_REDIS_RUNNING": "missing",
+                "FAKE_REDIS_VOLUME_EXISTS": "1",
+                "FAKE_PG_RECONCILED": "1",
+                "FAKE_REDIS_MODE": "err",
+            },
+        ),
+    ):
+        sub = tmp_path / label
+        sub.mkdir()
+        res = _run_backup(sub, extra)
+        assert res.returncode == 0, res.stderr
+
+        backup_dir = sub / "backups"
+        pg_files = list(backup_dir.glob("governance_*.sql.gz"))
+        redis_files = list(backup_dir.glob("redis_*.rdb"))
+        data_files = list(backup_dir.glob("governance_data_*.tar.gz"))
+        manifests = list(backup_dir.glob("manifest_*.sha256"))
+
+        assert len(pg_files) == 1
+        assert redis_files == []
+        assert len(data_files) == 1
+        assert len(manifests) == 1
+
+        manifest_lines = [line for line in manifests[0].read_text().splitlines() if line.strip()]
+        assert len(manifest_lines) == 2
+        assert all("redis_" not in line for line in manifest_lines)
+
+        status = json.loads((backup_dir / "last_backup_status.json").read_text())
+        assert status["status"] == "ok"
+        assert status["redis_file"] == ""
+        assert _run_health(backup_dir).returncode == 0
+
+    # Also verify age-encrypted mode skips optional Redis cleanly without failing encryption.
+    enc_sub = tmp_path / "no_redis_age"
+    enc_sub.mkdir()
+    fake_age = enc_sub / "fake-age"
+    fake_age.write_text(
+        """#!/usr/bin/env python3
+import pathlib, sys
+args = sys.argv[1:]
+out = pathlib.Path(args[args.index("-o") + 1])
+src = pathlib.Path(args[-1])
+out.write_bytes(b"AGE-ENCRYPTED:" + src.read_bytes())
+""",
+        encoding="utf-8",
+    )
+    fake_age.chmod(0o755)
+    pub = enc_sub / "backup.agekey.pub"
+    pub.write_text("age1examplepublicrecipientkey\n", encoding="utf-8")
+
+    enc_res = _run_backup(
+        enc_sub,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "AGE_BIN": str(fake_age),
+            "AGE_RECIPIENT_FILE": str(pub),
+        },
+    )
+    assert enc_res.returncode == 0, enc_res.stderr
+    enc_dir = enc_sub / "backups"
+    assert len(list(enc_dir.glob("governance_*.sql.gz.age"))) == 1
+    assert list(enc_dir.glob("redis_*")) == []
+    assert len(list(enc_dir.glob("governance_data_*.tar.gz.age"))) == 1
+    assert _run_health(enc_dir).returncode == 0
+
+
+def test_backup_compose_fails_closed_on_unreconciled_stopped_redis_or_legacy_storage(tmp_path: Path):
+    """Codex [P1] (7365f7f16): when Redis is not opted in under the new defaults
+    but a stopped Redis container or legacy redis-data volume/bind mount exists
+    WITHOUT PostgreSQL core.runtime_state session_primary_mode='postgres_reconciled'
+    (or when container/volume/PG inspection fails), backup_compose.sh MUST fail
+    closed rather than omitting unmigrated legacy Redis state from a status=ok backup."""
+    bind_dir = tmp_path / "legacy_redis_bind"
+    bind_dir.mkdir()
+    (bind_dir / "dump.rdb").write_bytes(b"REDIS0011")
+    bind_cfg = json.dumps(
+        {
+            "name": "unitares",
+            "services": {
+                "governance-mcp": {"environment": {"REDIS_URL": "", "REDIS_ENABLED": ""}},
+                "redis": {"volumes": [{"type": "bind", "source": str(bind_dir), "target": "/data"}]},
+            },
+            "volumes": {},
+        }
+    )
+
+    cases = (
+        ("stopped_unreconciled", {"FAKE_REDIS_RUNNING": "false", "FAKE_PG_RECONCILED": "0"}, "postgres_reconciled"),
+        (
+            "volume_unreconciled",
+            {"FAKE_REDIS_RUNNING": "missing", "FAKE_REDIS_VOLUME_EXISTS": "1", "FAKE_PG_RECONCILED": "0"},
+            "postgres_reconciled",
+        ),
+        (
+            "bind_unreconciled",
+            {"FAKE_REDIS_RUNNING": "missing", "FAKE_COMPOSE_CONFIG_JSON": bind_cfg, "FAKE_PG_RECONCILED": "0"},
+            "postgres_reconciled",
+        ),
+        (
+            "stopped_pg_query_err",
+            {"FAKE_REDIS_RUNNING": "false", "FAKE_PG_RECONCILED": "err"},
+            "could not verify PostgreSQL core.runtime_state",
+        ),
+        ("inspect_err", {"FAKE_REDIS_RUNNING": "inspect_err"}, "could not inspect Redis container"),
+        ("volume_inspect_err", {"FAKE_REDIS_RUNNING": "missing", "FAKE_REDIS_VOLUME_EXISTS": "err"}, "could not inspect Compose Redis volume/bind storage"),
+        (
+            "storage_cfg_err",
+            {"FAKE_REDIS_RUNNING": "missing", "FAKE_REDIS_STORAGE_CONFIG_FAIL": "1"},
+            "could not inspect Compose Redis volume/bind storage",
+        ),
+    )
+    for label, extra, expected_err in cases:
+        sub = tmp_path / label
+        sub.mkdir()
+        res = _run_backup(sub, extra)
+        assert res.returncode != 0, f"{label}: expected failure, got 0"
+        assert expected_err in res.stderr, f"{label}: stderr={res.stderr!r}"
+        backup_dir = sub / "backups"
+        assert list(backup_dir.glob("governance_*.sql.gz")) == []
+        status = json.loads((backup_dir / "last_backup_status.json").read_text())
+        assert status["status"] == "error"
+        assert _run_health(backup_dir).returncode != 0
+
+
+@pytest.mark.parametrize(
+    "opt_in_env",
+    [
+        {"REDIS_URL": "redis://redis:6379/0"},
+        {"REDIS_ENABLED": "1"},
+        {"UNITARES_SESSION_MIRROR_APPLY": "0"},
+    ],
+    ids=["redis_url", "redis_enabled", "rollback_apply_0"],
+)
+def test_backup_compose_fails_closed_when_redis_opted_in_but_container_down(
+    tmp_path: Path, opt_in_env: dict[str, str]
+):
+    """Claude #8: When Redis is opted in via env or .env (or rollback mode),
+    a stopped/missing Redis container must fail the backup closed instead of
+    writing status=ok."""
+    res = _run_backup(tmp_path, {"FAKE_REDIS_RUNNING": "false", **opt_in_env})
+    assert res.returncode != 0
+    assert "Redis is opted in" in res.stderr
+    backup_dir = tmp_path / "backups"
+    assert list(backup_dir.glob("governance_*.sql.gz")) == []
+    status = json.loads((backup_dir / "last_backup_status.json").read_text())
+    assert status["status"] == "error"
+    assert _run_health(backup_dir).returncode != 0
+
+
+def test_backup_compose_reads_redis_opt_in_from_compose_env_file(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("REDIS_URL=redis://redis:6379/0\n", encoding="utf-8")
+    res = _run_backup(
+        tmp_path,
+        {"FAKE_REDIS_RUNNING": "missing", "COMPOSE_ENV_FILE": str(env_file)},
+    )
+    assert res.returncode != 0
+    assert "Redis is opted in" in res.stderr
+
+    # Round-8 Codex #2: exported empty REDIS_URL="" overrides .env's REDIS_URL
+    # (matching Docker Compose shell precedence), so optional Redis is skipped.
+    override_dir = tmp_path / "empty_override"
+    override_dir.mkdir()
+    ok = _run_backup(
+        override_dir,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "COMPOSE_ENV_FILE": str(env_file),
+            "REDIS_URL": "",
+        },
+    )
+    assert ok.returncode == 0, ok.stderr
+    status = json.loads((override_dir / "backups" / "last_backup_status.json").read_text())
+    assert status["status"] == "ok"
+    assert status["redis_file"] == ""
+
+    # Round-14 Codex #1: inline `# comment` on REDIS_ENABLED=0 in `.env` must be
+    # stripped cleanly (not treated as truthy non-"0"!), skipping optional Redis.
+    comment_dir = tmp_path / "inline_comment"
+    comment_dir.mkdir()
+    comment_env = comment_dir / ".env"
+    comment_env.write_text(
+        "REDIS_URL=redis://redis:6379/0 # legacy\n"
+        "REDIS_ENABLED=0 # disable optional Redis\n",
+        encoding="utf-8",
+    )
+    ok_comment = _run_backup(
+        comment_dir,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "COMPOSE_ENV_FILE": str(comment_env),
+        },
+    )
+    assert ok_comment.returncode == 0, ok_comment.stderr
+    status_comment = json.loads((comment_dir / "backups" / "last_backup_status.json").read_text())
+    assert status_comment["status"] == "ok"
+    assert status_comment["redis_file"] == ""
+
+
+def test_backup_compose_explicit_redis_enabled_zero_overrides_apply_zero(tmp_path: Path):
+    """Opus #2: Explicit REDIS_ENABLED=0 takes precedence over
+    UNITARES_SESSION_MIRROR_APPLY=0 and REDIS_URL (consistent with
+    redis_client.py and scripts/unitares), so backups skip optional Redis."""
+    res = _run_backup(
+        tmp_path,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "REDIS_ENABLED": "0",
+            "REDIS_URL": "redis://redis:6379/0",
+            "UNITARES_SESSION_MIRROR_APPLY": "0",
+        },
+    )
+    assert res.returncode == 0, res.stderr
+    backup_dir = tmp_path / "backups"
+    status = json.loads((backup_dir / "last_backup_status.json").read_text())
+    assert status["status"] == "ok"
+    assert status["redis_file"] == ""
+    assert _run_health(backup_dir).returncode == 0
+
+
+def test_backup_compose_sync_cmd_exports_redis_backup_included_flag(tmp_path: Path):
+    """Claude #6: BACKUP_SYNC_CMD receives REDIS_BACKUP_INCLUDED=0 with empty
+    REDIS_BACKUP when Redis is skipped, and REDIS_BACKUP_INCLUDED=1 with a real
+    path when Redis is captured."""
+    skipped_dir = tmp_path / "sync_skipped"
+    skipped_dir.mkdir()
+    skipped_out = skipped_dir / "sync_env.txt"
+    r_skip = _run_backup(
+        skipped_dir,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "BACKUP_SYNC_CMD": f'printf "INC=%s\\nREDIS=%s\\n" "$REDIS_BACKUP_INCLUDED" "$REDIS_BACKUP" > "{skipped_out}"',
+        },
+    )
+    assert r_skip.returncode == 0, r_skip.stderr
+    assert skipped_out.read_text() == "INC=0\nREDIS=\n"
+
+    cap_dir = tmp_path / "sync_captured"
+    cap_dir.mkdir()
+    cap_out = cap_dir / "sync_env.txt"
+    r_cap = _run_backup(
+        cap_dir,
+        {
+            "BACKUP_SYNC_CMD": f'printf "INC=%s\\nREDIS=%s\\n" "$REDIS_BACKUP_INCLUDED" "$REDIS_BACKUP" > "{cap_out}"',
+        },
+    )
+    assert r_cap.returncode == 0, r_cap.stderr
+    lines = dict(line.split("=", 1) for line in cap_out.read_text().splitlines())
+    assert lines["INC"] == "1"
+    assert "redis_" in lines["REDIS"]
+
+
+def test_backup_compose_reads_effective_compose_overrides_and_fails_closed_on_config_error(tmp_path: Path):
+    """Round-20 Codex #2: backup_compose.sh must read effective governance-mcp
+    environment via `docker compose config --format json` so overrides /
+    env_file opt-ins are caught even when `.env` omits them, and compose config
+    failures fail closed instead of silently skipping Redis."""
+    # 1. Override / env_file sets REDIS_ENABLED=1 (or APPLY=0) even with empty `.env` -> fails closed!
+    for label, env_payload in (
+        ("override_redis_enabled", {"REDIS_ENABLED": "1"}),
+        ("override_apply_zero_list", ["UNITARES_SESSION_MIRROR_APPLY=0"]),
+    ):
+        sub = tmp_path / label
+        sub.mkdir()
+        cfg = json.dumps({"services": {"governance-mcp": {"environment": env_payload}}})
+        res = _run_backup(
+            sub,
+            {
+                "FAKE_REDIS_RUNNING": "missing",
+                "FAKE_COMPOSE_CONFIG_JSON": cfg,
+            },
+        )
+        assert res.returncode != 0
+        assert "Redis is opted in" in res.stderr
+        assert list((sub / "backups").glob("governance_*.sql.gz")) == []
+
+    # 2. `docker compose config --format json` failure -> fails closed (never skips Redis silently)!
+    cfg_fail = tmp_path / "compose_cfg_fail"
+    cfg_fail.mkdir()
+    res_fail = _run_backup(
+        cfg_fail,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "FAKE_COMPOSE_CONFIG_FAIL": "1",
+        },
+    )
+    assert res_fail.returncode != 0
+    assert "docker compose config --format json" in res_fail.stderr
+    assert list((cfg_fail / "backups").glob("governance_*.sql.gz")) == []
+    status = json.loads((cfg_fail / "backups" / "last_backup_status.json").read_text())
+    assert status["status"] == "error"
+
+    # 3. Real `docker compose` check (when docker CLI is installed): an override
+    #    file setting UNITARES_SESSION_MIRROR_APPLY=0 via `env_file` is caught
+    #    even with an empty `.env`!
+    import shutil
+
+    real_docker = shutil.which("docker")
+    if real_docker and subprocess.run([real_docker, "compose", "version"], capture_output=True).returncode == 0:
+        proj = tmp_path / "real_compose_override"
+        proj.mkdir()
+        (proj / "docker-compose.yml").write_text(
+            "services:\n"
+            "  governance-mcp:\n"
+            "    image: alpine:latest\n"
+            "    environment:\n"
+            "      REDIS_URL: ${REDIS_URL:-}\n"
+            "      REDIS_ENABLED: ${REDIS_ENABLED:-}\n",
+            encoding="utf-8",
+        )
+        (proj / "extra.env").write_text("UNITARES_SESSION_MIRROR_APPLY=0\n", encoding="utf-8")
+        (proj / "docker-compose.override.yml").write_text(
+            "services:\n"
+            "  governance-mcp:\n"
+            "    env_file:\n"
+            "      - extra.env\n",
+            encoding="utf-8",
+        )
+        (proj / ".env").write_text("", encoding="utf-8")
+
+        # Delegate `compose` to real docker while mocking inspect/exec/cp.
+        wrapper_dir = tmp_path / "hybrid_bin"
+        wrapper_dir.mkdir()
+        hybrid_inner = tmp_path / "hybrid_inner"
+        hybrid_inner.mkdir()
+        hybrid_state = tmp_path / "hybrid_state"
+        hybrid_state.mkdir()
+        real_override_run = tmp_path / "real_override_run"
+        real_override_run.mkdir()
+        fake_docker = _write_fake_docker(hybrid_inner, hybrid_state)
+        hybrid = wrapper_dir / "hybrid-docker"
+        hybrid.write_text(
+            f"#!/bin/sh\n"
+            f'if [ "$1" = "compose" ]; then exec "{real_docker}" "$@"; fi\n'
+            f'exec "{fake_docker}" "$@"\n',
+            encoding="utf-8",
+        )
+        hybrid.chmod(0o755)
+        res_real = _run_backup(
+            real_override_run,
+            {
+                "DOCKER_BIN": str(hybrid),
+                "FAKE_REDIS_RUNNING": "missing",
+                "COMPOSE_PROJECT_DIR": str(proj),
+                "COMPOSE_ENV_FILE": str(proj / ".env"),
+            },
+        )
+        assert res_real.returncode != 0
+        assert "Redis is opted in" in res_real.stderr

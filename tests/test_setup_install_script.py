@@ -157,10 +157,10 @@ def test_remediation_for_pg_extensions_fail(setup_mod):
 
 
 def test_remediation_for_redis_continuity_warning(setup_mod):
-    payload = _doctor_payload(("redis_continuity", "warn", "degraded-local"))
+    payload = _doctor_payload(("redis_continuity", "warn", "optional Redis unavailable"))
     items = setup_mod.build_remediation(payload)
     assert "brew install redis" in items[0].command
-    assert "not production session continuity" in items[0].note
+    assert "Redis is optional" in items[0].note
 
 
 def test_schema_remediation_uses_canonical_bootstrap(setup_mod):

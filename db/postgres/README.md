@@ -208,7 +208,7 @@ python scripts/migration/reembed_corpus.py --rebuild --dry-run
 ### Relational Tables (core schema)
 
 - `core.agents` - Agent identity and metadata
-- `core.sessions` - Persistent session bindings (live bindings are held mainly in Redis)
+- `core.sessions` - Persistent session records (live session bindings are authoritative in `core.session_bindings`; Redis is an optional cache)
 - `core.dialectic_sessions` - Dialectic recovery sessions
 - `core.dialectic_messages` - Dialectic session messages (thesis/antithesis/synthesis)
 - `core.identities` - Identity registry (api_key_hash, lineage via parent_agent_id/spawn_reason, status, metadata), one row per `core.agents` row

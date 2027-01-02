@@ -7,17 +7,19 @@ use [`../operations/OPERATOR_RUNBOOK.md`](../operations/OPERATOR_RUNBOOK.md).
 
 ## 6.1 Database ownership
 
-**PostgreSQL is the durable system of record for governance data** (identity
-rows, agent state, audit events, discoveries, dialectic, calibration, tool
-usage, and lease-plane state). There is no SQLite. Redis is the de-facto
-primary runtime store for live session and identity bindings; without it, the
-server starts only in degraded local-only mode, which lacks production
-continuity.
+**PostgreSQL is the durable system of record for governance data** —
+identity records, session bindings, onboard pins, identity anchors, OAuth state,
+provider cooldowns, agent state, audit events, discoveries, dialectic,
+calibration, tool usage, and lease-plane state. There is no SQLite. Redis is an
+optional opt-in acceleration cache (disabled unless `REDIS_URL` or
+`REDIS_ENABLED=1` is set).
 
 ```
-PostgreSQL (5432)                Redis (6379)
-  durable identity rows            live session bindings
-  core.agent_state                 identity continuity
+PostgreSQL (5432)                Redis (6379, optional opt-in)
+  durable identity rows            optional acceleration cache
+  core.session_bindings / core.onboard_pins / core.identity_anchors
+  core.oauth_state / core.provider_cooldowns
+  core.agent_state
   audit.events / audit.outcome_events
   knowledge.discoveries / knowledge.discovery_edges
   core.dialectic_sessions / core.dialectic_messages
@@ -248,6 +250,19 @@ mkdir -p ~/.unitares/backups && chmod 700 ~/.unitares/backups
   && echo "backup ok"
 python3 scripts/dev/apply_migrations.py --db-url "$DB_POSTGRES_URL"
 python3 scripts/dev/apply_migrations.py --db-url "$DB_POSTGRES_URL" --apply --dialectic-writers-quiesced
+```
+
+If upgrading a pre-cutover LaunchAgent or bare-metal install that used Redis for
+sessions, onboard pins, or OAuth state (including owner-local `deploy-mcp.sh`
+restarts), reconcile Redis into PostgreSQL while writers are still stopped
+before loading the plist or restarting (pass `--delete-migrated` only when
+retiring Redis rather than keeping `REDIS_URL` configured; add `--prefer-redis`
+if pre-cutover `SHADOW=1` rows diverge):
+
+```bash
+python3 scripts/migration/migrate_redis_to_postgres.py            # keeping Redis configured
+# or, when retiring Redis:
+python3 scripts/migration/migrate_redis_to_postgres.py --delete-migrated
 ```
 
 Merge any `git diff "$PREV" "$TAG" -- scripts/ops/com.unitares.governance-mcp.plist`

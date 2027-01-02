@@ -1314,7 +1314,7 @@ def _fake_bin(tmp_path, *, launchd: bool, compose: bool, services: str = "govern
         '    done\n'
         '  fi\n'
         '  [ -n "$proj" ] || proj="unitares"\n'
-        '  printf \'{"name":"%s","services":{"postgres-age":{"volumes":[{"type":"volume","source":"postgres-age-data","target":"/var/lib/postgresql"}]}},"volumes":{"postgres-age-data":{"name":"%s_postgres-age-data"}}}\\n\' "$proj" "$proj"\n'
+        '  printf \'{"name":"%s","services":{"governance-mcp":{"environment":{}},"postgres-age":{"volumes":[{"type":"volume","source":"postgres-age-data","target":"/var/lib/postgresql"}]}},"volumes":{"postgres-age-data":{"name":"%s_postgres-age-data"}}}\\n\' "$proj" "$proj"\n'
         '  exit 0\n'
         ';; esac\n'
         'case "$*" in "volume inspect"*)\n'
@@ -2055,6 +2055,2714 @@ cmd_export "$@"
     assert argv[1:] == expected
 
 
+_REDIS_HELPER_SED = (
+    "/^_env_value()/,/^}/p;"
+    "/^_migration_db_url()/,/^}/p;"
+    "/^_recover_same_target_migration_failure()/,/^}/p;"
+    "/^_rollback_code()/,/^}/p;"
+    "/^_redis_is_opted_in()/,/^}/p;"
+    "/^_redis_endpoint_configured()/,/^}/p;"
+    "/^_compose_uses_local_redis_service()/,/^}/p;"
+    "/^_session_mirror_apply_disabled()/,/^}/p;"
+    "/^_compose_effective_redis_env()/,/^}/p;"
+    "/^_legacy_redis_pending_prune_file()/,/^}/p;"
+    "/^_legacy_redis_retired_stamp_file()/,/^}/p;"
+    "/^_pg_primary_reconciled_stamp_file()/,/^}/p;"
+    "/^_db_pg_primary_reconciled()/,/^}/p;"
+    "/^_db_set_pg_primary_reconciled()/,/^}/p;"
+    "/^_db_clear_pg_primary_reconciled()/,/^}/p;"
+    "/^_mark_legacy_redis_cutover_started()/,/^}/p;"
+    "/^_build_and_start_updated_stack()/,/^}/p;"
+    "/^_refuse_legacy_redis_rollback()/,/^}/p;"
+    "/^_cleanup_legacy_redis_cutover_state()/,/^}/p;"
+    "/^_redis_storage_fingerprint()/,/^}/p;"
+    "/^_write_legacy_redis_retired_stamp()/,/^}/p;"
+    "/^_write_pg_primary_reconciled_stamp()/,/^}/p;"
+    "/^_verify_no_lingering_redis_storage()/,/^}/p;"
+    "/^_prune_pending_legacy_redis_file()/,/^}/p;"
+    "/^_revert_legacy_redis_migration()/,/^}/p;"
+    "/^_migrate_legacy_redis_state()/,/^}/p;"
+    "/^_finalize_legacy_redis_cutover()/,/^}/p"
+)
+
+
+_DEFAULT_MCP_ENV_CFG = json.dumps(
+    {
+        "services": {
+            "governance-mcp": {
+                "environment": {
+                    "REDIS_ENABLED": "",
+                    "REDIS_URL": "",
+                    "REDIS_SENTINEL_HOSTS": "",
+                    "UNITARES_SESSION_MIRROR_APPLY": "",
+                }
+            }
+        }
+    },
+    separators=(",", ":"),
+)
+
+
+def test_migrate_legacy_redis_state_two_phase_cutover_and_rollback_safety(tmp_path):
+    """Two-phase ACID cutover:
+    - Phase 1 copies keys WITHOUT --delete-migrated and WITHOUT stopping redis.
+    - Rollback after Phase 1 reverts ONLY written_pg_keys via --revert-pg-keys-file -
+      while leaving Redis keys untouched and NOT creating a durable pending-prune file.
+    - Phase 2 after stack up prunes ONLY staged keys via --delete-keys-file -,
+      deletes the durable pending-prune file on success, and stops redis."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_test\n")
+    log = tmp_path / "compose.log"
+    stdin_capture = tmp_path / "pruned_keys.json"
+
+    # Case 1: Full two-phase success (Phase 1 -> stack up -> Phase 2 prune + stop)
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'postgres-age\\n'; return 0 ;;
+        "--profile redis start redis") return 0 ;;
+        *--delete-keys-file*) cat > "{stdin_capture}"; echo "Legacy Redis prune (applied): 2/2 key(s) removed from Redis"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":2,"total_migrated":2,"processed_redis_keys":["unitares:oauth:rt:1","session:s1"],"written_pg_keys":{{"oauth_state":["rt:1"],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            return 0 ;;
+        "--profile redis stop redis") return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+echo "AFTER_PHASE1_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+echo "AFTER_PHASE1_FILE=$LEGACY_REDIS_KEYS_FILE"
+echo "AFTER_PHASE1_DURABLE_EXISTS=$([ -f "{state_dir}/pending-redis-prune-unitares_test.json" ] && echo yes || echo no)"
+if grep -q "stop redis\\|--delete-migrated\\|--delete-keys-file" "{log}"; then
+    echo "PHASE1_PREMATURE_MUTATION" >&2
+    exit 99
+fi
+_finalize_legacy_redis_cutover
+echo "AFTER_PHASE2_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "2/2 key(s) migrated, 2 key(s) staged for post-cutover prune" in out.stdout
+    assert "AFTER_PHASE1_PENDING=1" in out.stdout
+    assert "AFTER_PHASE1_DURABLE_EXISTS=yes" in out.stdout
+    assert "AFTER_PHASE2_PENDING=0" in out.stdout
+    calls = log.read_text().splitlines()
+    assert "--profile redis start redis" in calls
+    assert any(
+        "migrate_redis_to_postgres.py" in line
+        and "--redis-url redis://redis:6379/0" in line
+        and "--json" in line
+        and "--delete-migrated" not in line
+        for line in calls
+    )
+    assert any("--delete-keys-file -" in line for line in calls)
+    assert "--profile redis stop redis" in calls
+    prune_idx = next(i for i, line in enumerate(calls) if "--delete-keys-file -" in line)
+    stop_idx = calls.index("--profile redis stop redis")
+    assert prune_idx < stop_idx
+    if "--profile redis config --format json" in calls:
+        assert stop_idx < calls.index("--profile redis config --format json")
+    captured = json.loads(stdin_capture.read_text())
+    assert captured["processed_redis_keys"] == ["unitares:oauth:rt:1", "session:s1"]
+    assert not (state_dir / "pending-redis-prune-unitares_test.json").exists()
+
+    # Case 2: Rollback path (Phase 1 writes durable journal BEFORE compose up;
+    # if 'compose up' fails -> _revert_legacy_redis_migration reverts ONLY
+    # written_pg_keys in PG and removes the durable journal, while Redis keys
+    # stay untouched and redis is NOT stopped).
+    rb_log = tmp_path / "compose_rb.log"
+    rb_stdin = tmp_path / "reverted_pg.json"
+    rb_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{rb_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        *--revert-pg-keys-file*) cat > "{rb_stdin}"; echo "Legacy PostgreSQL revert (applied): 2/2 row(s) removed"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":2,"total_migrated":2,"processed_redis_keys":["unitares:oauth:rt:keep","unitares:host_cooldown:codex:host-adapter"],"written_pg_keys":{{"oauth_state":["rt:keep"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":["codex:host-adapter"]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+staged="$LEGACY_REDIS_KEYS_FILE"
+echo "DURABLE_BEFORE_UP=$([ -f "{state_dir}/pending-redis-prune-unitares_test.json" ] && echo yes || echo no)"
+_revert_legacy_redis_migration
+echo "STAGED_CLEANED=$([ -e "$staged" ] && echo no || echo yes)"
+'''
+    rb = subprocess.run(["bash", "-c", rb_script], capture_output=True, text=True, timeout=30)
+    assert rb.returncode == 0, rb.stderr
+    assert "DURABLE_BEFORE_UP=yes" in rb.stdout
+    assert "STAGED_CLEANED=yes" in rb.stdout
+    rb_text = rb_log.read_text()
+    assert "--revert-pg-keys-file -" in rb_text
+    assert "--delete-migrated" not in rb_text
+    assert "--delete-keys-file" not in rb_text
+    assert "--profile redis stop redis" not in rb_text
+    reverted_payload = json.loads(rb_stdin.read_text())["written_pg_keys"]
+    assert reverted_payload["oauth_state"] == ["rt:keep"]
+    assert reverted_payload["provider_cooldowns"] == ["codex:host-adapter"]
+    assert not (state_dir / "pending-redis-prune-unitares_test.json").exists()
+
+
+def test_migrate_legacy_redis_streams_large_report_and_checks_compose_ps_rc(tmp_path):
+    """Claude #1 + Codex #2:
+    - A >200 KiB JSON report (2,500 keys) must stream cleanly through a file
+      without hitting Linux's 128 KiB MAX_ARG_STRLEN env-var limit.
+    - A failing 'docker compose ps -a --services' during pending prune MUST fail
+      closed and retain the durable pending-prune file instead of deleting it."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_big\n")
+
+    big_keys = [f"session:agent-{i:06d}-{'x' * 48}" for i in range(2500)]
+    big_pg = [k[len("session:"):] for k in big_keys]
+    big_report = tmp_path / "big_report.json"
+    big_payload = json.dumps(
+        {
+            "total_scanned": len(big_keys),
+            "total_migrated": len(big_keys),
+            "processed_redis_keys": big_keys,
+            "written_pg_keys": {
+                "oauth_state": [],
+                "session_bindings": big_pg,
+                "onboard_pins": [],
+                "identity_anchors": [],
+            },
+        },
+        separators=(",", ":"),
+    )
+    assert len(big_payload) > 200_000
+    big_report.write_text(big_payload + "\n", encoding="utf-8")
+
+    pending_file = state_dir / "pending-redis-prune-unitares_big.json"
+    big_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*) cat "{big_report}"; return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+'''
+    out = subprocess.run(["bash", "-c", big_script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "2500/2500 key(s) migrated, 2500 key(s) staged" in out.stdout
+    assert pending_file.is_file()
+    persisted = json.loads(pending_file.read_text())
+    assert len(persisted["processed_redis_keys"]) == 2500
+    assert len(persisted["written_pg_keys"]["session_bindings"]) == 2500
+
+    # Codex #2: failing `compose ps -a --services` MUST NOT delete pending_file!
+    ps_fail_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") echo "Cannot connect to Docker daemon" >&2; return 1 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    ps_fail = subprocess.run(["bash", "-c", ps_fail_script], capture_output=True, text=True, timeout=30)
+    assert ps_fail.returncode == 1
+    assert "could not query Docker Compose services" in ps_fail.stderr
+    assert pending_file.is_file(), "transient compose ps error MUST NOT delete durable pending-prune file"
+
+
+def test_rollback_blocked_on_failed_revert_unparseable_postcommit_and_preflight_state_dir(tmp_path):
+    """Round-6 Codex #1 & #2:
+    1. When compose up fails AND _revert_legacy_redis_migration fails, automatic
+       _rollback_code MUST be refused (writers stopped, durable journal retained,
+       old Redis release NOT restarted).
+    2. Unwritable UNITARES_STATE_DIR fails BEFORE migrate_redis_to_postgres.py
+       ever runs (PG untouched, LEGACY_REDIS_ROLLBACK_BLOCKED=0, rollback safe).
+    3. Unparseable JSON after migrate_redis_to_postgres.py exits 0 (PG committed)
+       sets LEGACY_REDIS_ROLLBACK_BLOCKED=1, retains raw output, and causes
+       _rollback_code to refuse restarting the old release."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_r6\n")
+
+    # 1. Revert failure blocks rollback, stops writers, retains durable journal.
+    s1_state = tmp_path / "state_revfail"
+    s1_log = tmp_path / "revfail.log"
+    s1_journal = s1_state / "pending-redis-prune-unitares_r6.json"
+    s1 = f'''
+export UNITARES_STATE_DIR="{s1_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{s1_log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{s1_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        *--revert-pg-keys-file*) echo "pg unreachable" >&2; return 1 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:1"],"written_pg_keys":{{"oauth_state":["rt:1"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+if ! _revert_legacy_redis_migration; then
+    echo "REVERT_FAILED_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+fi
+'''
+    r1 = subprocess.run(["bash", "-c", s1], capture_output=True, text=True, timeout=30)
+    assert r1.returncode == 0, r1.stderr
+    assert "REVERT_FAILED_BLOCKED=1" in r1.stdout
+    assert "REFUSING automatic code rollback" in r1.stderr
+    assert s1_journal.is_file(), "durable journal must stay on disk when PG revert fails"
+    log1 = s1_log.read_text()
+    assert "GIT_CALLED:" not in log1, "old release must NOT be checked out when PG revert fails"
+    assert "stop governance-mcp lease-plane" in log1
+
+    # 2. Unwritable UNITARES_STATE_DIR fails BEFORE migrate_redis_to_postgres.py ever runs!
+    blocked_parent = tmp_path / "blocked_state_parent"
+    blocked_parent.write_text("regular file, not a directory\n")
+    s2_log = tmp_path / "unwritable.log"
+    s2 = f'''
+export UNITARES_STATE_DIR="{blocked_parent}/nested"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{s2_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc PG_COMMITTED=$LEGACY_REDIS_PG_COMMITTED ROLLBACK_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+'''
+    r2 = subprocess.run(["bash", "-c", s2], capture_output=True, text=True, timeout=30)
+    assert "RC=1 PG_COMMITTED=0 ROLLBACK_BLOCKED=0" in r2.stdout
+    assert "cannot create or secure legacy Redis cutover state directory" in r2.stderr
+    assert "migrate_redis_to_postgres.py" not in s2_log.read_text()
+
+    # 3. Unparseable JSON after migrate_redis_to_postgres.py exits 0 (PG committed)
+    # sets LEGACY_REDIS_ROLLBACK_BLOCKED=1, retains raw output, and blocks _rollback_code!
+    s3_state = tmp_path / "state_badjson"
+    s3_log = tmp_path / "badjson.log"
+    s3 = f'''
+export UNITARES_STATE_DIR="{s3_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{s3_log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{s3_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*) printf 'not-json-output\\n'; return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc PG_COMMITTED=$LEGACY_REDIS_PG_COMMITTED ROLLBACK_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+_rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+'''
+    r3 = subprocess.run(["bash", "-c", s3], capture_output=True, text=True, timeout=30)
+    assert "RC=1 PG_COMMITTED=1 ROLLBACK_BLOCKED=1" in r3.stdout
+    assert "blocking automatic rollback" in r3.stderr
+    assert "REFUSING automatic code rollback" in r3.stderr
+    log3 = s3_log.read_text()
+    assert "GIT_CALLED:" not in log3
+    assert "stop governance-mcp lease-plane" in log3
+    retained = list(s3_state.glob(".redis-mig-out.*"))
+    assert len(retained) == 1 and "not-json-output" in retained[0].read_text()
+
+
+def test_point_of_no_return_blocks_pg_revert_and_rollback_once_compose_up_starts(tmp_path):
+    """Round-8 Codex #1: once _mark_legacy_redis_cutover_started runs right
+    before 'compose up', a subsequent 'compose up' failure MUST NOT revert PG
+    writes (preserving any post-start OAuth revocations/rotations), MUST NOT
+    roll back to the old Redis-backed release, MUST stop writers, and MUST keep
+    the durable pending-prune journal on disk for forward recovery."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_ponr"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_ponr\n")
+    log = tmp_path / "ponr.log"
+    journal = state_dir / "pending-redis-prune-unitares_ponr.json"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:1"],"written_pg_keys":{{"oauth_state":["rt:1"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            return 0 ;;
+        "up -d --build --wait") return 1 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+echo "BEFORE_FENCE_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+_mark_legacy_redis_cutover_started
+echo "AFTER_FENCE_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+if ! _compose up -d --build --wait; then
+    # Even a direct _revert_legacy_redis_migration call must refuse after the fence!
+    if _revert_legacy_redis_migration; then
+        echo "UNEXPECTED_REVERT_ALLOWED" >&2
+        exit 99
+    fi
+    _refuse_legacy_redis_rollback "v5.3.0" || true
+    _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+fi
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "BEFORE_FENCE_BLOCKED=0" in out.stdout
+    assert "AFTER_FENCE_BLOCKED=1" in out.stdout
+    assert "refusing to revert Phase-1 PostgreSQL rows after cutover point of no return" in out.stderr
+    assert "REFUSING automatic code rollback" in out.stderr
+    assert journal.is_file(), "durable pending-prune journal must stay on disk for forward recovery"
+    log_text = log.read_text()
+    assert "--revert-pg-keys-file" not in log_text, "PG rows must NOT be reverted once compose up started"
+    assert "GIT_CALLED:" not in log_text, "old Redis-backed release must NOT be checked out"
+    assert "stop governance-mcp lease-plane" in log_text
+
+
+def test_exported_empty_env_var_overrides_dot_env_for_redis_cutover(tmp_path):
+    """Round-8 Codex #2: exporting REDIS_URL='' in the invoking shell overrides
+    REDIS_URL=redis://redis:6379/0 in .env (matching Docker Compose), so
+    _redis_is_opted_in returns false and legacy Redis migration runs."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_empty_override"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text(
+        "POSTGRES_DB=governance\n"
+        "POSTGRES_USER=custom_env_user\n"
+        "REDIS_URL=redis://redis:6379/0\n"
+        "COMPOSE_PROJECT_NAME=unitares_empty\n"
+    )
+    log = tmp_path / "empty_override.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+export REDIS_URL=""
+export POSTGRES_USER=""
+unset REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+echo "RESOLVED_URL=$(_env_value REDIS_URL "")"
+echo "RESOLVED_PGUSER=$(_env_value POSTGRES_USER postgres)"
+_migrate_legacy_redis_state
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "RESOLVED_URL=\n" in out.stdout
+    assert "RESOLVED_PGUSER=postgres\n" in out.stdout
+    assert "1/1 key(s) migrated" in out.stdout
+    assert "migrate_redis_to_postgres.py" in log.read_text()
+
+
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        "{truncated-json",
+        "{}",
+        "[123]",
+        '{"processed_redis_keys": [123]}',
+        '{"processed_redis_keys": [""]}',
+        "",
+    ],
+    ids=["truncated", "empty_obj", "int_list", "obj_int_list", "empty_str_key", "empty_file"],
+)
+def test_corrupt_or_malformed_pending_prune_journal_fails_closed_and_is_preserved(tmp_path, bad_content):
+    """Round-9 Codex #1: corrupt, truncated, or schema-invalid pending-prune
+    journal MUST abort non-zero, preserve the journal file untouched, and NEVER
+    delete it or run Phase-1 import."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_corrupt\n")
+
+    pending_file = state_dir / "pending-redis-prune-unitares_corrupt.json"
+    pending_file.write_text(bad_content, encoding="utf-8")
+    log = tmp_path / "corrupt.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 1
+    assert "could not parse or validate pending-prune journal" in out.stderr
+    assert pending_file.is_file(), "corrupt/malformed journal must NEVER be deleted"
+    assert pending_file.read_text(encoding="utf-8") == bad_content
+    assert not log.exists(), "corrupt journal must fail closed before invoking docker compose"
+
+    # Also verify _revert_legacy_redis_migration fails closed on malformed journal
+    # (preserving the file and setting LEGACY_REDIS_ROLLBACK_BLOCKED=1).
+    rev_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+LEGACY_REDIS_PENDING_CUTOVER=1
+LEGACY_REDIS_ROLLBACK_BLOCKED=0
+LEGACY_REDIS_KEYS_FILE="{pending_file}"
+_revert_legacy_redis_migration
+rc=$?
+echo "REV_RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+'''
+    rev = subprocess.run(["bash", "-c", rev_script], capture_output=True, text=True, timeout=30)
+    assert "REV_RC=1 BLOCKED=1" in rev.stdout
+    assert "could not parse or validate cutover journal" in rev.stderr
+    assert pending_file.is_file()
+    assert pending_file.read_text(encoding="utf-8") == bad_content
+
+
+def test_absent_redis_container_checks_lingering_volumes_before_clearing_journal(tmp_path):
+    """Round-10 Codex #2: when the redis container is absent from `compose ps -a`:
+    (a) if a configured redis named volume still exists, fail closed, preserve
+        the pending-prune journal untouched, and report volume + remediation;
+    (b) if the configured named volume is confirmed absent ('No such volume'),
+        remove the pending-prune journal and succeed;
+    (c) if `compose --profile redis config --format json` fails (or docker
+        volume inspect fails with a non-missing error), fail closed and preserve
+        the journal untouched."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_vol\n")
+
+    journal_payload = json.dumps(
+        {
+            "processed_redis_keys": ["unitares:oauth:rt:revoked"],
+            "written_pg_keys": {"oauth_state": ["rt:revoked"], "session_bindings": [], "onboard_pins": [], "identity_anchors": []},
+        },
+        separators=(",", ":"),
+    )
+    compose_cfg = json.dumps(
+        {
+            "name": "unitares_vol",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_vol_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+    pending_file = state_dir / "pending-redis-prune-unitares_vol.json"
+
+    # (a) Container absent, volume STILL exists -> fail closed & preserve journal!
+    pending_file.write_text(journal_payload, encoding="utf-8")
+    s_exists = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_vol_redis-data" ]; then
+        echo "[{{}}]"
+        return 0
+    fi
+    return 1
+}}
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    r_exists = subprocess.run(["bash", "-c", s_exists], capture_output=True, text=True, timeout=30)
+    assert r_exists.returncode == 1
+    assert "unitares_vol_redis-data" in r_exists.stderr
+    assert "docker compose --profile redis up -d redis" in r_exists.stderr
+    assert "docker volume rm" in r_exists.stderr
+    assert pending_file.is_file(), "journal must be preserved when redis volume still exists"
+    assert pending_file.read_text(encoding="utf-8") == journal_payload
+
+    # (b) Container absent, volume confirmed absent ('No such volume') -> remove journal & succeed!
+    s_gone = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+        echo "Error: No such volume: $3" >&2
+        return 1
+    fi
+    return 1
+}}
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    r_gone = subprocess.run(["bash", "-c", s_gone], capture_output=True, text=True, timeout=30)
+    assert r_gone.returncode == 0, r_gone.stderr
+    assert not pending_file.exists(), "journal should be removed once container AND volume are confirmed absent"
+
+    # (c) Container absent, `compose config --format json` fails -> fail closed & preserve journal!
+    pending_file.write_text(journal_payload, encoding="utf-8")
+    s_cfg_fail = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\n'; return 0 ;;
+        "--profile redis config --format json") echo "compose error" >&2; return 1 ;;
+    esac
+    return 0
+}}
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    r_cfg_fail = subprocess.run(["bash", "-c", s_cfg_fail], capture_output=True, text=True, timeout=30)
+    assert r_cfg_fail.returncode == 1
+    assert "config --format json" in r_cfg_fail.stderr
+    assert pending_file.is_file(), "journal must be preserved when compose config fails"
+
+    # (d) Container absent, `docker volume inspect` fails with daemon error -> fail closed & preserve journal!
+    s_vol_err = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    echo "Cannot connect to the Docker daemon" >&2
+    return 1
+}}
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    r_vol_err = subprocess.run(["bash", "-c", s_vol_err], capture_output=True, text=True, timeout=30)
+    assert r_vol_err.returncode == 1
+    assert "could not inspect Docker volume" in r_vol_err.stderr
+    assert pending_file.is_file(), "journal must be preserved when docker volume inspect fails"
+
+
+def test_failed_phase2_prune_persists_durable_file_and_next_update_prunes_first(tmp_path):
+    """Codex #1: If Phase-2 Redis pruning fails, the durable pending-prune file
+    MUST stay on disk (mode 0600). The next update MUST prune those pending
+    keys FIRST (failing closed without re-importing if prune still fails) and
+    delete the durable file only after pruning succeeds."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_dur\n")
+    pending_file = state_dir / "pending-redis-prune-unitares_dur.json"
+
+    # Step 1: Phase 1 succeeds, Phase 2 prune FAILS -> durable file stays on disk!
+    s1 = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        *--delete-keys-file*) echo "redis transiently unreachable" >&2; return 1 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:consumed"],"written_pg_keys":{{"oauth_state":["rt:consumed"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+_finalize_legacy_redis_cutover
+'''
+    r1 = subprocess.run(["bash", "-c", s1], capture_output=True, text=True, timeout=30)
+    assert r1.returncode == 0
+    assert "durable pending-prune list retained" in r1.stderr
+    assert pending_file.is_file()
+    assert stat.S_IMODE(pending_file.stat().st_mode) == 0o600
+    assert json.loads(pending_file.read_text())["processed_redis_keys"] == ["unitares:oauth:rt:consumed"]
+
+    # Step 2: Next update while prune STILL fails -> MUST fail closed & NEVER run Phase-1 copy!
+    fail_log = tmp_path / "retry_fail.log"
+    s2 = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{fail_log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        *--delete-keys-file*) echo "still down" >&2; return 1 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+'''
+    r2 = subprocess.run(["bash", "-c", s2], capture_output=True, text=True, timeout=30)
+    assert r2.returncode == 1
+    assert "refusing to re-import stale Redis keys" in r2.stderr
+    assert pending_file.is_file()
+    assert "--json" not in fail_log.read_text()
+
+    # Step 3: Next update once Redis responds -> prunes pending keys FIRST, removes durable file!
+    ok_log = tmp_path / "retry_ok.log"
+    ok_pruned = tmp_path / "retry_pruned.json"
+    s3 = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{ok_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'postgres_reconciled\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        *--delete-keys-file*) cat > "{ok_pruned}"; echo "Legacy Redis prune (applied): 1/1 key(s) removed from Redis"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":0,"total_migrated":0,"processed_redis_keys":[],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            return 0 ;;
+        "--profile redis stop redis") return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+_finalize_legacy_redis_cutover
+'''
+    r3 = subprocess.run(["bash", "-c", s3], capture_output=True, text=True, timeout=30)
+    assert r3.returncode == 0, r3.stderr
+    assert not pending_file.exists()
+    assert json.loads(ok_pruned.read_text())["processed_redis_keys"] == ["unitares:oauth:rt:consumed"]
+    lines = ok_log.read_text().splitlines()
+    prune_idx = next(i for i, line in enumerate(lines) if "--delete-keys-file -" in line)
+    copy_idx = next(i for i, line in enumerate(lines) if "--json" in line)
+    assert prune_idx < copy_idx, "pending prune MUST run before any Phase-1 copy"
+
+
+def test_migrate_legacy_redis_state_fails_closed_and_honors_redis_enabled_precedence(tmp_path):
+    """Migration failure must return non-zero without stopping redis; REDIS_URL
+    or REDIS_SENTINEL_HOSTS alone opt in (skip), while explicit REDIS_ENABLED=0
+    overrides both so migration still runs."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\n")
+    log = tmp_path / "compose_fail.log"
+
+    # (a) Confirmed pre-commit rollback:
+    #     - exit 3 (generic pre-commit error, e.g. connectivity): allows rollback
+    #       WITHOUT steering operator into UNITARES_PREFER_REDIS_MIGRATION=1.
+    #     - exit 4 (live owner/shadow conflict): allows rollback AND emits
+    #       UNITARES_PREFER_POSTGRES_MIGRATION=1 / UNITARES_PREFER_REDIS_MIGRATION=1 guidance.
+    fail_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*) echo "boom pre-commit connectivity" >&2; return 3 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+'''
+    fail = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True, timeout=30)
+    assert "RC=1 BLOCKED=0" in fail.stdout
+    assert "refusing to orphan existing Redis state" in fail.stderr
+    assert "UNITARES_PREFER_REDIS_MIGRATION" not in fail.stderr
+    assert "UNITARES_PREFER_POSTGRES_MIGRATION" not in fail.stderr
+    assert "--profile redis stop redis" not in log.read_text()
+
+    conflict_script = fail_script.replace(
+        'echo "boom pre-commit connectivity" >&2; return 3',
+        'echo "owner conflict" >&2; return 4',
+    )
+    conflict = subprocess.run(["bash", "-c", conflict_script], capture_output=True, text=True, timeout=30)
+    assert "RC=1 BLOCKED=0" in conflict.stdout
+    assert "live owner/shadow conflict" in conflict.stderr
+    assert "UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update" in conflict.stderr
+    assert "UNITARES_PREFER_REDIS_MIGRATION=1 unitares update" in conflict.stderr
+
+    # (b) Round-20 Codex #1: ANY non-3 non-zero exit (e.g. 1, 137/SIGKILL)
+    # cannot confirm pre-commit rollback -> MUST block automatic rollback,
+    # retain non-empty staging output, and refuse _rollback_code!
+    for crash_rc in (1, 137):
+        amb_state = tmp_path / f"state_amb_{crash_rc}"
+        amb_log = tmp_path / f"compose_amb_{crash_rc}.log"
+        amb_script = f'''
+export UNITARES_STATE_DIR="{amb_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{amb_log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{amb_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*) printf 'partial-post-commit-out\\n'; echo "crash {crash_rc}" >&2; return {crash_rc} ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+_rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+'''
+        amb = subprocess.run(["bash", "-c", amb_script], capture_output=True, text=True, timeout=30)
+        assert "RC=1 BLOCKED=1" in amb.stdout, amb.stderr
+        assert f"exited {crash_rc} without confirming pre-commit rollback" in amb.stderr
+        assert "REFUSING automatic code rollback" in amb.stderr
+        amb_text = amb_log.read_text()
+        assert "GIT_CALLED:" not in amb_text
+        assert "stop governance-mcp lease-plane" in amb_text
+        retained = list(amb_state.glob(".redis-mig-out.*"))
+        assert len(retained) == 1 and "partial-post-commit-out" in retained[0].read_text()
+
+    # Resolved governance-mcp environment (dict OR list form):
+    # - UNITARES_SESSION_MIRROR_APPLY=0 stays Redis-primary and skips migration.
+    # - REDIS_URL / REDIS_SENTINEL_HOSTS with APPLY default ON skips once
+    #   pg-primary-reconciled-<project>.stamp is already present (first-time
+    #   rolling reconciliation is tested separately below).
+    optin_cfgs = [
+        (True, {"services": {"governance-mcp": {"environment": {"REDIS_URL": "redis://redis:6379/0", "REDIS_ENABLED": ""}}}}),
+        (True, {"services": {"governance-mcp": {"environment": ["REDIS_SENTINEL_HOSTS=s1:26379,s2:26379", "REDIS_ENABLED="]}}}),
+        (False, {"services": {"governance-mcp": {"environment": {"UNITARES_SESSION_MIRROR_APPLY": "0", "REDIS_URL": "redis://redis:6379/0"}}}}),
+    ]
+    for idx, (needs_stamp, cfg) in enumerate(optin_cfgs):
+        cfg_json = json.dumps(cfg, separators=(",", ":"))
+        opt_state = tmp_path / f"state_optin_{idx}"
+        opt_state.mkdir()
+        if needs_stamp:
+            (opt_state / "pg-primary-reconciled-repo.stamp").write_text("reconciled\n")
+        opt_log = tmp_path / f"compose_optin_{idx}.log"
+        opt_script = f'''
+export UNITARES_STATE_DIR="{opt_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{opt_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{cfg_json}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*)
+            printf '%s\\n' '{"postgres_reconciled" if needs_stamp else "absent"}'
+            return 0 ;;
+        "--profile redis config --format json")
+            printf '{{"name":"repo","services":{{"redis":{{}}}},"volumes":{{}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+'''
+        opt = subprocess.run(["bash", "-c", opt_script], capture_output=True, text=True, timeout=30)
+        assert opt.returncode == 0, opt.stderr
+        assert "migrate_redis_to_postgres.py" not in opt_log.read_text()
+
+    # REDIS_URL set PLUS explicit REDIS_ENABLED=0 -> disabled (matches redis_client.py),
+    # so migration MUST still run!
+    dis_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "0",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    dis_log = tmp_path / "compose_disabled_override.log"
+    dis_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{dis_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{dis_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+_cleanup_legacy_redis_cutover_state
+'''
+    dis = subprocess.run(["bash", "-c", dis_script], capture_output=True, text=True, timeout=30)
+    assert dis.returncode == 0, dis.stderr
+    assert "1/1 key(s) migrated" in dis.stdout
+    assert "migrate_redis_to_postgres.py" in dis_log.read_text()
+
+    # Round-14 Codex #1: `_compose config --format json` failure MUST fail closed
+    # (never silently skipping migration!).
+    err_state_dir = tmp_path / "state_cfg_err"
+    err_script = f'''
+export UNITARES_STATE_DIR="{err_state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") echo "compose parse error" >&2; return 1 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+'''
+    err_out = subprocess.run(["bash", "-c", err_script], capture_output=True, text=True, timeout=30)
+    assert err_out.returncode == 1
+    assert "could not determine effective governance-mcp Redis configuration" in err_out.stderr
+
+    # Round-14 Codex #1 live check (when docker compose is available): inline
+    # `# comment` in `.env` (`REDIS_ENABLED=0 # disable optional Redis`) is
+    # resolved by real `docker compose config --format json` to `0`, so
+    # `_redis_is_opted_in` returns 1 (NOT opted in).
+    import shutil
+
+    try:
+        has_compose = (
+            shutil.which("docker") is not None
+            and subprocess.run(
+                ["docker", "compose", "version"], capture_output=True
+            ).returncode
+            == 0
+        )
+    except OSError:
+        has_compose = False
+    if has_compose:
+        live_dir = tmp_path / "live_inline_comment"
+        live_dir.mkdir()
+        (live_dir / "docker-compose.yml").write_text(
+            "services:\n"
+            "  governance-mcp:\n"
+            "    image: alpine:latest\n"
+            "    environment:\n"
+            "      REDIS_URL: ${REDIS_URL:-}\n"
+            "      REDIS_ENABLED: ${REDIS_ENABLED:-}\n"
+            "      REDIS_SENTINEL_HOSTS: ${REDIS_SENTINEL_HOSTS:-}\n"
+            "      UNITARES_SESSION_MIRROR_APPLY: ${UNITARES_SESSION_MIRROR_APPLY:-}\n",
+            encoding="utf-8",
+        )
+        (live_dir / ".env").write_text(
+            "REDIS_URL=redis://redis:6379/0\n"
+            "REDIS_ENABLED=0 # disable optional Redis\n",
+            encoding="utf-8",
+        )
+        live_script = f'''
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_SESSION_MIRROR_APPLY
+eval "$(sed -n '/^_compose()/,/^}}/p;{ _REDIS_HELPER_SED }' "{CLI}")"
+_repo_root() {{ echo "{live_dir}"; }}
+_redis_is_opted_in
+echo "OPT_RC=$?"
+'''
+        live_out = subprocess.run(["bash", "-c", live_script], capture_output=True, text=True, timeout=30)
+        assert "OPT_RC=1" in live_out.stdout, live_out.stderr
+
+
+def test_absent_redis_container_guards_unmigrated_storage_and_honors_retired_stamp(tmp_path):
+    """Round-12 Codex #2: when the redis container is absent (e.g. operator ran
+    'docker compose down' before 'unitares update'):
+    (a) un-stamped lingering redis-data volume fails closed with migration &
+        removal instructions;
+    (b) confirmed-absent redis-data volume succeeds cleanly (fresh install);
+    (c) clean migration+prune writes redis-retired-<project>.stamp bound to
+        vol|<name>|<CreatedAt> -> subsequent update after 'docker compose down'
+        on the SAME volume succeeds cleanly, while a recreated volume with a
+        different CreatedAt fails closed again;
+    (d) a pending-prune journal STILL fails closed even when an older
+        redis-retired stamp matches the volume."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_r12\n")
+
+    compose_cfg = json.dumps(
+        {
+            "name": "unitares_r12",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_r12_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+    stamp_file = state_dir / "redis-retired-unitares_r12.stamp"
+    pending_file = state_dir / "pending-redis-prune-unitares_r12.json"
+
+    # (a) Absent redis container + unstamped lingering volume -> fails closed!
+    s_unstamped = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_r12_redis-data" ]; then
+        printf '[{{"Name":"unitares_r12_redis-data","CreatedAt":"2026-12-27T01:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+_migrate_legacy_redis_state
+'''
+    r_a = subprocess.run(["bash", "-c", s_unstamped], capture_output=True, text=True, timeout=30)
+    assert r_a.returncode == 1
+    assert "unmigrated Redis storage still exists" in r_a.stderr
+    assert "unitares_r12_redis-data" in r_a.stderr
+    assert "docker compose --profile redis up -d redis" in r_a.stderr
+    assert "docker volume rm" in r_a.stderr
+
+    # (b) Absent redis container + confirmed absent volume -> succeeds cleanly!
+    s_fresh = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+        echo "Error: No such volume: $3" >&2
+        return 1
+    fi
+    return 1
+}}
+_migrate_legacy_redis_state
+'''
+    r_b = subprocess.run(["bash", "-c", s_fresh], capture_output=True, text=True, timeout=30)
+    assert r_b.returncode == 0, r_b.stderr
+
+    # (c) Clean Phase 1 + Phase 2 prune writes stamp bound to CreatedAt;
+    #     subsequent update after 'compose down' with SAME CreatedAt succeeds,
+    #     while a recreated volume (different CreatedAt) fails closed again!
+    s_cutover = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+        *--delete-keys-file*) echo "Legacy Redis prune (applied): 1/1 key(s) removed"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+        "--profile redis stop redis") return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_r12_redis-data" ]; then
+        printf '[{{"Name":"unitares_r12_redis-data","CreatedAt":"2026-12-27T01:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+_migrate_legacy_redis_state
+_finalize_legacy_redis_cutover
+'''
+    r_c1 = subprocess.run(["bash", "-c", s_cutover], capture_output=True, text=True, timeout=30)
+    assert r_c1.returncode == 0, r_c1.stderr
+    assert stamp_file.is_file()
+    assert stamp_file.read_text(encoding="utf-8").strip() == "vol|unitares_r12_redis-data|2026-12-27T01:00:00Z"
+    assert not pending_file.exists()
+
+    # Same volume after `docker compose down` -> matches stamp -> succeeds!
+    r_c2 = subprocess.run(["bash", "-c", s_unstamped], capture_output=True, text=True, timeout=30)
+    assert r_c2.returncode == 0, r_c2.stderr
+
+    # Recreated volume with NEW CreatedAt -> stamp mismatch -> fails closed!
+    s_recreated = s_unstamped.replace("2026-12-27T01:00:00Z", "2026-12-28T09:30:00Z")
+    r_c3 = subprocess.run(["bash", "-c", s_recreated], capture_output=True, text=True, timeout=30)
+    assert r_c3.returncode == 1
+    assert "unmigrated Redis storage still exists" in r_c3.stderr
+
+    # (d) Pending-prune journal MUST ignore the matching retired stamp and fail closed!
+    pending_file.write_text(
+        json.dumps({"processed_redis_keys": ["unitares:oauth:rt:still-pending"]}),
+        encoding="utf-8",
+    )
+    r_d = subprocess.run(["bash", "-c", s_unstamped], capture_output=True, text=True, timeout=30)
+    assert r_d.returncode == 1
+    assert "unpruned Redis storage still exists" in r_d.stderr
+    assert pending_file.is_file(), "pending-prune journal must be preserved even when retired stamp exists"
+
+
+def test_pending_prune_journal_fsyncs_file_and_parent_dir_and_fails_closed(tmp_path):
+    """Round-22 Codex #1: publishing pending-redis-prune-<project>.json must
+    os.fsync BOTH the journal file descriptor (before os.replace) and its
+    parent directory descriptor (after os.replace), and fail closed (blocking
+    rollback and preventing writer startup) if fsync fails."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_fsync"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_fsync\n")
+
+    site_dir = tmp_path / "site_spy"
+    site_dir.mkdir()
+    fsync_log = tmp_path / "fsync.log"
+    (site_dir / "sitecustomize.py").write_text(
+        "import os, stat\n"
+        "_orig_fsync = os.fsync\n"
+        "def _spy_fsync(fd):\n"
+        "    st = os.fstat(fd)\n"
+        "    kind = 'DIR' if stat.S_ISDIR(st.st_mode) else ('REG' if stat.S_ISREG(st.st_mode) else 'OTHER')\n"
+        "    log_path = os.environ.get('FSYNC_SPY_LOG')\n"
+        "    if log_path:\n"
+        "        with open(log_path, 'a', encoding='utf-8') as f:\n"
+        "            f.write(kind + '\\n')\n"
+        "    fail_on = os.environ.get('FSYNC_FAIL_ON', '')\n"
+        "    if fail_on and fail_on == kind:\n"
+        "        raise OSError(5, 'simulated EIO on ' + kind)\n"
+        "    return _orig_fsync(fd)\n"
+        "os.fsync = _spy_fsync\n",
+        encoding="utf-8",
+    )
+
+    def _run(fail_on: str, run_state: Path):
+        script = f'''
+export PYTHONPATH="{site_dir}${{PYTHONPATH:+:$PYTHONPATH}}"
+export FSYNC_SPY_LOG="{fsync_log}"
+export FSYNC_FAIL_ON="{fail_on}"
+export UNITARES_STATE_DIR="{run_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:1"],"written_pg_keys":{{"oauth_state":["rt:1"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+'''
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    # 1. Happy path: fsyncs regular file fd FIRST, then parent directory fd!
+    ok = _run("", state_dir)
+    assert "RC=0 BLOCKED=0" in ok.stdout, ok.stderr
+    assert (state_dir / "pending-redis-prune-unitares_fsync.json").is_file()
+    assert fsync_log.read_text(encoding="utf-8").splitlines() == ["REG", "DIR"]
+
+    # 2. Failure on either file fsync OR directory fsync fails closed & blocks rollback!
+    for fail_kind in ("REG", "DIR"):
+        fsync_log.unlink(missing_ok=True)
+        bad_state = tmp_path / f"state_fsync_fail_{fail_kind}"
+        bad = _run(fail_kind, bad_state)
+        assert "RC=1 BLOCKED=1" in bad.stdout, bad.stderr
+        assert "blocking automatic rollback" in bad.stderr
+
+
+def test_build_failure_reverts_pg_and_rolls_back_while_post_build_up_failure_fences(tmp_path):
+    """Claude #2: separating 'compose build' before _mark_legacy_redis_cutover_started
+    lets pre-start image-build failures revert Phase-1 PG copies and roll back
+    cleanly (leaving Redis intact), while post-build 'compose up -d --no-build --wait'
+    failures trip the point-of-no-return fence and require forward recovery."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_build_split\n")
+
+    def _run_scenario(fail_step: str, state_dir: Path, log: Path):
+        script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        *--revert-pg-keys-file*) echo "Legacy Redis PG revert (applied): 1/1 row(s) deleted"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:1"],"written_pg_keys":{{"oauth_state":["rt:1"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+        "build")
+            [ "{fail_step}" = "build" ] && return 1 || return 0 ;;
+        "up -d --no-build --wait")
+            [ "{fail_step}" = "up" ] && return 1 || return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+if ! _build_and_start_updated_stack; then
+    echo "FAILED_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    if [ "${{LEGACY_REDIS_ROLLBACK_BLOCKED:-0}}" = "1" ]; then
+        _refuse_legacy_redis_rollback "v5.3.0" || true
+    else
+        _revert_legacy_redis_migration
+        _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+    fi
+fi
+'''
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    # Case A: compose build fails BEFORE new containers launch -> reverts PG, removes journal, rolls back!
+    state_build = tmp_path / "state_build_fail"
+    log_build = tmp_path / "build_fail.log"
+    out_build = _run_scenario("build", state_build, log_build)
+    assert out_build.returncode == 0, out_build.stderr
+    assert "FAILED_BLOCKED=0" in out_build.stdout
+    assert "Rolling the code back to v5.2.0" in out_build.stderr
+    assert not (state_build / "pending-redis-prune-unitares_build_split.json").exists()
+    build_calls = log_build.read_text(encoding="utf-8")
+    assert "\nbuild\n" in f"\n{build_calls}"
+    assert "up -d --no-build --wait" not in build_calls
+    assert "--revert-pg-keys-file -" in build_calls
+    assert "GIT_CALLED:-C" in build_calls
+
+    # Case B: compose build succeeds, then compose up -d --no-build --wait fails -> fenced!
+    state_up = tmp_path / "state_up_fail"
+    log_up = tmp_path / "up_fail.log"
+    out_up = _run_scenario("up", state_up, log_up)
+    assert out_up.returncode == 0, out_up.stderr
+    assert "FAILED_BLOCKED=1" in out_up.stdout
+    assert "REFUSING automatic code rollback" in out_up.stderr
+    assert (state_up / "pending-redis-prune-unitares_build_split.json").is_file()
+    up_calls = log_up.read_text(encoding="utf-8")
+    assert "\nbuild\n" in f"\n{up_calls}"
+    assert "\nup -d --no-build --wait\n" in f"\n{up_calls}"
+    assert "--revert-pg-keys-file" not in up_calls
+    assert "GIT_CALLED:" not in up_calls
+    assert "stop governance-mcp lease-plane" in up_calls
+
+
+def test_stopped_retired_redis_container_honors_stamp_and_skips_restart(tmp_path):
+    """Claude #5: after a clean cutover stops redis (leaving the stopped
+    container in 'compose ps -a') and writes redis-retired-<project>.stamp,
+    a subsequent update with that stopped container present MUST skip starting
+    redis and skip running migrate_redis_to_postgres.py; if redis IS running or
+    the volume fingerprint changes, migration still runs."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_stopped_stamp"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_stopped\n")
+
+    compose_cfg = json.dumps(
+        {
+            "name": "unitares_stopped",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_stopped_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+
+    def _run_update(*, running_redis: bool, vol_created: str, finalize: bool, log: Path):
+        running_out = "postgres-age\\nredis\\n" if running_redis else "postgres-age\\n"
+        fin_line = "_finalize_legacy_redis_cutover" if finalize else ""
+        script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf '{running_out}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+        "--profile redis start redis") return 0 ;;
+        "--profile redis stop redis") return 0 ;;
+        *--delete-keys-file*) echo "Legacy Redis prune (applied): 1/1 key(s) removed"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_stopped_redis-data" ]; then
+        printf '[{{"Name":"unitares_stopped_redis-data","CreatedAt":"{vol_created}"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+_migrate_legacy_redis_state
+{fin_line}
+'''
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    # 1. First cutover migrates, prunes, stops redis, and writes redis-retired stamp.
+    log1 = tmp_path / "run1.log"
+    r1 = _run_update(running_redis=True, vol_created="2026-12-27T01:00:00Z", finalize=True, log=log1)
+    assert r1.returncode == 0, r1.stderr
+    assert (state_dir / "redis-retired-unitares_stopped.stamp").is_file()
+
+    # 2. Next update with STOPPED redis container & matching volume -> skips start & migration!
+    log2 = tmp_path / "run2.log"
+    r2 = _run_update(running_redis=False, vol_created="2026-12-27T01:00:00Z", finalize=False, log=log2)
+    assert r2.returncode == 0, r2.stderr
+    calls2 = log2.read_text(encoding="utf-8")
+    assert "--profile redis start redis" not in calls2
+    assert "migrate_redis_to_postgres.py" not in calls2
+
+    # 3. If the stopped container's volume was recreated (new CreatedAt) -> runs migration!
+    log3 = tmp_path / "run3.log"
+    r3 = _run_update(running_redis=False, vol_created="2026-12-28T11:00:00Z", finalize=True, log=log3)
+    assert r3.returncode == 0, r3.stderr
+    calls3 = log3.read_text(encoding="utf-8")
+    assert "--profile redis start redis" in calls3
+    assert "migrate_redis_to_postgres.py" in calls3
+
+    # 4. If redis IS running even with a matching stamp -> still runs migration!
+    log4 = tmp_path / "run4.log"
+    r4 = _run_update(running_redis=True, vol_created="2026-12-28T11:00:00Z", finalize=True, log=log4)
+    assert r4.returncode == 0, r4.stderr
+    calls4 = log4.read_text(encoding="utf-8")
+    assert "migrate_redis_to_postgres.py" in calls4
+
+
+def test_phase1_image_build_failure_allows_clean_rollback_without_blocking(tmp_path):
+    """Claude [P2] #1: _migrate_legacy_redis_state builds governance-mcp BEFORE
+    running the Phase-1 migration container with --no-build. If building the
+    image fails before PG is touched, LEGACY_REDIS_ROLLBACK_BLOCKED stays 0,
+    migrate_redis_to_postgres.py never runs, staging files are cleaned up, and
+    code rollback leaves Redis intact."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_p1_build_fail"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_p1build\n")
+    log_fail = tmp_path / "p1_build_fail.log"
+    log_ok = tmp_path / "p1_build_ok.log"
+
+    s_fail = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{log_fail}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_fail}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 1 ;;
+    esac
+    return 0
+}}
+if ! _migrate_legacy_redis_state; then
+    echo "P1_FAIL_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    if [ "${{LEGACY_REDIS_ROLLBACK_BLOCKED:-0}}" = "0" ]; then
+        _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+    fi
+fi
+'''
+    r_fail = subprocess.run(["bash", "-c", s_fail], capture_output=True, text=True, timeout=30)
+    assert r_fail.returncode == 0, r_fail.stderr
+    assert "P1_FAIL_BLOCKED=0" in r_fail.stdout
+    assert "could not build governance-mcp image before legacy Redis migration" in r_fail.stderr
+    assert "Rolling the code back to v5.2.0" in r_fail.stderr
+    calls_fail = log_fail.read_text(encoding="utf-8")
+    assert "build governance-mcp" in calls_fail
+    assert "migrate_redis_to_postgres.py" not in calls_fail
+    assert "GIT_CALLED:-C" in calls_fail
+    assert not list(state_dir.glob("*"))
+
+    # Happy path confirms build governance-mcp runs BEFORE Phase-1 _compose run
+    # and does NOT pass invalid --no-build to 'docker compose run' (only 'up' accepts --no-build).
+    state_ok = tmp_path / "state_p1_build_ok"
+    s_ok = f'''
+export UNITARES_STATE_DIR="{state_ok}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_ok}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+'''
+    r_ok = subprocess.run(["bash", "-c", s_ok], capture_output=True, text=True, timeout=30)
+    assert r_ok.returncode == 0, r_ok.stderr
+    calls_ok = log_ok.read_text(encoding="utf-8").splitlines()
+    build_idx = next(i for i, line in enumerate(calls_ok) if line == "build governance-mcp")
+    run_idx = next(i for i, line in enumerate(calls_ok) if "migrate_redis_to_postgres.py" in line)
+    assert build_idx < run_idx
+    assert "--no-build" not in calls_ok[run_idx]
+
+
+def test_same_target_failed_legacy_redis_migration_refuses_to_restart_detached_writers(tmp_path):
+    """Round-26 Claude [P2] #1: when the checkout is already on target and
+    _migrate_legacy_redis_state() fails (e.g. exit 3 owner conflict),
+    _recover_same_target_migration_failure() must NOT run '_compose up' on the
+    new optional-Redis Compose config — it must keep writers stopped and print
+    recovery instructions (while cross-version _rollback_code still rolls back
+    cleanly on exit 3)."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_same_target"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_st_fail\n")
+    log = tmp_path / "same_target_fail.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+MIGRATION_RUNNING_BEFORE="governance-mcp lease-plane"
+MIGRATION_RUNNING_BEFORE_OK=1
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            echo "warning: owner conflict in session_bindings" >&2
+            return 4 ;;
+    esac
+    return 0
+}}
+if ! _migrate_legacy_redis_state; then
+    echo "MIG_FAILED=$LEGACY_REDIS_MIGRATION_FAILED ROLLBACK_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    _recover_same_target_migration_failure "v5.3.0" || true
+fi
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "MIG_FAILED=1 ROLLBACK_BLOCKED=0" in out.stdout
+    assert "REFUSING to restart application services on v5.3.0 with optional Redis detached" in out.stderr
+    assert "UNITARES_PREFER_REDIS_MIGRATION=1 unitares update" in out.stderr
+    assert "docker compose --profile redis up -d" in out.stderr
+    calls = log.read_text(encoding="utf-8")
+    assert "stop governance-mcp lease-plane" in calls
+    assert "up -d" not in calls
+
+
+def test_prefer_redis_migration_env_completes_two_phase_cutover_and_subsequent_update_skips(tmp_path):
+    """Round-31 Codex [P1] #1: UNITARES_PREFER_REDIS_MIGRATION=1 passes
+    --prefer-redis in Phase 1, fences automatic rollback forward-only when
+    pre-existing PG shadow rows are overwritten/pruned, completes Phase-2 Redis
+    key pruning + stops redis + writes redis-retired-<project>.stamp, and
+    causes a subsequent unitares update to skip migration cleanly without
+    touching migrated PG rows."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_prefer_redis"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_pref_e2e\n")
+    log = tmp_path / "prefer_redis.log"
+    compose_cfg = json.dumps(
+        {
+            "name": "unitares_pref_e2e",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_pref_e2e_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+export UNITARES_PREFER_REDIS_MIGRATION=1
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+REDIS_RUNNING=1
+PG_MARKER="absent"
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services")
+            if [ "$REDIS_RUNNING" = "1" ]; then printf 'redis\\n'; fi
+            return 0 ;;
+        "build governance-mcp") return 0 ;;
+        "--profile redis stop redis") REDIS_RUNNING=0; return 0 ;;
+        run*--delete-keys-file*)
+            cat >/dev/null
+            printf '{{"requested":1,"deleted_from_redis":1}}\\n'
+            return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            PG_MARKER="postgres_reconciled"
+            printf '{{"total_scanned":1,"total_migrated":1,"total_overwritten_conflicts":1,"total_pruned_pg_only_shadow":1,"reconciled_marker_written":true,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_pref_e2e_redis-data" ]; then
+        printf '[{{"Name":"unitares_pref_e2e_redis-data","CreatedAt":"2026-12-28T01:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+
+# Run 1: UNITARES_PREFER_REDIS_MIGRATION=1 does NOT block pre-start rollback (Round-37 Claude [P3] #2),
+# trips fence at _mark_legacy_redis_cutover_started, then completes Phase 2 + stamp.
+_migrate_legacy_redis_state
+echo "RUN1_PRE_START_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+echo "RUN1_PENDING_CUTOVER=$LEGACY_REDIS_PENDING_CUTOVER"
+_mark_legacy_redis_cutover_started
+echo "RUN1_POST_START_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+_finalize_legacy_redis_cutover
+
+# Run 2 (subsequent update): stamp exists and redis is stopped -> skips cleanly!
+unset UNITARES_PREFER_REDIS_MIGRATION
+_migrate_legacy_redis_state
+echo "RUN2_PENDING_CUTOVER=$LEGACY_REDIS_PENDING_CUTOVER"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "RUN1_PRE_START_BLOCKED=0" in out.stdout
+    assert "RUN1_POST_START_BLOCKED=1" in out.stdout
+    assert "RUN1_PENDING_CUTOVER=1" in out.stdout
+    assert "1 conflict(s) overwritten, 1 PG-only shadow row(s) pruned" in out.stdout
+    assert "RUN2_PENDING_CUTOVER=0" in out.stdout
+
+    stamp = state_dir / "redis-retired-unitares_pref_e2e.stamp"
+    pending = state_dir / "pending-redis-prune-unitares_pref_e2e.json"
+    assert stamp.exists()
+    assert not pending.exists()
+
+    calls = log.read_text(encoding="utf-8").splitlines()
+    phase1_runs = [c for c in calls if "migrate_redis_to_postgres.py" in c and "--json" in c]
+    phase2_runs = [c for c in calls if "--delete-keys-file" in c]
+    assert len(phase1_runs) == 1
+    assert "--prefer-redis" in phase1_runs[0]
+    assert "--delete-migrated" not in phase1_runs[0]
+    assert len(phase2_runs) == 1
+    assert any(c == "--profile redis stop redis" for c in calls)
+
+
+def test_rolling_cutover_with_redis_attached_then_detach_uses_prefer_postgres_automatically(tmp_path):
+    """Round-33 Codex [P1] #1 + Claude [P1] #1:
+    1. First upgrade keeping REDIS_URL attached reconciles Redis -> PG once
+       (aborting cleanly on shadow conflict until resolved, without pruning or
+       stopping Redis), then writes pg-primary-reconciled-<project>.stamp.
+    2. Second update while REDIS_URL stays attached skips reconciliation cleanly.
+    3. Later update detaching Redis sees pg-primary-reconciled-<project>.stamp,
+       automatically passes --prefer-postgres (preserving authoritative PG rows),
+       prunes Redis in Phase 2, stops redis, and writes redis-retired stamp.
+    4. Setting both UNITARES_PREFER_REDIS_MIGRATION=1 and
+       UNITARES_PREFER_POSTGRES_MIGRATION=1 fails closed."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_rolling"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_roll\n")
+
+    attached_env_cfg = json.dumps(
+        {"services": {"governance-mcp": {"environment": {"REDIS_URL": "redis://redis:6379/0", "REDIS_ENABLED": ""}}}},
+        separators=(",", ":"),
+    )
+    compose_vol_cfg = json.dumps(
+        {
+            "name": "unitares_roll",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_roll_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+
+    log1 = tmp_path / "step1_attached.log"
+    log2 = tmp_path / "step2_attached_noop.log"
+    log3 = tmp_path / "step3_detach.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_PREFER_REDIS_MIGRATION UNITARES_PREFER_POSTGRES_MIGRATION
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_roll_redis-data" ]; then
+        printf '[{{"Name":"unitares_roll_redis-data","CreatedAt":"2026-12-28T02:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+
+# 0. Mutual exclusion of env overrides fails closed.
+UNITARES_PREFER_REDIS_MIGRATION=1 UNITARES_PREFER_POSTGRES_MIGRATION=1 _migrate_legacy_redis_state 2>/dev/null
+echo "MUTEX_RC=$?"
+
+# 1. First upgrade keeping REDIS_URL attached: reconciles once without pruning or stopping Redis!
+CURRENT_LOG="{log1}"
+CURRENT_ENV_CFG='{attached_env_cfg}'
+REDIS_RUNNING=1
+PG_MARKER="absent"
+_compose() {{
+    printf '%s\\n' "$*" >> "$CURRENT_LOG"
+    case "$*" in
+        "config --format json") printf '%s\\n' "$CURRENT_ENV_CFG"; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_vol_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services")
+            if [ "$REDIS_RUNNING" = "1" ]; then printf 'redis\\n'; fi
+            return 0 ;;
+        "build governance-mcp") return 0 ;;
+        "--profile redis stop redis") REDIS_RUNNING=0; return 0 ;;
+        run*--delete-keys-file*)
+            cat >/dev/null
+            printf '{{"requested":1,"deleted_from_redis":1}}\\n'
+            return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            PG_MARKER="postgres_reconciled"
+            printf '{{"total_scanned":1,"total_migrated":1,"reconciled_marker_written":true,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "STEP1_KEEP_ATTACHED=$LEGACY_REDIS_KEEP_ATTACHED"
+_finalize_legacy_redis_cutover
+echo "STEP1_REDIS_RUNNING=$REDIS_RUNNING"
+
+# 2. Second update while REDIS_URL stays attached -> skips reconciliation cleanly!
+CURRENT_LOG="{log2}"
+_migrate_legacy_redis_state
+echo "STEP2_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+
+# 3. Later update detaching Redis -> automatically passes --prefer-postgres, prunes & stops redis!
+CURRENT_LOG="{log3}"
+CURRENT_ENV_CFG='{_DEFAULT_MCP_ENV_CFG}'
+_migrate_legacy_redis_state
+echo "STEP3_KEEP_ATTACHED=$LEGACY_REDIS_KEEP_ATTACHED"
+_finalize_legacy_redis_cutover
+echo "STEP3_REDIS_RUNNING=$REDIS_RUNNING"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "MUTEX_RC=1" in out.stdout
+    assert "STEP1_KEEP_ATTACHED=1" in out.stdout
+    assert "STEP1_REDIS_RUNNING=1" in out.stdout
+    assert "STEP2_PENDING=0" in out.stdout
+    assert "STEP3_KEEP_ATTACHED=0" in out.stdout
+    assert "STEP3_REDIS_RUNNING=0" in out.stdout
+
+    reconciled_stamp = state_dir / "pg-primary-reconciled-unitares_roll.stamp"
+    retired_stamp = state_dir / "redis-retired-unitares_roll.stamp"
+    assert reconciled_stamp.is_file()
+    assert retired_stamp.is_file()
+
+    # Step 1 ran Phase 1 reconciliation WITHOUT --delete-keys-file and WITHOUT stopping redis!
+    calls1 = log1.read_text(encoding="utf-8")
+    assert "migrate_redis_to_postgres.py" in calls1
+    assert "--delete-keys-file" not in calls1
+    assert "stop redis" not in calls1
+
+    # Step 2 skipped migration completely!
+    calls2 = log2.read_text(encoding="utf-8")
+    assert "migrate_redis_to_postgres.py" not in calls2
+
+    # Step 3 auto-passed --prefer-postgres (never --prefer-redis!), pruned Redis, and stopped redis!
+    calls3 = log3.read_text(encoding="utf-8").splitlines()
+    step3_p1 = [c for c in calls3 if "migrate_redis_to_postgres.py" in c and "--json" in c]
+    assert len(step3_p1) == 1
+    assert "--prefer-postgres" in step3_p1[0]
+    assert "--prefer-redis" not in step3_p1[0]
+    assert any("--delete-keys-file" in c for c in calls3)
+    assert any(c == "--profile redis stop redis" for c in calls3)
+
+
+def test_rollback_to_redis_primary_invalidates_pg_reconciled_stamp_and_rereconciles(tmp_path):
+    """Round-34 Codex [P1]: updating in Redis-primary rollback mode
+    (UNITARES_SESSION_MIRROR_APPLY=0 + Redis) must invalidate BOTH
+    redis-retired and pg-primary-reconciled stamps so returning to PG-primary
+    later re-reconciles Redis -> PG instead of skipping."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_rb_stamp"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_rb_stamp\n")
+
+    rollback_env_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    attached_pg_primary_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    log_restore = tmp_path / "restore.log"
+
+    state_dir.mkdir(parents=True)
+    reconciled_stamp = state_dir / "pg-primary-reconciled-unitares_rb_stamp.stamp"
+    retired_stamp = state_dir / "redis-retired-unitares_rb_stamp.stamp"
+    reconciled_stamp.write_text("reconciled\n")
+    retired_stamp.write_text("vol|old|2026-12-28T00:00:00Z\n")
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_PREFER_REDIS_MIGRATION UNITARES_PREFER_POSTGRES_MIGRATION
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+
+# 1. Update in rollback mode (APPLY=0 + Redis) -> removes PG marker + BOTH stamps!
+CURRENT_ENV_CFG='{rollback_env_cfg}'
+PG_MARKER="postgres_reconciled"
+_compose() {{
+    case "$*" in
+        "config --format json") printf '%s\\n' "$CURRENT_ENV_CFG"; return 0 ;;
+        "exec -T postgres-age psql "*"DELETE FROM core.runtime_state"*) PG_MARKER="absent"; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "AFTER_RB_RECONCILED=$( [ -f "{reconciled_stamp}" ] && echo present || echo absent )"
+echo "AFTER_RB_RETIRED=$( [ -f "{retired_stamp}" ] && echo present || echo absent )"
+echo "AFTER_RB_PG_MARKER=$PG_MARKER"
+
+# 2. Return to PG-primary (APPLY=1 + Redis) -> re-reconciles Redis -> PG!
+CURRENT_ENV_CFG='{attached_pg_primary_cfg}'
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_restore}"
+    case "$*" in
+        "config --format json") printf '%s\\n' "$CURRENT_ENV_CFG"; return 0 ;;
+        "--profile redis config --format json")
+            printf '{{"name":"unitares_rb_stamp","services":{{"redis":{{}}}},"volumes":{{}}}}\\n'
+            return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            PG_MARKER="postgres_reconciled"
+            printf '{{"total_scanned":1,"total_migrated":1,"reconciled_marker_written":true,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "RESTORE_KEEP_ATTACHED=$LEGACY_REDIS_KEEP_ATTACHED"
+_finalize_legacy_redis_cutover
+echo "AFTER_RESTORE_RECONCILED=$( [ -f "{reconciled_stamp}" ] && echo present || echo absent )"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "AFTER_RB_RECONCILED=absent" in out.stdout
+    assert "AFTER_RB_RETIRED=absent" in out.stdout
+    assert "RESTORE_KEEP_ATTACHED=1" in out.stdout
+    assert "AFTER_RESTORE_RECONCILED=present" in out.stdout
+    assert "migrate_redis_to_postgres.py" in log_restore.read_text(encoding="utf-8")
+
+
+def test_fresh_pg_primary_start_stamps_reconciled_so_later_redis_opt_in_and_detach_succeed(tmp_path):
+    """Round-34 Claude [P2] #2: fresh `unitares start` with no Redis container
+    or storage writes pg-primary-reconciled-<project>.stamp so later opting
+    into Redis (update is a clean no-op) and later detaching Redis (update
+    auto-selects --prefer-postgres) never fail with false pg_only_shadow."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_fresh_start"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_fresh\n")
+
+    attached_env_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    empty_vol_cfg = json.dumps(
+        {"name": "unitares_fresh", "services": {"redis": {}}, "volumes": {}},
+        separators=(",", ":"),
+    )
+    log_optin = tmp_path / "optin.log"
+    log_detach = tmp_path / "detach.log"
+
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_PREFER_REDIS_MIGRATION UNITARES_PREFER_POSTGRES_MIGRATION
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+
+# 1. Fresh `unitares start` with no Redis container or storage -> writes PG marker + host stamp!
+CURRENT_ENV_CFG='{_DEFAULT_MCP_ENV_CFG}'
+REDIS_PRESENT=0
+PG_MARKER="absent"
+_compose() {{
+    case "$*" in
+        "up -d --wait"*) return 0 ;;
+        "config --format json") printf '%s\\n' "$CURRENT_ENV_CFG"; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"INSERT INTO core.runtime_state"*) PG_MARKER="postgres_reconciled"; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+        "--profile redis ps -a --services")
+            if [ "$REDIS_PRESENT" = "1" ]; then printf 'redis\\n'; fi
+            return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+STAMP="{state_dir}/pg-primary-reconciled-unitares_fresh.stamp"
+echo "AFTER_FRESH_START=$( [ -f "$STAMP" ] && echo present || echo absent )"
+
+# 2. Later opt into Redis and update -> skips reconciliation cleanly (PG already primary)!
+CURRENT_ENV_CFG='{attached_env_cfg}'
+REDIS_PRESENT=1
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_optin}"
+    case "$*" in
+        "config --format json") printf '%s\\n' "$CURRENT_ENV_CFG"; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "OPTIN_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+
+# 3. Later detach Redis and update -> auto-passes --prefer-postgres!
+CURRENT_ENV_CFG='{_DEFAULT_MCP_ENV_CFG}'
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_detach}"
+    case "$*" in
+        "config --format json") printf '%s\\n' "$CURRENT_ENV_CFG"; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        run*--delete-keys-file*)
+            cat >/dev/null
+            printf '{{"requested":1,"deleted_from_redis":1}}\\n'
+            return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":0,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+_finalize_legacy_redis_cutover
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "AFTER_FRESH_START=present" in out.stdout
+    assert "OPTIN_PENDING=0" in out.stdout
+    assert "migrate_redis_to_postgres.py" not in log_optin.read_text(encoding="utf-8")
+
+    detach_calls = log_detach.read_text(encoding="utf-8").splitlines()
+    p1 = [c for c in detach_calls if "migrate_redis_to_postgres.py" in c and "--json" in c]
+    assert len(p1) == 1
+    assert "--prefer-postgres" in p1[0]
+    assert "--prefer-redis" not in p1[0]
+
+
+def test_keep_attached_migration_uses_effective_compose_override_redis_endpoint(tmp_path):
+    """Round-34 Codex [P2]: when REDIS_URL (or REDIS_SENTINEL_HOSTS /
+    REDIS_SENTINEL_MASTER) is configured solely in docker-compose.override.yml
+    (not in .env), _migrate_legacy_redis_state must extract the effective
+    governance-mcp environment from `docker compose config --format json` and
+    pass it to migrate_redis_to_postgres.py instead of hardcoded redis://redis:6379/0."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    # Note: .env intentionally has NO REDIS_URL or REDIS_SENTINEL_HOSTS!
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_ov_redis\n")
+    (repo / "docker-compose.override.yml").write_text(
+        "services:\n  governance-mcp:\n    environment:\n"
+        "      REDIS_URL: redis://external-redis:6380/2\n"
+    )
+
+    # Case A: external REDIS_URL defined solely in docker-compose.override.yml.
+    state_url = tmp_path / "state_override_url"
+    log_url = tmp_path / "override_url.log"
+    override_url_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://external-redis:6380/2",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+
+    # Case B: Sentinel-only defined solely in docker-compose.override.yml.
+    state_sentinel = tmp_path / "state_override_sentinel"
+    log_sentinel = tmp_path / "override_sentinel.log"
+    override_sentinel_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "sentinel1:26379,sentinel2:26379",
+                        "REDIS_SENTINEL_MASTER": "unitares-ha",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+
+    for state_dir, log_file, cfg_json in (
+        (state_url, log_url, override_url_cfg),
+        (state_sentinel, log_sentinel, override_sentinel_cfg),
+    ):
+        script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS REDIS_SENTINEL_MASTER
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_file}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{cfg_json}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") return 0 ;;
+        "build governance-mcp") return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+'''
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+
+    url_runs = [
+        line for line in log_url.read_text(encoding="utf-8").splitlines()
+        if "migrate_redis_to_postgres.py" in line
+    ]
+    assert len(url_runs) == 1
+    assert "--redis-url redis://external-redis:6380/2" in url_runs[0]
+    assert "-e REDIS_URL=redis://external-redis:6380/2" in url_runs[0]
+    assert "redis://redis:6379/0" not in url_runs[0]
+
+    sentinel_runs = [
+        line for line in log_sentinel.read_text(encoding="utf-8").splitlines()
+        if "migrate_redis_to_postgres.py" in line
+    ]
+    assert len(sentinel_runs) == 1
+    assert "-e REDIS_SENTINEL_HOSTS=sentinel1:26379,sentinel2:26379" in sentinel_runs[0]
+    assert "-e REDIS_SENTINEL_MASTER=unitares-ha" in sentinel_runs[0]
+    assert "redis://redis:6379/0" not in sentinel_runs[0]
+
+
+def test_zero_row_keep_attached_migration_still_fences_rollback_on_up_failure(tmp_path):
+    """Round-35 Codex [P1]: when keep_attached=1 and Phase-1 migration copies
+    0 rows (so LEGACY_REDIS_KEYS_FILE is empty, while LEGACY_REDIS_PENDING_CUTOVER=1),
+    _build_and_start_updated_stack() MUST still build first, trip
+    _mark_legacy_redis_cutover_started BEFORE 'compose up', and refuse
+    automatic rollback if 'compose up --wait' fails."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_zero_row_fence"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_zero_fence\n")
+    log = tmp_path / "zero_fence.log"
+
+    attached_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_PREFER_REDIS_MIGRATION UNITARES_PREFER_POSTGRES_MIGRATION
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{attached_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        "build") return 0 ;;
+        "--profile redis up -d --no-build --wait") return 1 ;;
+        "up -d --no-build --wait") return 1 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":0,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "AFTER_P1_KEYS_FILE=[$LEGACY_REDIS_KEYS_FILE] PENDING=$LEGACY_REDIS_PENDING_CUTOVER KEEP=$LEGACY_REDIS_KEEP_ATTACHED"
+if ! _build_and_start_updated_stack; then
+    echo "AFTER_UP_FAIL_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    if [ "${{LEGACY_REDIS_ROLLBACK_BLOCKED:-0}}" = "1" ]; then
+        _refuse_legacy_redis_rollback "v5.3.0" || true
+    else
+        _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+    fi
+fi
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "AFTER_P1_KEYS_FILE=[] PENDING=1 KEEP=1" in out.stdout
+    assert "AFTER_UP_FAIL_BLOCKED=1" in out.stdout
+    assert "REFUSING automatic code rollback" in out.stderr
+    calls = log.read_text(encoding="utf-8")
+    assert "\nbuild\n" in f"\n{calls}"
+    assert "--profile redis up -d --no-build --wait" in calls
+    assert "stop governance-mcp lease-plane" in calls
+    assert "GIT_CALLED" not in calls
+
+
+def test_cmd_start_pg_reconciled_stamp_fresh_with_redis_non_fresh_and_apply_disabled(tmp_path):
+    """Round-36 Claude [P2] #2:
+    1. Brand-new fresh `cmd_start` WITH optional Redis opted in + APPLY=1
+       (no pre-existing governance-mcp/redis containers or Redis storage before
+       `compose up`) writes pg-primary-reconciled-<project>.stamp so a subsequent
+       `unitares update` with Redis attached skips strict migration cleanly.
+    2. Non-fresh `cmd_start` (pre-existing redis or governance-mcp container
+       before `compose up`) with Redis opted in does NOT forge the stamp.
+    3. `cmd_start` with UNITARES_SESSION_MIRROR_APPLY=0 clears an existing
+       pg-primary-reconciled-<project>.stamp."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_start_st\n")
+
+    attached_pg_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    rollback_apply0_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    empty_vol_cfg = json.dumps(
+        {"name": "unitares_start_st", "services": {"redis": {}}, "volumes": {}},
+        separators=(",", ":"),
+    )
+
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+
+    # 1. Fresh stack with Redis opted in + APPLY=1 -> stamps pg-primary-reconciled;
+    #    subsequent _migrate_legacy_redis_state with Redis attached is a clean no-op!
+    state_fresh = tmp_path / "state_fresh_redis"
+    log_upd = tmp_path / "upd_after_fresh.log"
+    s1 = f'''
+export UNITARES_STATE_DIR="{state_fresh}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+
+UP_DONE=0
+PG_MARKER="absent"
+_compose() {{
+    case "$*" in
+        "--profile redis up -d --wait"*|"up -d --wait"*) UP_DONE=1; return 0 ;;
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"INSERT INTO core.runtime_state"*) PG_MARKER="postgres_reconciled"; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+        "--profile redis ps -a --services")
+            if [ "$UP_DONE" = "1" ]; then printf 'governance-mcp\\nredis\\n'; fi
+            return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+STAMP="{state_fresh}/pg-primary-reconciled-unitares_start_st.stamp"
+echo "FRESH_REDIS_STAMP=$( [ -f "$STAMP" ] && echo present || echo absent )"
+
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_upd}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "NEXT_UPDATE_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+'''
+    r1 = subprocess.run(["bash", "-c", s1], capture_output=True, text=True, timeout=30)
+    assert r1.returncode == 0, r1.stderr
+    assert "FRESH_REDIS_STAMP=present" in r1.stdout
+    assert "NEXT_UPDATE_PENDING=0" in r1.stdout
+    assert "migrate_redis_to_postgres.py" not in log_upd.read_text(encoding="utf-8")
+
+    # 2. Non-fresh stack (pre-existing redis or governance-mcp container) with Redis opted in
+    #    must refuse start (unreconciled) and NOT forge pg-primary-reconciled stamp!
+    for pre_service in ("redis", "governance-mcp"):
+        state_nf = tmp_path / f"state_nonfresh_{pre_service}"
+        s2 = f'''
+export UNITARES_STATE_DIR="{state_nf}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+_compose() {{
+    case "$*" in
+        "up -d --wait"*) return 0 ;;
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf '%s\\n' '{pre_service}'; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "NONFRESH_RC=$?"
+STAMP="{state_nf}/pg-primary-reconciled-unitares_start_st.stamp"
+echo "NONFRESH_STAMP=$( [ -f "$STAMP" ] && echo present || echo absent )"
+'''
+        r2 = subprocess.run(["bash", "-c", s2], capture_output=True, text=True, timeout=30)
+        assert r2.returncode == 0, r2.stderr
+        assert "NONFRESH_RC=1" in r2.stdout
+        assert "NONFRESH_STAMP=absent" in r2.stdout
+
+    # 3. cmd_start with UNITARES_SESSION_MIRROR_APPLY=0 clears an existing stamp!
+    state_rb = tmp_path / "state_start_apply0"
+    state_rb.mkdir(parents=True)
+    rb_stamp = state_rb / "pg-primary-reconciled-unitares_start_st.stamp"
+    rb_stamp.write_text("reconciled\n")
+    s3 = f'''
+export UNITARES_STATE_DIR="{state_rb}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+_compose() {{
+    case "$*" in
+        "up -d --wait"*) return 0 ;;
+        "config --format json") printf '%s\\n' '{rollback_apply0_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "APPLY0_STAMP=$( [ -f "{rb_stamp}" ] && echo present || echo absent )"
+'''
+    r3 = subprocess.run(["bash", "-c", s3], capture_output=True, text=True, timeout=30)
+    assert r3.returncode == 0, r3.stderr
+    assert "APPLY0_STAMP=absent" in r3.stdout
+
+
+def test_db_reconciled_marker_governs_cross_dir_update_detach_and_cmd_start_guard(tmp_path):
+    """Round-37 Claude [P2] #1 + #2 + [P3] #2:
+    1. When PostgreSQL core.runtime_state has session_primary_mode='postgres_reconciled'
+       (e.g. fresh schema.sql bootstrap via `docker compose --profile redis up -d`,
+       manual migration, or moved UNITARES_STATE_DIR with NO host stamp file),
+       `_migrate_legacy_redis_state` skips keep_attached reconciliation cleanly
+       AND auto-selects `--prefer-postgres` when detaching Redis.
+    2. On a pre-existing stack starting with Redis opted in + APPLY=1, `cmd_start()`
+       refuses BEFORE launching governance-mcp when PostgreSQL reports 'absent',
+       and succeeds when PostgreSQL reports 'postgres_reconciled'.
+    3. Pre-start rollback reverts `reconciled_marker_written=true` even when 0
+       table rows were copied, and `overwritten_conflicts`/`pruned_pg_only_shadow`
+       do NOT block pre-start rollback before `compose up` starts writers."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_db_marker\n")
+
+    attached_pg_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    empty_vol_cfg = json.dumps(
+        {"name": "unitares_db_marker", "services": {"redis": {}}, "volumes": {}},
+        separators=(",", ":"),
+    )
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+
+    # 1. Moved/empty UNITARES_STATE_DIR (ZERO host stamps!) + PG marker 'postgres_reconciled':
+    #    a) keep_attached update skips migration cleanly;
+    #    b) detaching Redis auto-selects --prefer-postgres!
+    state_moved = tmp_path / "state_moved_empty"
+    log_keep = tmp_path / "keep.log"
+    log_detach = tmp_path / "detach.log"
+    s1 = f'''
+export UNITARES_STATE_DIR="{state_moved}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_PREFER_REDIS_MIGRATION UNITARES_PREFER_POSTGRES_MIGRATION
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+
+# 1a. Keep Redis attached with NO host stamp, PG has postgres_reconciled -> skips migration!
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_keep}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'postgres_reconciled\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "KEEP_NO_STAMP_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+
+# 1b. Detach Redis with NO host stamp (fresh empty state_dir), PG has postgres_reconciled -> --prefer-postgres!
+rm -rf "{state_moved}"
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_detach}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'postgres_reconciled\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":0,"reconciled_marker_written":false,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "DETACH_NO_STAMP_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+'''
+    r1 = subprocess.run(["bash", "-c", s1], capture_output=True, text=True, timeout=30)
+    assert r1.returncode == 0, r1.stderr
+    assert "KEEP_NO_STAMP_PENDING=0" in r1.stdout
+    assert "DETACH_NO_STAMP_PENDING=1" in r1.stdout
+    assert "migrate_redis_to_postgres.py" not in log_keep.read_text(encoding="utf-8")
+    detach_p1 = [
+        line for line in log_detach.read_text(encoding="utf-8").splitlines()
+        if "migrate_redis_to_postgres.py" in line
+    ]
+    assert len(detach_p1) == 1 and "--prefer-postgres" in detach_p1[0]
+
+    # 2. Pre-existing stack cmd_start with Redis opted in + APPLY=1:
+    #    refuses BEFORE launching governance-mcp when PG reports 'absent', succeeds when 'postgres_reconciled'!
+    state_start = tmp_path / "state_cmd_start_guard"
+    log_refused = tmp_path / "start_refused.log"
+    log_allowed = tmp_path / "start_allowed.log"
+    s2 = f'''
+export UNITARES_STATE_DIR="{state_start}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+
+PG_MARKER="absent"
+CUR_LOG="{log_refused}"
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'governance-mcp\\nredis\\n'; return 0 ;;
+        "up -d --wait postgres-age") return 0 ;;
+        "--profile redis up -d --wait"*|"up -d --wait"*) return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf '%s\\n' "$PG_MARKER"; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "REFUSED_RC=$?"
+
+PG_MARKER="postgres_reconciled"
+CUR_LOG="{log_allowed}"
+cmd_start
+echo "ALLOWED_RC=$?"
+'''
+    r2 = subprocess.run(["bash", "-c", s2], capture_output=True, text=True, timeout=30)
+    assert r2.returncode == 0, r2.stderr
+    assert "REFUSED_RC=1" in r2.stdout
+    assert "ALLOWED_RC=0" in r2.stdout
+    assert "not been reconciled from Redis" in r2.stderr
+    refused_calls = log_refused.read_text(encoding="utf-8").splitlines()
+    assert "up -d --wait postgres-age" in refused_calls
+    assert "--profile redis up -d --wait" not in refused_calls
+    assert "up -d --wait" not in refused_calls
+    assert "--profile redis up -d --wait" in log_allowed.read_text(encoding="utf-8").splitlines()
+
+    # 3. Pre-start rollback with reconciled_marker_written=true + overwritten_conflicts>0:
+    #    LEGACY_REDIS_ROLLBACK_BLOCKED stays 0 before compose up AND _revert_legacy_redis_migration
+    #    invokes --revert-pg-keys-file - even when 0 table keys were written!
+    state_rev = tmp_path / "state_marker_revert"
+    log_rev = tmp_path / "marker_revert.log"
+    s3 = f'''
+export UNITARES_STATE_DIR="{state_rev}"
+export UNITARES_PREFER_REDIS_MIGRATION=1
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_PREFER_POSTGRES_MIGRATION
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_rev}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        *--revert-pg-keys-file*) cat >/dev/null; echo "reverted marker"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":0,"total_overwritten_conflicts":1,"total_pruned_pg_only_shadow":1,"reconciled_marker_written":true,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "PRE_START_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+_revert_legacy_redis_migration
+echo "REVERT_RC=$?"
+'''
+    r3 = subprocess.run(["bash", "-c", s3], capture_output=True, text=True, timeout=30)
+    assert r3.returncode == 0, r3.stderr
+    assert "PRE_START_BLOCKED=0" in r3.stdout
+    assert "REVERT_RC=0" in r3.stdout
+    assert "--revert-pg-keys-file -" in log_rev.read_text(encoding="utf-8")
+
+
+def test_cmd_start_gates_unretired_legacy_redis_when_detached_and_allows_retired_stamp(tmp_path):
+    """Round-38 Claude [P2]: on a pre-existing Compose stack with NO REDIS_URL
+    in .env (default detached optional Redis) and APPLY=1:
+    1. If an unretired legacy `redis` container or `redis-data` volume exists,
+       `cmd_start()` MUST refuse BEFORE running `compose up` / starting
+       `governance-mcp` so live sessions/OAuth tokens are not stranded.
+    2. Once retired (`redis` stopped + matching `redis-retired-<project>.stamp`),
+       `cmd_start()` succeeds cleanly without friction."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state_dir = tmp_path / "state_detached_gate"
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_det_gate\n")
+    vol_cfg = json.dumps(
+        {
+            "name": "unitares_det_gate",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_det_gate_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+    log_refused = tmp_path / "det_refused.log"
+    log_allowed = tmp_path / "det_allowed.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_det_gate_redis-data" ]; then
+        printf '[{{"Name":"unitares_det_gate_redis-data","CreatedAt":"2026-12-28T05:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+
+# 1. Pre-cutover Compose stack: detached Redis + legacy redis container/volume, NO retired stamp -> REFUSES!
+CUR_LOG="{log_refused}"
+REDIS_RUNNING=1
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'governance-mcp\\nredis\\n'; return 0 ;;
+        "--profile redis ps --status running --services")
+            if [ "$REDIS_RUNNING" = "1" ]; then printf 'redis\\n'; fi
+            return 0 ;;
+        "up -d --wait"*) return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "UNRETIRED_RC=$?"
+
+# 2. Retired stack: stopped redis + matching redis-retired-<project>.stamp -> SUCCEEDS!
+mkdir -p "{state_dir}"
+printf 'vol|unitares_det_gate_redis-data|2026-12-28T05:00:00Z\\n' > "{state_dir}/redis-retired-unitares_det_gate.stamp"
+REDIS_RUNNING=0
+CUR_LOG="{log_allowed}"
+cmd_start
+echo "RETIRED_RC=$?"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "UNRETIRED_RC=1" in out.stdout
+    assert "RETIRED_RC=0" in out.stdout
+    assert "unretired legacy Redis container or storage detected" in out.stderr
+    assert "up -d --wait" not in log_refused.read_text(encoding="utf-8")
+    assert "up -d --wait" in log_allowed.read_text(encoding="utf-8")
+
+
+def test_cmd_start_fails_closed_on_compose_config_inspection_errors(tmp_path):
+    """Round-39 Codex [P1]: when `_redis_is_opted_in` or
+    `_session_mirror_apply_disabled` returns rc > 1 (e.g. exit 2 on
+    `docker compose config --format json` failure), `cmd_start()` MUST fail
+    closed with non-zero exit BEFORE invoking `_compose up`."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state_dir = tmp_path / "state_cfg_err"
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_cfg_err\n")
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+    log_redis_err = tmp_path / "redis_rc2.log"
+    log_apply_err = tmp_path / "apply_rc2.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_redis_storage_fingerprint() {{ echo ""; return 0; }}
+
+# Case 1: _redis_is_opted_in returns 2 (compose config --format json fails) -> refuses!
+CUR_LOG="{log_redis_err}"
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "config --format json") return 1 ;;
+        "--profile redis ps -a --services") printf 'governance-mcp\\n'; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "REDIS_OPT_ERR_RC=$?"
+
+# Case 2: _redis_is_opted_in returns 1, _session_mirror_apply_disabled returns 2 -> refuses!
+CUR_LOG="{log_apply_err}"
+_redis_is_opted_in() {{ return 1; }}
+_session_mirror_apply_disabled() {{ return 2; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'governance-mcp\\n'; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "APPLY_DIS_ERR_RC=$?"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "REDIS_OPT_ERR_RC=1" in out.stdout
+    assert "APPLY_DIS_ERR_RC=1" in out.stdout
+    assert "could not determine effective governance-mcp Redis/session settings" in out.stderr
+    assert "up -d --wait" not in log_redis_err.read_text(encoding="utf-8")
+    assert "up -d --wait" not in log_apply_err.read_text(encoding="utf-8")
+
+
 def test_migrate_quiesced_runs_migrations_before_image_swap_and_blocks_while_age_installed(tmp_path):
     """On an already-running postgres-age container, _migrate_quiesced runs
     backup + migrations BEFORE swapping the image, then fails closed if 'age'
@@ -2682,6 +5390,7 @@ def test_cmd_start_writes_no_age_marker_and_allows_subsequent_compose_down_resta
     cfg_json = json.dumps({
         "name": repo.name.lower(),
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -2840,6 +5549,7 @@ def test_migrate_quiesced_backup_failure_allows_same_target_recovery_when_age_fr
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -2920,6 +5630,7 @@ def test_migrate_quiesced_blocks_swap_when_age_extension_absent_but_preload_rema
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -3056,6 +5767,7 @@ def test_guard_detects_overlay_project_name_and_external_volume_without_labels(t
     cfg_json = json.dumps({
         "name": "production",
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "ext-pg-data", "target": "/var/lib/postgresql"}
@@ -3125,6 +5837,7 @@ def test_replaced_volume_with_new_created_at_invalidates_no_age_stamp(tmp_path):
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -3290,6 +6003,7 @@ def test_guard_formats_multiple_volumes_and_blocks_pg_file_settings_shared_prelo
     cfg_json = json.dumps({
         "name": "multi",
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "vol-a", "target": "/var/lib/postgresql"},
@@ -3355,6 +6069,7 @@ def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "bind", "source": str(bind_dir), "target": "/var/lib/postgresql/data"},
@@ -3462,6 +6177,7 @@ def test_guard_refuses_when_overlay_switches_container_to_different_existing_vol
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -3576,6 +6292,7 @@ def test_update_unconditionally_refuses_postgres_mount_or_pgdata_change_even_whe
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -3604,6 +6321,7 @@ def test_update_unconditionally_refuses_postgres_mount_or_pgdata_change_even_whe
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -3627,6 +6345,7 @@ def test_update_unconditionally_refuses_postgres_mount_or_pgdata_change_even_whe
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/var/lib/postgresql/other"},
                 "volumes": [
@@ -3679,7 +6398,7 @@ def test_compose_preload_guard_blocks_override_command_or_entrypoint_with_age(
     }
     cfg_json = json.dumps({
         "name": proj,
-        "services": {"postgres-age": pg_service},
+        "services": {"governance-mcp": {"environment": {}}, "postgres-age": pg_service},
         "volumes": {"postgres-age-data": {"name": vol_name}},
     })
     mounts_json = json.dumps({
@@ -3752,7 +6471,7 @@ def test_compose_preload_guard_allows_stock_image_cmd_and_non_age_extensions(tmp
             pg_service["command"] = cmd_override
         cfg_json = json.dumps({
             "name": proj,
-            "services": {"postgres-age": pg_service},
+            "services": {"governance-mcp": {"environment": {}}, "postgres-age": pg_service},
             "volumes": {"postgres-age-data": {"name": vol_name}},
         })
         mounts_json = json.dumps({
@@ -3801,6 +6520,7 @@ def test_non_data_named_volumes_ignored_by_postgres_mount_guard(tmp_path):
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql/data"},
@@ -3909,6 +6629,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/pgdata"},
                 "volumes": [
@@ -3952,6 +6673,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": ["PGDATA=/pgdata"],
                 "volumes": [
@@ -3978,6 +6700,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
         cfg_file.write_text(json.dumps({
             "name": proj,
             "services": {
+                "governance-mcp": {"environment": {}},
                 "postgres-age": {
                     "environment": {"PGDATA": "/pgdata"},
                     "volumes": [bad_mount],
@@ -3997,6 +6720,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/pgdata/18/docker"},
                 "volumes": [
@@ -4092,6 +6816,7 @@ def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stam
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/var/lib/postgresql/other"},
                 "volumes": [
@@ -4120,6 +6845,7 @@ def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stam
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -4161,6 +6887,7 @@ def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stam
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/var/lib/postgresql/other"},
                 "volumes": [
@@ -4199,6 +6926,7 @@ def test_cluster_wide_age_extension_probe_checks_every_database_and_fails_closed
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -4434,6 +7162,196 @@ _rollback_code "{repo}" v1.0.0 "{v1_sha}" v2.0.0
     assert "Rolling the code back to v1.0.0" in res_c.stderr
     assert head_c == v1_sha
     assert "compose up -d --build --wait" in trace_c
+
+
+def test_apply_zero_without_redis_fails_closed_and_local_redis_url_attaches_profile(tmp_path):
+    """Grok [P1] #2 + [P2] #6 (74dd1f73c):
+    1. UNITARES_SESSION_MIRROR_APPLY=0 WITHOUT Redis configured (empty REDIS_URL
+       and REDIS_SENTINEL_HOSTS) MUST fail closed in both cmd_start and
+       _migrate_legacy_redis_state rather than starting degraded-local.
+    2. REDIS_URL=redis://redis:6379/0 (even with COMPOSE_PROFILES unset)
+       automatically passes `--profile redis` in cmd_start and
+       _build_and_start_updated_stack so the Compose redis container starts.
+    3. External REDIS_URL=redis://external-redis:6379/0 does NOT pass
+       `--profile redis`."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_r48\n")
+
+    apply0_no_redis_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    local_redis_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    external_redis_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://external-redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    empty_vol_cfg = json.dumps(
+        {"name": "unitares_r48", "services": {"redis": {}}, "volumes": {}},
+        separators=(",", ":"),
+    )
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+
+    state_dir = tmp_path / "state"
+    log_bad = tmp_path / "bad.log"
+    log_local = tmp_path / "local.log"
+    log_ext = tmp_path / "ext.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS COMPOSE_PROFILES UNITARES_SESSION_MIRROR_APPLY
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+
+# 1. APPLY=0 without Redis configured -> fails closed in cmd_start & _migrate_legacy_redis_state!
+CUR_CFG='{apply0_no_redis_cfg}'
+CUR_LOG="{log_bad}"
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "config --format json") printf '%s\\n' "$CUR_CFG"; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start 2>"{tmp_path}/r48_start_err.txt"
+echo "START_BAD_RC=$?"
+_migrate_legacy_redis_state 2>"{tmp_path}/r48_mig_err.txt"
+echo "MIG_BAD_RC=$?"
+
+# 2. APPLY=0 + REDIS_URL=redis://redis:6379/0 (COMPOSE_PROFILES unset) -> passes --profile redis!
+CUR_CFG='{local_redis_cfg}'
+CUR_LOG="{log_local}"
+cmd_start
+echo "START_LOCAL_RC=$?"
+_build_and_start_updated_stack
+echo "BUILD_LOCAL_RC=$?"
+
+# 3. APPLY=0 + external REDIS_URL -> does NOT pass --profile redis!
+CUR_CFG='{external_redis_cfg}'
+CUR_LOG="{log_ext}"
+cmd_start
+echo "START_EXT_RC=$?"
+_build_and_start_updated_stack
+echo "BUILD_EXT_RC=$?"
+'''
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    assert "START_BAD_RC=1" in res.stdout
+    assert "MIG_BAD_RC=1" in res.stdout
+    assert "START_LOCAL_RC=0" in res.stdout
+    assert "BUILD_LOCAL_RC=0" in res.stdout
+    assert "START_EXT_RC=0" in res.stdout
+    assert "BUILD_EXT_RC=0" in res.stdout
+
+    # No compose up when APPLY=0 lacks Redis, and clear error messages emitted.
+    bad_calls = log_bad.read_text(encoding="utf-8")
+    assert "up -d" not in bad_calls
+    assert "requires Redis to be configured" in (tmp_path / "r48_start_err.txt").read_text(encoding="utf-8")
+    assert "requires Redis to be configured" in (tmp_path / "r48_mig_err.txt").read_text(encoding="utf-8")
+
+    # Local Compose redis URL passes --profile redis on both start and update.
+    local_lines = log_local.read_text(encoding="utf-8").splitlines()
+    assert "--profile redis up -d --wait" in local_lines
+    assert "--profile redis up -d --build --wait" in local_lines
+
+    # External Redis URL skips --profile redis.
+    ext_lines = log_ext.read_text(encoding="utf-8").splitlines()
+    assert "up -d --wait" in ext_lines
+    assert "up -d --build --wait" in ext_lines
+    assert not any(line.startswith("--profile redis up ") for line in ext_lines)
+
+    # 4. Codex [P1] (1a2e6661c): when _db_clear_pg_primary_reconciled fails under
+    #    APPLY=0 + Redis, BOTH cmd_start and _migrate_legacy_redis_state MUST fail
+    #    closed BEFORE starting governance-mcp writers!
+    log_clear_fail = tmp_path / "clear_fail.log"
+    clear_fail_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS COMPOSE_PROFILES UNITARES_SESSION_MIRROR_APPLY
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_clear_fail}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{local_redis_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "up -d --wait postgres-age") return 0 ;;
+        "exec -T postgres-age psql "*"DELETE FROM core.runtime_state"*) return 1 ;;
+    esac
+    return 0
+}}
+cmd_start 2>"{tmp_path}/clear_fail_start.err"
+echo "CLEAR_FAIL_START_RC=$?"
+_migrate_legacy_redis_state 2>"{tmp_path}/clear_fail_mig.err"
+echo "CLEAR_FAIL_MIG_RC=$?"
+'''
+    cf = subprocess.run(["bash", "-c", clear_fail_script], capture_output=True, text=True, timeout=30)
+    assert cf.returncode == 0, cf.stderr
+    assert "CLEAR_FAIL_START_RC=1" in cf.stdout
+    assert "CLEAR_FAIL_MIG_RC=1" in cf.stdout
+    assert "could not clear PostgreSQL core.runtime_state" in (tmp_path / "clear_fail_start.err").read_text(encoding="utf-8")
+    assert "could not clear PostgreSQL core.runtime_state" in (tmp_path / "clear_fail_mig.err").read_text(encoding="utf-8")
+    cf_lines = log_clear_fail.read_text(encoding="utf-8").splitlines()
+    assert "--profile redis up -d --wait" not in cf_lines
+    assert "up -d --wait" not in cf_lines
 
 
 @pytest.mark.parametrize(

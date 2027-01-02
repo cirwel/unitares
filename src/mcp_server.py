@@ -176,6 +176,11 @@ if _oauth_issuer_url:
             # Lets a confidential connector without PKCE sign in; see
             # StaticClientBasicAuthShim. Derived, never logged or stored.
             _static_pkce_verifier = static_pkce_verifier(_static_clients[0].client_secret)
+        # Optional rolling-cutover read-through: when Redis is explicitly enabled
+        # (e.g., REDIS_URL=redis://redis:6379/0 under Compose `--profile redis` or
+        # REDIS_URL=redis://127.0.0.1:6379/0 natively), legacy Redis OAuth keys
+        # remain readable until migrated (scripts/migration/migrate_redis_to_postgres.py),
+        # consumed, or expired. When Redis is disabled, PostgreSQL is the sole store.
         _oauth_fallback_redis = RedisOAuthStore() if is_redis_enabled() else None
         _auth_settings = AuthSettings(
             issuer_url=_oauth_issuer_url,
@@ -204,9 +209,12 @@ if _oauth_issuer_url:
             # Use exactly the URL published by the SDK, including any
             # normalization performed when it parsed the configured URL.
             resource_url=str(_auth_settings.resource_server_url),
-            # Tokens and DCR clients survive restarts in PostgreSQL; migration 090
-            # (core.oauth_state) is a prerequisite before cutover so writes land in
-            # PostgreSQL while legacy Redis keys remain readable until consumed or expired.
+            # Tokens and DCR clients survive restarts in PostgreSQL (core.oauth_state,
+            # migration 090). Existing Compose deployments upgrading via `unitares update`
+            # automatically migrate pre-cutover Redis keys into PostgreSQL before stopping
+            # optional Redis; manual upgraders should run
+            # scripts/migration/migrate_redis_to_postgres.py or keep Redis attached during
+            # cutover.
             store=PostgresOAuthStore(fallback_redis=_oauth_fallback_redis),
             connector_registry=ConnectorRegistry(),
         )

@@ -169,6 +169,36 @@ CREATE INDEX IF NOT EXISTS idx_provider_cooldowns_expires
     ON core.provider_cooldowns (expires_at);
 
 -- -----------------------------------------------------------------------------
+-- Identity anchors (migration 091): fingerprint -> last resumed identity
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS core.identity_anchors (
+    fingerprint       TEXT PRIMARY KEY,
+    agent_uuid        TEXT NOT NULL,
+    session_key       TEXT NOT NULL,
+    client_session_id TEXT,
+    expires_at        TIMESTAMPTZ NOT NULL,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_identity_anchors_expires
+    ON core.identity_anchors (expires_at);
+
+-- -----------------------------------------------------------------------------
+-- Durable deployment runtime-state markers (migration 091)
+-- Fresh databases bootstrapped from schema.sql start directly on PG-primary
+-- sessions with no legacy Redis state to reconcile.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS core.runtime_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO core.runtime_state (key, value, updated_at)
+VALUES ('session_primary_mode', 'postgres_reconciled', now())
+ON CONFLICT (key) DO NOTHING;
+
+-- -----------------------------------------------------------------------------
 -- Agent State (EISV metrics, regime, coherence)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS core.agent_state (
@@ -569,6 +599,12 @@ BEGIN
 
     IF to_regclass('core.provider_cooldowns') IS NOT NULL THEN
         EXECUTE 'DELETE FROM core.provider_cooldowns WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.identity_anchors') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.identity_anchors WHERE expires_at < now()';
         GET DIAGNOSTICS v_sub = ROW_COUNT;
         v_count := v_count + v_sub;
     END IF;

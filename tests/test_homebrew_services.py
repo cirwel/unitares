@@ -104,6 +104,8 @@ def manager(tmp_path, monkeypatch):
     monkeypatch.setattr(brew, 'check_ports', lambda records: None)
     monkeypatch.setattr(brew, 'wait_port', lambda name, timeout: calls.append(('ready', name)))
     monkeypatch.setattr(brew, 'check_schema', lambda: calls.append(('schema',)))
+    monkeypatch.setattr(brew, 'check_redis_reconciled', lambda: None)
+    monkeypatch.setattr(brew, 'clear_redis_reconciled', lambda: None)
     monkeypatch.setattr(native.urllib.request, 'build_opener', lambda *args: SimpleNamespace(open=lambda *a, **k: io.StringIO('{"status":"healthy"}')))
     return brew, records, calls
 
@@ -438,6 +440,8 @@ def test_setup_creates_private_roundtrippable_shared_config(manager, monkeypatch
     brew.setup(apply=True, non_interactive=True)
     config = native.read_config(brew.config)
     assert config['DB_POSTGRES_URL'] == config['UNITARES_LEASE_PLANE_DATABASE_URL'] == url
+    assert config['REDIS_URL'] == ''
+    assert config['REDIS_ENABLED'] == ''
     assert len(config['LEASE_PLANE_BEARER_TOKEN']) >= 40
     assert config['UNITARES_MODEL_BASE_URL'] == config['UNITARES_MODEL_ID'] == config['UNITARES_RESIDENTS'] == ''
     assert brew.config.stat().st_mode & 0o777 == 0o600
@@ -564,3 +568,220 @@ def test_setup_refuses_custom_service_environment_before_writing(manager, monkey
     with pytest.raises(native.Refusal, match='Custom Homebrew environment'):
         brew.setup(apply=True)
     assert not brew.config.exists()
+
+
+def test_start_succeeds_without_redis_configured_or_installed(manager, capsys):
+    brew, records, calls = manager
+    # Remove redis-server binary and omit REDIS_URL from native.env.
+    redis_bin = brew.prefix / 'opt/redis/bin/redis-server'
+    redis_bin.unlink()
+    no_redis_config = '\n'.join(
+        line for line in CONFIG.splitlines() if not line.startswith('REDIS_URL=')
+    ) + '\n'
+    brew.config.write_text(no_redis_config)
+    records.pop('redis', None)
+
+    brew.start()
+    assert calls == [
+        ('services', 'start', 'postgresql@17'), ('ready', 'postgresql@17'),
+        ('schema',),
+        ('services', 'start', 'unitares-lease-plane'), ('ready', 'unitares-lease-plane'),
+        ('services', 'start', 'unitares'), ('ready', 'unitares'),
+    ]
+    assert 'Deep health: healthy' in capsys.readouterr().out
+
+
+def test_configure_honors_explicit_redis_enabled_without_redis_url(manager):
+    brew, _, _ = manager
+    config_only_enabled = '\n'.join(
+        line for line in CONFIG.splitlines() if not line.startswith('REDIS_URL=')
+    ) + '\nREDIS_ENABLED=1\n'
+    brew.config.write_text(config_only_enabled)
+    brew.configure()
+    assert brew.redis_configured is True
+    assert brew.active_services == native.SERVICES
+    assert brew.ports['redis'] == 6379
+
+    config_explicit_off = CONFIG + 'REDIS_ENABLED=0\n'
+    brew.config.write_text(config_explicit_off)
+    brew.configure()
+    assert brew.redis_configured is False
+    assert brew.active_services == native.REQUIRED_SERVICES
+    assert 'redis' not in brew.ports
+
+
+def test_freshly_provisioned_native_env_enables_redis_when_redis_url_added(manager, monkeypatch):
+    """Round-28 Claude [P2] #3: freshly provisioned native.env writes empty
+    REDIS_ENABLED='' (not '0') so setting REDIS_URL=redis://127.0.0.1:6379/0
+    actually enables optional Redis and starts the Homebrew redis service."""
+    brew, _, calls = manager
+    brew.config.unlink()
+    monkeypatch.setenv('DB_POSTGRES_URL', 'postgresql://probe:secret@localhost:5432/selected')
+    brew.setup(apply=True, non_interactive=True)
+
+    # Default fresh config keeps Redis off.
+    brew.configure()
+    assert brew.redis_configured is False
+    assert brew.active_services == native.REQUIRED_SERVICES
+
+    # Operator edits only REDIS_URL in the generated native.env (leaving REDIS_ENABLED='' intact).
+    raw = brew.config.read_text(encoding='utf-8')
+    assert "REDIS_ENABLED=''" in raw
+    updated = raw.replace("REDIS_URL=''", "REDIS_URL='redis://127.0.0.1:6379/0'")
+    assert updated != raw
+    brew.config.write_text(updated, encoding='utf-8')
+    brew.config.chmod(0o600)
+
+    brew.configure()
+    assert brew.redis_configured is True
+    assert brew.active_services == native.SERVICES
+    assert brew.ports['redis'] == 6379
+
+    brew.start()
+    assert ('services', 'start', 'redis') in calls
+    assert ('ready', 'redis') in calls
+
+
+def test_start_refuses_unreconciled_redis_and_allows_reconciled_or_rollback(manager, monkeypatch):
+    """Round-37 Claude [P2] #1: when Redis is configured and APPLY=1, Homebrew.start()
+    requires core.runtime_state session_primary_mode='postgres_reconciled' before
+    starting writers; skips psql check when APPLY=0 or Redis is unconfigured."""
+    brew, records, calls = manager
+    psql_calls = []
+
+    def _reset_records():
+        for rec in records.values():
+            rec["running"] = False
+
+    def _fake_run(args, **kwargs):
+        psql_calls.append(args)
+        rc = state.get("rc", 0)
+        return SimpleNamespace(returncode=rc, stdout=state["marker"] + "\n", stderr="" if rc == 0 else "pg error")
+
+    state = {"marker": "absent", "rc": 0}
+    monkeypatch.setattr(native, "run", _fake_run)
+    monkeypatch.setattr(
+        brew,
+        "check_redis_reconciled",
+        native.Homebrew.check_redis_reconciled.__get__(brew, native.Homebrew),
+    )
+    monkeypatch.setattr(
+        brew,
+        "clear_redis_reconciled",
+        native.Homebrew.clear_redis_reconciled.__get__(brew, native.Homebrew),
+    )
+
+    # 1. Unreconciled PG with Redis configured -> refuses BEFORE starting writers!
+    with pytest.raises(native.Refusal, match="not been reconciled"):
+        brew.start()
+    assert not any(c[0] == "services" and c[2] in native.WRITERS for c in calls)
+    assert len(psql_calls) == 1
+
+    # 2. Reconciled PG with Redis configured -> starts writers cleanly!
+    _reset_records()
+    calls.clear()
+    psql_calls.clear()
+    state["marker"] = "postgres_reconciled"
+    brew.start()
+    assert ('services', 'start', 'unitares') in calls
+    assert len(psql_calls) == 1
+
+    # 3. APPLY=0 rollback -> clears core.runtime_state marker BEFORE starting writers,
+    #    and fails closed (Refusal) if psql clear fails!
+    _reset_records()
+    calls.clear()
+    psql_calls.clear()
+    state["marker"] = "postgres_reconciled"
+    state["rc"] = 1
+    brew.config.write_text(CONFIG + "UNITARES_SESSION_MIRROR_APPLY=0\n")
+    with pytest.raises(native.Refusal, match="Could not clear PostgreSQL core.runtime_state"):
+        brew.start()
+    assert not any(c[0] == "services" and c[2] in native.WRITERS for c in calls)
+    assert len(psql_calls) == 1
+    assert "DELETE FROM core.runtime_state" in psql_calls[0][-1]
+
+    _reset_records()
+    calls.clear()
+    psql_calls.clear()
+    state["rc"] = 0
+    brew.start()
+    assert ('services', 'start', 'unitares') in calls
+    assert len(psql_calls) == 1
+    assert "DELETE FROM core.runtime_state" in psql_calls[0][-1]
+
+    # 4. No Redis configured -> skips psql reconciliation check completely!
+    _reset_records()
+    calls.clear()
+    psql_calls.clear()
+    no_redis_cfg = "\n".join(line for line in CONFIG.splitlines() if not line.startswith("REDIS_")) + "\n"
+    brew.config.write_text(no_redis_cfg)
+    brew.start()
+    assert ('services', 'start', 'unitares') in calls
+    assert psql_calls == []
+
+
+def test_configure_refuses_redis_sentinel_hosts_unless_explicitly_disabled(manager):
+    """Round-38 Codex [P1]: Homebrew.configure() must treat REDIS_SENTINEL_HOSTS
+    as configuring Redis (matching runtime is_redis_enabled()) and refuse it
+    because Homebrew service control manages a local Redis endpoint only, while
+    explicit REDIS_ENABLED=0 disables Redis cleanly."""
+    brew, _, _ = manager
+    base_no_redis = "\n".join(
+        line for line in CONFIG.splitlines() if not line.startswith("REDIS_")
+    ) + "\n"
+
+    # 1. REDIS_SENTINEL_HOSTS alone (REDIS_URL/REDIS_ENABLED unset) -> Refusal!
+    brew.config.write_text(base_no_redis + "REDIS_SENTINEL_HOSTS=sentinel1:26379\n")
+    with pytest.raises(native.Refusal, match="REDIS_SENTINEL_HOSTS"):
+        brew.configure()
+
+    # 2. REDIS_SENTINEL_HOSTS + REDIS_ENABLED=1 -> Refusal!
+    brew.config.write_text(
+        base_no_redis + "REDIS_SENTINEL_HOSTS=sentinel1:26379\nREDIS_ENABLED=1\n"
+    )
+    with pytest.raises(native.Refusal, match="REDIS_SENTINEL_HOSTS"):
+        brew.configure()
+
+    # 3. REDIS_SENTINEL_HOSTS + REDIS_ENABLED=0 -> explicitly disabled, passes cleanly!
+    brew.config.write_text(
+        base_no_redis + "REDIS_SENTINEL_HOSTS=sentinel1:26379\nREDIS_ENABLED=0\n"
+    )
+    brew.configure()
+    assert brew.redis_configured is False
+    assert brew.active_services == native.REQUIRED_SERVICES
+
+
+@pytest.mark.parametrize('apply_val', ['0', 'false', 'no', 'off'])
+def test_configure_refuses_apply_zero_without_redis(manager, apply_val):
+    """Round-52 Codex [P2] #1: Homebrew.configure() / start() must fail closed
+    when native.env sets UNITARES_SESSION_MIRROR_APPLY=0 (Redis-primary rollback)
+    without Redis configured (either REDIS_URL omitted or REDIS_ENABLED=0), and
+    must ignore stray shell UNITARES_SESSION_MIRROR_APPLY overrides."""
+    brew, _, calls = manager
+    base_no_redis = "\n".join(
+        line for line in CONFIG.splitlines() if not line.startswith("REDIS_")
+    ) + "\n"
+
+    # 1. APPLY=0 with no REDIS_URL -> Refusal before starting any service!
+    brew.config.write_text(base_no_redis + f"UNITARES_SESSION_MIRROR_APPLY={apply_val}\n")
+    with pytest.raises(native.Refusal, match="UNITARES_SESSION_MIRROR_APPLY=0"):
+        brew.start()
+    assert calls == []
+
+    # 2. APPLY=0 with REDIS_URL set but REDIS_ENABLED=0 -> Refusal!
+    brew.config.write_text(CONFIG + f"REDIS_ENABLED=0\nUNITARES_SESSION_MIRROR_APPLY={apply_val}\n")
+    with pytest.raises(native.Refusal, match="UNITARES_SESSION_MIRROR_APPLY=0"):
+        brew.configure()
+
+    # 3. APPLY=0 with Redis configured -> succeeds and marks rollback active.
+    brew.config.write_text(CONFIG + f"UNITARES_SESSION_MIRROR_APPLY={apply_val}\n")
+    brew.configure()
+    assert brew.redis_configured is True
+    assert brew._session_mirror_apply_disabled() is True
+
+    # 4. Stray shell UNITARES_SESSION_MIRROR_APPLY=0 cannot override native.env!
+    brew.env = dict(brew.env, UNITARES_SESSION_MIRROR_APPLY=apply_val)
+    brew.config.write_text(base_no_redis)
+    brew.configure()
+    assert brew.redis_configured is False
+    assert brew._session_mirror_apply_disabled() is False

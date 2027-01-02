@@ -229,6 +229,10 @@ _DURABLE_STATE_REAP_STATEMENTS: tuple[tuple[str, str], ...] = (
         "core.provider_cooldowns",
         "DELETE FROM core.provider_cooldowns WHERE expires_at < now()",
     ),
+    (
+        "core.identity_anchors",
+        "DELETE FROM core.identity_anchors WHERE expires_at < now()",
+    ),
 )
 
 
@@ -251,10 +255,10 @@ async def _session_cleanup_pass() -> tuple[int, int, int]:
     as before.
 
     Also physically reaps expired rows from ``core.session_bindings`` (non-NULL
-    ``expires_at``), ``core.onboard_pins``, ``core.oauth_state``, and
-    ``core.provider_cooldowns`` outside the ``core.sessions`` transaction so
-    missing tables on unmigrated/mocked DBs fail soft without rolling back
-    session cleanup.
+    ``expires_at``), ``core.onboard_pins``, ``core.oauth_state``,
+    ``core.provider_cooldowns``, and ``core.identity_anchors`` outside the
+    ``core.sessions`` transaction so missing tables on unmigrated/mocked DBs
+    fail soft without rolling back session cleanup.
 
     Live 2026-09-01 to 09-07: three discord-bridge session keys were stranded
     this way. Each flood of misses began right after a cleanup pass that

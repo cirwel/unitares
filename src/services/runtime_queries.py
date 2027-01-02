@@ -1169,8 +1169,18 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         checks["audit_db"] = {"status": "error", "error": str(e)}
 
     try:
-        from src.cache import get_distributed_lock, get_redis, get_session_cache, is_redis_available
+        from config.governance_config import session_mirror_apply_enabled
+        from src.cache import (
+            get_distributed_lock,
+            get_redis,
+            get_session_cache,
+            is_redis_available,
+            is_redis_enabled,
+        )
+
         redis_available = is_redis_available()
+        redis_enabled = is_redis_enabled()
+        pg_primary = session_mirror_apply_enabled()
         if redis_available:
             session_cache = get_session_cache()
             dist_lock = get_distributed_lock()
@@ -1199,12 +1209,9 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                         "note": "Keyspace hit/miss counts cover the whole Redis instance, not just session_cache lookups.",
                     }
                     try:
-                        # Count keys per prefix in parallel with a per-prefix ceiling.
-                        # Sequential materializing scans (`len([k async for k in scan_iter(...)])`)
-                        # blew the 15s probe budget once `session:*` and `agent_meta:*` grew past
-                        # ~10K keys combined. `_bounded_scan_count` streams the cursor without
-                        # materializing the key list and short-circuits at `cap`, returning
-                        # `f"{cap}+"` so operators still see an "above ceiling" signal.
+                        # Count active key prefixes in parallel with a per-prefix ceiling.
+                        # `_bounded_scan_count` streams the cursor without materializing the
+                        # key list and short-circuits at `cap`, returning `f"{cap}+"`.
                         labels = ("sessions", "rate_limits", "metadata", "locks")
                         patterns = ("session:*", "rate_limit:*", "agent_meta:*", "lock:*")
                         # Read cap/page from module namespace so test patches and operator
@@ -1224,17 +1231,31 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                         checks["redis_cache"]["keys_error"] = str(e)
             except Exception as e:
                 checks["redis_cache"]["stats_error"] = str(e)
+        elif not redis_enabled:
+            checks["redis_cache"] = {
+                "status": NOT_CONFIGURED,
+                "present": False,
+                "note": (
+                    "Redis is optional and not configured; durable session bindings, "
+                    "onboard pins, identity anchors, OAuth state, and cooldowns live in PostgreSQL."
+                ),
+            }
         else:
             checks["redis_cache"] = {
                 "status": "unavailable",
                 "present": False,
-                "note": "Redis not available - using fallback modes",
+                "note": (
+                    "Redis is configured but unavailable; PostgreSQL remains authoritative "
+                    "for durable session and identity state."
+                    if pg_primary
+                    else "Redis not available - using fallback modes"
+                ),
             }
     except ImportError:
         checks["redis_cache"] = {
-            "status": "unavailable",
+            "status": NOT_CONFIGURED,
             "present": False,
-            "note": "Redis cache module not installed",
+            "note": "Redis cache module not installed; durable session and runtime state live in PostgreSQL.",
         }
     except Exception as e:
         checks["redis_cache"] = {"status": "error", "present": False, "error": str(e)}
@@ -1247,10 +1268,19 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
     # anyio task group entirely (the original reason the BEAM port exists).
     checks["lease_plane"] = await _probe_lease_plane_boundary(loop)
 
+    redis_check_status = checks.get("redis_cache", {}).get("status")
     continuity_status = get_identity_continuity_status(
         redis_present=checks.get("redis_cache", {}).get("present"),
-        redis_operational=checks.get("redis_cache", {}).get("status") not in {"error", "unavailable"},
+        redis_operational=redis_check_status not in {"error", "unavailable", NOT_CONFIGURED},
+        redis_configured=redis_check_status != NOT_CONFIGURED,
     )
+    if (
+        continuity_status.get("mode") == "postgres"
+        and checks.get("primary_db", {}).get("status") != "error"
+    ):
+        from src.services.identity_continuity import apply_migration_091_probe
+
+        await apply_migration_091_probe(continuity_status)
     checks["identity_continuity"] = continuity_status
 
     # KG check: get_knowledge_graph() acquires a PostgreSQL connection — this
@@ -1496,17 +1526,51 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
     )
 
     first_action = "No action needed."
+    continuity_mode = continuity_status.get("mode") if isinstance(continuity_status, dict) else None
     if "primary_db" in failing_checks:
         first_action = "Check PostgreSQL availability and database initialization first."
     elif "redis_cache" in failing_checks:
-        first_action = (
-            "Restore Redis connectivity; degraded local-only mode is for demos, "
-            "not production identity continuity."
-        )
+        if continuity_mode == "postgres":
+            first_action = (
+                "Check optional Redis cache connectivity or unset REDIS_URL / set REDIS_ENABLED=0; "
+                "PostgreSQL remains authoritative for durable session and identity state."
+            )
+        elif continuity_mode == "degraded-postgres":
+            first_action = (
+                "Re-enable UNITARES_SESSION_MIRROR_SHADOW=1 (or unset it) for durable PostgreSQL "
+                "session writes, or restore optional Redis connectivity."
+            )
+        else:
+            first_action = (
+                "Restore Redis connectivity; degraded local-only mode is for demos, "
+                "not production identity continuity."
+            )
     elif "knowledge_graph" in failing_checks:
         first_action = "Check knowledge graph backend and embeddings availability."
     elif failing_checks:
         first_action = f"Inspect the first failing component: {failing_checks[0]}."
+    elif continuity_mode == "degraded-postgres":
+        first_action = (
+            "Re-enable UNITARES_SESSION_MIRROR_SHADOW=1 (or unset it) so PostgreSQL "
+            "session writes match UNITARES_SESSION_MIRROR_APPLY=1."
+        )
+    elif isinstance(continuity_status, dict) and continuity_status.get("migration_091_missing"):
+        missing_csv = ", ".join(continuity_status["migration_091_missing"])
+        first_action = (
+            f"Apply db/postgres/migrations/091_identity_anchors.sql "
+            f"(missing {missing_csv})."
+        )
+    elif isinstance(continuity_status, dict) and continuity_status.get("reason") == "pg_primary_unreconciled":
+        first_action = (
+            "Quiesce UNITARES writers and run scripts/migration/migrate_redis_to_postgres.py "
+            "(or './scripts/unitares update' on Docker Compose) to reconcile legacy Redis "
+            "state and record session_primary_mode='postgres_reconciled' in core.runtime_state."
+        )
+    elif "redis_cache" in degraded_checks and continuity_mode == "postgres":
+        first_action = (
+            "Check optional Redis cache connectivity or unset REDIS_URL / set REDIS_ENABLED=0; "
+            "PostgreSQL remains authoritative for durable session and identity state."
+        )
     elif degraded_checks:
         first_action = f"Review the first degraded component: {degraded_checks[0]}."
 
@@ -1553,7 +1617,8 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         # to opt into lite=false.
         lite_keys = (
             "mode", "redis_present", "present", "source_of_truth",
-            "session_binding_backend", "backend",
+            "session_binding_backend", "backend", "migration_091_missing",
+            "pg_primary_reconciled", "reason",
             "embedder_available", "semantic_backend_available",
             "semantic_search_reachable", "retrieval_config",
         )

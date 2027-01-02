@@ -106,9 +106,9 @@ docker compose up -d --wait
 make coordination-demo
 ```
 
-`docker compose up -d --wait` is the one-command install/start, database
-included. The first start downloads a few gigabytes. On a `master` checkout, add
-`--build`. The check has two agents contend for one lease and hand it over.
+`docker compose up -d --wait` is the one-command install/start (upgrades use
+`./scripts/unitares update`). First start downloads a few gigabytes; on
+`master`, add `--build`. The check tests lease contention and handoff.
 
 - MCP: `http://localhost:8767/mcp/`
 - Dashboard: `http://localhost:8767/dashboard`

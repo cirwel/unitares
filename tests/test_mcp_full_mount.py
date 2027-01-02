@@ -355,6 +355,23 @@ async def test_mcp_shim_caller_proof_after_onboarding(
     db.is_substrate_earned.return_value = False
     db.create_or_get_thread.return_value = {"thread_id": "test", "created": True}
     db.claim_thread_position.return_value = 1
+    _bindings: dict[str, dict] = {}
+
+    async def _upsert_binding(session_key, agent_uuid, **kwargs):
+        _bindings[session_key] = {
+            "session_key": session_key,
+            "agent_uuid": agent_uuid,
+            "display_agent_id": kwargs.get("display_agent_id") or kwargs.get("public_agent_id"),
+            "bind_ip_ua": kwargs.get("bind_ip_ua"),
+            "agent_label": kwargs.get("agent_label"),
+        }
+        return "inserted"
+
+    async def _get_binding(session_key, **_kwargs):
+        return _bindings.get(session_key)
+
+    db.upsert_session_binding.side_effect = _upsert_binding
+    db.get_session_binding.side_effect = _get_binding
     headers = {"X-Session-ID": "uhaa-shim:owner"}
     if mcp_session_id:
         headers["Mcp-Session-Id"] = mcp_session_id

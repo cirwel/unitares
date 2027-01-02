@@ -59,11 +59,11 @@ EISV runs synchronously on fresh check-ins to summarize observations over time a
 
 - Python 3.14+, asyncio, Pydantic v2, MCP server
 - PostgreSQL 17+ with standard contrib extensions `pgcrypto` and `pg_trgm` (`pgvector` optional for `bge-m3`/HNSW; Apache AGE retired; `db/postgres/Dockerfile.age-vector` ships PG18; native Homebrew PostgreSQL@17 in `docs/install/PLAYBOOK.md`)
-- Redis — de-facto primary session/identity store, **not optional** (degraded local-only mode without it)
+- Redis — optional opt-in cache (PostgreSQL holds durable sessions, pins, anchors, OAuth, cooldowns)
 
 ## Setup
 
-Quickstart via Docker: `docker compose up -d --wait --build` (`.github/CONTRIBUTING.md`). Native install:
+Docker: `docker compose up -d --wait --build` (upgrades: `./scripts/unitares update`). Native (`docs/install/PLAYBOOK.md`):
 
 1. Install PostgreSQL 17+ (`pgcrypto` and `pg_trgm` ship in stock contrib; `pgvector` optional)
 2. Create a `governance` database

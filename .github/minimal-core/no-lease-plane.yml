@@ -12,4 +12,3 @@ services:
       UNITARES_LEASE_IDENTITY_BINDING: "off"
     depends_on: !override
       postgres-age: {condition: service_healthy}
-      redis: {condition: service_healthy}

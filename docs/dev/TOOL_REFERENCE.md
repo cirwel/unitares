@@ -1503,12 +1503,12 @@ System administration, health checks, and diagnostics
 Read server health. Without diagnostic access you see only cached status, version, timestamp and cache freshness.
 Detailed checks require a resolved identity or diagnostic credentials. For one agent use get_governance_metrics.
 
-MCP reads the cached snapshot, refreshed about every 30 seconds and flagged stale past 90 seconds. Before the first snapshot the call returns an error. REST calls without diagnostic access also use the cache. REST calls with diagnostic access run live checks. With access, use lite=false for full details. For installed Python dependencies and server-module availability use get_workspace_health.
+MCP reads the cached snapshot (refreshed ~30s, stale >90s; errors before first snapshot). REST uses cache without diagnostic access and runs live checks with it (use lite=false for full details). For installed Python dependencies and server-module availability use get_workspace_health.
 
 USE CASES:
 - Monitor system health and component status
-- Verify whether Redis is present
-- See whether identity continuity is running in redis or degraded-local mode
+- Verify optional Redis cache presence
+- Check identity continuity mode (postgres default; degraded-postgres if PG writes off; redis/degraded-local on rollback)
 - Debug system issues
 
 ~~~text
@@ -1518,14 +1518,14 @@ RETURNS (with diagnostic access):
   "status": "healthy" | "moderate" | "critical",
   "version": "string",
   "redis_present": boolean,
-  "identity_continuity_mode": "redis" | "degraded-local",
+  "identity_continuity_mode": "postgres" | "degraded-postgres" | "redis" | "degraded-local",
   "checks": {
-    "redis_cache": {"status": "healthy" | "unavailable" | "error", "present": boolean},
+    "redis_cache": {"status": "healthy" | "not_configured" | "unavailable" | "error", "present": boolean},
     "identity_continuity": {
       "status": "healthy" | "warning",
-      "mode": "redis" | "degraded-local",
+      "mode": "postgres" | "degraded-postgres" | "redis" | "degraded-local",
       "redis_present": boolean,
-      "source_of_truth": "postgres"
+      "source_of_truth": "postgres (identities, session bindings, onboard pins, identity anchors, OAuth, cooldowns)"
     }
   },
   "operator_summary": {
@@ -1546,19 +1546,10 @@ RETURNS (with diagnostic access):
 
 SEE ALSO:
 - get_governance_metrics - Agent-specific metrics (EISV, risk, coherence)
-- admin(action='server_info', client_session_id=...) - Detailed server process information (PID, uptime, version)
-- admin(action='connections') - MCP connection status (transport-level)
-- get_workspace_health - Installation dependency and server-module checks
-
-ALTERNATIVES:
-- Want agent metrics? → Use get_governance_metrics() (agent-level, not system)
-- Want server details? → Use admin(action='server_info', client_session_id=...) (process info, PID, uptime)
-- Want connection status? → Use admin(action='connections') (MCP transport health)
-- Want workspace health? → Use get_workspace_health() (installation dependencies and server-module availability)
-
-RELATED TOOLS:
-- admin(action='server_info', client_session_id=...): Get detailed server process information
-- admin(action='telemetry'): Get detailed telemetry data
+- admin(action='server_info', client_session_id=...) - Server process info (PID, uptime, version)
+- admin(action='connections') - MCP connection status
+- admin(action='telemetry') - Detailed telemetry
+- get_workspace_health - Installation dependencies and server-module availability
 
 ~~~text
 EXAMPLE REQUEST:
@@ -1572,10 +1563,10 @@ EXAMPLE RESPONSE:
   "status": "healthy",
   "version": "2.10.0",
   "redis_present": false,
-  "identity_continuity_mode": "degraded-local",
+  "identity_continuity_mode": "postgres",
   "checks": {
-    "redis_cache": {"status": "unavailable", "present": false},
-    "identity_continuity": {"status": "healthy", "mode": "degraded-local", "redis_present": false, "source_of_truth": "postgres"}
+    "redis_cache": {"status": "not_configured", "present": false},
+    "identity_continuity": {"status": "healthy", "mode": "postgres", "redis_present": false, "source_of_truth": "postgres (identities, session bindings, onboard pins, identity anchors, OAuth, cooldowns)"}
   }
 }
 ~~~

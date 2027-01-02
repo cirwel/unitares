@@ -70,6 +70,29 @@ def command_ok(argv):
                           stderr=subprocess.DEVNULL, timeout=3).returncode == 0
 
 
+def check_pg_primary_reconciled():
+    """Refuse startup if an upgraded Glama bundle volume has unreconciled PG-primary state."""
+    apply_raw = os.getenv('UNITARES_SESSION_MIRROR_APPLY', '1').strip().lower()
+    if apply_raw in ('0', 'false', 'no', 'off'):
+        return
+    probe = subprocess.run(
+        [
+            'psql', '-v', 'ON_ERROR_STOP=1', '-Atc',
+            "SELECT CASE WHEN to_regclass('core.runtime_state') IS NULL THEN 'missing' "
+            "ELSE COALESCE((SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'), 'absent') END",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if probe.returncode != 0 or probe.stdout.strip() != 'postgres_reconciled':
+        raise RuntimeError(
+            'PostgreSQL-primary session state is unreconciled; '
+            'run scripts/migration/migrate_redis_to_postgres.py before starting'
+        )
+
+
 def http_ready(port, path, token):
     req = urllib.request.Request(f'http://127.0.0.1:{port}{path}',
                                  headers={'Authorization': f'Bearer {token}'})
@@ -174,6 +197,7 @@ def main():
         'psql', '-v', 'ON_ERROR_STOP=1', '-Atc',
         'SELECT 1 FROM core.agents LIMIT 0; SELECT 1 FROM knowledge.discoveries LIMIT 0; SELECT 1 FROM core.schema_migrations LIMIT 0'
     ]), timeout)
+    check_pg_primary_reconciled()
     start('redis', ['redis-server','--bind','127.0.0.1','--dir','/data/redis','--appendonly','yes','--appendfsync','always','--save','', '--logfile',''], 'redis')
     wait_ready('redis', lambda: command_ok(['redis-cli','ping']), timeout)
     start('http', ['python','src/mcp_server.py','--host','127.0.0.1','--port','8767','--force'], 'unitares')

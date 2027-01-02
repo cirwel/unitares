@@ -135,6 +135,9 @@ async def _gather_redis_items(redis_url: str) -> Dict[str, Dict[str, Any]]:
     return items
 
 
+SESSION_UNBOUND_TOMBSTONE_UUID = "00000000-0000-0000-0000-000000000000"
+
+
 async def _gather_pg_uuids(dsn: str, session_keys: List[str]) -> Dict[str, str]:
     import asyncpg  # local import
     if not session_keys:
@@ -142,10 +145,11 @@ async def _gather_pg_uuids(dsn: str, session_keys: List[str]) -> Dict[str, str]:
     conn = await asyncpg.connect(dsn, timeout=10)
     try:
         rows = await conn.fetch(
-            """
+            f"""
             SELECT session_key, agent_uuid
             FROM core.session_bindings
             WHERE session_key = ANY($1::text[])
+              AND agent_uuid <> '{SESSION_UNBOUND_TOMBSTONE_UUID}'
               AND (expires_at IS NULL OR expires_at > now())
             """,
             session_keys,
@@ -159,7 +163,13 @@ async def _pg_binding_count(dsn: str) -> int:
     import asyncpg
     conn = await asyncpg.connect(dsn, timeout=10)
     try:
-        return await conn.fetchval("SELECT count(*) FROM core.session_bindings") or 0
+        return (
+            await conn.fetchval(
+                f"SELECT count(*) FROM core.session_bindings "
+                f"WHERE agent_uuid <> '{SESSION_UNBOUND_TOMBSTONE_UUID}'"
+            )
+            or 0
+        )
     finally:
         await conn.close()
 

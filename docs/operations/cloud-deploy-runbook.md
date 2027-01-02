@@ -450,6 +450,11 @@ together with [`scripts/ops/check_governance_backup_health.sh`](../../scripts/op
    ./scripts/ops/check_governance_backup_health.sh
    ```
 
+   Prefer syncing `"$BACKUP_STAGE_DIR"` as above; if a custom `BACKUP_SYNC_CMD`
+   references `$REDIS_BACKUP` directly, guard it with `[ -n "$REDIS_BACKUP" ]`
+   (or `[ "$REDIS_BACKUP_INCLUDED" = "1" ]`) because Redis is optional and
+   `$REDIS_BACKUP` is empty when the Redis container is not running.
+
    **Escrow `.env` separately** in your password manager or secret store:
    `backup_compose.sh` backs up container volumes, never `.env` (tunnel tokens,
    OAuth client secrets, bearer allowlists, and `POSTGRES_PASSWORD`).
@@ -458,17 +463,18 @@ together with [`scripts/ops/check_governance_backup_health.sh`](../../scripts/op
 drill per deployment on fresh volumes:
 1. Restore the PostgreSQL SQL dump (see *PostgreSQL + Apache AGE restore notes* below)
    and unpack `governance_data_<timestamp>.tar.gz` into `/app/data` (`secrets/`).
-2. Because `docker-compose.yml` runs `redis-server --appendonly yes` (and Redis 7+
+2. *(Only if Redis is opted in and `redis_<timestamp>.rdb` was captured)* Because
+   `docker-compose.yml` runs `redis-server --appendonly yes` (and Redis 7+
    ignores `dump.rdb` when AOF is enabled with no `appendonlydir`), bootstrap
    Redis from the RDB once before starting normal AOF mode: copy
    `redis_<timestamp>.rdb` into `/data/dump.rdb` on the fresh `redis-data`
-   volume, start Redis once with `--appendonly no` (`docker compose run --rm -d --name redis-restore redis redis-server --appendonly no`),
+   volume, start Redis once with `--appendonly no` (`docker compose --profile redis run --rm -d --name redis-restore redis redis-server --appendonly no`),
    run `docker exec redis-restore redis-cli BGREWRITEAOF` and wait for
    `aof_rewrite_in_progress:0`, then stop `redis-restore` and bring up the stack
-   normally (`docker compose up -d --wait`).
-3. Confirm both `docker compose exec -T redis redis-cli DBSIZE` (non-zero session /
-   OAuth state) and `start_session` / `check_working_state` against Postgres
-   identity history.
+   normally (`docker compose --profile redis up -d --wait`).
+3. Confirm `start_session` / `check_working_state` against Postgres identity
+   history (and `docker compose --profile redis exec -T redis redis-cli DBSIZE`
+   when Redis is enabled).
 
 ### PostgreSQL + Apache AGE restore notes
 
@@ -517,19 +523,22 @@ cluster or container:
    FTS-only deployment, backfill missing vectors once with:
    `docker compose exec governance-mcp python scripts/migration/reembed_corpus.py --only-missing`.
 
-### Redis 7 to 8 rollout
+### Redis 7 to 8 rollout (optional `--profile redis`)
 
-Redis Open Source supports upgrading a standalone Redis 7.x instance to Redis
-8. This stack persists session and identity state in the `redis-data` volume,
-so upgrade that service during a maintenance window rather than treating it as
-a disposable cache:
+Redis is optional: PostgreSQL now holds durable session bindings, onboard
+pins, identity anchors, OAuth state, and provider cooldowns. If a deployment
+opts into the optional `redis` cache (`--profile redis` + `REDIS_URL`), or
+runs in legacy `UNITARES_SESSION_MIRROR_APPLY=0` rollback mode where
+`redis-data` holds authoritative live bindings, upgrade Redis 7.x to Redis 8
+during a maintenance window:
 
 1. Run `./scripts/ops/backup_compose.sh` and the restore drill above while the
    service is still on Redis 7.
-2. Pull the new image and recreate only Redis: `docker compose pull redis &&
-   docker compose up -d redis`.
-3. Wait for `docker compose exec -T redis redis-cli PING` to return `PONG`,
-   then verify that an existing MCP client can resolve its session identity.
+2. Pull the new image and recreate only Redis with the `redis` profile:
+   `docker compose --profile redis pull redis && docker compose --profile redis up -d redis`.
+3. Wait for `docker compose --profile redis exec -T redis redis-cli PING` to
+   return `PONG`, then verify that an existing MCP client can resolve its
+   session identity.
 4. Keep the copied RDB/AOF artifacts until the deployment has completed a
    normal session-TTL cycle without Redis errors.
 

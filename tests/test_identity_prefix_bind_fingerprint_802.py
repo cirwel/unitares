@@ -29,6 +29,7 @@ import pytest
 def _reset_modes(monkeypatch):
     monkeypatch.delenv("UNITARES_SESSION_FINGERPRINT_CHECK", raising=False)
     monkeypatch.delenv("UNITARES_PREFIX_BIND_FINGERPRINT", raising=False)
+    monkeypatch.setenv("REDIS_ENABLED", "1")
     yield
 
 
@@ -83,6 +84,16 @@ class TestPerPathAbsentFingerprintHole:
         }
         fake_redis = MagicMock()
         fake_redis.get = AsyncMock(return_value=cached_payload)
+        fake_db = MagicMock()
+        fake_db.init = AsyncMock(return_value=None)
+        fake_db.get_session_binding = AsyncMock(return_value={
+            "agent_uuid": cached_uuid,
+            "display_agent_id": "Claude_no_bindfp",
+            # NO bind_ip_ua — the hole
+        })
+        fake_db.get_session = AsyncMock(
+            side_effect=RuntimeError("PATH 2 must not resume the victim")
+        )
 
         with patch.object(res, "_get_redis", return_value=fake_redis), patch(
             "src.mcp_handlers.context.get_session_signals",
@@ -94,7 +105,7 @@ class TestPerPathAbsentFingerprintHole:
             res, "_agent_exists_in_postgres", new=AsyncMock(return_value=False)
         ), patch(
             "src.mcp_handlers.identity.resolution.get_db",
-            side_effect=RuntimeError("PATH 2 must not resume the victim"),
+            return_value=fake_db,
         ), patch(
             "src.mcp_handlers.identity.resolution._generate_agent_id",
             return_value="Claude_fresh",
@@ -182,6 +193,16 @@ class TestPerPathAbsentFingerprintHole:
         }
         fake_redis = MagicMock()
         fake_redis.get = AsyncMock(return_value=cached_payload)
+        fake_db = MagicMock()
+        fake_db.init = AsyncMock(return_value=None)
+        fake_db.get_session_binding = AsyncMock(return_value={
+            "agent_uuid": cached_uuid,
+            "display_agent_id": "Claude_no_curfp",
+            "bind_ip_ua": "ip-orig:ua-orig",
+        })
+        fake_db.get_session = AsyncMock(
+            side_effect=RuntimeError("PATH 2 must not resume the victim")
+        )
 
         with patch.object(res, "_get_redis", return_value=fake_redis), patch(
             "src.mcp_handlers.context.get_session_signals",
@@ -193,7 +214,7 @@ class TestPerPathAbsentFingerprintHole:
             res, "_agent_exists_in_postgres", new=AsyncMock(return_value=False)
         ), patch(
             "src.mcp_handlers.identity.resolution.get_db",
-            side_effect=RuntimeError("PATH 2 must not resume the victim"),
+            return_value=fake_db,
         ), patch(
             "src.mcp_handlers.identity.resolution._generate_agent_id",
             return_value="Claude_fresh",
@@ -229,6 +250,16 @@ class TestPerPathPrecedenceAndScoping:
         }
         fake_redis = MagicMock()
         fake_redis.get = AsyncMock(return_value=cached_payload)
+        fake_db = MagicMock()
+        fake_db.init = AsyncMock(return_value=None)
+        fake_db.get_session_binding = AsyncMock(return_value={
+            "agent_uuid": cached_uuid,
+            "display_agent_id": "Claude_override",
+            "bind_ip_ua": "ip-original:ua-original",
+        })
+        fake_db.get_session = AsyncMock(
+            side_effect=RuntimeError("PATH 2 must not resume the victim")
+        )
 
         with patch.object(res, "_get_redis", return_value=fake_redis), patch(
             "src.mcp_handlers.context.get_session_signals",
@@ -240,7 +271,7 @@ class TestPerPathPrecedenceAndScoping:
             res, "_agent_exists_in_postgres", new=AsyncMock(return_value=False)
         ), patch(
             "src.mcp_handlers.identity.resolution.get_db",
-            side_effect=RuntimeError("PATH 2 must not resume the victim"),
+            return_value=fake_db,
         ), patch(
             "src.mcp_handlers.identity.resolution._generate_agent_id",
             return_value="Claude_fresh",

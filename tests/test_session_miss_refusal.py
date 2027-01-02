@@ -76,6 +76,7 @@ def _stub_storage(
     if redis_binding is not None:
         fake_redis = MagicMock()
         fake_redis.get = AsyncMock(return_value=dict(redis_binding))
+        stack.enter_context(patch.dict("os.environ", {"REDIS_ENABLED": "1"}))
     db = AsyncMock()
     if pg_raises:
         db.get_session = AsyncMock(side_effect=RuntimeError("session pool closed"))

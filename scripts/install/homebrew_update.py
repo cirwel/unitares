@@ -1041,6 +1041,138 @@ class NativeUpdater:
         self.clear_legacy_age_session_preload()
         self.warn_if_legacy_age_extension_installed()
 
+    def _run_runtime_state_sql(self, sql: str) -> None:
+        psql = self.brew.prefix / "opt/postgresql@17/bin/psql"
+        public_url, env = self.brew.database_environment()
+        result = run(
+            [str(psql), "-X", "-Atq", "-v", "ON_ERROR_STOP=1", public_url, "-c", sql],
+            env=env,
+            timeout=30,
+        )
+        if result.returncode:
+            raise Refusal(
+                "Could not update core.runtime_state reconciliation marker in PostgreSQL. "
+                "Inspect PostgreSQL logs, then run `unitares update --resume`."
+            )
+
+    def reconcile_redis_if_needed(self, state: dict) -> None:
+        """Reconcile legacy Redis runtime state into PostgreSQL while writers are quiesced.
+
+        Runs at the start of the ``migrated``/``restart_failed`` phase (after
+        ``apply_migrations()`` and any identity-count verification acceptance,
+        before writers start or schema completion):
+        - When ``UNITARES_SESSION_MIRROR_APPLY=0`` (Redis-primary rollback):
+          clears ``session_primary_mode`` in ``core.runtime_state`` so restoring
+          PG-primary later re-reconciles Redis -> PG.
+        - When optional Redis IS configured and ``APPLY`` is enabled: skips if
+          ``core.runtime_state`` already records ``postgres_reconciled``; else
+          re-verifies quiescence and runs
+          ``scripts/migration/migrate_redis_to_postgres.py`` in no-delete
+          reconciliation mode (honoring ``UNITARES_PREFER_REDIS_MIGRATION`` /
+          ``UNITARES_PREFER_POSTGRES_MIGRATION``).
+        - When Redis is NOT configured and schema is at or above migration 091:
+          idempotently ensures ``session_primary_mode = 'postgres_reconciled'``
+          is recorded (including when pending migration 091 is applied on a
+          database whose ``MAX(version)`` is already >= 92) so a future Redis
+          opt-in knows PostgreSQL was already primary.
+        """
+        runtime_env = getattr(self.brew, "runtime_env", None) or {}
+        apply_disabled_fn = getattr(self.brew, "_session_mirror_apply_disabled", None)
+        if callable(apply_disabled_fn):
+            apply_disabled = bool(apply_disabled_fn())
+        else:
+            apply_raw = str(runtime_env.get("UNITARES_SESSION_MIRROR_APPLY", "")).strip().lower()
+            apply_disabled = apply_raw in ("0", "false", "no", "off")
+        redis_configured = bool(getattr(self.brew, "redis_configured", False))
+
+        if apply_disabled:
+            self._run_runtime_state_sql(
+                "DO $$ BEGIN IF to_regclass('core.runtime_state') IS NOT NULL THEN "
+                "DELETE FROM core.runtime_state WHERE key = 'session_primary_mode'; "
+                "END IF; END $$;"
+            )
+            return
+
+        if redis_configured:
+            marker = self._database_value(
+                "SELECT CASE WHEN to_regclass('core.runtime_state') IS NULL THEN 'absent' "
+                "ELSE COALESCE((SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'), 'absent') END"
+            )
+            if marker == "postgres_reconciled":
+                return
+
+            prefer_redis = os.environ.get("UNITARES_PREFER_REDIS_MIGRATION", "").strip().lower() in (
+                "1", "true", "yes", "on"
+            )
+            prefer_postgres = os.environ.get("UNITARES_PREFER_POSTGRES_MIGRATION", "").strip().lower() in (
+                "1", "true", "yes", "on"
+            )
+            if prefer_redis and prefer_postgres:
+                raise Refusal(
+                    "UNITARES_PREFER_REDIS_MIGRATION=1 and UNITARES_PREFER_POSTGRES_MIGRATION=1 "
+                    "are mutually exclusive. Set at most one and re-run `unitares update --resume`."
+                )
+
+            python = self.brew.prefix / "opt/unitares/libexec/venv/bin/python"
+            script = self.brew.app / "scripts/migration/migrate_redis_to_postgres.py"
+            if not python.is_file() or not script.is_file():
+                raise Refusal(
+                    "The installed package lacks scripts/migration/migrate_redis_to_postgres.py "
+                    "required to reconcile legacy Redis state before starting PG-primary writers. "
+                    "Writers remain stopped; repair the package or set UNITARES_SESSION_MIRROR_APPLY=0."
+                )
+
+            cmd = [str(python), str(script), "--json"]
+            if prefer_redis:
+                cmd.append("--prefer-redis")
+            elif prefer_postgres:
+                cmd.append("--prefer-postgres")
+
+            mig_env = dict(runtime_env)
+            if "DB_POSTGRES_URL" not in mig_env or not mig_env["DB_POSTGRES_URL"]:
+                public_url, db_env = self.brew.database_environment()
+                mig_env.update(db_env)
+                mig_env["DB_POSTGRES_URL"] = public_url
+
+            self.verify_quiesced()
+            print("… Reconciling Redis runtime state into PostgreSQL")
+            result = run(cmd, env=mig_env, timeout=300)
+            if result.returncode:
+                diagnostics = (result.stderr or result.stdout).strip()
+                if diagnostics:
+                    print(diagnostics, file=sys.stderr)
+                if result.returncode == 4:
+                    raise Refusal(
+                        "Legacy Redis-to-PostgreSQL reconciliation rolled back before commit due to "
+                        "live owner/shadow conflicts. Writers remain stopped.\n"
+                        "  - Upgrading from pre-cutover Redis-primary (SHADOW=1): "
+                        "UNITARES_PREFER_REDIS_MIGRATION=1 unitares update --resume\n"
+                        "  - Already running PostgreSQL as primary: "
+                        "UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update --resume"
+                    )
+                if result.returncode == 3:
+                    raise Refusal(
+                        "Legacy Redis-to-PostgreSQL reconciliation failed before commit "
+                        "(PostgreSQL rolled back cleanly). Writers remain stopped; inspect the "
+                        "diagnostics above, verify Redis and PostgreSQL availability, then run "
+                        "`unitares update --resume`."
+                    )
+                raise Refusal(
+                    "Legacy Redis-to-PostgreSQL reconciliation failed. Writers remain stopped; "
+                    "inspect the diagnostics above, then run `unitares update --resume`."
+                )
+            return
+
+        schema_after = int(state.get("schema_after") or 0)
+        if schema_after >= 91:
+            self._run_runtime_state_sql(
+                "DO $$ BEGIN IF to_regclass('core.runtime_state') IS NOT NULL THEN "
+                "INSERT INTO core.runtime_state (key, value, updated_at) "
+                "VALUES ('session_primary_mode', 'postgres_reconciled', now()) "
+                "ON CONFLICT (key) DO NOTHING; "
+                "END IF; END $$;"
+            )
+
     def managed_pins(self, action: str) -> None:
         for name in self._active_formula_names():
             result = run([self.brew.brew, action, name], env=self.brew.env, timeout=60)
@@ -1464,6 +1596,12 @@ class NativeUpdater:
             state["stage"] = "migrated"
             self.write_journal(state)
         if state["stage"] in {"migrated", "restart_failed"}:
+            try:
+                self.reconcile_redis_if_needed(state)
+            except Refusal:
+                state["stage"] = "migrated"
+                self.write_journal(state)
+                raise
             if state["writers_were_running"]:
                 try:
                     self.brew.start(allow_update_stage=True)

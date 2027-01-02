@@ -102,8 +102,8 @@ _REMEDIATION_NOTES = {
         "macOS user the local superuser; it does not create a postgres role by "
         "default.",
     "redis_continuity":
-        "The server can boot without Redis only in degraded local-only mode. "
-        "That is suitable for a demo, not production session continuity.",
+        "Redis is optional (PostgreSQL holds durable sessions, pins, anchors, "
+        "OAuth, and cooldowns). Start Redis or unset REDIS_URL / set REDIS_ENABLED=0.",
 }
 
 

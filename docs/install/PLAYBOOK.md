@@ -16,9 +16,9 @@
 
 ## What you'll have when you're done
 
-- Homebrew PostgreSQL 17 (`pgcrypto`, `pg_trgm`; optional `pgvector` for `bge-m3`/HNSW) with a `governance` database initialized and Apache AGE retired.
+- Homebrew PostgreSQL 17 (`pgcrypto`, `pg_trgm`; optional `pgvector` for `bge-m3`/HNSW) with a `governance` database initialized and Apache AGE retired (source of truth for identities, session bindings, onboard pins, identity anchors, OAuth state, and cooldowns).
 - Pure-NumPy local semantic search (`UNITARES_EMBEDDING_RUNTIME=numpy`) requiring no PyTorch or compiled PostgreSQL extensions.
-- Redis running locally for production-grade session and identity continuity.
+- (Optional) Redis running locally as an opt-in acceleration cache (disabled by default unless `REDIS_URL` or `REDIS_ENABLED=1` is set).
 - `python src/mcp_server.py` running on `127.0.0.1:8767`, listening on the MCP transport (`/mcp/`), REST (`/v1/tools/call`), and the dashboard (`/dashboard`).
 - A successful round-trip: fresh session → check-in → verdict.
 - (Optional) A LaunchAgent so the server restarts at login.
@@ -42,10 +42,11 @@
 ## Step 1 — Install Homebrew packages
 
 ```bash
-brew install postgresql@17 redis python@3.14 git
+brew install postgresql@17 python@3.14 git
 export PATH="$(brew --prefix postgresql@17)/bin:$PATH"
 brew services start postgresql@17
-brew services start redis
+# Optional acceleration cache (off by default):
+# brew install redis && brew services start redis
 ```
 
 The [Homebrew core pgvector formula](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/p/pgvector.rb)
@@ -61,17 +62,45 @@ commands for the later steps.
 ```bash
 pg_isready -h localhost -p 5432
 # /tmp:5432 - accepting connections
-
-redis-cli ping
-# PONG
 ```
 
 **If `pg_isready` says "no response":** wait 5 seconds (Postgres takes a moment to start) and retry. If still failing, `brew services list | grep postgresql` should show `started`. If it says `error`, run `brew services restart postgresql@17` and check `~/Library/Logs/Homebrew/postgresql@17/server.log`.
 
-**If `redis-cli ping` does not print `PONG`:** run
-`brew services restart redis` and retry. The server can start without Redis only
-in degraded local-only mode; that is acceptable for a demo, not durable
-operator continuity.
+**Optional Redis cache:** PostgreSQL holds durable session bindings, onboard
+pins, identity anchors, OAuth state, and provider cooldowns without Redis. Only
+install and start Redis if you want the optional acceleration cache (enable it
+with `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`, and verify with
+`redis-cli ping` → `PONG`).
+
+**Upgrading an existing native / Homebrew install with Redis:** if your prior
+install ran Redis on `localhost:6379` with `REDIS_URL` unset, **stop all
+UNITARES server writers first** (e.g. `brew services stop unitares` — plus
+`brew services stop unitares-lease-plane` if running — or
+`launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.unitares.governance-mcp.plist`)
+while keeping PostgreSQL and Redis running so live OAuth refresh rotations
+cannot race the scan. Then apply database migrations, run the migration tool,
+start the upgraded PostgreSQL-primary server, and stop/retire Redis:
+
+```bash
+# 1. Stop UNITARES server writers first (keep PostgreSQL & Redis running)
+#    e.g. brew services stop unitares && brew services stop unitares-lease-plane  (or launchctl bootout ...)
+# 2. Apply migrations 090 and 091 (idempotent), then migrate live Redis keys into PostgreSQL:
+psql "$DB_POSTGRES_URL" -v ON_ERROR_STOP=1 -f db/postgres/migrations/090_durable_runtime_state.sql
+psql "$DB_POSTGRES_URL" -v ON_ERROR_STOP=1 -f db/postgres/migrations/091_identity_anchors.sql
+python3 scripts/migration/migrate_redis_to_postgres.py \
+  --redis-url redis://127.0.0.1:6379/0 \
+  --database-url "$DB_POSTGRES_URL" \
+  --delete-migrated
+# 3. Start the upgraded PostgreSQL-primary server (e.g. brew services start unitares), then stop/retire Redis.
+```
+
+If keeping `REDIS_URL=redis://127.0.0.1:6379/0` in `native.env` (or `.env`)
+during a rolling cutover, **still** quiesce writers, apply migrations, and run
+that pre-start reconciliation pass **without** `--delete-migrated` (adding
+`--prefer-redis` if pre-cutover `SHADOW=1` divergence is reported) before
+starting the PostgreSQL-primary server so stale PostgreSQL shadow rows cannot
+outrank Redis on restart. (On Docker Compose installs, `./scripts/unitares
+update` performs this reconciliation automatically.)
 
 ---
 
@@ -237,8 +266,8 @@ open http://127.0.0.1:8767/dashboard
 ```
 
 **You're done when:** the dashboard loads, the CLI prints a UUID and a verdict,
-`redis-cli ping` prints `PONG`, and there are no error log lines from the server
-in your first terminal.
+and there are no error log lines from the server in your first terminal (and if
+you enabled the optional Redis cache, `redis-cli ping` prints `PONG`).
 
 ---
 
@@ -300,7 +329,7 @@ For a Cloudflare tunnel: see `docs/operations/OPERATOR_RUNBOOK.md`. Anything bey
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
 | `pg_isready: no response` | Postgres not started | `brew services restart postgresql@17`, wait, retry |
-| `redis-cli ping` does not return `PONG` | Redis not started | `brew services restart redis`, wait, retry |
+| `redis-cli ping` does not return `PONG` (optional Redis enabled) | Redis not started | `brew services restart redis`, wait, retry |
 | `psql: error: connection to server ... failed: FATAL: role "postgres" does not exist` | Homebrew Postgres uses your username | Export the trust-auth DSN from Step 3; do not add a synthetic `postgres` role just to satisfy a stale default |
 | `Address already in use` on port 8767 | Server already running | `lsof -i :8767` — stop the duplicate or use `--port 18767` and set `UNITARES_URL=http://127.0.0.1:18767` |
 | `relation "agents" does not exist` on first call | Wrong database or incomplete initialization | Confirm the configured database; use Step 3 only for an empty database, otherwise follow [interrupted bootstrap recovery](#recovering-an-interrupted-native-bootstrap) |
@@ -372,10 +401,11 @@ they are not commands to run against an operator's existing database.
 If you trust the playbook and just want to know it worked:
 
 ```bash
-redis-cli ping \
-  && ./scripts/unitares health \
+./scripts/unitares health \
   && ./scripts/unitares onboard install-smoke "bare-metal smoke" force \
   && ./scripts/unitares call process_agent_update '{"response_text": "bare-metal smoke passed", "complexity": 0.2, "confidence": 0.9}'
 ```
 
-If those commands print `PONG`, a UUID, and a verdict, the install is correct.
+If those commands print a healthy status, a UUID, and a verdict, the install is
+correct (if you enabled the optional Redis cache, also verify `redis-cli ping`
+prints `PONG`).

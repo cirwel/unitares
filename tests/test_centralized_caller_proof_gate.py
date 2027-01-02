@@ -2281,6 +2281,9 @@ async def test_deferred_postgres_session_renewal_preserves_trajectory_required(
         "pg-traj-sid",
         SIBLING_UUID,
         display_agent_id="Resident",
+        label="Resident",
         trajectory_required=True,
+        mint_guard=True,
+        respect_tombstone=True,
     )
     fake_db.update_session_activity.assert_awaited_once_with("pg-traj-sid")

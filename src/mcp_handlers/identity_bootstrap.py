@@ -455,6 +455,8 @@ def hard_resume_refusal_options(resolve_result: dict) -> dict:
     hijack-guard rejection: the resolver's own message, which names the cause.
     """
     resolve_error = resolve_result.get("error") or "resume_failed"
+    if resolve_result.get("reason") == "pg_lookup_exception":
+        return resolution_failed_refusal_options()
     options: dict = {
         "hint": resolve_result.get("message") or (
             f"Identity resume was refused ({resolve_error}). Nothing was written."

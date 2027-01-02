@@ -91,13 +91,14 @@ def mock_raw_redis():
 
 
 @pytest.fixture
-def patch_all_deps(mock_db, mock_redis, mock_raw_redis):
+def patch_all_deps(mock_db, mock_redis, mock_raw_redis, monkeypatch):
     """
     Patch all identity_v2 external dependencies: Redis, PostgreSQL, raw Redis.
 
     This fixture resets the module-level _redis_cache so _get_redis() re-initializes,
     and patches get_db, get_session_cache, and raw get_redis.
     """
+    monkeypatch.setenv("REDIS_ENABLED", "1")
     async def _get_raw():
         return mock_raw_redis
 
@@ -514,6 +515,10 @@ class TestEnsureAgentPersisted:
 
 class TestOnboardPin:
 
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
+
     @pytest.mark.asyncio
     async def test_set_and_lookup_pin(self):
         """Pin can be set and looked up."""
@@ -636,6 +641,10 @@ class TestSubagentPinCapture:
     the most recently onboarded subagent — ~50 driver check-ins
     scattered across seven subagent identities in one session. Subagent
     onboards now write the pin only-if-absent."""
+
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
 
     @pytest.mark.asyncio
     async def test_subagent_if_absent_does_not_displace_driver_pin(self):
@@ -968,6 +977,10 @@ class TestGovernanceConfigFallback:
 
 class TestOnboardPinExceptionPaths:
 
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
+
     @pytest.mark.asyncio
     async def test_lookup_pin_redis_exception_returns_none(self):
         """lookup_onboard_pin returns None when Redis throws (lines 1138-1140)."""
@@ -1244,8 +1257,9 @@ class TestHandleBindSession:
 class TestHandleIdentityAdapter:
 
     @pytest.fixture
-    def patch_identity_deps(self, mock_db, mock_redis, mock_raw_redis):
+    def patch_identity_deps(self, mock_db, mock_redis, mock_raw_redis, monkeypatch):
         """Patch all deps for handle_identity_adapter tests."""
+        monkeypatch.setenv("REDIS_ENABLED", "1")
         async def _get_raw():
             return mock_raw_redis
 
@@ -2063,8 +2077,9 @@ class TestHandleIdentityAdapter:
 class TestHandleOnboardV2:
 
     @pytest.fixture
-    def patch_onboard_deps(self, mock_db, mock_redis, mock_raw_redis):
+    def patch_onboard_deps(self, mock_db, mock_redis, mock_raw_redis, monkeypatch):
         """Patch all deps for handle_onboard_v2 tests."""
+        monkeypatch.setenv("REDIS_ENABLED", "1")
         async def _get_raw():
             return mock_raw_redis
 
@@ -4628,7 +4643,8 @@ class TestContextUpdateExceptions:
 class TestOnboardStructuredIdFallback:
 
     @pytest.fixture
-    def patch_sid_deps(self, mock_db, mock_redis, mock_raw_redis):
+    def patch_sid_deps(self, mock_db, mock_redis, mock_raw_redis, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
         async def _get_raw():
             return mock_raw_redis
 

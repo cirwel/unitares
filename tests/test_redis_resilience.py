@@ -131,17 +131,24 @@ class TestRedisConfig:
     """Tests for RedisConfig class."""
 
     def test_default_values(self, monkeypatch):
-        """Config has sensible defaults (the code default, not this process's
-        environment: the repo-root conftest points REDIS_URL away from live)."""
+        """Config defaults to opt-in (disabled when REDIS_URL and REDIS_ENABLED unset)."""
         monkeypatch.delenv("REDIS_URL", raising=False)
+        monkeypatch.delenv("REDIS_ENABLED", raising=False)
         config = RedisConfig()
 
         assert config.url == "redis://localhost:6379/0"
-        assert config.enabled is True
+        assert config.enabled is False
         assert config.pool_size == 10
         assert config.retry_attempts == 3
         assert config.circuit_breaker_threshold == 5
         assert config.circuit_breaker_timeout == 30.0
+
+    def test_redis_url_enables_by_default(self, monkeypatch):
+        """Explicit REDIS_URL opts in unless REDIS_ENABLED=0."""
+        monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+        monkeypatch.delenv("REDIS_ENABLED", raising=False)
+        config = RedisConfig()
+        assert config.enabled is True
 
     def test_env_override(self):
         """Config values can be overridden by environment."""

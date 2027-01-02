@@ -10,9 +10,13 @@ Features:
 - Sentinel support: High availability deployments
 
 Environment variables:
-- REDIS_URL: Redis connection URL (default: redis://localhost:6379/0)
-- REDIS_ENABLED: Set to "0" for degraded local-only mode (tests/diagnostics only).
-  Redis is the de-facto primary session/identity store, not an optional cache;
+- REDIS_URL: Optional Redis connection URL. When set (non-empty) and
+  REDIS_ENABLED is unset, enables the optional Redis acceleration cache.
+  Default URL when REDIS_ENABLED=1 is redis://localhost:6379/0.
+- REDIS_ENABLED: Optional explicit override ("1"/"true"/"yes" to enable,
+  "0"/"false"/"no"/"off" to disable). When unset, Redis is opt-in and enabled
+  only if REDIS_URL is explicitly set. Durable session bindings, onboard pins,
+  identity anchors, OAuth state, and provider cooldowns live in PostgreSQL;
   see docs/UNIFIED_ARCHITECTURE.md.
 - REDIS_SENTINEL_HOSTS: Comma-separated sentinel hosts (e.g., "host1:26379,host2:26379")
 - REDIS_SENTINEL_MASTER: Sentinel master name (default: "mymaster")
@@ -48,11 +52,29 @@ T = TypeVar("T")
 # CONFIGURATION
 # =============================================================================
 
+def _resolve_redis_enabled() -> bool:
+    """Resolve whether Redis is enabled from environment variables.
+
+    Precedence:
+    1. Explicit non-empty REDIS_ENABLED ("0"/"false"/"no"/"off" disables; any
+       other non-empty value enables).
+    2. Otherwise enabled when REDIS_URL or REDIS_SENTINEL_HOSTS is explicitly
+       set (non-empty). When none of these are set, Redis is disabled (opt-in).
+    """
+    raw_enabled = os.getenv("REDIS_ENABLED", "").strip()
+    if raw_enabled:
+        return raw_enabled.lower() not in ("0", "false", "no", "off")
+    return bool(
+        os.getenv("REDIS_URL", "").strip()
+        or os.getenv("REDIS_SENTINEL_HOSTS", "").strip()
+    )
+
+
 @dataclass
 class RedisConfig:
-    """Redis configuration with sensible defaults."""
-    url: str = field(default_factory=lambda: os.getenv("REDIS_URL", "redis://localhost:6379/0"))
-    enabled: bool = field(default_factory=lambda: os.getenv("REDIS_ENABLED", "1").lower() not in ("0", "false", "no"))
+    """Redis configuration with opt-in defaults."""
+    url: str = field(default_factory=lambda: os.getenv("REDIS_URL", "").strip() or "redis://localhost:6379/0")
+    enabled: bool = field(default_factory=_resolve_redis_enabled)
 
     # Connection pool settings
     pool_size: int = field(default_factory=lambda: int(os.getenv("REDIS_POOL_SIZE", "10")))
@@ -69,8 +91,8 @@ class RedisConfig:
     circuit_breaker_timeout: float = field(default_factory=lambda: float(os.getenv("REDIS_CIRCUIT_BREAKER_TIMEOUT", "30")))
 
     # Sentinel settings (for HA)
-    sentinel_hosts: Optional[str] = field(default_factory=lambda: os.getenv("REDIS_SENTINEL_HOSTS"))
-    sentinel_master: str = field(default_factory=lambda: os.getenv("REDIS_SENTINEL_MASTER", "mymaster"))
+    sentinel_hosts: Optional[str] = field(default_factory=lambda: os.getenv("REDIS_SENTINEL_HOSTS") or None)
+    sentinel_master: str = field(default_factory=lambda: os.getenv("REDIS_SENTINEL_MASTER", "").strip() or "mymaster")
 
     # Health check settings
     health_check_interval: float = 30.0  # Seconds between health checks
@@ -312,6 +334,7 @@ class ResilientRedisClient:
     """
 
     def __init__(self, config: Optional[RedisConfig] = None):
+        self._explicit_config = config is not None
         self.config = config or RedisConfig()
         self._redis: Optional[Any] = None
         self._redis_module: Optional[Any] = None
@@ -425,6 +448,18 @@ class ResilientRedisClient:
             self._available = False
             return None
 
+    def _is_enabled(self) -> bool:
+        """Return whether this client is enabled.
+
+        Explicitly constructed configs (e.g. unit tests passing RedisConfig)
+        always use ``self.config.enabled``. The default process singleton reads
+        the current environment so runtime/test env overrides take effect
+        without needing to tear down the singleton.
+        """
+        if self._explicit_config:
+            return bool(self.config.enabled)
+        return _resolve_redis_enabled()
+
     async def get(self) -> Optional[Any]:
         """
         Get Redis client instance with resilience checks.
@@ -432,8 +467,8 @@ class ResilientRedisClient:
         Returns:
             Redis client if available, None if disabled/unavailable.
         """
-        # Check if explicitly disabled
-        if not self.config.enabled:
+        # Check if disabled / not opted in
+        if not self._is_enabled():
             return None
 
         # Check circuit breaker
@@ -655,7 +690,7 @@ class ResilientRedisClient:
 
         Uses cached state and circuit breaker - doesn't actually ping.
         """
-        if not self.config.enabled:
+        if not self._is_enabled():
             return False
         if not self.circuit_breaker.is_available():
             return False
@@ -666,7 +701,7 @@ class ResilientRedisClient:
     async def health_check(self) -> Dict[str, Any]:
         """Get comprehensive health status."""
         status = {
-            "enabled": self.config.enabled,
+            "enabled": self._is_enabled(),
             "circuit_breaker": self.circuit_breaker.state,
             "available": self._available,
             "metrics": self.metrics.to_dict(),
@@ -744,7 +779,11 @@ def is_redis_available() -> bool:
 
 def is_redis_enabled() -> bool:
     """Return whether Redis is configured to be enabled (non-blocking)."""
-    return bool(_get_client().config.enabled)
+    if _client is not None:
+        if type(_client) is ResilientRedisClient and not _client._explicit_config:
+            return _resolve_redis_enabled()
+        return bool(_client.config.enabled)
+    return _resolve_redis_enabled()
 
 
 async def close_redis() -> None:

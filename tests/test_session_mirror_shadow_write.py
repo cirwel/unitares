@@ -23,17 +23,24 @@ _AU = "11111111-1111-4111-8111-111111111111"
 
 
 # ---------------------------------------------------------------------------
-# config flags default off
+# config flags default ON (PG-primary sessions); opt-out via 0/false/off/no
 # ---------------------------------------------------------------------------
 
-def test_flags_default_off(monkeypatch):
+def test_flags_default_on_with_explicit_opt_out(monkeypatch):
     from config import governance_config as gc
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
-    assert gc.session_mirror_shadow_enabled() is False
-    assert gc.session_mirror_apply_enabled() is False
-    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
     assert gc.session_mirror_shadow_enabled() is True
+    assert gc.session_mirror_apply_enabled() is True
+    for falsy in ("0", "false", "off", "no", "FALSE"):
+        monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", falsy)
+        monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", falsy)
+        assert gc.session_mirror_shadow_enabled() is False
+        assert gc.session_mirror_apply_enabled() is False
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    assert gc.session_mirror_shadow_enabled() is True
+    assert gc.session_mirror_apply_enabled() is True
 
 
 # ---------------------------------------------------------------------------
@@ -90,39 +97,67 @@ async def test_binding_mirror_logs_on_blocked(caplog):
 
 
 # ---------------------------------------------------------------------------
-# onboard-pin mirror
+# onboard-pin PG write path (set_onboard_pin -> _set_onboard_pins_pg)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_pin_mirror_noop_when_flag_off():
+async def test_pin_write_noop_when_shadow_flag_off(monkeypatch):
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "0")
     db = AsyncMock()
-    with patch("config.governance_config.session_mirror_shadow_enabled", return_value=False), \
-         patch("src.db.get_db", return_value=db):
-        await session_mod._shadow_mirror_onboard_pins(["ua:aa", "ua:bb"], _AU, "agent-csid")
+    db.set_onboard_pins_pg = AsyncMock(return_value=(True, set()))
+    with patch("src.db.get_db", return_value=db):
+        ok = await session_mod.set_onboard_pin("ua:aa", _AU, "agent-csid")
+    assert ok is False
+    db.set_onboard_pins_pg.assert_not_called()
     db.set_onboard_pin_pg.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_pin_mirror_writes_each_candidate_when_on():
+async def test_pin_write_uses_atomic_pg_batch_with_ordered_dedup_candidates(monkeypatch):
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
     db = AsyncMock()
-    db.set_onboard_pin_pg = AsyncMock(return_value=True)
-    with patch("config.governance_config.session_mirror_shadow_enabled", return_value=True), \
-         patch("src.db.get_db", return_value=db):
-        await session_mod._shadow_mirror_onboard_pins(
-            ["ua:aa|claude", "ua:bb"], _AU, "agent-csid", if_absent=True,
+    db.set_onboard_pins_pg = AsyncMock(return_value=(True, set()))
+    with patch("src.db.get_db", return_value=db):
+        ok = await session_mod.set_onboard_pin(
+            "ua:aa",
+            _AU,
+            "agent-csid",
+            client_hint="claude",
+            extra_candidates=["ua:aa|claude", "ua:aa|extra", "unrelated:ignored"],
+            if_absent=True,
         )
-    assert db.set_onboard_pin_pg.await_count == 2
-    seen_fps = {c.args[0] for c in db.set_onboard_pin_pg.call_args_list}
-    assert seen_fps == {"ua:aa|claude", "ua:bb"}
-    for c in db.set_onboard_pin_pg.call_args_list:
-        assert c.kwargs["if_absent"] is True
+    assert ok is True
+    db.set_onboard_pins_pg.assert_awaited_once()
+    args, kwargs = db.set_onboard_pins_pg.call_args
+    assert args[0] == ["ua:aa|claude", "ua:aa|extra"]
+    assert args[1] == _AU
+    assert args[2] == "agent-csid"
+    assert kwargs["if_absent"] is True
 
 
 @pytest.mark.asyncio
-async def test_pin_mirror_swallows_per_candidate_failure():
+async def test_pin_write_error_resilience(monkeypatch):
+    # 1. PG-primary (APPLY=1, Redis off): DB error is caught cleanly (never propagates).
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
     db = AsyncMock()
-    db.set_onboard_pin_pg = AsyncMock(side_effect=Exception("pg down"))
-    with patch("config.governance_config.session_mirror_shadow_enabled", return_value=True), \
-         patch("src.db.get_db", return_value=db):
-        # must not raise even though every candidate write fails
-        await session_mod._shadow_mirror_onboard_pins(["ua:aa"], _AU, "agent-csid")
+    db.set_onboard_pins_pg = AsyncMock(side_effect=RuntimeError("pg down"))
+    with patch("src.db.get_db", return_value=db):
+        assert await session_mod.set_onboard_pin("ua:aa", _AU, "agent-csid") is False
+
+    # 2. Rollback mode (APPLY=0, SHADOW=1, Redis on): PG error swallowed and Redis still writes.
+    fakeredis = pytest.importorskip("fakeredis.aioredis")
+    fake_redis = fakeredis.FakeRedis(decode_responses=True)
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    with patch("src.db.get_db", return_value=db), \
+         patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)):
+        assert await session_mod.set_onboard_pin("ua:aa", _AU, "agent-csid") is True
+    raw = await fake_redis.get("recent_onboard:ua:aa")
+    assert raw is not None and _AU in raw
+    await fake_redis.aclose()

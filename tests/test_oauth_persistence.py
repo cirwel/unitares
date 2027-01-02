@@ -1026,6 +1026,20 @@ class _FakeOAuthPG:
         assert "core.oauth_state" in sql
         assert "RETURNING key" in sql
         self.query_timeouts.append(timeout)
+        now = time.monotonic()
+        sql_upper = sql.lstrip().upper()
+        if sql_upper.startswith("WITH PRIOR") or sql_upper.startswith("INSERT"):
+            keys, tombstone, ttl_seconds = args[0], args[1], int(args[2])
+            out = []
+            for k in keys:
+                entry = self.rows.get(k)
+                existed_live = (
+                    entry is not None and entry[1] > now and entry[0] != tombstone
+                )
+                new_exp = max(entry[1], now + ttl_seconds) if entry is not None else now + ttl_seconds
+                self.rows[k] = (tombstone, new_exp)
+                out.append({"key": k, "existed_live": existed_live})
+            return out
         deleted = []
         for k in args[0]:
             if k in self.rows:
@@ -1259,12 +1273,18 @@ async def test_postgres_store_degrades_cleanly_when_fallback_redis_unavailable(
     assert await store.set("at:pgonly", "v1", 60) is True
     assert await store.get("at:pgonly") == "v1"
     assert await store.get("at:miss") is None
-    # PG-owned key deleted via RETURNING key -> returns True despite Redis outage.
+    # PG-owned key converted to durable tombstone via UPDATE ... RETURNING key
+    # -> returns True despite Redis outage and prevents resurrection.
+    from src.oauth_provider import _OAUTH_TOMBSTONE
+
     assert await store.delete("at:pgonly") is True
-    assert "at:pgonly" not in fake_pg.rows
+    assert fake_pg.rows["at:pgonly"][0] == _OAUTH_TOMBSTONE
     assert await store.get("at:pgonly") is None
-    # Key NOT in PG (may live in legacy Redis) -> returns False when Redis fails.
+    # Key NOT in PG (may live in legacy Redis) -> still writes durable PG
+    # tombstone to block restart resurrection, and returns False when Redis fails.
     assert await store.delete("rt:legacy-only") is False
+    assert fake_pg.rows["rt:legacy-only"][0] == _OAUTH_TOMBSTONE
+    assert await store.get("rt:legacy-only") is None
 
 
 @pytest.mark.asyncio
@@ -1358,6 +1378,14 @@ async def test_postgres_store_legacy_redis_delete_failure_keeps_refresh_guard(
     assert digest in provider._consumed_refresh
     assert provider._consumed_refresh[digest][2] is False  # store_deleted=False retained
     assert any("could NOT be deleted" in r.getMessage() for r in caplog.records)
+    # Round-12 Codex #1: even though the legacy token was Redis-only (absent
+    # from PG), delete() persisted a durable PG tombstone so a brand-new
+    # PostgresOAuthStore after server restart cannot resurrect it from Redis.
+    from src.oauth_provider import _OAUTH_TOMBSTONE
+
+    assert fake_pg.rows[f"rt:{digest}"][0] == _OAUTH_TOMBSTONE
+    restarted_store = PostgresOAuthStore(fallback_redis=legacy)
+    assert await restarted_store.get(f"rt:{digest}") is None
 
 
 @pytest.mark.asyncio
@@ -1422,6 +1450,40 @@ async def test_postgres_store_set_warns_when_fallback_redis_cleanup_fails(
     with caplog.at_level(logging.WARNING, logger="src.oauth_provider"):
         assert await store.set("at:fresh", "val", 60) is True
     assert "fallback Redis cleanup" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["returns_false", "raises"])
+async def test_postgres_store_delete_warns_when_fallback_redis_delete_fails(
+    monkeypatch, caplog, mode
+):
+    """Claude [P3] #5: delete() must log a WARNING whenever fallback Redis
+    deletion fails, even when the key already existed in PG and delete()
+    returns True after persisting a 30-day tombstone."""
+    import logging
+
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+
+    class _FailingDelete(OAuthStateStore):
+        async def get(self, key):
+            return None
+
+        async def set(self, key, value, ttl):
+            return True
+
+        async def delete(self, *keys):
+            if mode == "raises":
+                raise ConnectionError("redis down")
+            return False
+
+    store = PostgresOAuthStore(fallback_redis=_FailingDelete())
+    assert await store.set("rt:existing", '{"ok":true}', 300) is True
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.oauth_provider"):
+        assert await store.delete("rt:existing") is True
+    assert "OAuth fallback Redis delete failed" in caplog.text
+    assert "30-day PostgreSQL tombstone" in caplog.text
 
 
 @pytest.mark.asyncio

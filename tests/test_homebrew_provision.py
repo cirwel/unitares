@@ -191,6 +191,7 @@ def test_config_publication_interruption_preserves_credentials(installation, mon
 
 def test_redis_changed_during_bootstrap_blocks_configuration_publication(installation, monkeypatch):
     i = installation
+    i.brew.env['REDIS_ENABLED'] = '1'
     calls = []
     def bind(self):
         calls.append('binding')
@@ -331,6 +332,8 @@ def test_sql_redacts_credentials_and_rechecks_cluster_on_mutating_connection(ins
 ])
 def test_preflight_refuses_conflicts_before_any_mutation(installation, monkeypatch, problem, expected_match):
     i = installation
+    if problem.startswith('redis-'):
+        i.brew.env['REDIS_ENABLED'] = '1'
     p = provision.NativeProvisioner(i.brew)
     records = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.SERVICES}
     for name in native.WRITERS:
@@ -381,3 +384,219 @@ def test_atomic_redis_claim_refuses_foreign_or_unreadable_state(installation, mo
     assert calls[0][0] == 'EVAL'
     assert 'DBSIZE' in calls[0][1]
     assert not any(word in calls[0][1] for word in ('FLUSH', 'DEL'))
+
+
+def test_provisioning_succeeds_without_optional_redis_service(installation, monkeypatch):
+    """Redis is opt-in: provisioning must preflight and complete cleanly when
+    brew services reports no redis service."""
+    i = installation
+    i.records.pop('redis', None)
+
+    def forbid_redis(self, *args):
+        raise AssertionError(f'redis CLI must not be invoked when redis is absent: {args}')
+
+    def forbid_bind(self):
+        raise AssertionError('bind_redis must not be called when redis is absent')
+
+    monkeypatch.setattr(type(i.new()), 'redis', forbid_redis)
+    monkeypatch.setattr(type(i.new()), 'bind_redis', forbid_bind)
+
+    i.new().setup(apply=True)
+    journal = provision.read_journal(i.new().path)
+    assert journal['stage'] == 'complete'
+    assert native.read_config(i.brew.config) == journal['config']
+
+
+def test_preflight_succeeds_without_redis_record(installation, monkeypatch):
+    i = installation
+    p = provision.NativeProvisioner(i.brew)
+    records = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.REQUIRED_SERVICES}
+    for name in native.WRITERS:
+        binary = 'unitares-server' if name == 'unitares' else name
+        records[name]['command'] = str(i.brew.prefix / 'opt' / name / 'bin' / binary)
+    postgres = str(i.brew.prefix / 'opt/postgresql@17/bin/postgres')
+    records['postgresql@17']['command'] = f'LC_ALL="en_US.UTF-8" {postgres} -D {i.brew.prefix}/var/postgresql@17'
+    monkeypatch.setattr(i.brew, 'info', lambda: records)
+    monkeypatch.setattr(i.brew, 'check_ports', lambda recs: None)
+    monkeypatch.setattr(provision.shutil, 'which', lambda *a, **kw: None)
+    monkeypatch.setattr(
+        provision, 'run', lambda args, **kw: SimpleNamespace(returncode=0, stdout=postgres)
+    )
+
+    out = p.preflight()
+    assert out is records
+    assert 'redis' not in i.brew.ports
+
+
+def test_unrelated_nonempty_homebrew_redis_does_not_block_default_provisioning(installation, monkeypatch):
+    """Claude #6: When Redis is disabled (default), an unrelated Homebrew redis
+    service running with nonempty db 0 or custom command must not block
+    preflight or provisioning."""
+    i = installation
+    p = provision.NativeProvisioner(i.brew)
+    records = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.SERVICES}
+    for name in native.WRITERS:
+        binary = 'unitares-server' if name == 'unitares' else name
+        records[name]['command'] = str(i.brew.prefix / 'opt' / name / 'bin' / binary)
+    postgres = str(i.brew.prefix / 'opt/postgresql@17/bin/postgres')
+    records['postgresql@17']['command'] = f'LC_ALL="en_US.UTF-8" {postgres} -D {i.brew.prefix}/var/postgresql@17'
+    records['redis']['command'] = '/custom/unrelated/redis-server'
+    with monkeypatch.context() as mp:
+        mp.setattr(i.brew, 'info', lambda: records)
+        mp.setattr(i.brew, 'check_ports', lambda recs: None)
+        mp.setattr(provision.shutil, 'which', lambda *a, **kw: None)
+        mp.setattr(
+            provision, 'run', lambda args, **kw: SimpleNamespace(returncode=0, stdout=postgres)
+        )
+        mp.setattr(
+            p, 'redis', lambda *args: (_ for _ in ()).throw(AssertionError('must not inspect unrelated redis'))
+        )
+
+        out = p.preflight()
+        assert out is records
+        assert 'redis' not in i.brew.ports
+
+    # Full provisioning also completes without calling bind_redis when Redis is disabled.
+    monkeypatch.setattr(
+        type(i.new()), 'bind_redis',
+        lambda self: (_ for _ in ()).throw(AssertionError('must not bind unrelated redis')),
+    )
+    i.new().setup(apply=True)
+    assert provision.read_journal(i.new().path)['stage'] == 'complete'
+
+
+def test_redis_endpoint_uses_configured_url_db_port_and_auth(installation, monkeypatch):
+    """Codex #2: preflight DBSIZE and bind_redis must target the actual host,
+    port 6379, DB index, and auth from REDIS_URL rather than hardcoding DB 0."""
+    i = installation
+    p = provision.NativeProvisioner(i.brew)
+    p.env = dict(p.env, REDIS_URL='redis://:secretpw@127.0.0.1:6379/1')
+    p.env.pop('REDIS_ENABLED', None)
+    records = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.SERVICES}
+    for name in native.WRITERS:
+        binary = 'unitares-server' if name == 'unitares' else name
+        records[name]['command'] = str(i.brew.prefix / 'opt' / name / 'bin' / binary)
+    postgres = str(i.brew.prefix / 'opt/postgresql@17/bin/postgres')
+    records['postgresql@17']['command'] = f'LC_ALL="en_US.UTF-8" {postgres} -D {i.brew.prefix}/var/postgresql@17'
+    records['redis']['command'] = f"{i.brew.prefix}/opt/redis/bin/redis-server {i.brew.prefix}/etc/redis.conf"
+
+    redis_calls: list[tuple[list[str], dict[str, str]]] = []
+    db_sizes = {'0': '0', '1': '3'}  # DB 0 is empty, DB 1 has keys!
+
+    def fake_run(args, **kw):
+        if args[0] == 'ps':
+            return SimpleNamespace(returncode=0, stdout=postgres)
+        if 'redis-cli' in args[0]:
+            redis_calls.append((list(args), dict(kw.get('env') or {})))
+            db_idx = args[args.index('-n') + 1]
+            if 'DBSIZE' in args:
+                return SimpleNamespace(returncode=0, stdout=db_sizes[db_idx])
+            if 'EVAL' in args:
+                return SimpleNamespace(returncode=0, stdout='1')
+        return SimpleNamespace(returncode=0, stdout='')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(i.brew, 'info', lambda: records)
+        mp.setattr(i.brew, 'check_ports', lambda recs: None)
+        mp.setattr(provision.shutil, 'which', lambda *a, **kw: None)
+        mp.setattr(provision, 'run', fake_run)
+
+        # Non-empty DB 1 MUST be refused even though DB 0 is empty!
+        with pytest.raises(native.Refusal, match='Redis database 1 is nonempty'):
+            p.preflight()
+
+        assert len(redis_calls) == 1
+        argv, call_env = redis_calls[0]
+        assert argv[argv.index('-h') + 1] == '127.0.0.1'
+        assert argv[argv.index('-p') + 1] == '6379'
+        assert argv[argv.index('-n') + 1] == '1'
+        assert 'secretpw' not in argv  # password travels via env, never argv
+        assert call_env.get('REDISCLI_AUTH') == 'secretpw'
+        assert i.brew.ports['redis'] == 6379
+
+        # Empty DB 1 -> preflight passes and bind_redis targets -n 1 with REDISCLI_AUTH.
+        db_sizes['1'] = '0'
+        redis_calls.clear()
+        p.preflight()
+        p.state = {'install_id': 'inst-db1', 'config': {'REDIS_URL': 'redis://:secretpw@127.0.0.1:6379/1'}}
+        p.bind_redis()
+        assert len(redis_calls) == 2
+        bind_argv, bind_env = redis_calls[1]
+        assert bind_argv[bind_argv.index('-n') + 1] == '1'
+        assert bind_env.get('REDISCLI_AUTH') == 'secretpw'
+        assert 'EVAL' in bind_argv
+
+
+def test_opt_in_redis_missing_formula_or_invalid_port_fails_in_preflight_before_postgres(installation, monkeypatch):
+    """Round-7 Codex #1 + Opus #3: explicit Redis opt-in with either a missing
+    redis formula or a non-6379 REDIS_URL must refuse in preflight() BEFORE
+    creating any PostgreSQL role or database."""
+    i = installation
+    sql_calls: list[str] = []
+
+    def forbid_sql(self, sql, *args, **kwargs):
+        sql_calls.append(sql)
+        raise AssertionError(f'SQL must not run when Redis opt-in fails preflight: {sql[:80]}')
+
+    records_no_redis = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.REQUIRED_SERVICES}
+    for name in native.WRITERS:
+        binary = 'unitares-server' if name == 'unitares' else name
+        records_no_redis[name]['command'] = str(i.brew.prefix / 'opt' / name / 'bin' / binary)
+    postgres = str(i.brew.prefix / 'opt/postgresql@17/bin/postgres')
+    records_no_redis['postgresql@17']['command'] = f'LC_ALL="en_US.UTF-8" {postgres} -D {i.brew.prefix}/var/postgresql@17'
+
+    # (a) REDIS_ENABLED=1 when redis formula is absent from brew services -> fails in preflight()!
+    p_missing = provision.NativeProvisioner(i.brew)
+    p_missing.env = dict(p_missing.env, REDIS_ENABLED='1')
+    p_missing.env.pop('REDIS_URL', None)
+    with monkeypatch.context() as mp:
+        mp.setattr(i.brew, 'info', lambda: records_no_redis)
+        mp.setattr(i.brew, 'check_ports', lambda recs: None)
+        mp.setattr(provision.shutil, 'which', lambda *a, **kw: None)
+        mp.setattr(provision, 'run', lambda args, **kw: SimpleNamespace(returncode=0, stdout=postgres))
+        mp.setattr(provision.NativeProvisioner, 'sql', forbid_sql)
+        with pytest.raises(native.Refusal, match='Homebrew redis formula is not installed'):
+            p_missing.setup(apply=True)
+    assert sql_calls == []
+    assert not p_missing.path.exists()
+
+    # (b) REDIS_URL on non-6379 port must also fail in preflight() BEFORE Postgres!
+    p_bad_port = provision.NativeProvisioner(i.brew)
+    p_bad_port.env = dict(p_bad_port.env, REDIS_URL='redis://127.0.0.1:6380/1')
+    p_bad_port.env.pop('REDIS_ENABLED', None)
+    with monkeypatch.context() as mp:
+        mp.setattr(i.brew, 'info', lambda: records_no_redis)
+        mp.setattr(provision.NativeProvisioner, 'sql', forbid_sql)
+        with pytest.raises(native.Refusal, match='local, explicitly configured service endpoints'):
+            p_bad_port.setup(apply=True)
+    assert sql_calls == []
+    assert not p_bad_port.path.exists()
+
+    # (c) REDIS_URL query options (e.g. ?db=1) must be rejected in preflight() so
+    # preflight cannot inspect DB 0 while runtime redis.from_url() targets DB 1!
+    p_query = provision.NativeProvisioner(i.brew)
+    p_query.env = dict(p_query.env, REDIS_URL='redis://:topsecretpw@127.0.0.1:6379/0?db=1')
+    p_query.env.pop('REDIS_ENABLED', None)
+    with monkeypatch.context() as mp:
+        mp.setattr(i.brew, 'info', lambda: records_no_redis)
+        mp.setattr(provision.NativeProvisioner, 'sql', forbid_sql)
+        with pytest.raises(native.Refusal, match='query/fragment options are not supported') as exc_q:
+            p_query.setup(apply=True)
+    assert 'topsecretpw' not in str(exc_q.value)
+    assert sql_calls == []
+
+    # (d) Invalid or negative REDIS_URL DB indexes must never leak credentials in Refusal!
+    for bad_url in (
+        'redis://:topsecretpw@127.0.0.1:6379/not-a-db',
+        'redis://:topsecretpw@127.0.0.1:6379/-1',
+    ):
+        p_bad_db = provision.NativeProvisioner(i.brew)
+        p_bad_db.env = dict(p_bad_db.env, REDIS_URL=bad_url)
+        p_bad_db.env.pop('REDIS_ENABLED', None)
+        with monkeypatch.context() as mp:
+            mp.setattr(i.brew, 'info', lambda: records_no_redis)
+            mp.setattr(provision.NativeProvisioner, 'sql', forbid_sql)
+            with pytest.raises(native.Refusal, match='Invalid REDIS_URL database index') as exc_db:
+                p_bad_db.setup(apply=True)
+        assert 'topsecretpw' not in str(exc_db.value)
+        assert sql_calls == []

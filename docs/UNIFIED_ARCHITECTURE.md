@@ -59,7 +59,7 @@ same Core. **UNITARES Resident** ships separately in userland
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ COORDINATION    BEAM lease plane · governed effects · agent messaging        │  single-writer
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ STORAGE         one Postgres (relational + optional pgvector) · Redis        │  durable truth
+│ STORAGE         one Postgres (relational + optional pgvector) · opt-in Redis │  durable truth
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -123,7 +123,7 @@ hooks), and host adapters ([`integration/MCP_CLIENTS.md`](integration/MCP_CLIENT
 | Agent orchestrator | `8789` | — | BEAM dialectic reviewer dispatch (`src/mcp_handlers/dialectic/orchestrator_dispatch.py`) |
 | Dialectic-live | `8790` | — | Phoenix/LiveView view of dialectic sessions |
 | PostgreSQL | `5432` | `postgresql://…/governance` | Single source of truth (PG17 Homebrew, PG18 Docker; `pgcrypto` + `pg_trgm` required, `pgvector` optional, Apache AGE retired) |
-| Redis | `6379` | `redis://…/0` | De-facto primary session store (not optional in production; degraded local-only without it). Durable identity/session state migrating to Postgres behind default-off mirror flags; Redis stays for cache, locks, rate limits, TTLs ([`proposals/archive/redis-retirement-v0.md`](proposals/archive/redis-retirement-v0.md)) |
+| Redis | `6379` | `redis://…/0` | Optional opt-in cache (Compose: `REDIS_URL=redis://redis:6379/0` + `--profile redis`; native: `REDIS_URL` or `REDIS_ENABLED=1`). PostgreSQL holds durable sessions, pins, anchors, OAuth, cooldowns ([cutover runbook](operations/redis-retirement-soak-runbook.md)). |
 
 Port registry: [`operations/DEFINITIVE_PORTS.md`](operations/DEFINITIVE_PORTS.md).
 `UNITARES_UDS_SOCKET` enables an optional kernel-attested Unix-socket listener
@@ -302,7 +302,9 @@ agent messaging:
 +-------------------------------------------------------------------+
 | PostgreSQL (port 5432) — single source of truth (no SQLite / AGE) |
 |   core.*          identities, agents, agent_state, sessions,      |
-|                   session_bindings, onboard_pins, calibration,    |
+|                   session_bindings, onboard_pins,                 |
+|                   identity_anchors, oauth_state,                  |
+|                   provider_cooldowns, calibration,                |
 |                   dialectic_sessions, dialectic_messages,         |
 |                   discovery_embeddings* (real[] or pgvector)      |
 |   audit.*         events, tool_usage, outcome_events              |
@@ -310,16 +312,18 @@ agent messaging:
 |   metrics.series  metrics time series                             |
 |   lease_plane.*, effects.*, coordination.*, orchestration.*       |
 +-------------------------------------------------------------------+
-| Redis (port 6379) — de-facto primary session store (not optional; |
-|   degraded local-only without it) · audit_log.jsonl (raw)         |
+| Redis (port 6379, opt-in) — optional acceleration cache           |
+|   (off by default) · audit_log.jsonl (raw)                        |
 +-------------------------------------------------------------------+
 ```
 
-PostgreSQL (`pgcrypto` + `pg_trgm` required, `pgvector` optional, Apache AGE
-retired) is the single durable source of truth; Redis is the de-facto primary
-session store (not optional in production), migrating durable state to a
-Postgres mirror. See [`operations/database_architecture.md`](operations/database_architecture.md)
-and [`manual/06-operating.md`](manual/06-operating.md#61-database-ownership).
+PostgreSQL (`pgcrypto` + `pg_trgm`, optional `pgvector`, AGE retired) is the
+durable source of truth for identities, sessions, pins, anchors, OAuth, and
+cooldowns; Redis is an optional opt-in cache (`--profile redis` / `REDIS_URL`).
+See [`operations/database_architecture.md`](operations/database_architecture.md),
+[`operations/redis-retirement-soak-runbook.md`](operations/redis-retirement-soak-runbook.md)
+(upgrade/cutover), and
+[`manual/06-operating.md`](manual/06-operating.md#61-database-ownership).
 
 ### asyncpg, Redis and the anyio scheduler
 

@@ -8,7 +8,10 @@
 # partial stage fails on the first-ever run:
 #   1. PostgreSQL + Apache AGE SQL dump (`governance_<ts>.sql.gz`), verified
 #      with `gzip -t` and pg_dump's completion trailer.
-#   2. Redis RDB snapshot (`redis_<ts>.rdb`) after a fresh `BGSAVE` advances
+#   2. Optional Redis RDB snapshot (`redis_<ts>.rdb`) when the Redis container
+#      is running (or opted in via `REDIS_URL`/`REDIS_SENTINEL_HOSTS`/
+#      `REDIS_ENABLED=1` or rollback `UNITARES_SESSION_MIRROR_APPLY=0`, in which
+#      case a stopped container fails closed): after a fresh `BGSAVE` advances
 #      `LASTSAVE` with `rdb_last_bgsave_status:ok`, verified in-container with
 #      `redis-check-rdb` (CRC64 + structure) and checked after copy for the
 #      `REDISdddd` header and `0xff` EOF marker.
@@ -25,6 +28,12 @@
 #      `PURGE_PRIOR_PLAINTEXT=1` after verifying `age -d` to delete older
 #      unencrypted archives from `$BACKUP_DIR`, and `LOCK_MAX_AGE_SEC` bounds
 #      unreadable cross-user locks under `hidepid=2`).
+#   5. Optional `BACKUP_SYNC_CMD`: receives `BACKUP_DIR`, `BACKUP_STAGE_DIR`,
+#      `PG_BACKUP`, `REDIS_BACKUP` (empty when Redis backup was skipped),
+#      `REDIS_BACKUP_INCLUDED` (`1` or `0`), `DATA_BACKUP`, and `MANIFEST_FILE`.
+#      Prefer copying `$BACKUP_STAGE_DIR`; any hook referencing `$REDIS_BACKUP`
+#      directly MUST guard `[ -n "$REDIS_BACKUP" ]` (or check
+#      `[ "$REDIS_BACKUP_INCLUDED" = "1" ]`) because Redis is optional.
 #
 # Note: `.env` itself is NOT copied into these archives; escrow deployment
 # credentials separately in a password manager or secret store.
@@ -225,6 +234,254 @@ fail() {
     write_status_error "$msg"
     echo "backup_compose.sh: $msg" >&2
     exit 1
+}
+
+_compose_config_json() {
+    # Run `docker compose config --format json` against the checkout's project
+    # directory so overrides (`docker-compose.override.yml`), `env_file`, `.env`,
+    # inline comments, and exported shell variables resolve identically to
+    # Docker Compose itself.
+    local project_dir="${COMPOSE_PROJECT_DIR:-}"
+    if [ -z "$project_dir" ]; then
+        local script_dir
+        script_dir="$(cd "$(dirname "$0")" && pwd)"
+        project_dir="$(cd "$script_dir/../.." && pwd)"
+    fi
+    local -a cmd=("$DOCKER_BIN" compose --project-directory "$project_dir")
+    if [ "${COMPOSE_ENV_FILE+set}" = "set" ] && [ -n "$COMPOSE_ENV_FILE" ]; then
+        if [ -r "$COMPOSE_ENV_FILE" ]; then
+            cmd+=(--env-file "$COMPOSE_ENV_FILE")
+        else
+            cmd+=(--env-file /dev/null)
+        fi
+    fi
+    if [ "$#" -gt 0 ]; then
+        cmd+=("$@")
+    fi
+    cmd+=(config --format json)
+    "${cmd[@]}" 2>/dev/null
+}
+
+redis_opted_in() {
+    # Inspect effective `governance-mcp` environment from Compose config JSON.
+    # Exit codes:
+    #   0 = Redis opted in (or legacy Redis-first rollback requested)
+    #   1 = Redis NOT opted in (safe to skip optional Redis snapshot)
+    #   2 = Compose config inspection failed (caller MUST fail closed!)
+    local compose_json py_rc=0
+    if ! compose_json=$(_compose_config_json); then
+        return 2
+    fi
+    printf '%s' "$compose_json" | python3 -c '
+import json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+services = data.get("services")
+if not isinstance(services, dict):
+    sys.exit(2)
+svc = services.get("governance-mcp")
+if not isinstance(svc, dict):
+    sys.exit(2)
+
+raw_env = svc.get("environment")
+env: dict[str, str] = {}
+if raw_env is None:
+    pass
+elif isinstance(raw_env, dict):
+    for k, v in raw_env.items():
+        if isinstance(k, str):
+            env[k] = "" if v is None else str(v)
+elif isinstance(raw_env, list):
+    for item in raw_env:
+        if not isinstance(item, str):
+            continue
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+        else:
+            env[item] = ""
+else:
+    sys.exit(2)
+
+# Precedence matches src/cache/redis_client.py (_resolve_redis_enabled) +
+# rollback safety (UNITARES_SESSION_MIRROR_APPLY=0):
+raw_enabled = env.get("REDIS_ENABLED", "").strip().lower()
+if raw_enabled:
+    sys.exit(1 if raw_enabled in ("0", "false", "no", "off") else 0)
+
+if env.get("REDIS_URL", "").strip() or env.get("REDIS_SENTINEL_HOSTS", "").strip():
+    sys.exit(0)
+
+mirror_apply = env.get("UNITARES_SESSION_MIRROR_APPLY", "").strip().lower()
+if mirror_apply in ("0", "false", "no", "off"):
+    sys.exit(0)
+
+sys.exit(1)
+' || py_rc=$?
+    return "$py_rc"
+}
+
+redis_container_running() {
+    [ -n "$REDIS_CONTAINER" ] || return 1
+    local state
+    state=$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$REDIS_CONTAINER" 2>/dev/null || true)
+    [ "$state" = "true" ]
+}
+
+redis_container_exists() {
+    # Exit codes:
+    #   0 = Redis container exists (running or stopped)
+    #   1 = Positively confirmed no such container
+    #   2 = Docker inspection error (caller MUST fail closed)
+    [ -n "$REDIS_CONTAINER" ] || return 1
+    local out rc=0
+    out=$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$REDIS_CONTAINER" 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        return 0
+    fi
+    case "$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')" in
+        *"no such object"*|*"no such container"*) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+redis_storage_present() {
+    # Inspect Compose `--profile redis` storage (named volumes + non-empty bind
+    # mounts) for the `redis` service.
+    # Exit codes:
+    #   0 = At least one configured Redis volume or non-empty bind mount exists
+    #   1 = Positively confirmed zero configured Redis volumes/non-empty bind mounts exist
+    #   2 = Compose or Docker volume inspection failed (caller MUST fail closed)
+    local project_dir="${COMPOSE_PROJECT_DIR:-}"
+    if [ -z "$project_dir" ]; then
+        local script_dir
+        script_dir="$(cd "$(dirname "$0")" && pwd)"
+        project_dir="$(cd "$script_dir/../.." && pwd)"
+    fi
+    local compose_json storage_lines=""
+    if ! compose_json=$(_compose_config_json --profile redis); then
+        return 2
+    fi
+    if ! storage_lines=$(
+        printf '%s' "$compose_json" | python3 -c '
+import json, os, sys
+
+root = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+services = data.get("services")
+if not isinstance(services, dict):
+    sys.exit(1)
+redis_svc = services.get("redis")
+if not isinstance(redis_svc, dict):
+    sys.exit(0)
+project = str(data.get("name") or os.path.basename(root) or "unitares").strip()
+top_vols = data.get("volumes") if isinstance(data.get("volumes"), dict) else {}
+seen = set()
+for item in (redis_svc.get("volumes") or []):
+    if isinstance(item, dict):
+        mtype = str(item.get("type") or "volume").strip().lower()
+        src = item.get("source")
+        if mtype == "tmpfs":
+            continue
+        elif mtype == "bind":
+            kind = "bind"
+        elif mtype == "volume":
+            kind = "volume"
+        else:
+            sys.exit(1)
+    elif isinstance(item, str):
+        src = item.split(":", 1)[0].strip()
+        if not src:
+            continue
+        kind = "bind" if (src.startswith("/") or src.startswith(".") or "/" in src) else "volume"
+    else:
+        continue
+    if not isinstance(src, str) or not src:
+        continue
+    if kind == "volume":
+        meta = top_vols.get(src)
+        if isinstance(meta, dict) and isinstance(meta.get("name"), str) and meta["name"].strip():
+            eff = meta["name"].strip()
+        else:
+            eff = f"{project}_{src}"
+        entry = f"volume:{eff}"
+    else:
+        eff = src if os.path.isabs(src) else os.path.normpath(os.path.join(root, src))
+        entry = f"bind:{eff}"
+    if entry not in seen:
+        seen.add(entry)
+        print(entry)
+' "$project_dir"
+    ); then
+        return 2
+    fi
+
+    local entry kind target vol_out vol_rc bind_rc
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        kind="${entry%%:*}"
+        target="${entry#*:}"
+        if [ "$kind" = "volume" ]; then
+            vol_rc=0
+            vol_out=$("$DOCKER_BIN" volume inspect "$target" 2>&1) || vol_rc=$?
+            if [ "$vol_rc" -eq 0 ]; then
+                return 0
+            fi
+            case "$(printf '%s' "$vol_out" | tr '[:upper:]' '[:lower:]')" in
+                *"no such volume"*) ;;
+                *) return 2 ;;
+            esac
+        elif [ "$kind" = "bind" ]; then
+            bind_rc=0
+            python3 -c '
+import os, sys
+target = sys.argv[1]
+if not os.path.exists(target):
+    sys.exit(1)
+real = os.path.realpath(target)
+if os.path.isdir(real):
+    sys.exit(0 if os.listdir(real) else 1)
+sys.exit(0)
+' "$target" || bind_rc=$?
+            if [ "$bind_rc" -eq 0 ]; then
+                return 0
+            elif [ "$bind_rc" -gt 1 ]; then
+                return 2
+            fi
+        fi
+    done <<< "$storage_lines"
+    return 1
+}
+
+pg_primary_reconciled() {
+    # Query PostgreSQL core.runtime_state for session_primary_mode.
+    # Exit codes:
+    #   0 = session_primary_mode == 'postgres_reconciled'
+    #   1 = table/row absent or different value (not reconciled)
+    #   2 = PostgreSQL query failed (caller MUST fail closed)
+    local out rc=0
+    out=$("$DOCKER_BIN" exec -i "$PG_CONTAINER" psql -U "$PG_USER" -d "$DATABASE" \
+        -v ON_ERROR_STOP=1 -Atqc \
+        "SELECT CASE WHEN to_regclass('core.runtime_state') IS NULL THEN 'absent' ELSE COALESCE((SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'), 'absent') END;" \
+        2>/dev/null) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        return 2
+    fi
+    out=$(printf '%s' "$out" | tr -d '[:space:]')
+    if [ "$out" = "postgres_reconciled" ]; then
+        return 0
+    fi
+    return 1
 }
 
 redis_cli() {
@@ -554,8 +811,49 @@ log "Starting Compose backup ($TIMESTAMP)"
 if ! dump_postgres "$STAGE_PG"; then
     fail "PostgreSQL dump or verification failed"
 fi
-if ! dump_redis "$STAGE_REDIS"; then
-    fail "Redis BGSAVE or RDB verification failed"
+REDIS_CAPTURED=0
+if redis_container_running; then
+    if ! dump_redis "$STAGE_REDIS"; then
+        fail "Redis BGSAVE or RDB verification failed"
+    fi
+    REDIS_CAPTURED=1
+else
+    redis_opt_rc=0
+    redis_opted_in || redis_opt_rc=$?
+    if [ "$redis_opt_rc" -eq 0 ]; then
+        fail "Redis is opted in (REDIS_URL/REDIS_SENTINEL_HOSTS/REDIS_ENABLED/UNITARES_SESSION_MIRROR_APPLY=0) but container '${REDIS_CONTAINER:-<unset>}' is not running"
+    elif [ "$redis_opt_rc" -ne 1 ]; then
+        fail "could not inspect effective governance-mcp Redis configuration via 'docker compose config --format json'; refusing to skip Redis backup"
+    else
+        # Even when Redis is not opted in under the new defaults, a pre-cutover
+        # deployment can still have a stopped Redis container or populated
+        # redis-data volume/bind mount holding unmigrated sessions/OAuth state.
+        # Only skip optional Redis when legacy container+storage are positively
+        # absent OR PostgreSQL confirms session_primary_mode='postgres_reconciled'.
+        redis_exists_rc=0
+        redis_container_exists || redis_exists_rc=$?
+        if [ "$redis_exists_rc" -gt 1 ]; then
+            fail "could not inspect Redis container '${REDIS_CONTAINER:-<unset>}' state; refusing to skip Redis backup"
+        fi
+        redis_store_rc=0
+        redis_storage_present || redis_store_rc=$?
+        if [ "$redis_store_rc" -gt 1 ]; then
+            fail "could not inspect Compose Redis volume/bind storage; refusing to skip Redis backup"
+        fi
+        if [ "$redis_exists_rc" -eq 0 ] || [ "$redis_store_rc" -eq 0 ]; then
+            pg_rec_rc=0
+            pg_primary_reconciled || pg_rec_rc=$?
+            if [ "$pg_rec_rc" -eq 0 ]; then
+                log "Stopped Redis container or legacy Redis storage detected, but PostgreSQL core.runtime_state confirms session_primary_mode='postgres_reconciled'; skipping optional Redis snapshot"
+            elif [ "$pg_rec_rc" -eq 1 ]; then
+                fail "stopped Redis container or legacy Redis storage detected without PostgreSQL core.runtime_state session_primary_mode='postgres_reconciled'; migrate and retire legacy Redis state (e.g. './scripts/unitares update') or start Redis before running backup"
+            else
+                fail "could not verify PostgreSQL core.runtime_state reconciliation while stopped Redis container or legacy Redis storage exists; refusing to skip Redis backup"
+            fi
+        else
+            log "Redis container '${REDIS_CONTAINER:-<unset>}' and legacy Redis storage are absent; skipping optional Redis snapshot"
+        fi
+    fi
 fi
 if ! dump_governance_data "$STAGE_DATA"; then
     fail "governance-data archive failed"
@@ -564,15 +862,23 @@ fi
 if ! STAGE_PG_OUT=$(encrypt_stage_artifact "$STAGE_PG"); then
     fail "age encryption failed for PostgreSQL dump"
 fi
-if ! STAGE_REDIS_OUT=$(encrypt_stage_artifact "$STAGE_REDIS"); then
-    fail "age encryption failed for Redis RDB"
+STAGE_REDIS_OUT=""
+if [ "$REDIS_CAPTURED" = "1" ]; then
+    if ! STAGE_REDIS_OUT=$(encrypt_stage_artifact "$STAGE_REDIS"); then
+        fail "age encryption failed for Redis RDB"
+    fi
 fi
 if ! STAGE_DATA_OUT=$(encrypt_stage_artifact "$STAGE_DATA"); then
     fail "age encryption failed for governance-data archive"
 fi
 
 STAGE_MANIFEST="$STAGE_DIR/manifest_${TIMESTAMP}.sha256"
-if ! write_manifest "$STAGE_MANIFEST" "$STAGE_PG_OUT" "$STAGE_REDIS_OUT" "$STAGE_DATA_OUT"; then
+MANIFEST_ITEMS=("$STAGE_PG_OUT")
+if [ -n "$STAGE_REDIS_OUT" ]; then
+    MANIFEST_ITEMS+=("$STAGE_REDIS_OUT")
+fi
+MANIFEST_ITEMS+=("$STAGE_DATA_OUT")
+if ! write_manifest "$STAGE_MANIFEST" "${MANIFEST_ITEMS[@]}"; then
     fail "SHA-256 manifest generation failed"
 fi
 
@@ -585,6 +891,7 @@ if [ -n "$BACKUP_SYNC_CMD" ]; then
         BACKUP_STAGE_DIR="$STAGE_DIR" \
         PG_BACKUP="$STAGE_PG_OUT" \
         REDIS_BACKUP="$STAGE_REDIS_OUT" \
+        REDIS_BACKUP_INCLUDED="$REDIS_CAPTURED" \
         DATA_BACKUP="$STAGE_DATA_OUT" \
         MANIFEST_FILE="$STAGE_MANIFEST" \
         sh -c "$BACKUP_SYNC_CMD"; then
@@ -602,7 +909,10 @@ rmdir "$STAGE_DIR"
 STAGE_DIR=""
 
 PG_FINAL="$BACKUP_DIR/$(basename "$STAGE_PG_OUT")"
-REDIS_FINAL="$BACKUP_DIR/$(basename "$STAGE_REDIS_OUT")"
+REDIS_FINAL=""
+if [ -n "$STAGE_REDIS_OUT" ]; then
+    REDIS_FINAL="$BACKUP_DIR/$(basename "$STAGE_REDIS_OUT")"
+fi
 DATA_FINAL="$BACKUP_DIR/$(basename "$STAGE_DATA_OUT")"
 MANIFEST_FINAL="$BACKUP_DIR/$(basename "$STAGE_MANIFEST")"
 
@@ -611,7 +921,11 @@ printf '%s\n' "$TS_ISO" > "${LAST_SUCCESS_FILE}.tmp.$$"
 mv "${LAST_SUCCESS_FILE}.tmp.$$" "$LAST_SUCCESS_FILE"
 write_status_ok "$PG_FINAL" "$REDIS_FINAL" "$DATA_FINAL" "$MANIFEST_FINAL"
 COMPLETED_OK=1
-log "Backup complete + verified: $PG_FINAL, $REDIS_FINAL, $DATA_FINAL"
+if [ -n "$REDIS_FINAL" ]; then
+    log "Backup complete + verified: $PG_FINAL, $REDIS_FINAL, $DATA_FINAL"
+else
+    log "Backup complete + verified (Redis skipped/not running): $PG_FINAL, $DATA_FINAL"
+fi
 
 if [ "$BACKUP_KEEP_PLAINTEXT" = "0" ] && [ "$PURGE_PRIOR_PLAINTEXT" = "1" ]; then
     rm -f "$BACKUP_DIR"/governance_*.sql.gz \

@@ -27,6 +27,7 @@ Fallback:
 from .redis_client import (
     get_redis,
     is_redis_available,
+    is_redis_enabled,
     close_redis,
     reset_redis_state,
     get_redis_metrics,
@@ -46,6 +47,7 @@ __all__ = [
     # Redis client
     "get_redis",
     "is_redis_available",
+    "is_redis_enabled",
     "close_redis",
     "reset_redis_state",
     "get_redis_metrics",

@@ -188,8 +188,8 @@ others, logging drop counts; note the static client ID is public).
 **Evict all OAuth clients and tokens:** Stop the server first (live deletes are
 overwritten from memory), delete `core.oauth_state` (and legacy
 `unitares:oauth:*` keys if Redis is enabled — never truncate other tables or
-flush Redis, which holds live sessions), then start. Under launchd, run
-`bootout` and `bootstrap` as separate commands:
+flush Redis), then start ([cutover runbook](../operations/redis-retirement-soak-runbook.md)).
+Under launchd, run `bootout` and `bootstrap` as separate commands:
 
 ```bash
 launchctl bootout gui/$(id -u)/com.unitares.governance-mcp

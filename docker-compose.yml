@@ -1,8 +1,11 @@
 # UNITARES Governance — Docker Compose
 #
-# One-command quickstart for local evaluation:
+# One-command fresh quickstart for local evaluation:
 #
 #   docker compose up
+#
+# Upgrading an existing pre-cutover Redis stack: use `./scripts/unitares update`
+# (applies migrations and migrates/retires legacy Redis state before starting).
 #
 # Then point an MCP client at http://localhost:8767/mcp/ and call start_session().
 #
@@ -13,9 +16,11 @@
 #
 # This brings up:
 #   - postgres-age      Postgres 18 + pgvector (Apache AGE retired; internal only)
-#   - redis             De-facto primary session store + locks (internal only)
 #   - lease-plane       Exclusive surface leases + handoffs   (port 8788)
 #   - governance-mcp    UNITARES governance server            (port 8767)
+# Optional opt-in profile (set `REDIS_URL=redis://redis:6379/0` in `.env` and run
+# `docker compose --profile redis up -d`, or set `COMPOSE_PROFILES=redis`):
+#   - redis             Optional acceleration cache           (internal only)
 #
 # Published ports bind to 127.0.0.1 only. Postgres and Redis carry a default
 # credential (postgres/postgres) and no auth at all, so they are NOT published
@@ -77,9 +82,14 @@ services:
     restart: unless-stopped
 
   redis:
+    # Optional opt-in acceleration cache: set `REDIS_URL=redis://redis:6379/0`
+    # in `.env` and start with `docker compose --profile redis up -d` (or set
+    # `COMPOSE_PROFILES=redis`). Durable session bindings, onboard pins,
+    # identity anchors, OAuth state, and provider cooldowns live in PostgreSQL.
     # Redis 8 accepts the existing Redis 7 RDB/AOF data on this named volume.
     # Before the first production rollout, follow the snapshot and restore-drill
     # procedure in docs/operations/cloud-deploy-runbook.md.
+    profiles: ["redis"]
     image: redis:8-alpine
     container_name: unitares-redis
     # No host port by default — no auth at all, internal-network only. See
@@ -193,7 +203,23 @@ services:
       DB_POSTGRES_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres-age:5432/${POSTGRES_DB:-governance}
       DB_BACKEND: postgres
       UNITARES_TOOL_ADVERTISEMENT: ${UNITARES_TOOL_ADVERTISEMENT:-progressive}
-      REDIS_URL: redis://redis:6379/0
+      # Redis is optional opt-in under Compose: set REDIS_URL=redis://redis:6379/0
+      # in .env AND start with `docker compose --profile redis up -d` (or set
+      # COMPOSE_PROFILES=redis). Leaving REDIS_ENABLED empty disables Redis by
+      # default and lets REDIS_URL-only opt-in enable it automatically; explicit
+      # REDIS_ENABLED=0/1 overrides (note: REDIS_ENABLED=1 without REDIS_URL
+      # targets localhost:6379, which is for native/Homebrew host installs, not
+      # inside this container). Durable session bindings, onboard pins, identity
+      # anchors, OAuth state, and provider cooldowns live in PostgreSQL.
+      REDIS_URL: ${REDIS_URL:-}
+      REDIS_ENABLED: ${REDIS_ENABLED:-}
+      REDIS_SENTINEL_HOSTS: ${REDIS_SENTINEL_HOSTS:-}
+      REDIS_SENTINEL_MASTER: ${REDIS_SENTINEL_MASTER:-mymaster}
+      # PostgreSQL session-binding mirror/primary flags default ON when unset/empty.
+      # Set UNITARES_SESSION_MIRROR_APPLY=0 (with REDIS_URL + --profile redis) in
+      # .env for emergency rollback to legacy Redis-first resolution.
+      UNITARES_SESSION_MIRROR_APPLY: ${UNITARES_SESSION_MIRROR_APPLY:-}
+      UNITARES_SESSION_MIRROR_SHADOW: ${UNITARES_SESSION_MIRROR_SHADOW:-}
       # Unified PostgreSQL knowledge graph backend (Apache AGE is retired;
       # UNITARES_KNOWLEDGE_BACKEND=age is accepted as a deprecated alias for
       # postgres). Pure-NumPy all-MiniLM-L6-v2 provides zero-PyTorch semantic
@@ -332,8 +358,6 @@ services:
       - governance-data:/app/data
     depends_on:
       postgres-age:
-        condition: service_healthy
-      redis:
         condition: service_healthy
       lease-plane:
         condition: service_healthy

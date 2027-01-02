@@ -24,9 +24,25 @@ import tempfile
 import uuid
 
 try:
-    from .homebrew_services import Refusal, SERVICES, WRITERS, read_config, run
+    from .homebrew_services import (
+        REQUIRED_SERVICES,
+        Refusal,
+        SERVICES,
+        WRITERS,
+        local_url,
+        read_config,
+        run,
+    )
 except ImportError:  # installed script entrypoint
-    from homebrew_services import Refusal, SERVICES, WRITERS, read_config, run
+    from homebrew_services import (
+        REQUIRED_SERVICES,
+        Refusal,
+        SERVICES,
+        WRITERS,
+        local_url,
+        read_config,
+        run,
+    )
 
 
 STAGES = {'planned', 'role_pending', 'role_created', 'database_pending',
@@ -195,7 +211,54 @@ SELECT json_build_object(
         except (ValueError, TypeError, KeyError) as exc:
             raise Refusal('The connected database is not this Homebrew PostgreSQL 17 cluster with a local administrator.') from exc
 
+    def _redis_opted_in(self) -> bool:
+        """True only when Redis is explicitly opted in via config or environment."""
+        source = (self.state or {}).get('config') or self.env
+        redis_enabled = (source.get('REDIS_ENABLED') or '').strip().lower()
+        if redis_enabled:
+            return redis_enabled not in ('0', 'false', 'no', 'off')
+        return bool(
+            (source.get('REDIS_URL') or '').strip()
+            or (source.get('REDIS_SENTINEL_HOSTS') or '').strip()
+        )
+
+    def _redis_endpoint(self) -> tuple[str, int, int, str | None]:
+        """Validate REDIS_URL via homebrew_services.local_url and parse (host, port, db, password)."""
+        from urllib.parse import unquote
+
+        source = (self.state or {}).get('config') or self.env
+        raw_url = (source.get('REDIS_URL') or '').strip()
+        effective_url = raw_url or 'redis://127.0.0.1:6379/0'
+        # Enforce the exact same local loopback + port 6379 contract that
+        # homebrew_services.configure() enforces, so invalid URLs/ports fail in
+        # preflight() before PostgreSQL role/DB mutation begins.
+        parsed, port = local_url(effective_url, ('redis',), 6379)
+        if parsed.query or parsed.fragment:
+            raise Refusal(
+                'REDIS_URL query/fragment options are not supported for Homebrew provisioning; '
+                'specify the database index in the URL path (e.g. redis://127.0.0.1:6379/0).'
+            )
+        host = parsed.hostname or '127.0.0.1'
+        raw_db = (parsed.path or '').lstrip('/')
+        if not raw_db:
+            db = 0
+        else:
+            try:
+                db = int(raw_db)
+            except ValueError as exc:
+                raise Refusal(f'Invalid REDIS_URL database index: {raw_db!r}') from exc
+            if db < 0:
+                raise Refusal(f'Invalid REDIS_URL database index: {raw_db!r}')
+        password = unquote(parsed.password) if parsed.password is not None else None
+        return (host, port, db, password)
+
     def preflight(self):
+        use_redis = self._redis_opted_in()
+        self.brew.redis_configured = use_redis
+        if use_redis:
+            # Validate REDIS_URL scheme, loopback host, port 6379, and DB index
+            # before mutating any Homebrew or PostgreSQL state.
+            self._redis_endpoint()
         self.brew.check_installation()
         self.brew.check_update_barrier()
         records = self.brew.info()
@@ -206,10 +269,20 @@ SELECT json_build_object(
         if postgres_command != [str(self.brew.prefix / 'opt/postgresql@17/bin/postgres'),
                                 '-D', str(self.brew.prefix / 'var/postgresql@17')]:
             raise Refusal('PostgreSQL has a custom service command; use its own provisioning procedure.')
-        if shlex.split(records['redis'].get('command', '')) != [
-                str(self.brew.prefix / 'opt/redis/bin/redis-server'), str(self.brew.prefix / 'etc/redis.conf')]:
-            raise Refusal('Redis has a custom service command; use its own provisioning procedure.')
-        self.brew.ports = dict(zip(SERVICES, (5432, 6379, 8788, 8767)))
+        redis_record = records.get('redis') if use_redis else None
+        if use_redis and redis_record is None:
+            raise Refusal(
+                'Redis is enabled in configuration, but the Homebrew redis formula is not installed. '
+                'Install redis (`brew install redis`) or unset REDIS_URL / REDIS_ENABLED.'
+            )
+        if redis_record is not None:
+            if shlex.split(redis_record.get('command', '')) != [
+                    str(self.brew.prefix / 'opt/redis/bin/redis-server'), str(self.brew.prefix / 'etc/redis.conf')]:
+                raise Refusal('Redis has a custom service command; use its own provisioning procedure.')
+            _, redis_port, _, _ = self._redis_endpoint()
+            self.brew.ports = dict(zip(SERVICES, (5432, redis_port, 8788, 8767)))
+        else:
+            self.brew.ports = dict(zip(REQUIRED_SERVICES, (5432, 8788, 8767)))
         self.brew.check_ports(records)
         if any(records[name].get('running') or records[name].get('loaded') for name in WRITERS):
             raise Refusal('Stop both native writers before first-run database provisioning.')
@@ -225,17 +298,28 @@ SELECT json_build_object(
                 raise Refusal('Cannot inspect Docker containers. Resolve Docker connectivity before provisioning.')
             if {'postgres-age', 'unitares-postgres-age'} & set(result.stdout.splitlines()):
                 raise Refusal('Docker postgres-age is active; reuse that installation instead of provisioning another.')
-        if records['redis'].get('running'):
+        if redis_record is not None and redis_record.get('running'):
+            _, _, redis_db, _ = self._redis_endpoint()
             size = self.redis('DBSIZE')
             owned = (self.state is not None and size == '1'
                      and self.redis('GET', REDIS_INSTALL_KEY) == self.state['install_id'])
             if size != '0' and not owned:
-                raise Refusal('Redis database 0 is nonempty or unreadable; do not pair existing session state with a fresh database.')
+                raise Refusal(
+                    f'Redis database {redis_db} is nonempty or unreadable; '
+                    'do not pair existing session state with a fresh database.'
+                )
         return records
 
     def redis(self, *args):
-        result = run([str(self.brew.prefix / 'opt/redis/bin/redis-cli'), '-h', '127.0.0.1',
-                      '-p', '6379', '-n', '0', '--raw', *args], env=self.env)
+        host, port, db, password = self._redis_endpoint()
+        env = dict(self.env)
+        if password is not None:
+            env['REDISCLI_AUTH'] = password
+        result = run(
+            [str(self.brew.prefix / 'opt/redis/bin/redis-cli'), '-h', host,
+             '-p', str(port), '-n', str(db), '--raw', *args],
+            env=env,
+        )
         if result.returncode:
             raise Refusal('Cannot inspect the selected Redis database; no existing keys were changed.')
         return result.stdout.strip()
@@ -304,8 +388,11 @@ return 0
         snapshot = self.snapshot() if records['postgresql@17'].get('running') else None
         if not existing and snapshot and (snapshot['role'] or snapshot['database']):
             raise Refusal('The unitares role or database already exists; refusing to adopt partial or foreign state.')
+        use_redis = self._redis_opted_in()
+        redis_record = records.get('redis') if use_redis else None
+        redis_present = redis_record is not None
         if not apply:
-            print('Plan: verify/start Homebrew PostgreSQL 17 and Redis; create a dedicated non-superuser role and database; '
+            print('Plan: verify/start Homebrew PostgreSQL 17 (and optional Redis if opted in); create a dedicated non-superuser role and database; '
                   'bootstrap only this installation; publish private native.env. Writers remain stopped.')
             if snapshot is None:
                 print('Database preflight pending: PostgreSQL is stopped. No changes made.')
@@ -320,7 +407,7 @@ return 0
             self.brew.wait_port('postgresql@17', 60)
             self.preflight()
             snapshot = self.snapshot()
-        if not records['redis'].get('running'):
+        if redis_present and not redis_record.get('running'):
             self.brew.call('services', 'start', 'redis')
             self.brew.wait_port('redis', 60)
             self.preflight()
@@ -330,6 +417,9 @@ return 0
             install_id = str(uuid.uuid4())
             config = self.brew.default_configuration(
                 'postgresql://unitares:' + secrets.token_urlsafe(32) + '@127.0.0.1:5432/unitares')
+            if use_redis:
+                config['REDIS_URL'] = (self.env.get('REDIS_URL') or '').strip() or 'redis://127.0.0.1:6379/0'
+                config['REDIS_ENABLED'] = '1'
             config['UNITARES_INSTALL_ID'] = install_id
             self.state = dict(version=1, install_id=install_id, prefix=str(self.brew.prefix),
                               cluster=snapshot['cluster'], admin=self.admin, source_hash=source_hash,
@@ -343,7 +433,8 @@ return 0
             # A prior filesystem error may have left readable but unsynced
             # intent. Re-establish durability before touching Redis or SQL.
             self.save(self.state['stage'])
-        self.bind_redis()
+        if redis_present:
+            self.bind_redis()
         stage = self.state['stage']
         if stage in ('planned', 'role_pending'):
             if snapshot['database']:
@@ -466,7 +557,8 @@ END $$;
         )
         if probe != '2\n1':
             raise Refusal('Application-role database probe failed; configuration was not published.')
-        self.bind_redis()
+        if redis_present:
+            self.bind_redis()
         if not os.path.lexists(self.brew.config):
             self.brew.write_configuration(self.state['config'])
         elif read_config(self.brew.config) != self.state['config']:

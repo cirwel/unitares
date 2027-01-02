@@ -104,45 +104,146 @@ Reads a JSON summary. What the fields mean:
 
 Why birth-cohort and not a full snapshot: comparing all keys conflates real dropped writes with expiry-race noise (independent Redis/PG TTL clocks) and never converges to 1.0. The cohort window excludes the mid-flight and freshly-reaped tails. Run it a few times across the soak; look for a stable high ratio, not one reading.
 
-## ⚠️ What is NOT yet measured: the keep/drop question
+## Phase 1B keep/drop resolution (2026-12-29 operator decision)
 
-The parity checker answers **"is the mirror faithful enough to read from?"** (the APPLY-flip gate). It does **not** answer the separate **Phase 1B question: is `core.session_bindings` worth keeping at all, vs. a simpler pins-only design?**
+**What was measured vs. what changed:** The shadow soak in Steps 2–4 and a
+standalone Phase 1B pins-only design review were **not** run to completion.
+Under the operator's explicit decision (KG `2026-12-28T07:39:22.587940+00:00`,
+updated `2026-12-29T00:13:07Z`, `operator-decision`: *"(Recommended) Make Redis
+optional opt-in by default and flip UNITARES_SESSION_MIRROR_SHADOW/APPLY
+default-ON without a 24h soak, keeping Redis modules and --profile redis
+available for multi-process opt-in (approve PR #3760)"*), durable runtime state
+moves to PostgreSQL (`core.session_bindings`, `core.onboard_pins`,
+`core.identity_anchors`, `core.oauth_state`, and `core.provider_cooldowns`)
+while retaining the Redis multi-process modules (`redis_client.py`,
+`metadata_cache.py`, `distributed_lock.py`, `rate_limiter.py`) and Compose
+`--profile redis` rather than deleting Redis, so Redis defaults to optional
+opt-in without losing non-keyed session continuity or binding-time fingerprint
+checks (`#802`).
 
-The old proposed metric was *how often would dropping the ephemeral binding mirror
-cause a cold-mint that neither `core.sessions` (PATH 2) nor a live onboard pin would
-have covered?* That counter is not built, and the current keyed-id resolver also
-makes the old question incomplete: a valid keyed id can authenticate without a
-stored binding, while the mirror can still supply its binding-time fingerprint.
+**Revisit trigger:** re-evaluate default-on Redis if multi-process shared-cache
+or cross-worker rate-limit/lock scaling becomes the default deployment shape.
 
-Before proposing additional instrumentation, separate two questions: which legacy
-or transient binding populations need durable continuity, and which callers need
-the existing fallback fingerprint evidence? Evaluate a replacement design against
-both. A low count cannot authorize deleting an identity capability, and parity
-cannot settle either question. Retain the current behavior while an explicit
-identity design review resolves the migration; do not extend soak time as if it
-were progress toward a missing measurement.
+## Step 5 — the read flip (completed)
 
-## Step 5 — the read flip (future PR, gated on the above)
+`UNITARES_SESSION_MIRROR_SHADOW` and `UNITARES_SESSION_MIRROR_APPLY` default
+to ON (`"1"` when unset). Session resolution, onboard pins, identity anchors,
+OAuth state, and provider cooldowns are PostgreSQL-primary; Redis is an optional
+opt-in cache (`REDIS_URL` / `REDIS_SENTINEL_HOSTS` / `REDIS_ENABLED=1`) with
+transitional read-through on clean PostgreSQL miss during rolling upgrades.
 
-Any general read flip needs a separate identity design and implementation review,
-including parity, continuity coverage, fingerprint evidence and expiry behavior.
-`UNITARES_SESSION_MIRROR_APPLY` is not wired to a general resolver read path in the
-inspected source. Preserve the existing keyed-session fingerprint fallback when
-evaluating alternatives. Redis remains part of the intended multi-process system;
-this is a durable-binding migration, not eventual removal of Redis.
+### Upgrading from pre-cutover `UNITARES_SESSION_MIRROR_SHADOW=1`
+
+Deployments that ran best-effort `UNITARES_SESSION_MIRROR_SHADOW=1` (with
+`UNITARES_SESSION_MIRROR_APPLY=0`) prior to this cutover can have stale
+PostgreSQL shadow rows in `core.session_bindings`, `core.onboard_pins`, or
+`core.identity_anchors` that diverged from authoritative Redis (for example via
+historical `unbind`, sliding-TTL, or `mint_guard` differences — including
+unmatched PostgreSQL-only shadow rows left behind when legacy `SessionCache.unbind()`
+deleted a Redis key without deleting its shadow row). By default,
+`scripts/migration/migrate_redis_to_postgres.py` fails closed with exit code `4`
+(rolling back PostgreSQL cleanly and pruning nothing from Redis; generic
+pre-commit connectivity/schema failures exit `3`) when an
+unexpired PostgreSQL shadow row disagrees on owner with Redis **or** exists only
+in PostgreSQL without a matching live Redis key.
+
+To cut over cleanly from a `SHADOW=1` deployment where Redis was authoritative:
+
+- **Compose (`unitares` CLI — recommended):**
+  - *Rolling cutover keeping optional Redis attached (`REDIS_URL` / `REDIS_ENABLED=1`):*
+    `unitares update` performs a one-time PG-primary reconciliation from Redis
+    (without pruning or stopping Redis) and records
+    `session_primary_mode = 'postgres_reconciled'` in `core.runtime_state`
+    (plus a local `pg-primary-reconciled-<project>.stamp` cache) once the
+    upgraded stack starts. If stale pre-cutover `SHADOW=1` rows trigger an
+    exit-4 conflict on that first upgrade, re-run
+    `UNITARES_PREFER_REDIS_MIGRATION=1 unitares update`. Subsequent updates
+    while Redis stays attached skip reconciliation cleanly.
+  - *Later detaching optional Redis after running PG-primary:*
+    remove `REDIS_URL` / `REDIS_ENABLED=1` and run `unitares update`. Because
+    `scripts/unitares` reads the durable PostgreSQL marker (`core.runtime_state`,
+    `session_primary_mode = 'postgres_reconciled'`) rather than relying on a
+    host-local `pg-primary-reconciled-<project>.stamp` file, moving
+    `UNITARES_STATE_DIR` or starting via `docker compose --profile redis up -d`
+    works automatically: the updater passes `--prefer-postgres` (preserving
+    every live PostgreSQL binding/pin/anchor untouched while importing any
+    remaining Redis-only keys), prunes Redis in Phase 2, stops the retired
+    `redis` container, and writes `redis-retired-<project>.stamp`. An
+    `UNITARES_SESSION_MIRROR_APPLY=0` rollback clears the `core.runtime_state`
+    marker so returning to PG-primary re-reconciles. If a host was already
+    running PostgreSQL as primary without that database marker, run
+    `UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update` (never
+    `UNITARES_PREFER_REDIS_MIGRATION=1`, which treats Redis as authoritative).
+  - *Direct one-shot upgrade straight to detached Redis from pre-cutover `SHADOW=1`:*
+    if exit-4 conflict triggers, run
+    `UNITARES_PREFER_REDIS_MIGRATION=1 unitares update`. The updater stops
+    writers, passes `--prefer-redis` during Phase 1 (overwriting conflicting
+    shadow rows and pruning unmatched PostgreSQL-only shadow rows in
+    `core.session_bindings` / `core.onboard_pins`), starts the upgraded stack,
+    prunes migrated Redis keys in Phase 2, stops the retired `redis` container,
+    and records `session_primary_mode = 'postgres_reconciled'` in
+    `core.runtime_state` alongside `redis-retired-<project>.stamp` so future
+    `unitares update` runs skip legacy migration cleanly.
+- **Raw manual `docker compose` or native / Homebrew installs:**
+  1. Stop all UNITARES writers (`governance-mcp` and `lease-plane` / LaunchAgent /
+     `brew services stop unitares`, plus `unitares-lease-plane` if running) while
+     keeping PostgreSQL and Redis running.
+  2. Run the migration **once** (before Redis keys are deleted) with the flag
+     matching which store was authoritative:
+     - `--prefer-redis --delete-migrated` **only** when upgrading from
+       pre-cutover Redis-primary (`SHADOW=1`, `APPLY=0`) so conflicting shadow
+       rows are overwritten and unmatched PG-only shadow rows are pruned;
+     - `--prefer-postgres --delete-migrated` when detaching optional Redis from
+       a host already running PostgreSQL as primary (`APPLY=1`) so all live
+       PostgreSQL rows are preserved untouched while remaining Redis-only keys
+       are imported and pruned:
+     - Compose (raw):
+       `docker compose run --rm --no-deps -T -v "$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro" governance-mcp python /tmp/migrate_redis_to_postgres.py --redis-url redis://redis:6379/0 --prefer-redis --delete-migrated`
+       (substitute `--prefer-postgres` if PostgreSQL was already primary)
+     - Native / Homebrew:
+       `python3 scripts/migration/migrate_redis_to_postgres.py --prefer-redis --delete-migrated`
+       (substitute `--prefer-postgres` if PostgreSQL was already primary)
+  3. On raw Compose, stop and remove the retired `redis` container
+     (`docker compose --profile redis stop redis && docker compose --profile redis rm -f redis`)
+     and remove the emptied `redis-data` named volume (check the exact name via
+     `docker volume ls --filter name=redis-data`, then run
+     `docker volume rm <project>_redis-data`). `scripts/unitares` intentionally
+     fails closed on `start`/`update` whenever an unretired `redis-data` volume
+     remains without a `redis-retired` stamp, and removing the retired container
+     and volume prevents a later `unitares update` from re-scanning now-empty
+     Redis against the newly authoritative PostgreSQL rows. **Never** run
+     `--prefer-redis` a second time after `--delete-migrated` has emptied Redis.
+  4. Start the upgraded PostgreSQL-primary server.
 
 ## Rollback
 
-Setting `UNITARES_SESSION_MIRROR_SHADOW=0` stops the flag-controlled binding and
-pin dual-writes after the configuration is applied; it does **not** turn off the
-fingerprint reader or attested fingerprint refresh, nor remove existing rows. As rows expire, the reader may lose fallback
-evidence. This is therefore not a proven behavior-neutral rollback. Plan any flag
-change as an identity change with its existing review requirements; do not execute
-the historical disable procedure merely to reduce shadow count.
+Emergency rollback off PostgreSQL-primary sessions requires setting **both**
+`UNITARES_SESSION_MIRROR_APPLY=0` **and** enabling Redis (`REDIS_ENABLED=1` or
+`REDIS_URL`) **before** setting `UNITARES_SESSION_MIRROR_SHADOW=0` (which
+disables PG binding/pin/anchor writes). Do not set
+`UNITARES_SESSION_MIRROR_SHADOW=0` alone while `UNITARES_SESSION_MIRROR_APPLY=1`
+— that leaves session continuity misconfigured (`degraded-postgres`: PG reads
+without PG writes). Plan any flag change as an identity change with its
+existing review requirements.
+
+Rollback limitations to expect:
+- **No PostgreSQL-to-Redis backfill:** Rolling back to
+  `UNITARES_SESSION_MIRROR_APPLY=0` + Redis resolves Redis -> `core.sessions`,
+  so any `persist=False` lazy sessions, onboard pins, or identity anchors
+  created while Redis was disabled will not resolve after rollback. Persisted
+  `core.sessions` identities still resolve, and lazy clients re-onboard cleanly.
+- **Re-reconciliation on return to `APPLY=1`:** Running with
+  `UNITARES_SESSION_MIRROR_APPLY=0` automatically clears `core.runtime_state`
+  (`session_primary_mode`) and host stamps so returning to `APPLY=1` triggers
+  re-reconciliation. Any PostgreSQL-only rows left over from before rollback
+  surface as `pg_only_shadow` (exit `4`) and require explicit `--prefer-redis`
+  (`UNITARES_PREFER_REDIS_MIGRATION=1`) or `--prefer-postgres`
+  (`UNITARES_PREFER_POSTGRES_MIGRATION=1`) depending on which store should win.
 
 ## Invariant
 
-Redis and the existing persistent identity/session paths retain their current
-roles. The binding mirror already contributes fallback fingerprint evidence;
-the generic APPLY migration is separate. This review changes documentation only,
-not identity resolution, either mirror flag, or data retention.
+PostgreSQL is the durable primary store for identities, session bindings,
+onboard pins, identity anchors, OAuth state, and provider cooldowns. Ephemeral
+sticky transport bindings (`transport_binding:*`) remain Redis-only when Redis
+is enabled (falling back to cold resolution across restarts when Redis is
+disabled). Redis is optional and never required for durable session continuity.

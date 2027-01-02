@@ -338,18 +338,30 @@ def test_reader_recovery_never_claims_schema_auto_creation() -> None:
     )
 
 
-def test_operator_surfaces_do_not_demote_redis_to_optional_cache() -> None:
+def test_operator_surfaces_reflect_postgres_primary_optional_redis() -> None:
+    """After PR #3760 (PG-primary sessions & optional Redis), operator surfaces
+    must not claim Redis is required or the de-facto primary session store."""
     surfaces = [
         "docs/manual/06-operating.md",
         "docs/operations/database_architecture.md",
         "requirements/full.txt",
         "src/services/runtime_queries.py",
     ]
-    stale = ("Redis (optional)", "Redis optional cache", "session cache only")
+    stale = (
+        "de-facto primary session store",
+        "Redis runtime continuity support (required in production",
+        "Redis is not optional",
+    )
     for relative in surfaces:
         content = _read(relative)
         for phrase in stale:
             assert phrase not in content, f"{relative} contains stale phrase {phrase!r}"
+    for doc in (
+        "docs/manual/06-operating.md",
+        "docs/UNIFIED_ARCHITECTURE.md",
+        "docs/operations/database_architecture.md",
+    ):
+        assert "optional" in _read(doc).lower(), f"{doc} must describe Redis as optional"
 
 
 def _advertised_sdk_versions() -> dict[str, str]:

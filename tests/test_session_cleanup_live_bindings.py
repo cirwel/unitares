@@ -169,6 +169,7 @@ async def test_cleanup_pass_reaps_all_durable_state_tables(wire):
         "DELETE FROM core.onboard_pins WHERE expires_at < now()",
         "DELETE FROM core.oauth_state WHERE expires_at < now()",
         "DELETE FROM core.provider_cooldowns WHERE expires_at < now()",
+        "DELETE FROM core.identity_anchors WHERE expires_at < now()",
     ]
 
 

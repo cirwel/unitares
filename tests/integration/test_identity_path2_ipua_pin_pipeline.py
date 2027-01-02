@@ -38,6 +38,11 @@ import pytest
 from tests.helpers import parse_result
 
 
+@pytest.fixture(autouse=True)
+def _enable_redis_stub(monkeypatch):
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+
+
 # --- Pipeline fixture data --------------------------------------------------
 
 PINNED_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

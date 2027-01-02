@@ -1,14 +1,6 @@
-"""The continuity health surface must not overstate PostgreSQL's role.
-
-`health_check` reported "PostgreSQL as the durable source of truth" for session
-continuity while ~81% of live sessions existed only in Redis (measured
-2026-08-02: 1,038 Redis `session:*` keys vs 193 `core.sessions` rows). An
-operator reading that would conclude a Redis loss was survivable. It is not —
-losing Redis loses the live bindings, which is exactly what the 2026-07-09
-broker cutover demonstrated when a stale Redis binding left Lumen
-governance-dark for 10.5 hours.
-
-These tests pin the honest shape so the claim cannot silently come back.
+"""The continuity health surface must accurately reflect which store owns
+live session bindings under both the default PostgreSQL-primary posture and the
+explicit UNITARES_SESSION_MIRROR_APPLY=0 rollback posture.
 """
 
 import sys
@@ -22,43 +14,75 @@ from src.services.identity_continuity import (  # noqa: E402
 )
 
 
-def test_redis_mode_does_not_claim_postgres_owns_session_bindings():
+def test_postgres_primary_default_reports_postgres_truth_without_redis(monkeypatch):
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    status = get_identity_continuity_status(redis_present=False)
+    assert status["mode"] == "postgres"
+    assert status["status"] == "healthy"
+    assert status["identity_source_of_truth"] == "postgres"
+    assert status["session_binding_source_of_truth"] == "postgres"
+    assert "core.session_bindings" in status["session_binding_backend"]
+    assert status["degraded_capabilities"] == []
+    assert "degraded-local" not in status["note"].lower()
+    assert "lost on restart" not in status["note"].lower()
+
+
+def test_postgres_primary_default_notes_optional_redis_when_present(monkeypatch):
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
     status = get_identity_continuity_status(redis_present=True, redis_operational=True)
+    assert status["mode"] == "postgres"
+    assert status["session_binding_source_of_truth"] == "postgres"
+    assert "optional redis cache" in status["session_binding_backend"]
+    assert status["degraded_capabilities"] == []
+
+
+def test_rollback_redis_mode_does_not_claim_postgres_owns_session_bindings(monkeypatch):
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    status = get_identity_continuity_status(redis_present=True, redis_operational=True)
+    assert status["mode"] == "redis"
     assert status["session_binding_source_of_truth"] == "redis"
     assert status["identity_source_of_truth"] == "postgres"
-    # The flat field is forwarded into lite health payloads, so it carries the
-    # split rather than the old bare "postgres".
     assert status["source_of_truth"] != "postgres"
     assert "redis" in status["source_of_truth"].lower()
 
 
-def test_redis_mode_note_states_the_loss_consequence():
+def test_rollback_redis_mode_note_states_the_loss_consequence(monkeypatch):
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
     note = get_identity_continuity_status(redis_present=True, redis_operational=True)["note"]
     lowered = note.lower()
     assert "authoritative" in lowered
     assert "only in redis" in lowered
-    # The specific false claim that motivated this test.
     assert "postgresql as the durable source of truth" not in lowered
 
 
-def test_degraded_local_names_the_volatile_binding_store():
+def test_rollback_degraded_local_names_the_volatile_binding_store(monkeypatch):
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
     status = get_identity_continuity_status(redis_present=False)
+    assert status["mode"] == "degraded-local"
     assert status["session_binding_source_of_truth"] == "in-memory"
     assert status["identity_source_of_truth"] == "postgres"
 
 
-def test_startup_message_separates_identity_from_binding():
+def test_startup_message_separates_identity_from_binding(monkeypatch):
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
     msg = format_identity_continuity_startup_message(
-        get_identity_continuity_status(redis_present=True, redis_operational=True)
+        get_identity_continuity_status(redis_present=False)
     )
     assert "identities durable in PostgreSQL" in msg
-    assert "redis" in msg.lower()
-    assert "PostgreSQL remains the durable source of truth" not in msg
+    assert "live session bindings authoritative in postgres" in msg
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    rollback_msg = format_identity_continuity_startup_message(
+        get_identity_continuity_status(redis_present=True, redis_operational=True)
+    )
+    assert "identities durable in PostgreSQL" in rollback_msg
+    assert "redis" in rollback_msg.lower()
 
 
-def test_lite_forwarded_keys_still_present():
+def test_lite_forwarded_keys_still_present(monkeypatch):
     """admin/handlers.py and runtime_queries.py copy this fixed key set into the
     lite payload; dropping one would silently empty a field the dashboard reads."""
-    status = get_identity_continuity_status(redis_present=True, redis_operational=True)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    status = get_identity_continuity_status(redis_present=False)
     for key in ("mode", "redis_present", "source_of_truth", "session_binding_backend"):
         assert key in status, f"lite-forwarded key {key} disappeared"

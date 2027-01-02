@@ -8,7 +8,9 @@ Leaf module — no imports from stateful identity_* sub-modules. The pure
 from __future__ import annotations
 
 from typing import Optional, Dict, Any
+from datetime import datetime
 import asyncio
+import inspect
 import os
 import hashlib
 import base64
@@ -25,10 +27,38 @@ logger = get_logger(__name__)
 
 _S1_DEPRECATION_SUNSET = "2026-Q4"  # operator-set placeholder; see s1 doc §11
 _PIN_TTL = 1800  # 30 minutes — refresh on use
-# Tight budget — anyio task group can block awaited Redis calls; degrade to
-# cold-miss instead of hanging the MCP request pipeline. See CLAUDE.md
-# "anyio-asyncio Conflict" and _load_binding_from_redis for the canonical pattern.
+# Tight dispatch-path read budget — anyio task group or saturated DB pool must
+# degrade to cold-miss rather than stalling the MCP request pipeline. See
+# CLAUDE.md "anyio-asyncio Conflict" and _load_binding_from_redis.
 _PIN_REDIS_TIMEOUT = 0.5
+_ONBOARD_PIN_PG_READ_TIMEOUT = 0.5
+_ONBOARD_PIN_PG_WRITE_TIMEOUT = 2.0
+_PIN_PG_TIMEOUT = _ONBOARD_PIN_PG_WRITE_TIMEOUT
+
+
+def _session_redis_enabled() -> bool:
+    """Whether optional Redis caching is configured and enabled."""
+    try:
+        from src.cache.redis_client import is_redis_enabled
+        return bool(is_redis_enabled())
+    except Exception:
+        return False
+
+
+def _session_pg_shadow_enabled() -> bool:
+    try:
+        from config.governance_config import session_mirror_shadow_enabled
+        return bool(session_mirror_shadow_enabled())
+    except Exception:
+        return True
+
+
+def _session_pg_apply_enabled() -> bool:
+    try:
+        from config.governance_config import session_mirror_apply_enabled
+        return bool(session_mirror_apply_enabled())
+    except Exception:
+        return True
 # S1-a (2026-04-24): shrunk from 30 days to 1 hour as part of continuity_token
 # retirement-via-narrowing.
 # TTL-only is not process-instance binding; this is honestly "performative, narrowed".
@@ -1028,9 +1058,9 @@ async def _shadow_pin_observe(
 
     No TTL refresh, never alters resolution. Reuses the same candidate
     construction as PATH 7 so the lookup probes exactly the keys the live
-    path would have probed. Bound by the same 500ms Redis timeout; on
-    failure or absence of fingerprint signal, the contextvars stay at
-    their defaults.
+    path would have probed. Checks PostgreSQL core.onboard_pins first when
+    session_mirror_apply_enabled() is True, falling through to legacy Redis
+    only on clean PG miss when is_redis_enabled() is True.
     """
     if not signals or not signals.ip_ua_fingerprint:
         return
@@ -1048,28 +1078,110 @@ async def _shadow_pin_observe(
     )
     if not candidates:
         return
+    from ..context import set_shadow_pin_observation
+
+    loop = asyncio.get_running_loop()
+    budget_deadline = loop.time() + _ONBOARD_PIN_PG_READ_TIMEOUT
+
+    if _session_pg_apply_enabled():
+        pg_ok = True
+        try:
+            pg_obs = await asyncio.wait_for(
+                _shadow_pin_observe_pg(candidates, resolved_key),
+                timeout=max(0.05, budget_deadline - loop.time()),
+            )
+            if pg_obs is not None:
+                present, match, age = pg_obs
+                set_shadow_pin_observation(
+                    present=present, match=match, age_seconds=age
+                )
+                return
+        except asyncio.TimeoutError:
+            pg_ok = False
+            logger.debug("[SHADOW_PIN] PG observation lookup timed out")
+        except Exception as e:  # noqa: BLE001 — best-effort observation
+            pg_ok = False
+            logger.debug(f"[SHADOW_PIN] PG observation lookup failed: {e}")
+        if not pg_ok:
+            return
+        if not _session_redis_enabled():
+            set_shadow_pin_observation(present=False, match=False, age_seconds=None)
+            return
+
+    if not _session_redis_enabled():
+        return
+    remaining = budget_deadline - loop.time()
+    if remaining <= 0.02:
+        logger.debug("[SHADOW_PIN] observation wall budget exhausted before Redis fallback")
+        return
     try:
-        await asyncio.wait_for(
+        redis_obs = await asyncio.wait_for(
             _shadow_pin_observe_inner(candidates, resolved_key),
-            timeout=_PIN_REDIS_TIMEOUT,
+            timeout=min(_PIN_REDIS_TIMEOUT, remaining),
         )
+        if redis_obs is not None:
+            present, match, age = redis_obs
+            set_shadow_pin_observation(
+                present=present, match=match, age_seconds=age
+            )
     except asyncio.TimeoutError:
         logger.debug("[SHADOW_PIN] observation lookup timed out")
     except Exception as e:  # noqa: BLE001 — best-effort observation
         logger.debug(f"[SHADOW_PIN] observation lookup failed: {e}")
 
 
+async def _shadow_pin_observe_pg(
+    candidates: list,
+    resolved_key: str,
+) -> Optional[tuple[bool, bool, Optional[int]]]:
+    """Probe core.onboard_pins for shadow observation.
+
+    Returns ``(present, match, age_seconds)`` on hit, else ``None``. ContextVar
+    writes happen in the caller (outside ``asyncio.wait_for``'s child Task).
+    """
+    from src.db import get_db
+
+    db = get_db()
+    lookup_fn = getattr(db, "lookup_onboard_pin_record_pg", None)
+    if not callable(lookup_fn):
+        return None
+    for fp in candidates:
+        res = lookup_fn(fp, refresh_ttl=False)
+        rec = await res if inspect.isawaitable(res) else res
+        if not (isinstance(rec, dict) and rec.get("client_session_id")):
+            continue
+        pinned_session_id = rec.get("client_session_id")
+        expires_at = rec.get("expires_at")
+        age: Optional[int] = None
+        if isinstance(expires_at, datetime):
+            now_dt = (
+                datetime.now(expires_at.tzinfo)
+                if getattr(expires_at, "tzinfo", None) is not None
+                else datetime.now()
+            )
+            ttl_remaining = int((expires_at - now_dt).total_seconds())
+            if ttl_remaining > 0:
+                age = max(0, _PIN_TTL - ttl_remaining)
+        return (True, pinned_session_id == resolved_key, age)
+    return None
+
+
 async def _shadow_pin_observe_inner(
     candidates: list,
     resolved_key: str,
-) -> None:
+) -> Optional[tuple[bool, bool, Optional[int]]]:
+    """Probe legacy Redis onboard pins for shadow observation.
+
+    Returns ``(present, match, age_seconds)`` (or ``None`` when Redis is
+    unavailable). ContextVar writes happen in the caller outside
+    ``asyncio.wait_for``.
+    """
     from src.cache.redis_client import get_redis
-    from ..context import set_shadow_pin_observation
     import json as _json
 
     raw = await get_redis()
     if not raw:
-        return
+        return None
     for fp in candidates:
         pin_key = f"recent_onboard:{fp}"
         pin_data = await raw.get(pin_key)
@@ -1084,13 +1196,8 @@ async def _shadow_pin_observe_inner(
         age: Optional[int] = None
         if isinstance(ttl_remaining, int) and ttl_remaining > 0:
             age = max(0, _PIN_TTL - ttl_remaining)
-        set_shadow_pin_observation(
-            present=True,
-            match=(pinned_session_id == resolved_key),
-            age_seconds=age,
-        )
-        return
-    set_shadow_pin_observation(present=False, match=False, age_seconds=None)
+        return (True, pinned_session_id == resolved_key, age)
+    return (False, False, None)
 
 
 async def _derive_session_key_impl(
@@ -1461,38 +1568,41 @@ async def lookup_onboard_pin(base_fingerprint: str, *, refresh_ttl: bool = True)
     """Look up a pinned client_session_id from a recent onboard.
 
     Shared by REST path (_extract_client_session_id) and MCP dispatcher
-    (dispatch_tool) to eliminate duplication and divergence risk.
-
-    Args:
-        base_fingerprint: Output of _extract_base_fingerprint() or ua_hash_from_header(),
-                          e.g. "ua:d20c2f"
-        refresh_ttl: Whether to extend the pin's TTL on successful lookup (default True)
-
-    Returns: The pinned client_session_id, or None.
+    (dispatch_tool) to eliminate duplication and divergence risk. Reads
+    PostgreSQL core.onboard_pins first when session_mirror_apply_enabled() is
+    True, with transitional Redis read-through only on clean PG miss when
+    is_redis_enabled() is True.
     """
-    if not base_fingerprint:
-        return None
-    try:
-        return await asyncio.wait_for(
-            _lookup_onboard_pin_inner(base_fingerprint, refresh_ttl=refresh_ttl),
-            timeout=_PIN_REDIS_TIMEOUT,
-        )
-    except asyncio.TimeoutError:
-        logger.warning(
-            f"[ONBOARD_PIN] Lookup timed out after {_PIN_REDIS_TIMEOUT}s "
-            "— falling back to cold path"
-        )
-        return None
-    except Exception as e:
-        logger.debug(f"[ONBOARD_PIN] Pin lookup failed: {e}")
-        return None
-
-
-async def _lookup_onboard_pin_inner(base_fingerprint: str, *, refresh_ttl: bool) -> Optional[str]:
-    record = await _lookup_onboard_pin_record_inner(base_fingerprint, refresh_ttl=refresh_ttl)
+    record = await lookup_onboard_pin_record(base_fingerprint, refresh_ttl=refresh_ttl)
     if not record:
         return None
     return record.get("client_session_id")
+
+
+async def _lookup_onboard_pin_inner(base_fingerprint: str, *, refresh_ttl: bool) -> Optional[str]:
+    record = await asyncio.wait_for(
+        _lookup_onboard_pin_record_inner(base_fingerprint, refresh_ttl=refresh_ttl),
+        timeout=_PIN_REDIS_TIMEOUT,
+    )
+    if not record:
+        return None
+    return record.get("client_session_id")
+
+
+async def _lookup_onboard_pin_record_pg(
+    base_fingerprint: str, *, refresh_ttl: bool
+) -> Optional[Dict[str, Any]]:
+    from src.db import get_db
+
+    db = get_db()
+    lookup_fn = getattr(db, "lookup_onboard_pin_record_pg", None)
+    if not callable(lookup_fn):
+        return None
+    res = lookup_fn(base_fingerprint, refresh_ttl=refresh_ttl, ttl_seconds=_PIN_TTL)
+    rec = await res if inspect.isawaitable(res) else res
+    if isinstance(rec, dict) and rec.get("client_session_id"):
+        return rec
+    return None
 
 
 async def _lookup_onboard_pin_record_inner(
@@ -1521,17 +1631,34 @@ async def lookup_onboard_pin_record(
 ) -> Optional[Dict[str, Any]]:
     """Look up the FULL pin payload (``agent_uuid`` + ``client_session_id``).
 
-    `lookup_onboard_pin` returns only the pinned client_session_id because that
-    is what session-key derivation (step 7) needs. The pin payload also carries
-    the ``agent_uuid`` that was onboarded under that fingerprint, and the
-    pre-mint recovery ladder (`resolution.recover_identity_before_mint`) needs
-    it: when the pinned session id no longer has a live session row, the pinned
-    UUID is still a legitimate resume target and beats minting a phantom.
-
-    Defaults to ``refresh_ttl=False`` — a recovery probe should observe the pin,
-    not keep it alive.
+    Reads PostgreSQL ``core.onboard_pins`` first when
+    ``session_mirror_apply_enabled()`` is True; falls through to legacy Redis
+    ONLY on clean PG miss when ``is_redis_enabled()`` is True (never on PG
+    error/timeout). Defaults to ``refresh_ttl=False``.
     """
     if not base_fingerprint:
+        return None
+    if _session_pg_apply_enabled():
+        pg_ok = True
+        try:
+            pg_rec = await asyncio.wait_for(
+                _lookup_onboard_pin_record_pg(base_fingerprint, refresh_ttl=refresh_ttl),
+                timeout=_ONBOARD_PIN_PG_READ_TIMEOUT,
+            )
+            if pg_rec:
+                return pg_rec
+        except asyncio.TimeoutError:
+            pg_ok = False
+            logger.warning(
+                f"[ONBOARD_PIN] PG lookup timed out after {_ONBOARD_PIN_PG_READ_TIMEOUT}s"
+            )
+        except Exception as e:
+            pg_ok = False
+            logger.debug(f"[ONBOARD_PIN] PG pin lookup failed: {e}")
+        if not pg_ok or not _session_redis_enabled():
+            return None
+
+    if not _session_redis_enabled():
         return None
     try:
         return await asyncio.wait_for(
@@ -1606,9 +1733,12 @@ async def set_identity_anchor(
 ) -> bool:
     """Record `fingerprint -> agent_uuid` for pre-mint recovery. Best-effort.
 
-    Uses the same scoped-candidate construction as the onboard pin so recovery
-    probes exactly the keys a legitimate caller would land on, and so the
-    cross-model/cross-client bleed protections apply identically.
+    Writes to PostgreSQL ``core.identity_anchors`` first when
+    ``session_mirror_shadow_enabled()`` is True (default ON), and mirrors to
+    Redis only when ``is_redis_enabled()`` is True. Uses the same scoped-
+    candidate construction as the onboard pin so recovery probes exactly the
+    keys a legitimate caller would land on, and so the cross-model/cross-client
+    bleed protections apply identically.
     """
     ttl = identity_anchor_ttl()
     if not base_fingerprint or not agent_uuid or ttl <= 0:
@@ -1625,19 +1755,67 @@ async def set_identity_anchor(
     )
     if not candidates:
         return False
-    try:
-        return await asyncio.wait_for(
-            _set_identity_anchor_inner(
-                candidates, agent_uuid, session_key, client_session_id, ttl
-            ),
-            timeout=_PIN_REDIS_TIMEOUT,
-        )
-    except asyncio.TimeoutError:
-        logger.debug("[IDENTITY_ANCHOR] write timed out — skipped")
+
+    pg_ok = False
+    if _session_pg_shadow_enabled():
+        try:
+            pg_ok = await asyncio.wait_for(
+                _set_identity_anchor_pg(
+                    candidates, agent_uuid, session_key, client_session_id, ttl
+                ),
+                timeout=_PIN_PG_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            logger.debug("[IDENTITY_ANCHOR] PG write timed out — skipped")
+        except Exception as e:
+            logger.debug(f"[IDENTITY_ANCHOR] PG write skipped: {e}")
+
+    redis_ok = False
+    if _session_redis_enabled():
+        try:
+            redis_ok = await asyncio.wait_for(
+                _set_identity_anchor_inner(
+                    candidates, agent_uuid, session_key, client_session_id, ttl
+                ),
+                timeout=_PIN_REDIS_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            logger.debug("[IDENTITY_ANCHOR] Redis write timed out — skipped")
+        except Exception as e:
+            logger.debug(f"[IDENTITY_ANCHOR] Redis write skipped: {e}")
+
+    return bool(pg_ok or redis_ok)
+
+
+async def _set_identity_anchor_pg(
+    candidates: list,
+    agent_uuid: str,
+    session_key: str,
+    client_session_id: Optional[str],
+    ttl: int,
+) -> bool:
+    from src.db import get_db
+
+    db = get_db()
+    set_fn = getattr(db, "set_identity_anchor_pg", None)
+    if not callable(set_fn):
         return False
-    except Exception as e:
-        logger.debug(f"[IDENTITY_ANCHOR] write skipped: {e}")
-        return False
+    wrote_any = False
+    for fp in candidates:
+        try:
+            raw_res = set_fn(
+                fp,
+                agent_uuid,
+                session_key,
+                client_session_id=client_session_id,
+                ttl_seconds=ttl,
+            )
+            res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+            if res is True:
+                wrote_any = True
+        except Exception as e:
+            logger.debug(f"[IDENTITY_ANCHOR] PG write skipped for candidate: {e}")
+    return wrote_any
 
 
 async def _set_identity_anchor_inner(
@@ -1662,9 +1840,51 @@ async def _set_identity_anchor_inner(
     return True
 
 
+async def _lookup_identity_anchor_pg(base_fingerprint: str) -> Optional[Dict[str, Any]]:
+    from src.db import get_db
+
+    db = get_db()
+    lookup_fn = getattr(db, "lookup_identity_anchor_pg", None)
+    if not callable(lookup_fn):
+        return None
+    raw_rec = lookup_fn(base_fingerprint)
+    rec = await raw_rec if inspect.isawaitable(raw_rec) else raw_rec
+    if isinstance(rec, dict) and rec.get("agent_uuid"):
+        return rec
+    return None
+
+
 async def lookup_identity_anchor(base_fingerprint: str) -> Optional[Dict[str, Any]]:
-    """Return the anchored identity record for a fingerprint, or None."""
+    """Return the anchored identity record for a fingerprint, or None.
+
+    Reads PostgreSQL ``core.identity_anchors`` first when
+    ``session_mirror_apply_enabled()`` is True; falls through to legacy Redis
+    ONLY on clean PG miss when ``is_redis_enabled()`` is True (never on PG
+    error/timeout). Zero Redis calls when Redis is disabled.
+    """
     if not base_fingerprint:
+        return None
+    if _session_pg_apply_enabled():
+        pg_ok = True
+        try:
+            pg_rec = await asyncio.wait_for(
+                _lookup_identity_anchor_pg(base_fingerprint),
+                timeout=_ONBOARD_PIN_PG_READ_TIMEOUT,
+            )
+            if pg_rec:
+                return pg_rec
+        except asyncio.TimeoutError:
+            pg_ok = False
+            logger.warning(
+                f"[IDENTITY_ANCHOR] PG lookup timed out after {_ONBOARD_PIN_PG_READ_TIMEOUT}s"
+            )
+        except Exception as e:
+            pg_ok = False
+            logger.debug(f"[IDENTITY_ANCHOR] PG lookup failed: {e}")
+        if not pg_ok or not _session_redis_enabled():
+            return None
+
+    if not _session_redis_enabled():
         return None
     try:
         return await asyncio.wait_for(
@@ -1733,17 +1953,10 @@ async def set_onboard_pin(
 ) -> bool:
     """Set a pin mapping a transport fingerprint to an onboarded agent.
 
-    Called by handle_onboard_v2() after successful onboard.
-
-    Args:
-        base_fingerprint: Output of _extract_base_fingerprint(), e.g. "ua:d20c2f"
-        agent_uuid: The newly onboarded agent's UUID
-        client_session_id: The stable session ID to inject on subsequent calls
-        if_absent: Write each candidate pin only when no pin exists for it
-            (Redis SET NX). Used for dispatched-child onboards
-            (DISPATCHED_CHILD_PIN_NX_SPAWN_REASONS) so a spawned helper never
-            displaces the live driver's pin; on a fingerprint with no
-            standing pin the subagent may still claim it.
+    Called by handle_onboard_v2() after successful onboard. Writes to
+    PostgreSQL ``core.onboard_pins`` first when ``session_mirror_shadow_enabled()``
+    is True (default ON, preserving atomic NX semantics for dispatched children),
+    and mirrors to Redis ONLY when ``is_redis_enabled()`` is True.
 
     Returns: True if the pin was set successfully (with ``if_absent``,
     True when at least one candidate slot was claimed).
@@ -1751,97 +1964,7 @@ async def set_onboard_pin(
     if not base_fingerprint:
         logger.debug("[ONBOARD_PIN] No fingerprint — skip pin-set")
         return False
-    try:
-        result = await asyncio.wait_for(
-            _set_onboard_pin_inner(
-                base_fingerprint,
-                agent_uuid,
-                client_session_id,
-                client_hint=client_hint,
-                model_type=model_type,
-                user_agent=user_agent,
-                if_absent=if_absent,
-                extra_candidates=extra_candidates,
-            ),
-            timeout=_PIN_REDIS_TIMEOUT,
-        )
-    except asyncio.TimeoutError:
-        logger.warning(
-            f"[ONBOARD_PIN] Pin-set timed out after {_PIN_REDIS_TIMEOUT}s "
-            "— onboard proceeds, future requests skip pin"
-        )
-        result = False
-    except Exception as e:
-        logger.warning(f"[ONBOARD_PIN] Could not set pin: {e}")
-        result = False
 
-    # Redis-retirement Phase 1A: dual-write the pins into the PostgreSQL mirror
-    # (core.onboard_pins) when the shadow flag is on. Best-effort/behavior-neutral
-    # — Redis stays authoritative, nothing reads the PG pins yet, failures are
-    # swallowed. Deliberately OUTSIDE the Redis _PIN_REDIS_TIMEOUT budget (so a
-    # slow PG write can't make a successful Redis pin report timed-out) and
-    # independent of Redis availability (so the mirror is populated even when
-    # Redis is down). Bounded by its own timeout. The Redis pin result is
-    # returned regardless of the mirror outcome.
-    try:
-        from config.governance_config import session_mirror_shadow_enabled
-        _mirror_on = session_mirror_shadow_enabled()
-    except Exception:
-        _mirror_on = False
-    if _mirror_on:
-        candidates = _build_pin_fingerprint_candidates(
-            base_fingerprint,
-            client_hint=client_hint,
-            model_type=model_type,
-            user_agent=user_agent,
-            include_unscoped_fallback=(
-                base_fingerprint.startswith("oauth:")
-                or not bool(client_hint or model_type)
-            ),
-        )
-        if extra_candidates:
-            prefix = f"{base_fingerprint}|"
-            seen = set(candidates)
-            for item in extra_candidates:
-                if (
-                    isinstance(item, str)
-                    and (item == base_fingerprint or item.startswith(prefix))
-                    and item not in seen
-                ):
-                    seen.add(item)
-                    candidates.append(item)
-        if candidates:
-            try:
-                await asyncio.wait_for(
-                    _shadow_mirror_onboard_pins(
-                        candidates, agent_uuid, client_session_id, if_absent=if_absent,
-                    ),
-                    timeout=_PIN_REDIS_TIMEOUT,
-                )
-            except asyncio.TimeoutError:
-                logger.debug("[ONBOARD_PIN] shadow mirror timed out — skipped")
-            except Exception as e:
-                logger.debug(f"[ONBOARD_PIN] shadow mirror skipped: {e}")
-    return result
-
-
-async def _set_onboard_pin_inner(
-    base_fingerprint: str,
-    agent_uuid: str,
-    client_session_id: str,
-    *,
-    client_hint: Optional[str] = None,
-    model_type: Optional[str] = None,
-    user_agent: Optional[str] = None,
-    if_absent: bool = False,
-    extra_candidates: Optional[list[str]] = None,
-) -> bool:
-    from src.cache.redis_client import get_redis
-    import json as _json
-    raw_redis = await get_redis()
-    if not raw_redis:
-        logger.warning("[ONBOARD_PIN] Redis not available for pin-setting")
-        return False
     candidates = _build_pin_fingerprint_candidates(
         base_fingerprint,
         client_hint=client_hint,
@@ -1864,6 +1987,266 @@ async def _set_onboard_pin_inner(
                 seen.add(item)
                 candidates.append(item)
     if not candidates:
+        return False
+
+    # Rolling-upgrade NX guard: when if_absent=True and optional Redis is
+    # enabled, inspect existing Redis onboard pins BEFORE writing PostgreSQL.
+    # Otherwise a pre-cutover Redis-only driver pin would be displaced once the
+    # child writes into an empty PG slot and PG-first reads take precedence.
+    redis_preblocked: set[str] = set()
+    if if_absent and _session_redis_enabled():
+        from .persistence import _nx_fail_closed_enabled
+
+        try:
+            redis_preblocked = await asyncio.wait_for(
+                _find_existing_redis_onboard_pins(candidates),
+                timeout=_PIN_REDIS_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            if _nx_fail_closed_enabled():
+                logger.warning(
+                    "[ONBOARD_PIN] pre-PG Redis pin check timed out; failing closed "
+                    "(UNITARES_NX_FAIL_CLOSED=1)"
+                )
+                return False
+            logger.debug("[ONBOARD_PIN] pre-PG Redis pin check timed out — proceeding")
+        except Exception as e:
+            if _nx_fail_closed_enabled():
+                logger.warning(
+                    "[ONBOARD_PIN] pre-PG Redis pin check failed; failing closed "
+                    "(UNITARES_NX_FAIL_CLOSED=1): %s",
+                    e,
+                )
+                return False
+            logger.debug(f"[ONBOARD_PIN] pre-PG Redis pin check skipped: {e}")
+
+    pg_candidates = (
+        [fp for fp in candidates if fp not in redis_preblocked]
+        if redis_preblocked
+        else candidates
+    )
+
+    # Primary write: PostgreSQL core.onboard_pins (default ON).
+    pg_ok = False
+    pg_failed = False
+    pg_nx_blocked: set[str] = set()
+    if pg_candidates and _session_pg_shadow_enabled():
+        try:
+            pg_ok, pg_nx_blocked = await asyncio.wait_for(
+                _set_onboard_pins_pg(
+                    pg_candidates, agent_uuid, client_session_id, if_absent=if_absent,
+                ),
+                timeout=_PIN_PG_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            pg_failed = True
+            if _session_pg_apply_enabled():
+                logger.warning(
+                    f"[ONBOARD_PIN] PG pin-set timed out after {_PIN_PG_TIMEOUT}s"
+                )
+            else:
+                logger.debug("[ONBOARD_PIN] PG pin-set timed out — skipped")
+        except Exception as e:
+            pg_failed = True
+            if _session_pg_apply_enabled():
+                logger.warning(f"[ONBOARD_PIN] PG pin-set failed: {e}")
+            else:
+                logger.debug(f"[ONBOARD_PIN] PG pin-set skipped: {e}")
+
+    # When PostgreSQL is the primary pin store and the transactional PG write
+    # failed (rolled back), do NOT mirror the new binding into Redis or claim
+    # success — keep both stores consistent with the prior binding.
+    if pg_failed and _session_pg_apply_enabled():
+        return False
+
+    # Optional mirror: Redis recent_onboard:* (zero Redis calls when disabled).
+    redis_ok = False
+    if _session_redis_enabled():
+        if if_absent:
+            # Only let PG NX conflicts veto Redis when PostgreSQL is authoritative
+            # (APPLY=1). In rollback mode (APPLY=0), Redis is authoritative and a
+            # stale PG shadow row must not block writing the Redis pin.
+            redis_candidates = (
+                [fp for fp in pg_candidates if fp not in pg_nx_blocked]
+                if _session_pg_apply_enabled()
+                else list(pg_candidates)
+            )
+        else:
+            redis_candidates = candidates
+        if redis_candidates:
+            try:
+                redis_ok = await asyncio.wait_for(
+                    _set_onboard_pin_candidates_redis(
+                        redis_candidates,
+                        agent_uuid,
+                        client_session_id,
+                        if_absent=if_absent,
+                    ),
+                    timeout=_PIN_REDIS_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"[ONBOARD_PIN] Redis pin-set timed out after {_PIN_REDIS_TIMEOUT}s"
+                )
+            except Exception as e:
+                logger.warning(f"[ONBOARD_PIN] Could not mirror pin to Redis: {e}")
+
+    return bool(pg_ok or redis_ok)
+
+
+async def _find_existing_redis_onboard_pins(candidates: list[str]) -> set[str]:
+    """Return candidate fingerprints already held by a live Redis onboard pin."""
+    from src.cache.redis_client import get_redis
+
+    raw_redis = await get_redis()
+    if not raw_redis:
+        return set()
+    held: set[str] = set()
+    for fp in candidates:
+        pin_key = f"recent_onboard:{fp}"
+        existing = await raw_redis.get(pin_key)
+        if isinstance(existing, (str, bytes)) and len(existing) > 0:
+            held.add(fp)
+    return held
+
+
+async def _set_onboard_pins_pg(
+    candidates: list[str],
+    agent_uuid: str,
+    client_session_id: str,
+    *,
+    if_absent: bool = False,
+) -> tuple[bool, set[str]]:
+    """Atomically write candidate onboard pins to PostgreSQL core.onboard_pins.
+
+    Uses ``db.set_onboard_pins_pg(...)`` (single PostgreSQL transaction) so
+    multi-alias updates never leave partial splits on mid-batch failure.
+    Returns ``(wrote_any, nx_blocked_fps)``. ``nx_blocked_fps`` records
+    candidates where PostgreSQL explicitly returned ``False`` under
+    ``if_absent=True`` (a live pin already holds the slot), so optional Redis
+    mirroring does not displace the driver's slot either.
+    """
+    from unittest.mock import NonCallableMock
+    from src.db import get_db
+
+    db = get_db()
+    if db is None:
+        return False, set()
+
+    def _explicit_db_method(name: str):
+        if isinstance(db, NonCallableMock):
+            if (
+                name not in getattr(db, "__dict__", {})
+                and name not in getattr(db, "_mock_children", {})
+            ):
+                return None
+        fn = getattr(db, name, None)
+        return fn if callable(fn) else None
+
+    batch_fn = _explicit_db_method("set_onboard_pins_pg")
+    if batch_fn is not None:
+        raw_res = batch_fn(
+            candidates,
+            agent_uuid,
+            client_session_id,
+            ttl_seconds=_PIN_TTL,
+            if_absent=if_absent,
+        )
+        res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+        if isinstance(res, tuple) and len(res) == 2:
+            return bool(res[0]), set(res[1])
+        if isinstance(res, bool):
+            return res, set()
+        return False, set()
+
+    set_fn = _explicit_db_method("set_onboard_pin_pg")
+    if set_fn is None:
+        return False, set()
+
+    if len(candidates) > 1 and not if_absent:
+        raise RuntimeError(
+            "Atomic multi-key onboard pin updates require db.set_onboard_pins_pg()"
+        )
+
+    # Single-key write (inherently atomic) or single-candidate fallback:
+    # propagate any exception rather than swallowing partial failures.
+    wrote_any = False
+    nx_blocked: set[str] = set()
+    for fp in candidates:
+        raw_claimed = set_fn(
+            fp,
+            agent_uuid,
+            client_session_id,
+            ttl_seconds=_PIN_TTL,
+            if_absent=if_absent,
+        )
+        claimed = await raw_claimed if inspect.isawaitable(raw_claimed) else raw_claimed
+        if claimed is True:
+            wrote_any = True
+        elif claimed is False:
+            if if_absent:
+                nx_blocked.add(fp)
+            else:
+                raise RuntimeError(
+                    f"onboard-pin PG write returned False for fingerprint {fp!r}"
+                )
+    return wrote_any, nx_blocked
+
+
+async def _set_onboard_pin_inner(
+    base_fingerprint: str,
+    agent_uuid: str,
+    client_session_id: str,
+    *,
+    client_hint: Optional[str] = None,
+    model_type: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    if_absent: bool = False,
+    extra_candidates: Optional[list[str]] = None,
+) -> bool:
+    candidates = _build_pin_fingerprint_candidates(
+        base_fingerprint,
+        client_hint=client_hint,
+        model_type=model_type,
+        user_agent=user_agent,
+        include_unscoped_fallback=(
+            base_fingerprint.startswith("oauth:")
+            or not bool(client_hint or model_type)
+        ),
+    )
+    if extra_candidates:
+        prefix = f"{base_fingerprint}|"
+        seen = set(candidates)
+        for item in extra_candidates:
+            if (
+                isinstance(item, str)
+                and (item == base_fingerprint or item.startswith(prefix))
+                and item not in seen
+            ):
+                seen.add(item)
+                candidates.append(item)
+    if not candidates:
+        return False
+    return await asyncio.wait_for(
+        _set_onboard_pin_candidates_redis(
+            candidates, agent_uuid, client_session_id, if_absent=if_absent
+        ),
+        timeout=_PIN_REDIS_TIMEOUT,
+    )
+
+
+async def _set_onboard_pin_candidates_redis(
+    candidates: list[str],
+    agent_uuid: str,
+    client_session_id: str,
+    *,
+    if_absent: bool = False,
+) -> bool:
+    from src.cache.redis_client import get_redis
+    import json as _json
+    raw_redis = await get_redis()
+    if not raw_redis:
+        logger.warning("[ONBOARD_PIN] Redis not available for pin-setting")
         return False
 
     pin_data = _json.dumps({
@@ -1960,38 +2343,3 @@ async def _set_onboard_pin_inner(
         raise
     logger.info(f"[ONBOARD_PIN] Set {len(pin_keys)} pins for agent {agent_uuid[:8]}...")
     return True
-
-
-async def _shadow_mirror_onboard_pins(
-    candidates: list,
-    agent_uuid: str,
-    client_session_id: str,
-    *,
-    if_absent: bool = False,
-) -> None:
-    """Best-effort dual-write of onboard pins to core.onboard_pins.
-
-    Gated on session_mirror_shadow_enabled(); no-op when off. Failures swallowed
-    (debug-logged) so the durable mirror never breaks pin-setting. The PG
-    fingerprint column holds the full suffix after "recent_onboard:" — i.e. each
-    candidate fp verbatim — so it matches the future PG lookup. Phase 1A.
-    """
-    try:
-        from config.governance_config import session_mirror_shadow_enabled
-        if not session_mirror_shadow_enabled():
-            return
-    except Exception:
-        return
-    try:
-        from src.db import get_db
-        db = get_db()
-        for fp in candidates:
-            try:
-                await db.set_onboard_pin_pg(
-                    fp, agent_uuid, client_session_id,
-                    ttl_seconds=_PIN_TTL, if_absent=if_absent,
-                )
-            except Exception as e:
-                logger.debug(f"onboard-pin shadow mirror skipped: {e}")
-    except Exception as e:
-        logger.debug(f"onboard-pin shadow mirror unavailable: {e}")
