@@ -39,9 +39,22 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 deploy_lib_acquire_lock "$TAG" "$DEPLOY"
 
 deploy_lib_require_plist_target "$TAG" "$PLIST" "$DEPLOY" \
+  --require-exists \
   --allow-env UNITARES_WAVE3A_ALLOW_DEV \
   --recipe "[deploy]   re-render the plist against the deploy worktree
 [deploy]   (sed __UNITARES_ROOT__ -> $DEPLOY ; see the template header)"
+
+# Operator-gated cutover (RFC beam-wave-3a §5): refuse when unloaded rather than
+# letting deploy_lib_restart_service bootstrap an intentionally stopped service.
+require_wave3a_loaded() {
+  if ! launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
+    echo "[deploy] REFUSING: $LABEL is not loaded in launchd — refusing to start an operator-gated service." >&2
+    echo "[deploy] Load it intentionally first (launchctl bootstrap gui/$UID_NUM \"$PLIST\"), then re-run." >&2
+    exit 1
+  fi
+}
+
+require_wave3a_loaded
 
 deploy_lib_require_loaded_secrets_env "$TAG" "$PLIST" "gui/$UID_NUM/$LABEL"
 
@@ -52,8 +65,15 @@ echo "[deploy] compiling wave3a_handlers (MIX_ENV=prod; surfaces compile errors 
 ( cd "$DEPLOY/elixir/wave3a_handlers" && mix deps.get && MIX_ENV=prod mix compile )
 
 echo "[deploy] restarting $LABEL"
-deploy_lib_require_loaded_secrets_env "$TAG" "$PLIST" "gui/$UID_NUM/$LABEL"
-launchctl kickstart -k "gui/$UID_NUM/$LABEL"
+# Re-verify immediately before restart AND enforce refusal inside the restart
+# helper so an operator unload during compile or right before restart cannot
+# enter deploy_lib_restart_service's unloaded-bootstrap branch.
+require_wave3a_loaded
+DEPLOY_LIB_REFUSE_UNLOADED=1
+if ! deploy_lib_restart_service "$TAG" "gui/$UID_NUM" "$LABEL" "$PLIST"; then
+  echo "[deploy] FAILED — wave3a-handlers restart did not complete (see above)." >&2
+  exit 1
+fi
 
 check_wave3a_health() {
   curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1
