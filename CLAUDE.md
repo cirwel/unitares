@@ -93,6 +93,6 @@ Reads work unbound; writes require accountable identity (`docs/ontology/identity
 3. **Subagents:** usually skip onboarding; if writing, pass `spawn_reason="subagent"` + `parent_agent_id=<driver_uuid>`.
 4. **Persistent/substrate agents** use their dedicated identity; ordinary sessions never copy it.
 
-- **Do not** guess identity with bare `onboard()`/`identity()`, pass `continuity_token` routinely, treat display names as identity, set `parent_agent_id` from a shared workspace, or write KG notes before searching.
+- **Do not** guess identity with bare `start_session()`/`identity()`, pass `continuity_token` routinely, treat display names as identity, set `parent_agent_id` from a shared workspace, or write KG notes before searching.
 
 <!-- END SHARED CONTRACT -->

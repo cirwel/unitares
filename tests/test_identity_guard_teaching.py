@@ -207,33 +207,62 @@ def test_session_injection_membership_is_the_decided_seven():
     from src.tool_registration import TOOLS_NEEDING_SESSION_INJECTION
 
     assert TOOLS_NEEDING_SESSION_INJECTION.tools == frozenset({
-        "onboard", "identity", "process_agent_update", "get_governance_metrics",
+        "start_session", "identity", "process_agent_update", "get_governance_metrics",
         "leave_note", "mark_response_complete", "dialectic",
     })
     assert not TOOLS_NEEDING_SESSION_INJECTION.actions
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["start_session"])
-async def test_aliases_of_onboard_and_identity_do_not_take_middleware_path0(alias, monkeypatch):
-    """Keyed on the invoked name on purpose (council, 2026-09-13).
+def test_no_alias_points_at_a_path0_name():
+    """PATH 0 is keyed on the invoked name on purpose (council, 2026-09-13).
 
-    Extending middleware PATH 0 to aliases changes identity posture on installs
-    not running strict identity, so it needs its own decision.
+    The promoted-name guard lives in
+    test_promoted_start_session_takes_middleware_path0. This guard covers
+    the other half: if a workflow alias ever resolves to identity or
+    start_session again, the invoked-name check would silently change that
+    alias's identity posture, so introducing one must be deliberate.
+    """
+    from src.mcp_handlers.tool_stability import list_all_aliases
+
+    for alias, canonical in list_all_aliases().items():
+        assert canonical.new_name not in ("identity", "start_session"), (
+            f"{alias} resolves to {canonical.new_name}, which takes middleware PATH 0; "
+            "adding an alias of a PATH 0 name changes its identity posture"
+        )
+
+
+def test_path0_gate_is_keyed_on_the_invoked_name():
+    """The PATH 0 condition must stay on the invoked name, never canonical.
+
+    Guards identity_step's `name in ("identity", "start_session")` check:
+    keying it on canonical_name would let any future alias of those names
+    enter PATH 0 silently (see test_no_alias_points_at_a_path0_name).
+    """
+    import inspect
+
+    from src.mcp_handlers.middleware import identity_step
+
+    source = inspect.getsource(identity_step.resolve_identity)
+    assert 'name in ("identity", "start_session")' in source
+    assert 'canonical_name in ("identity", "start_session")' not in source
+
+
+@pytest.mark.asyncio
+async def test_promoted_start_session_takes_middleware_path0(monkeypatch):
+    """start_session keeps the PATH 0 treatment its handler had as onboard.
+
+    The promotion renamed the canonical registration; it did not move the
+    PATH 0 set. This guards that parity: if the set drops start_session, a
+    caller presenting agent_uuid falls back to session resolution and
+    binds someone else.
     """
     monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "log")
     victim = "99999999-9999-4999-8999-999999999999"
     db = AsyncMock()
     db.update_session_activity = AsyncMock(return_value=True)
-    resolve_mock = AsyncMock(return_value={
-        "resume_failed": True,
-        "error": "session_resolve_miss",
-        "session_key": "caller-session",
-    })
     patches = [
         patch("src.mcp_handlers.context.get_session_signals", return_value=None),
         patch("src.mcp_handlers.identity.handlers.derive_session_key", new_callable=AsyncMock, return_value="caller-session"),
-        patch("src.mcp_handlers.identity.handlers.resolve_session_identity", resolve_mock),
         patch("src.mcp_handlers.context.set_session_context", return_value=MagicMock()),
         patch("src.db.get_db", return_value=db),
     ]
@@ -241,10 +270,9 @@ async def test_aliases_of_onboard_and_identity_do_not_take_middleware_path0(alia
         p.start()
     try:
         ctx = DispatchContext()
-        await resolve_identity(alias, {"agent_uuid": victim}, ctx)
+        await resolve_identity("start_session", {"agent_uuid": victim}, ctx)
     finally:
         for p in reversed(patches):
             p.stop()
 
-    assert ctx.bound_agent_id != victim
-    assert (ctx.identity_result or {}).get("source") != "agent_uuid_passthrough"
+    assert ctx.bound_agent_id == victim

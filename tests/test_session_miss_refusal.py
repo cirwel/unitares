@@ -423,15 +423,15 @@ def test_a_result_with_no_error_and_no_binding_is_a_server_failure():
 
 
 def test_the_bare_onboard_refusal_still_leads_with_the_mint():
-    """The defaults are right for the lineage refusal (onboard is the
+    """The defaults are right for the lineage refusal (start_session is the
     identity-establishing call) and stay as they were."""
     from src.mcp_handlers.identity_bootstrap import strict_identity_refusal_payload
 
     payload = strict_identity_refusal_payload(
-        "onboard", status="lineage_declaration_required", hint="ambiguous"
+        "start_session", status="lineage_declaration_required", hint="ambiguous"
     )
-    assert payload["safe_options"][0]["call"] == "onboard(force_new=true)"
-    assert payload["next_step"].startswith("Call onboard(force_new=true)")
+    assert payload["safe_options"][0]["call"] == "start_session(force_new=true)"
+    assert payload["next_step"].startswith("Call start_session(force_new=true)")
 
 
 @pytest.mark.asyncio

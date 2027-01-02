@@ -260,7 +260,7 @@ def is_successful_onboard(parsed: dict) -> bool:
         return False
     if parsed.get("success") is False:
         return False
-    return bool(parsed.get("uuid"))
+    return bool(parsed.get("uuid") or parsed.get("agent_uuid"))
 
 
 def trajectory_required(parsed: dict) -> bool:
@@ -374,7 +374,11 @@ def run_onboard(
     if with_bootstrap:
         arguments["initial_state"] = _build_bootstrap_initial_state()
 
-    raw = post_json(url, {"name": "onboard", "arguments": arguments}, timeout, auth_token)
+    # Full mode keeps the canonical payload under raw_governance; the cache
+    # fields (session_resolution_source, continuity token support) live
+    # there, not in the envelope lifts.
+    arguments.setdefault("response_mode", "full")
+    raw = post_json(url, {"name": "start_session", "arguments": arguments}, timeout, auth_token)
     parsed = unwrap_tool_response(raw)
 
     if not is_successful_onboard(parsed):
@@ -400,10 +404,10 @@ def run_onboard(
         "server_url": server_url,
         "agent_name": agent_name,
         "slot": slot or "",
-        "uuid": parsed.get("uuid"),
+        "uuid": parsed.get("uuid") or parsed.get("agent_uuid"),
         "agent_id": parsed.get("agent_id") or parsed.get("resolved_agent_id") or "",
         "client_session_id": parsed.get("client_session_id", ""),
-        "session_resolution_source": parsed.get("session_resolution_source", ""),
+        "session_resolution_source": parsed.get("session_resolution_source") or (parsed.get("raw_governance") or {}).get("session_resolution_source", ""),
         "display_name": parsed.get("display_name", ""),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -414,9 +418,9 @@ def run_onboard(
         "uuid": new_cache["uuid"],
         "agent_id": new_cache["agent_id"],
         "client_session_id": new_cache["client_session_id"],
-        "continuity_token": parsed.get("continuity_token", ""),
+        "continuity_token": parsed.get("continuity_token") or (parsed.get("rebind") or {}).get("continuity_token", ""),
         "session_resolution_source": new_cache["session_resolution_source"],
-        "continuity_token_supported": parsed.get("continuity_token_supported", False),
+        "continuity_token_supported": parsed.get("continuity_token_supported", (parsed.get("raw_governance") or {}).get("continuity_token_supported", False)),
         "display_name": new_cache["display_name"],
     }
 

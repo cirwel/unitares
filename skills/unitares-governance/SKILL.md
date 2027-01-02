@@ -90,7 +90,6 @@ identity, then use `sync_state()` as the check-in loop for that same running
 process. A new user message is not a reason to call
 `start_session(force_new=true)` again; that mints another process identity.
 These are the primary workflow tools; raw implementation tools such as
-`onboard(...)` and
 `process_agent_update(...)` remain available for compatibility. Interface contract
 1.13.0 and later keeps one complete negotiated catalog, including routers,
 diagnostics, and installed plugins, while advertising a small progressive
@@ -127,15 +126,15 @@ Use `start_session(force_new=true)` to register a fresh process identity once.
 If the process is a deliberate handoff continuing an exited predecessor's work,
 declare that with `parent_agent_id=<prior uuid>` and
 `spawn_reason="explicit"`.
-Use raw `onboard(...)` instead for older servers or raw response shape.
+Pass `response_mode="full"` when you need the raw governance payload.
 
 Use `identity(agent_uuid=..., continuity_token=..., resume=true)` only when
 rebinding the same live owner to an existing UUID (the token's scope and TTL
 are covered in `governance-lifecycle`). A bare `identity(agent_uuid=..., resume=true)` is an
 unsigned UUID claim (hijack-shaped, rejected under strict identity mode). An
-argument-less `onboard()` is refused under strict identity, the default, with
-`lineage_declaration_required`: call `start_session(force_new=true)`. An
-`onboard()` that would resume on weak signals only, a cosmetic `name` or the
+argument-less `start_session()` is refused under strict identity, the default, with
+`lineage_declaration_required`: call `start_session(force_new=true)`. A
+`start_session()` that would resume on weak signals only, a cosmetic `name` or the
 transport session / IP:UA fingerprint, is refused under strict identity with
 `resume_proof_required`; an `identity()` matched that way reports who it
 matched but returns `client_session_id: null`, no `continuity_token`, and

@@ -56,7 +56,7 @@ source_files:
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `4.1.0` on 2027-01-02.
+contract `5.0.0` on 2027-01-02.
 
 1. **Keep process identity honest.** If your host has not bound this process,
    call `start_session(force_new=true)` once and reuse its `client_session_id`
@@ -95,7 +95,7 @@ the call. On the default surface, call `update_finding` through `use_tool`.
 
 | Task | Primary workflow tool | Raw implementation tool |
 |---|---|---|
-| Start a fresh process identity | `start_session(force_new=true, ...)` | `onboard` |
+| Start a fresh process identity | `start_session(force_new=true, ...)` | `start_session` |
 | Report a milestone | `sync_state(response_text=..., complexity=...)` | `process_agent_update` |
 | Check your working state | `check_working_state(client_session_id=...)` | `get_governance_metrics` |
 | Search shared knowledge | `search_shared_memory(query=...)` | `knowledge(action="search")` |
@@ -135,8 +135,8 @@ start_session({"force_new": true, "parent_agent_id": "<prior-uuid>", "spawn_reas
 identity({"agent_uuid": "<uuid>", "continuity_token": "<token>", "resume": true})
 ```
 
-- **Never** call bare `identity()` or bare `onboard()`, pass `continuity_token`
-  on ordinary calls or to `onboard(...)`, or treat `name` as a resume key.
+- **Never** call bare `identity()` or bare `start_session()`, pass `continuity_token`
+  on ordinary calls or to `start_session(...)`, or treat `name` as a resume key.
 - **On identity refusals (`refused: true`)**:
   - *Missing/weak proof* (`identity_required`, `lineage_declaration_required`,
     `resume_proof_required`, `credentials_withheld`): send your existing
@@ -242,7 +242,7 @@ Server default — **14-tool progressive surface**.
 `list_tools(lite=true)` gives contract version and server index,
 `describe_tool(tool_name=..., action=...)` full parameter text and
 `use_tool(tool_name=..., arguments={...})` omitted tools.
-`UNITARES_TOOL_ADVERTISEMENT=full` lists 53 schemas (45 registered + 8
+`UNITARES_TOOL_ADVERTISEMENT=full` lists 50 schemas (43 registered + 7
 aliases). `GOVERNANCE_TOOL_MODE` is ignored.
 Stdio `--workspace` adds local tools. Call `workspace_status` directly.
 
@@ -255,8 +255,8 @@ Stdio `--workspace` adds local tools. Call `workspace_status` directly.
   `update_finding`, `knowledge`, `leave_note`, `health_check`, `skills`,
   `bind_session`, `agent`, `calibration`, `dialectic`, `observe`, `export`,
   `config`, `operator_resume_agent`, `admin`, `detect_stuck_agents`,
-  `simulate_update`, and raw implementation names (`onboard`,
-  `process_agent_update`, etc.).
+  `simulate_update`, and raw implementation names
+  (`process_agent_update`, etc.).
 - **Routine envelopes:** routine reads, write acks, fresh `start_session`, and
   routine `request_review` omit `raw_governance` (`response_shape: "routine"`).
   Never repeat `store_finding` to view its payload — each call mints a new row.

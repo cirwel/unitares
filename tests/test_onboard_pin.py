@@ -617,7 +617,7 @@ class TestSkillMdResource:
 
         # Key concepts that must be present
         assert "EISV" in content, "SKILL.md should explain the EISV model"
-        assert "onboard()" in content, "SKILL.md should reference onboard tool"
+        assert "start_session()" in content, "SKILL.md should reference start_session tool"
         assert "process_agent_update()" in content, "SKILL.md should reference check-in tool"
         assert "client_session_id" in content, "SKILL.md should explain session continuity"
         assert "knowledge graph" in content.lower(), "SKILL.md should mention knowledge graph"
@@ -649,7 +649,7 @@ class TestToolSchemaClientSessionId:
         "leave_note",
         "process_agent_update",
         "get_governance_metrics",
-        "onboard",
+        "start_session",
         "identity",
         # `dialectic` covers the whole dialectic surface. submit_thesis /
         # submit_antithesis / submit_synthesis / request_dialectic_review were

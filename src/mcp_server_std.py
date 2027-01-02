@@ -162,7 +162,7 @@ async def read_resource(uri):
         if skill_path.exists():
             content = skill_path.read_text()
         else:
-            content = "# UNITARES Governance\n\nSKILL.md not found. Use onboard() to get started."
+            content = "# UNITARES Governance\n\nSKILL.md not found. Use start_session() to get started."
         return content
     raise ValueError(f"Unknown resource: {uri}")
 

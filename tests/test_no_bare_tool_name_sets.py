@@ -89,8 +89,8 @@ EXCEPTIONS: dict[str, str] = {
     "src/services/http_tool_service.py::_DIRECT_HTTP_TOOL_HANDLERS": (
         "REST shortcut keyed on the invoked name; an alias deliberately takes the full pipeline"
     ),
-    "src/mcp_handlers/middleware/identity_step.py::resolve_identity()[name in identity,onboard]": (
-        "PATH 0 agent_uuid passthrough for the invoked identity/onboard; whether their "
+    "src/mcp_handlers/middleware/identity_step.py::resolve_identity()[name in identity,start_session]": (
+        "PATH 0 agent_uuid passthrough for the invoked identity/start_session; whether their "
         "aliases take it is an open identity-posture decision"
     ),
     # --- compared with a name already resolved ----------------------------

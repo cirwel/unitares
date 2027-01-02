@@ -13,6 +13,7 @@ from typing import Any
 
 from unitares_sdk._checkin_fields import parse_checkin_result
 from unitares_sdk._metrics_fields import resolve_metrics_fields
+from unitares_sdk.client import _unwrap_start_session_envelope
 from unitares_sdk.errors import (
     GovernanceConnectionError,
     GovernanceTimeoutError,
@@ -48,12 +49,11 @@ logger = logging.getLogger(__name__)
 # not raise the HTTP client's own timeout; see consult()'s docstring.
 _CONSULT_CLIENT_TIMEOUT_S = 495.0
 
-
 # The call_model() SDK method was removed with the server tool it dispatched
 # (deprecated 2026-10-16, pruned in interface contract 4.0.0); use consult().
 
 # Tools that must NOT get automatic session injection
-_IDENTITY_TOOLS = frozenset({"onboard", "identity"})
+_IDENTITY_TOOLS = frozenset({"start_session", "identity"})
 
 
 class SyncGovernanceClient:
@@ -72,6 +72,8 @@ class SyncGovernanceClient:
         result = client.onboard("MyAgent", force_new=True)
         result = client.checkin("did some work")
     """
+
+    ONBOARD_TOOL = "start_session"
 
     def __init__(
         self,
@@ -157,7 +159,8 @@ class SyncGovernanceClient:
         if force_new:
             args["force_new"] = True
         args.update(kwargs)
-        raw = self.call_tool("onboard", args)
+        args.setdefault("response_mode", "full")
+        raw = _unwrap_start_session_envelope(self.call_tool(self.ONBOARD_TOOL, args))
         self._capture_identity(raw)
         # RFC §7.13: capture resident name for substrate emission (mirrors UnitaresClient).
         self.resident_name = name

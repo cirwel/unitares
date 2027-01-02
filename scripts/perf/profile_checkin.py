@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     # Preflight: a running stack is required.
     try:
         onboard = _call(
-            args.url, "onboard",
+            args.url, "start_session",
             {"name": "perf-profile-checkin", "model_type": "resident_agent", "force_new": True},
         )
     except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:

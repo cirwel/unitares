@@ -526,7 +526,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                     "action": (
                         "Pick a host whose accepts_host_id_from includes consult. "
                         "The Claude, Codex, Antigravity, Hermes, Muse, Grok and OpenCode strong-model hosts run through "
-                        "delegate_inference instead."
+                        "consult(effort='thorough') or delegate_inference."
                     ),
                     "related_tools": ["list_inference_hosts", "delegate_inference"],
                 },

@@ -56,7 +56,7 @@ _MIDDLEWARE_IDENTITY_ARG_KEYS = (
 # establish/inspect identity and own their own resolution downstream. The
 # pre_onboard read short-circuit (#945 §1) must skip these so onboard/identity
 # still receive the dispatch-threaded resolution they rely on.
-_IDENTITY_LIFECYCLE_TOOLS = frozenset({"identity", "onboard", "bind_session"})
+_IDENTITY_LIFECYCLE_TOOLS = frozenset({"identity", "start_session", "bind_session"})
 
 # Operator/admin surfaces eligible for /mcp/ X-Unitares-Operator identity
 # binding when no explicit per-process session proof is present. Agent-authored
@@ -822,7 +822,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # invalidated (while keeping forged client_session_id validation on
     # force_new, header-bound onboard(resume=false) proof, identity(resume=false)
     # schema reads, and bind_session parity intact).
-    _is_path0_passthrough = bool(_direct_uuid and name in ("identity", "onboard"))
+    _is_path0_passthrough = bool(_direct_uuid and name in ("identity", "start_session"))
     _skip_lifecycle_preresolve = (
         not _is_path0_passthrough
         and not client_session_id
@@ -832,7 +832,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         and (
             force_new
             or (
-                canonical_name == "onboard"
+                canonical_name == "start_session"
                 and bool(arguments.get("parent_agent_id"))
             )
         )
@@ -1007,7 +1007,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # exists; the middleware just needs to bind the session to it so context
     # is set correctly. This prevents ghost creation for resident agents.
     _direct_uuid = arguments.get("agent_uuid") if arguments else None
-    if _direct_uuid and name in ("identity", "onboard"):
+    if _direct_uuid and name in ("identity", "start_session"):
         # Identity Honesty Part C: require matching continuity_token.
         # Matches the handler-layer gate in identity/handlers.py PATH 0.
         from ..identity.session import proven_token_agent_uuid

@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `4.1.0`
+**Current contract:** `unitares.interface-contract.v1`, version `5.0.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -33,7 +33,7 @@ a gap is a finding.
 
 Each capability record gives one public name, its canonical implementation,
 its kind, and its name on each transport. A `workflow_alias` is a
-first-class public spelling such as `start_session` or `sync_state`; a
+first-class public spelling such as `sync_state`; a
 `canonical_tool` is the underlying registered tool. Both are dispatched by the
 same server authority.
 
@@ -256,7 +256,7 @@ These releases set rules that are still in force. Each links its full entry in [
 - **Inferred matches get no credentials** ([1.30.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)):
   under strict identity, `identity()` withholds `client_session_id` and
   `continuity_token` (`credentials_withheld: {basis, hint}`) for a match made
-  only by inference, and `onboard()` refuses such a resume with
+  only by inference, and the minting tool refuses such a resume with
   `status: resume_proof_required`.
 - **Keyed session ids** ([1.31.0](INTERFACE_CHANGELOG.md#earlier-releases-120-through-1330)): the
   stable `client_session_id` is `agent-{uuid12}-{tag}`. A legacy

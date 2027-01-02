@@ -862,7 +862,7 @@ jobs:
       run: |
         trap 'cd /tmp && unitares stop || true' EXIT
         uv venv --python "$(command -v python)" /tmp/clients
-        uv pip install --python /tmp/clients/bin/python -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@65d59fd2a5b18f47a6c3e5f0085da0de853aba5b"
+        uv pip install --python /tmp/clients/bin/python -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@ba16db5bb58bbc7c90e0b54b6f8311f90f8c485d"
         check() {
           sed -i "s/^check_in_scores = .*/check_in_scores = $1/" "$UNITARES_LOCAL_HOME/settings.toml"
           grep -qx "check_in_scores = $1" "$UNITARES_LOCAL_HOME/settings.toml"

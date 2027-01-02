@@ -364,7 +364,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 3.18.0 (2027-01-02): Fix /mcp/full/ server/discover instructions and alias timeouts, add dialectic record_external_verdict and search_shared_memory discovery_id details lookup, separate progressive membership from tier, and deprecate verified-equivalent admin/config wrappers.
 # 4.0.0 (2027-01-02): Prune two duplicate public tool spellings: search_knowledge_graph (use search_shared_memory or knowledge(action='search')) and call_model (use consult). Both names stop dispatching; their handler functions remain internal. No surviving capability changes schema or behavior.
 # 4.1.0 (2027-01-02): process_agent_update and sync_state add opt-in include_assessment_result for receipt_only lookups, and P3 adds fenced lease-expired assessment reclaim with commit-before-monitor-mutation.
-INTERFACE_CONTRACT_VERSION = "4.1.0"
+# 5.0.0 (2027-01-02): Promote start_session from workflow alias to the canonical registration and prune the onboard spelling. start_session keeps its digest envelope (ToolMeta.experience); its input schema digest moves to the onboarding handler's canonical schema, REST goes through dispatch, and the canonical handler keeps its prior middleware PATH 0 treatment. onboard stops dispatching; Elixir transport callers pass start_session (its decoder reads the envelope).
+INTERFACE_CONTRACT_VERSION = "5.0.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

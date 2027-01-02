@@ -51,7 +51,7 @@ see the [agent session walkthrough](../guides/AGENT_SESSION_WALKTHROUGH.md).
 Reads may run unbound; writes require accountable identity. Never use a bare
 UUID as resume proof, treat a display name as identity, pass a continuity token
 on routine calls, or claim a parent solely because another process shares the
-workspace. Never call bare `identity()` or `onboard()` to ask who you are: with
+workspace. Never call bare `identity()` or `start_session()` to ask who you are: with
 no arguments they resolve whatever the transport suggests, which proves no
 ownership. Full rules: [`identity.md`](../ontology/identity.md).
 
@@ -78,7 +78,7 @@ front (`GOVERNANCE_TOOL_MODE` is ignored).
 
 | Job | Primary tool | Canonical implementation (via `use_tool`) |
 |---|---|---|
-| Start a process session | `start_session(...)` | `onboard` |
+| Start a process session | `start_session(...)` | — (canonical since 5.0.0) |
 | Check in after work | `sync_state(...)` | `process_agent_update` |
 | Read current state | `check_working_state()` | `get_governance_metrics` |
 | Search shared memory | `search_shared_memory(...)` | `knowledge(action="search")` |
@@ -88,8 +88,9 @@ front (`GOVERNANCE_TOOL_MODE` is ignored).
 | Request review | `request_review(...)` | `dialectic(action="request")` |
 | Recover from a pause | `self_recovery(...)` | — |
 
-Canonical implementations remain callable directly (use raw `onboard(...)` when
-targeting older servers or needing the raw shape).
+Remaining canonical implementations stay callable directly (pass
+`response_mode="full"` on `start_session(...)` when needing the full
+`raw_governance` payload).
 
 ### Response shapes and envelopes
 

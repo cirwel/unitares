@@ -33,6 +33,30 @@ defmodule UnitaresSdk.IdentityTest do
       assert :error = Identity.from_onboard(%{"client_session_id" => "c"})
       assert :error = Identity.from_onboard(%{"uuid" => ""})
     end
+
+    test "reads the start_session experience envelope" do
+      r = %{
+        "agent_uuid" => "u2",
+        "client_session_id" => "c2",
+        "rebind" => %{"continuity_token" => "t2"}
+      }
+
+      assert {:ok, %{agent_id: "u2", client_session_id: "c2", continuity_token: "t2"}} =
+               Identity.from_onboard(r)
+    end
+
+    test "non-map input is not an identity" do
+      assert :error = Identity.from_onboard(nil)
+
+      assert {:ok, %{agent_id: "u2"}} =
+               Identity.from_onboard(%{"uuid" => "", "agent_uuid" => "u2"})
+    end
+
+    test "unwraps raw_governance when the envelope names no agent" do
+      r = %{"raw_governance" => %{"uuid" => "u3", "client_session_id" => "c3"}}
+
+      assert {:ok, %{agent_id: "u3", client_session_id: "c3"}} = Identity.from_onboard(r)
+    end
   end
 
   describe "check-in args must never declare agent_id" do

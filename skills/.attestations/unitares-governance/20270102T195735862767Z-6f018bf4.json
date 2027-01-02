@@ -1,0 +1,32 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2027-01-02T19:57:35Z",
+  "verified_date": "2027-01-02",
+  "verifier": "gemini-4-neon-xhigh (re-checked unitares-governance after clean merge of origin/master #3905 into #3868)",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "3eb1181e38ae3d10",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "08c619fbb54c39f4",
+    "unitares/skills/governance-fundamentals/SKILL.md": "c6c801daec7b3817",
+    "unitares/skills/governance-lifecycle/SKILL.md": "289da5b5476d9963",
+    "unitares/skills/knowledge-graph/SKILL.md": "2a20fc7687d9fbce",
+    "unitares/skills/unitares-dashboard/SKILL.md": "70e1890f000043df",
+    "unitares/src/agent_loop_detection.py": "7629dbaacbf6d924",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "61003cb6567575f2",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "795ebc9dc5f32941",
+    "unitares/src/mcp_handlers/identity/handlers.py": "7ed4a69ff2c2c5f0",
+    "unitares/src/mcp_handlers/identity/session.py": "7d5ae692c03e1e2c",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "827f27e85bb47c55",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "071812946ce954ff",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "9c87f0b89c76a8eb",
+    "unitares/src/mcp_handlers/schemas/identity.py": "155f31b62b7cb856",
+    "unitares/src/mcp_handlers/tool_stability.py": "e65c5a9ae7ee107b",
+    "unitares/src/monitor_metrics.py": "917751788c5e3ff1",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "95954e1e27f2193a"
+  },
+  "skill_digest": "289a92d4f2d5785c"
+}

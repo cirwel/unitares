@@ -143,7 +143,7 @@ from MCP auth, while HTTP routes accept trusted-network bypass or
 ## Identity and lineage
 
 Every write attributes to a **per-instance UUID** minted via
-`onboard(force_new=true)`, distinct from its handle and cosmetic label
+`start_session(force_new=true)`, distinct from its handle and cosmetic label
 (*identity is the UUID; the name is social*). Identities carry a **proof tier**
 (`weak` → `strong`; continuation echoes `client_session_id`, while short-lived
 `continuity_token` values are reserved for same-live-process rebinds), a

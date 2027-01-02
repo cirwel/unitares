@@ -232,7 +232,7 @@ _BASELINE: frozenset[tuple[str, Optional[str]]] = frozenset({
     # own table entries if/when a stakes gate consumes this classification.
     ("use_tool", None),
     ("mark_response_complete", None),
-    ("onboard", None),
+    ("start_session", None),
     ("outcome_correlation", None),
     ("outcome_event", None),
     ("process_agent_update", None),  # produces the verdict — MUST be baseline

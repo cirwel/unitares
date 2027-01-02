@@ -101,8 +101,10 @@ class TestResolveToolAlias:
         assert alias is None
 
     def test_start_session_alias(self):
+        # Promoted: start_session is the canonical registration, not an alias.
         name, alias = resolve_tool_alias("start_session")
-        assert name == "onboard"
+        assert name == "start_session"
+        assert alias is None
 
     def test_sync_state_alias(self):
         name, alias = resolve_tool_alias("sync_state")
@@ -148,7 +150,6 @@ class TestAgentExperienceAliases:
     session."""
 
     @pytest.mark.parametrize("friendly,canonical,inject_action", [
-        ("start_session", "onboard", None),
         ("sync_state", "process_agent_update", None),
         ("check_working_state", "get_governance_metrics", None),
         ("search_shared_memory", "knowledge", "search"),
@@ -170,7 +171,7 @@ class TestAgentExperienceAliases:
 
         mapping = experience_alias_map()
         assert mapping == {
-            "start_session": "onboard",
+            "start_session": "start_session",
             "sync_state": "process_agent_update",
             "check_working_state": "get_governance_metrics",
             "search_shared_memory": "knowledge",
@@ -182,7 +183,12 @@ class TestAgentExperienceAliases:
             "record_result": "outcome_event",
             "request_review": "dialectic",
         }
-        assert set(mapping) == {n for n, a in _TOOL_ALIASES.items() if a.experience}
+        from src.tool_meta import TOOL_META
+
+        assert set(mapping) == (
+            {n for n, a in _TOOL_ALIASES.items() if a.experience}
+            | {m.name for m in TOOL_META if m.experience}
+        )
 
 
 # ============================================================================

@@ -253,7 +253,7 @@ if data.get("success") is False or not r or r.get("success") is False:
 welcome = (r.get("welcome") or r.get("message") or "onboarded").strip()
 print("Welcome: " + welcome[:200])
 print("Agent:   " + str(r.get("display_name") or r.get("agent_id") or "?"))
-print("UUID:    " + str(r.get("uuid", "?")))
+print("UUID:    " + str(r.get("uuid") or r.get("agent_uuid") or "?"))
 '
 }
 
@@ -356,8 +356,8 @@ if purpose:
 print(json.dumps(args))
 ')
     local body
-    body=$(_curl_post_tool "onboard" "$args") || return 1
-    _check_body "$body" "onboard" >/dev/null || return 1
+    body=$(_curl_post_tool "start_session" "$args") || return 1
+    _check_body "$body" "start_session" >/dev/null || return 1
 
     # Check tool-level success BEFORE writing the session file. If the
     # server returned result.success:false (e.g. trajectory_required), we
@@ -390,7 +390,7 @@ import json, os
 try:
     data = json.loads(os.environ["BODY"])
     r = data.get("result") or {}
-    print((r.get("client_session_id") or "") + "\t" + (r.get("continuity_token") or "") + "\t" + (r.get("uuid") or ""))
+    print((r.get("client_session_id") or "") + "\t" + (r.get("continuity_token") or (r.get("rebind") or {}).get("continuity_token") or "") + "\t" + (r.get("uuid") or r.get("agent_uuid") or ""))
 except Exception:
     print("\t\t")
 ')

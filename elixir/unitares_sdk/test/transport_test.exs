@@ -17,7 +17,7 @@ defmodule UnitaresSdk.TransportTest do
     end
 
     test "nil url means governance disabled, not an error to log" do
-      assert {:error, :disabled} = Transport.call_tool(nil, "onboard", %{})
+      assert {:error, :disabled} = Transport.call_tool(nil, "start_session", %{})
     end
 
     test "normalize_url treats empty as disabled" do
@@ -35,8 +35,8 @@ defmodule UnitaresSdk.TransportTest do
         {:ok, 200, ~s({"result": {}})}
       end
 
-      Transport.call_tool("http://x", "onboard", %{"force_new" => true}, http_post: poster)
-      assert_receive {:body, %{"name" => "onboard", "arguments" => %{"force_new" => true}}}
+      Transport.call_tool("http://x", "start_session", %{"force_new" => true}, http_post: poster)
+      assert_receive {:body, %{"name" => "start_session", "arguments" => %{"force_new" => true}}}
     end
   end
 

@@ -338,13 +338,14 @@ def main() -> int:
 
     banner("1. onboard a synthetic agent")
     onboard = call(
-        "onboard",
+        "start_session",
         {"name": "quick-demo-agent", "model_type": "resident_agent", "force_new": True},
     )
     session = onboard["client_session_id"]
-    print(f"   agent_uuid       = {onboard['uuid']}")
+    print(f"   agent_uuid       = {onboard.get('uuid') or onboard.get('agent_uuid')}")
     print(f"   client_session   = {session}")
-    print(f"   thread           = {onboard.get('welcome', '').rsplit(' ', 1)[-1]}")
+    _thread = (onboard.get('state_summary') or {}).get('session_key') or onboard.get('client_session_id', '')
+    print(f"   thread           = {_thread}")
 
     banner("2. six check-ins (clean → drift → confusion)")
     for i, (text, complexity, confidence) in enumerate(TRAJECTORY, 1):

@@ -92,7 +92,7 @@ def main() -> int:
         with urllib.request.urlopen(request, timeout=60) as reply:
             return json.load(reply).get("result") or {}
 
-    session = first(call("onboard", name="meaning-search-check", force_new=True), "client_session_id")
+    session = first(call("start_session", name="meaning-search-check", force_new=True), "client_session_id")
     for summary, details, _ in FINDINGS:
         stored = call("knowledge", action="store", client_session_id=session, summary=summary,
                       details=details, discovery_type="insight", tags=["meaning-search-check"])

@@ -484,6 +484,29 @@ async def http_call_tool(request):
         if deprecated:
             return JSONResponse(deprecated)
 
+        # Refuse unknown/pruned tool names before session injection, prebind,
+        # and the strict-identity gate — REST parity with MCP's
+        # run_tool_dispatch_pipeline. Without this, an unregistered/pruned name
+        # skips prebind (context_agent_id stays None) and fails closed in the
+        # strict-identity gate advising callers to retry the nonexistent tool.
+        from src.mcp_handlers import TOOL_HANDLERS
+        from src.mcp_handlers.tool_stability import resolve_tool_alias
+        from src.services.http_tool_service import get_direct_http_tool_handler
+
+        canonical_name = resolve_tool_alias(parsed.tool_name)[0]
+        if (
+            canonical_name not in TOOL_HANDLERS
+            and get_direct_http_tool_handler(parsed.tool_name) is None
+        ):
+            from src.mcp_handlers.error_helpers import tool_not_found_error
+
+            not_found = tool_not_found_error(
+                parsed.tool_name, list(TOOL_HANDLERS.keys())
+            )
+            return JSONResponse(
+                _build_http_tool_response(parsed.tool_name, not_found)
+            )
+
         detected_client, detected_model = enrich_http_client_context(
             request.headers,
             parsed.arguments,

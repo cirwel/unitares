@@ -86,7 +86,7 @@ EXPLICIT_TARGET_CALLS = _EXPLICIT_TARGET_CALLS
 # would turn a session binding into an explicit outer agent_id argument.
 _SELF_RESOLVING_IDENTITY_CALLS = call_set(
     "inject_identity.self_resolving",
-    tools={"bind_session", "use_tool", "onboard", "identity"},
+    tools={"bind_session", "use_tool", "start_session", "identity"},
 )
 SELF_RESOLVING_IDENTITY_CALLS = _SELF_RESOLVING_IDENTITY_CALLS
 

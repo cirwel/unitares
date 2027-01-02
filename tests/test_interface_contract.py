@@ -63,7 +63,7 @@ def test_capability_schema_hashes_match_public_definitions():
     ("hidden_name", "also_hidden"),
     [
         ("health_check", set()),
-        ("onboard", {"start_session"}),
+        ("process_agent_update", {"sync_state"}),
     ],
 )
 def test_hidden_schema_backed_tools_and_their_aliases_stay_out_of_every_catalog(
@@ -136,7 +136,7 @@ async def test_list_tools_is_the_live_federation_handshake(monkeypatch):
     [
         (
             "start_session",
-            "onboard",
+            "start_session",
             {"success": True, "uuid": "agent-1", "client_session_id": "s-1"},
         ),
         (

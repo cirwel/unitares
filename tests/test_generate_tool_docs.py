@@ -101,7 +101,7 @@ def test_every_registered_tool_is_documented_exactly_once(markdown, first_party)
     # Each missed by the old generator: declared in a subpackage (onboard,
     # consult), built by action_router (knowledge), or filed under a category
     # its fixed map lacked (record_progress_pulse).
-    assert {"onboard", "consult", "knowledge", "record_progress_pulse"} <= set(headings)
+    assert {"start_session", "consult", "knowledge", "record_progress_pulse"} <= set(headings)
 
 
 def test_the_published_counts_are_what_discovery_serves(markdown, first_party):

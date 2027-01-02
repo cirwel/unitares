@@ -72,7 +72,7 @@ def test_maybe_retry_with_lineage_mints_and_persists_fresh_session(
 
     def fake_call_tool(base_url, tool_name, arguments, session_id=None):
         calls.append((tool_name, dict(arguments), session_id))
-        if tool_name == "onboard":
+        if tool_name == "start_session":
             return {
                 "result": {
                     "success": True,
@@ -95,7 +95,7 @@ def test_maybe_retry_with_lineage_mints_and_persists_fresh_session(
 
     assert calls == [
         (
-            "onboard",
+            "start_session",
             {
                 "force_new": True,
                 "parent_agent_id": "parent-uuid",

@@ -61,14 +61,13 @@ def test_experience_flag_inventory():
         "search_shared_memory", "store_finding", "update_finding",
         "record_result", "request_review",
     }
-    from src.mcp_handlers.tool_stability import _TOOL_ALIASES
+    from src.mcp_handlers.tool_stability import experience_alias_map
 
-    flagged = {n for n, a in _TOOL_ALIASES.items() if a.experience}
-    assert flagged == expected
+    assert set(experience_alias_map()) == expected
 
 
 def test_canonical_names_are_not_experience_aliases():
-    for name in ("onboard", "process_agent_update", "get_governance_metrics",
+    for name in ("process_agent_update", "get_governance_metrics",
                  "knowledge", "outcome_event", "dialectic", "list_agents"):
         assert not is_experience_alias(name), name
 
@@ -82,7 +81,7 @@ def test_canonical_names_are_not_experience_aliases():
 async def test_canonical_invocation_passes_through_byte_identical():
     raw = _result({"success": True, "agent_uuid": "u-1"})
     out = await apply_experience_envelope(
-        "onboard", {}, _ctx("onboard"), raw
+        "process_agent_update", {}, _ctx("process_agent_update"), raw
     )
     assert out is raw  # same object, not just equal
 
@@ -121,7 +120,7 @@ async def test_experience_alias_gets_envelope():
         ),
     })
     out = await apply_experience_envelope(
-        "onboard", {}, _ctx("start_session"), raw
+        "start_session", {}, _ctx("start_session"), raw
     )
     data = _parse(out)
     assert data["tool"] == "start_session"
@@ -136,14 +135,14 @@ async def test_experience_alias_gets_envelope():
 
     # A mint the payload cannot show went as asked keeps the record.
     unproven = _parse(await apply_experience_envelope(
-        "onboard", {}, _ctx("start_session"),
+        "start_session", {}, _ctx("start_session"),
         _result({"success": True, "agent_uuid": "u-1", "client_session_id": "s-1"}),
     ))
     assert unproven["raw_governance"]["agent_uuid"] == "u-1"
     assert unproven["response_shape"] == "full"
 
     full = _parse(await apply_experience_envelope(
-        "onboard", {"response_mode": "full"}, _ctx("start_session"), raw
+        "start_session", {"response_mode": "full"}, _ctx("start_session"), raw
     ))
     assert full["raw_governance"]["agent_uuid"] == "u-1"
 
@@ -247,10 +246,10 @@ async def test_every_refusal_status_passes_through():
 
     for status in ("identity_required", "lineage_declaration_required"):
         raw = success_response(
-            strict_identity_refusal_payload("onboard", status=status)
+            strict_identity_refusal_payload("start_session", status=status)
         )
         out = await apply_experience_envelope(
-            "onboard", {}, _ctx("start_session"), raw
+            "start_session", {}, _ctx("start_session"), raw
         )
         d = json.loads(out[0].text)
         assert d["status"] == status
@@ -269,9 +268,9 @@ async def test_a_harness_onboarding_decline_passes_through_the_start_session_ali
     from src.identity.harness_onboarding import harness_onboarding_declined_payload
     from src.mcp_handlers.response_base import success_response
 
-    raw = success_response(harness_onboarding_declined_payload("onboard"))
+    raw = success_response(harness_onboarding_declined_payload("start_session"))
     out = await apply_experience_envelope(
-        "onboard", {"force_new": True, "harness_request": True}, _ctx("start_session"), raw
+        "start_session", {"force_new": True, "harness_request": True}, _ctx("start_session"), raw
     )
     d = json.loads(out[0].text)
     assert d["refused"] is True
@@ -281,7 +280,7 @@ async def test_a_harness_onboarding_decline_passes_through_the_start_session_ali
     for absent in ("next_action", "state_summary", "raw_governance", "agent_uuid", "uuid"):
         assert absent not in d, absent
 
-    canonical = await apply_experience_envelope("onboard", {}, _ctx("onboard"), raw)
+    canonical = await apply_experience_envelope("start_session", {}, _ctx("start_session"), raw)
     assert canonical is raw
 
 
@@ -303,7 +302,7 @@ async def test_malformed_result_passes_through():
                 [TextContent(type="text", text="[1, 2]")],
                 [], None):
         out = await apply_experience_envelope(
-            "onboard", {}, _ctx("start_session"), raw
+            "start_session", {}, _ctx("start_session"), raw
         )
         assert out is raw
 
@@ -319,7 +318,7 @@ async def test_builder_failure_returns_raw(monkeypatch):
     monkeypatch.setattr(es, "build_experience_envelope", _boom)
     raw = _result({"success": True})
     out = await apply_experience_envelope(
-        "onboard", {}, _ctx("start_session"), raw
+        "start_session", {}, _ctx("start_session"), raw
     )
     assert out is raw
 
@@ -340,7 +339,7 @@ def test_onboard_envelope_does_not_turn_sibling_predecessor_into_parent():
             "identity_lineage_fork": False,
         },
     }
-    env = build_experience_envelope("start_session", "onboard", payload)
+    env = build_experience_envelope("start_session", "start_session", payload)
     assert env["agent_uuid"] == "u-new"
     assert env["state_summary"]["predecessor_uuid"] == "u-prior"
     assert "co-location does not establish lineage" in env["next_action"]
@@ -354,7 +353,7 @@ def test_onboard_envelope_does_not_turn_sibling_predecessor_into_parent():
     assert env["response_shape"] == "full"
     assert "is_new=missing" in env["response_shape_reason"]
     full = build_experience_envelope(
-        "start_session", "onboard", payload, {"response_mode": "full"}
+        "start_session", "start_session", payload, {"response_mode": "full"}
     )
     assert full["raw_governance"] is payload
 
@@ -371,7 +370,7 @@ def test_onboard_envelope_does_not_redeclare_recorded_lineage():
         },
     }
 
-    env = build_experience_envelope("start_session", "onboard", payload)
+    env = build_experience_envelope("start_session", "start_session", payload)
 
     assert env["state_summary"]["predecessor_uuid"] == "u-parent"
     assert "Declared lineage for this fork is already recorded" in env["next_action"]
@@ -393,7 +392,7 @@ def test_onboard_envelope_does_not_claim_lineage_a_spawn_reason_alone_implies():
     }
 
     env = build_experience_envelope(
-        "start_session", "onboard", payload,
+        "start_session", "start_session", payload,
         {"force_new": True, "spawn_reason": "subagent"},
     )
 
@@ -421,7 +420,7 @@ def test_onboard_envelope_names_unrecorded_lineage_without_blaming_the_caller(st
     if state is not None:
         payload["lineage_state"] = state
 
-    env = build_experience_envelope("start_session", "onboard", payload, {})
+    env = build_experience_envelope("start_session", "start_session", payload, {})
 
     assert "already recorded" not in env["next_action"]
     assert "spawn_reason alone" not in env["next_action"]
@@ -441,7 +440,7 @@ def test_onboard_envelope_names_a_rejected_parent_instead_of_recorded_lineage(st
         },
     }
 
-    env = build_experience_envelope("start_session", "onboard", payload)
+    env = build_experience_envelope("start_session", "start_session", payload)
 
     assert "already recorded" not in env["next_action"]
     assert f"lineage_state={state}" in env["next_action"]
@@ -461,7 +460,7 @@ def test_onboard_envelope_reports_recorded_lineage_for_live_edges(state):
         },
     }
 
-    env = build_experience_envelope("start_session", "onboard", payload)
+    env = build_experience_envelope("start_session", "start_session", payload)
 
     assert "Declared lineage for this fork is already recorded" in env["next_action"]
 
@@ -475,7 +474,7 @@ def test_onboard_envelope_surfaces_recorded_creation_origin():
         "onboard_origin_basis": "explicit_argument",
     }
 
-    env = build_experience_envelope("start_session", "onboard", payload)
+    env = build_experience_envelope("start_session", "start_session", payload)
 
     assert env["state_summary"]["onboard_origin"] == "harness_backstop"
     assert env["state_summary"]["onboard_origin_basis"] == "explicit_argument"

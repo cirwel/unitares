@@ -561,14 +561,14 @@ class TestCheckRateLimit:
                 ctx,
             )
             onboarding = await check_rate_limit(
-                "onboard",
+                "start_session",
                 {"force_new": True},
                 ctx,
             )
 
         assert _is_short_circuit(expanded)
         assert plain[0] == "knowledge"
-        assert onboarding[0] == "onboard"
+        assert onboarding[0] == "start_session"
         assert limiter.check_rate_limit.call_args_list == [
             call(_RESPONSE_CHAIN_UNBOUND_RATE_BUCKET),
             call("anonymous"),
@@ -635,14 +635,14 @@ class TestPerCallerRateBuckets:
             # Saturate the flooding caller's per-minute budget directly.
             for _ in range(limiter.max_per_minute):
                 limiter.check_rate_limit("anon:127.0.0.1:f100dd")
-            result = await check_rate_limit("onboard", {}, ctx)
+            result = await check_rate_limit("start_session", {}, ctx)
             assert _is_short_circuit(result), "flooding caller should be limited"
         finally:
             reset_session_signals(tok)
 
         tok = self._set_signals("127.0.0.1:a200bb")
         try:
-            result = await check_rate_limit("onboard", {}, ctx)
+            result = await check_rate_limit("start_session", {}, ctx)
             assert not _is_short_circuit(result), (
                 "a different caller must not inherit the flooder's bucket"
             )
@@ -727,9 +727,10 @@ class TestResolveToolAlias:
         assert actual == "completely_unknown"
         assert alias_info is None
 
-    def test_start_session_maps_to_onboard(self):
+    def test_start_session_is_canonical(self):
         actual, alias_info = resolve_tool_alias("start_session")
-        assert actual == "onboard"
+        assert actual == "start_session"
+        assert alias_info is None
 
     def test_store_finding_maps_to_knowledge_store(self):
         actual, alias_info = resolve_tool_alias("store_finding")

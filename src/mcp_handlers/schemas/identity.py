@@ -49,7 +49,7 @@ class IdentityParams(AgentIdentityMixin):
         return self
 
 
-class OnboardParams(AgentIdentityMixin):
+class StartSessionParams(AgentIdentityMixin):
     """Single entry point for new agents.
 
     The schema exposes many fields, but the "Strict Identity, Simple Contract"
@@ -75,13 +75,13 @@ class OnboardParams(AgentIdentityMixin):
             "Optional COSMETIC display name. Sets `display_name` only — it does "
             "NOT set your public structured handle (`agent_id`); the cosmetic name "
             "and the public handle deliberately diverge. The canonical identifier "
-            "for cross-tool reference is `uuid` (is_identity_key:true in the "
-            "response). Thread that, not the display name."
+            "for cross-tool reference is `agent_uuid` in the reply envelope. "
+            "Thread that, not the display name."
         ),
         json_schema_extra={
             "brief": (
                 "Optional COSMETIC display name; sets display_name only, never "
-                "`agent_id` or `uuid`. Thread `uuid` across tools, not this."
+                "`agent_id` or `agent_uuid`. Thread `agent_uuid` across tools, not this."
             )
         },
     )
@@ -111,7 +111,7 @@ class OnboardParams(AgentIdentityMixin):
             "parent_agent_id promotes the call to force_new=true (even if "
             "force_new was omitted or false) so lineage declarations always "
             "mint a fresh child (#2670). An arg-less "
-            "onboard() with no proof signal is refused under strict identity "
+            "start_session() with no proof signal is refused under strict identity "
             "(the default) with lineage_declaration_required: pass "
             "force_new=true for a fresh identity. A server with "
             "STRICT_IDENTITY_REQUIRED=false sets force_new=true for that call "
@@ -226,11 +226,12 @@ class OnboardParams(AgentIdentityMixin):
     response_mode: Optional[str] = Field(
         default="minimal",
         description=(
-            "Verbosity of the identity envelope. 'minimal' (default) returns a "
-            "lean payload — uuid, agent_id, session id, a single "
-            "identity_assurance block, the resolution verdict, lineage flags, "
-            "and a next_step hint. 'full' returns the complete identity "
-            "ontology (identity_context + nested registry/label/harness blocks "
+            "Verbosity of the identity envelope. Replies always ride the "
+            "experience envelope: read agent_uuid and next_action at top level. "
+            "'minimal' (default) returns a lean payload — agent_uuid, "
+            "session id, identity_assurance, lineage flags, and a next_action "
+            "hint. 'full' nests the complete identity "
+            "ontology under raw_governance (identity_context + nested registry/label/harness blocks "
             "and the descriptive session_resolution_source / "
             "continuity_token_supported / date_context fields)."
         ),
@@ -256,6 +257,10 @@ class OnboardParams(AgentIdentityMixin):
         if isinstance(self.orchestrated, str):
             self.orchestrated = self.orchestrated.lower() in ('true', '1', 'yes', 'on')
         return self
+
+# Backwards-compatible import name for the promoted tool's schema.
+OnboardParams = StartSessionParams
+
 
 class LinkIdentityTrajectoryParams(AgentIdentityMixin):
     """

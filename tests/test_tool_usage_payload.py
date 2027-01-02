@@ -100,9 +100,9 @@ def test_single_purpose_tools_stay_empty():
     """~97% of rows must not grow a payload — get_governance_metrics alone is
     816k rows/week and a sub-action is not a coherent question for it."""
     assert build_tool_usage_payload("get_governance_metrics", {"agent_id": "x"}) is None
-    assert build_tool_usage_payload("onboard", {"spawn_reason": "subagent"}) is None
+    assert build_tool_usage_payload("start_session", {"spawn_reason": "subagent"}) is None
     # A stray `action` kwarg on a single-purpose tool must not invent one.
-    assert build_tool_usage_payload("onboard", {"action": "whatever"}) is None
+    assert build_tool_usage_payload("start_session", {"action": "whatever"}) is None
 
 
 def test_self_recovery_declares_its_vocabulary():

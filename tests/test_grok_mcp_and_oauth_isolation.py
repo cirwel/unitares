@@ -1335,7 +1335,7 @@ async def test_start_session_force_new_skips_middleware_resume_and_initializes_c
     try:
         for tool, args in (
             ("start_session", {"force_new": True}),
-            ("onboard", {"parent_agent_id": OTHER_UUID}),
+            ("start_session", {"parent_agent_id": OTHER_UUID}),
             ("identity", {"force_new": True}),
         ):
             identity_step.update_transport_binding(
@@ -1625,7 +1625,7 @@ async def test_header_bound_onboard_and_x_client_id_identity_resume(monkeypatch)
                 identity_result=dict(existing_mw),
             )
             _, args, _ = await params_step.inject_identity(
-                "onboard", {"resume": True, "_middleware_identity_result": dict(existing_mw)}, ctx
+                "start_session", {"resume": True, "_middleware_identity_result": dict(existing_mw)}, ctx
             )
             assert "agent_id" not in args
             assert _s13_freshness_gate(args) is None
@@ -1976,7 +1976,7 @@ async def test_header_bound_onboard_resume_false_mints_fresh_end_to_end(monkeypa
             ),
         ):
             name, args, ctx = await identity_step.resolve_identity(
-                "onboard", {"resume": False}, DispatchContext()
+                "start_session", {"resume": False}, DispatchContext()
             )
             name, args, ctx = await params_step.inject_identity(name, args, ctx)
             assert "agent_id" not in args

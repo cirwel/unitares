@@ -174,27 +174,9 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     # `experience=True` opts the response into the normalized envelope
     # (middleware/envelope_step.py) — canonical names stay byte-identical.
     # ==========================================================================
-    "start_session": ToolAlias(
-        old_name="start_session", new_name="onboard", reason="intuitive_alias",
-        migration_note=(
-            "Register this process-instance and mint its agent identity; pass "
-            "force_new=true and keep client_session_id for later calls.\n"
-            "Use identity to inspect or rename an existing binding; declare "
-            "parent_agent_id only for an exited predecessor or dispatched "
-            "child/compaction."
-        ),
-        detail=(
-            "Call with force_new=true — a bare call with no ownership proof is "
-            "defaulted to force_new or refused under strict identity, never "
-            "resumed onto another process's uuid. parent_agent_id claims "
-            "succession from an EXITED predecessor: naming a still-live parent "
-            "is rejected as coincidental and the claim cleared, unless "
-            "spawn_reason marks a dispatched child or a compaction continuation. "
-            "onboard is the canonical twin; this name adds a digest envelope. "
-            "Read the uuid from agent_uuid; response_mode='full' keeps the raw "
-            "payload under raw_governance."
-        ),
-        experience=True),
+    # start_session was promoted from this alias table to the canonical
+    # registration (the onboard spelling is pruned); its ToolMeta record
+    # carries experience=True so the envelope it used to get still applies.
     "sync_state": ToolAlias(
         old_name="sync_state", new_name="process_agent_update", reason="intuitive_alias",
         migration_note=(
@@ -379,7 +361,6 @@ for alias in _TOOL_ALIASES.values():
 
 
 AGENT_WORKFLOW_ALIASES: tuple[str, ...] = (
-    "start_session",
     "sync_state",
     "check_working_state",
     "search_shared_memory",
@@ -427,11 +408,19 @@ def experience_alias_map() -> Dict[str, str]:
 
     Single source for the discoverability surfaces (list_tools catalog)
     so the advertised primary names can never drift from the registry.
+    Promoted workflow names (ToolMeta.experience) map to themselves: they
+    are their own implementation now.
     """
+    from src.tool_meta import TOOL_META
+
+    promoted = {m.name: m.name for m in TOOL_META if m.experience}
     return {
-        name: alias.new_name
-        for name, alias in _TOOL_ALIASES.items()
-        if alias.experience
+        **{
+            name: alias.new_name
+            for name, alias in _TOOL_ALIASES.items()
+            if alias.experience
+        },
+        **promoted,
     }
 
 

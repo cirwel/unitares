@@ -6,7 +6,7 @@ class AgentIdentityMixin(BaseModel):
     continuity_token: Optional[str] = Field(
         default=None,
         description=(
-            "Signed ownership proof from onboard()/identity(). Use only for "
+            "Signed ownership proof from start_session()/identity(). Use only for "
             "same-live-process PATH 0 rebinds with agent_uuid; do not use as "
             "a cross-process resume credential."
         ),

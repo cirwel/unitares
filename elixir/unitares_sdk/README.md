@@ -84,7 +84,7 @@ url    = UnitaresSdk.Config.from_env(Mix.env())
 parent = UnitaresSdk.Identity.load_prior_uuid(anchor_path)
 args   = UnitaresSdk.Identity.onboard_args(parent, "my_harness")
 
-case UnitaresSdk.Transport.call_tool(url, "onboard", args,
+case UnitaresSdk.Transport.call_tool(url, "start_session", args,
        timeout: UnitaresSdk.Transport.onboard_timeout()) do
   {:ok, result} ->
     {:ok, identity} = UnitaresSdk.Identity.from_onboard(result)

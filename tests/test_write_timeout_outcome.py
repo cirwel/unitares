@@ -890,7 +890,7 @@ def test_a_write_a_read_cannot_settle_gets_no_resend_step(tool, action, operatio
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["start_session", "onboard", "identity"])
+@pytest.mark.parametrize("tool_name", ["start_session", "identity"])
 async def test_identity_minting_timeout_never_gets_the_retry_reply(tool_name):
     """Both tools can create an identity, and a repeat creates another."""
     @mcp_tool(tool_name, timeout=0.05, register=False)
@@ -907,7 +907,7 @@ async def test_identity_minting_timeout_never_gets_the_retry_reply(tool_name):
     assert "start_session" in payload["recovery"]["related_tools"]
 
 
-@pytest.mark.parametrize("tool", ["onboard", "identity"])
+@pytest.mark.parametrize("tool", ["start_session", "identity"])
 def test_a_call_naming_its_binding_is_told_to_read_it_not_to_mint(tool):
     """A resume with a client_session_id must not be pushed into a fresh
     identity; reading the named binding settles it."""
@@ -937,7 +937,7 @@ def test_a_fresh_or_unproven_onboard_is_told_a_repeat_creates_another(arguments)
     from src.mcp_handlers.error_helpers import _unknown_outcome_recovery
 
     recovery = _unknown_outcome_recovery(
-        CallOperation(operation="read", tool="onboard", mints_identity=True),
+        CallOperation(operation="read", tool="start_session", mints_identity=True),
         arguments,
     )
 
@@ -989,7 +989,7 @@ def test_an_onboard_that_asked_for_a_new_identity_is_not_sent_to_the_old_binding
 ):
     """A read of the named binding would find the old agent_uuid and call the
     fork settled whether or not it happened."""
-    recovery = _identity_recovery("onboard", {"client_session_id": "sess-1", **extra})
+    recovery = _identity_recovery("start_session", {"client_session_id": "sess-1", **extra})
 
     assert _is_onboard_minting(recovery) is mints
     assert _is_binding_read(recovery) is not mints
@@ -1009,7 +1009,7 @@ def test_onboard_classification_holds_on_the_validated_arguments(raw, mints):
     from src.mcp_handlers.schemas.identity import OnboardParams
 
     validated = OnboardParams.model_validate(raw).model_dump()
-    assert _is_onboard_minting(_identity_recovery("onboard", validated)) is mints
+    assert _is_onboard_minting(_identity_recovery("start_session", validated)) is mints
 
 
 @pytest.mark.parametrize("extra", [{}, {"resume": False}, {"resume": "false"}])
@@ -1039,7 +1039,7 @@ def test_identity_force_new_takes_the_identity_minting_recovery():
 @pytest.mark.parametrize(
     ("tool_name", "arguments"),
     [
-        ("onboard", {"force_new": True}),
+        ("start_session", {"force_new": True}),
         ("start_session", {"force_new": True}),
         ("identity", {}),
     ],

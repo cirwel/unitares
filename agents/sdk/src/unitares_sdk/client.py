@@ -56,6 +56,34 @@ logger = logging.getLogger(__name__)
 # not raise the HTTP client's own timeout; see consult()'s docstring.
 _CONSULT_CLIENT_TIMEOUT_S = 495.0
 
+def _unwrap_start_session_envelope(raw):
+    """start_session answers in the experience envelope: the canonical
+    payload rides under raw_governance (full mode) with agent_uuid lifted
+    to the top. Return the canonical dict the SDK parsers read."""
+    if not isinstance(raw, dict):
+        return raw
+    inner = raw.get("raw_governance")
+    if not isinstance(inner, dict):
+        merged = dict(raw)
+        if not merged.get("uuid") and raw.get("agent_uuid"):
+            merged["uuid"] = raw["agent_uuid"]
+        rebind = raw.get("rebind")
+        if isinstance(rebind, dict) and not merged.get("continuity_token"):
+            if rebind.get("continuity_token"):
+                merged["continuity_token"] = rebind["continuity_token"]
+        return merged
+    merged = dict(inner)
+    if not merged.get("uuid") and raw.get("agent_uuid"):
+        merged["uuid"] = raw["agent_uuid"]
+    if not merged.get("client_session_id") and raw.get("client_session_id"):
+        merged["client_session_id"] = raw["client_session_id"]
+    rebind = raw.get("rebind")
+    if isinstance(rebind, dict) and not merged.get("continuity_token"):
+        if rebind.get("continuity_token"):
+            merged["continuity_token"] = rebind["continuity_token"]
+    return merged
+
+
 
 # Connect-handshake failures worth retrying: timeout (incl. the bounded
 # initialize()) and connection-level transients. Auth/protocol errors are NOT
@@ -76,7 +104,7 @@ _CONNECT_RETRYABLE = (
 )
 
 # Tools that must NOT get automatic session injection
-_IDENTITY_TOOLS = frozenset({"onboard", "identity"})
+_IDENTITY_TOOLS = frozenset({"start_session", "identity"})
 
 
 
@@ -114,6 +142,8 @@ class GovernanceClient:
             result = await client.onboard("MyAgent", force_new=True)
             await client.checkin("did some work")
     """
+
+    ONBOARD_TOOL = "start_session"
 
     def __init__(
         self,
@@ -573,7 +603,7 @@ class GovernanceClient:
         retry: bool = True,
         **kwargs: Any,
     ) -> OnboardResult:
-        """Register with governance. Maps to server tool: onboard.
+        """Register with governance. Maps to server tool: start_session.
 
         parent_agent_id/spawn_reason: opt-in lineage tracking. When provided,
         the server persists a parent link in core.identities so spawned agents
@@ -598,8 +628,10 @@ class GovernanceClient:
 
         # A timed-out force_new may already have minted an identity. Hosts
         # without an idempotent recovery contract can disable retransmission.
-        raw = await self.call_tool("onboard", args, retry=retry)
-        _raise_if_guidance("onboard", raw)
+        args.setdefault("response_mode", "full")
+        raw = await self.call_tool(self.ONBOARD_TOOL, args, retry=retry)
+        _raise_if_guidance(self.ONBOARD_TOOL, raw)
+        raw = _unwrap_start_session_envelope(raw)
         self._capture_identity(raw)
         # Kept off the model so callers that never look still get it verbatim;
         # OnboardResult surfaces the same dict as a typed field.

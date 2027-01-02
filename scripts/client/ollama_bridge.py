@@ -246,7 +246,7 @@ def make_wrappers(mcp_tools: dict, identity: "IdentityConfig", session: "Session
         kwargs = dict(name=name, force_new=True, spawn_reason=identity.spawn_reason)
         if identity.parent_agent_id:
             kwargs["parent_agent_id"] = identity.parent_agent_id
-        return session.capture(mcp_tools["onboard"](**kwargs))
+        return session.capture(mcp_tools["start_session"](**kwargs))
 
     @tool
     def checkin(description: str, complexity: float, confidence: float = 0.7) -> str:

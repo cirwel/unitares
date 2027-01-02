@@ -61,7 +61,7 @@ async def test_mounted_descriptions_alone_carry_the_lifecycle(path: str):
 def test_post_bind_hint_names_milestones_not_every_step():
     envelope = build_experience_envelope(
         "start_session",
-        "onboard",
+        "start_session",
         {"success": True, "agent_uuid": "00000000-0000-4000-8000-000000000000"},
         {},
     )

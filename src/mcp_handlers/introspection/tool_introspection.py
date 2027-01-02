@@ -596,8 +596,8 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         else:
             # Default workflow order
             order = [
-                *AGENT_WORKFLOW_ALIASES, "consult",
-                "onboard", "identity", "process_agent_update",
+                "start_session", *AGENT_WORKFLOW_ALIASES, "consult",
+                "identity", "process_agent_update",
                 "get_governance_metrics", "list_tools", "describe_tool",
                 "agent", "knowledge", "dialectic", "health_check",
                 "leave_note",
@@ -802,7 +802,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         "quick_start": {
             "new_agent": [
                 "1. Call start_session(force_new=true) - creates a fresh process identity",
-                "2. Save uuid and client_session_id from the response",
+                "2. Save agent_uuid and client_session_id from the response",
                 "3. Pass client_session_id on later check-ins and writes",
                 "4. Use parent_agent_id only for a real handoff from a finished predecessor",
                 f"5. Use {SET_DISPLAY_NAME_CALL} only to set a cosmetic label"
@@ -1201,6 +1201,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                     )]
                 _RETIRED_TOOL_REPLACEMENTS = {
                     "call_model": "consult",
+                    "onboard": "start_session",
                 }
                 replacement = _RETIRED_TOOL_REPLACEMENTS.get(tool_name)
                 if replacement:
@@ -1213,6 +1214,25 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                             "related_tools": [replacement],
                         },
                         context={"tool_name": requested_tool_name, "replacement": replacement},
+                    )]
+                from ..decorators import get_tool_definition
+                from src.tool_schemas import get_tool_definitions
+
+                if get_tool_definition(tool_name) is None and not any(
+                    c.name == tool_name for c in get_tool_definitions()
+                ):
+                    # Neither registered nor alias nor router action nor a
+                    # live Tool definition: pruned names keep schema models
+                    # internally, but describe must not teach a call that
+                    # dispatch refuses.
+                    return [error_response(
+                        f"Unknown tool: {requested_tool_name}",
+                        error_code="TOOL_NOT_FOUND",
+                        recovery={
+                            "action": "Call list_tools to see available tool names",
+                            "related_tools": ["list_tools"],
+                        },
+                        context={"tool_name": requested_tool_name},
                     )]
         stability = get_tool_stability(tool_name).value
 

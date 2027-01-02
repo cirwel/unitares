@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "4.1.0",
+  "version": "5.0.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,19 +20,8 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "971de34456dae81e443e1590480f391df09cabb329f686926355a92e9c2db761",
+  "surface_sha256": "af3363df3f5b23436c30efe08af585208dd3e6534a238a4e95bdf40d41488bf3",
   "capabilities": [
-    {
-      "name": "start_session",
-      "implementation": "onboard",
-      "kind": "workflow_alias",
-      "input_schema_sha256": "9de08743203ae4b913bd0ad4a18d71019e55e32b4051b4a17923c2641d69e19c",
-      "transport_names": {
-        "mcp_streamable_http": "start_session",
-        "rest_v1_tools": "start_session",
-        "stdio": "start_session"
-      }
-    },
     {
       "name": "sync_state",
       "implementation": "process_agent_update",
@@ -342,14 +331,14 @@
       }
     },
     {
-      "name": "onboard",
-      "implementation": "onboard",
+      "name": "start_session",
+      "implementation": "start_session",
       "kind": "canonical_tool",
-      "input_schema_sha256": "a2b9ac43663d31bba28c3a038e81ebb47a31bdc40e0b6b268f6af432adb0fb1c",
+      "input_schema_sha256": "af9b96fddd47cce5dd31fd62cc65c133767d72e8f480110593c512deb203c099",
       "transport_names": {
-        "mcp_streamable_http": "onboard",
-        "rest_v1_tools": "onboard",
-        "stdio": "onboard"
+        "mcp_streamable_http": "start_session",
+        "rest_v1_tools": "start_session",
+        "stdio": "start_session"
       }
     },
     {

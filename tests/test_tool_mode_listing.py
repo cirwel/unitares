@@ -141,7 +141,7 @@ async def test_live_mount_lists_by_mode_and_registers_everything(monkeypatch):
     assert {tool.name for tool in get_public_tool_definitions("full")} <= registered
     for name in ("knowledge", "self_recovery", "archive_orphan_agents",
                  "search_shared_memory", "request_review", "store_finding",
-                 "list_tools", "describe_tool", "use_tool", "onboard", "bind_session"):
+                 "list_tools", "describe_tool", "use_tool", "start_session", "bind_session"):
         assert name in registered, f"{name} must dispatch on /mcp/ in every mode"
 
 

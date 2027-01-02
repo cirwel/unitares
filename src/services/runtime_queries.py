@@ -888,7 +888,7 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
                 "example": "process_agent_update(response_text='Completed a meaningful step', complexity=0.3)",
                 "note": "get_governance_metrics is read-only; it does not initialize state.",
             }
-            lite_metrics["related_tools"] = ["process_agent_update", "onboard", "identity"]
+            lite_metrics["related_tools"] = ["process_agent_update", "start_session", "identity"]
         # Agent-facing reference points — sourced from the canonical decision
         # constants so they never disagree with what governance actually does.
         # Previously hardcoded 0.5/0.75, which did NOT match the real lines

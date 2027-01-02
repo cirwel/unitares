@@ -300,13 +300,16 @@ _CASES: List[Tuple[str, str, Callable]] = [
 
 def test_every_experience_alias_declares_its_required_fields():
     from src.mcp_handlers.tool_stability import list_all_aliases
+    from src.tool_meta import TOOL_META_BY_NAME
 
     experience = {
         name for name, alias in list_all_aliases().items() if alias.experience
+    } | {
+        name for name, meta in TOOL_META_BY_NAME.items() if meta.experience
     }
     assert experience == set(REQUIRED), (
-        "Declare what each experience alias must preserve (or that it needs "
-        "nothing) in REQUIRED, and add a case below."
+        "Declare what each experience alias or canonical experience tool must "
+        "preserve (or that it needs nothing) in REQUIRED, and add a case below."
     )
     assert {alias for alias, _, _ in _CASES} == set(REQUIRED)
 

@@ -138,7 +138,7 @@ class TestSyncSessionInjection:
     def test_skips_for_identity_tools(self):
         client = SyncGovernanceClient(transport="rest")
         client.client_session_id = "sid-123"
-        assert "client_session_id" not in client._inject_session("onboard", {})
+        assert "client_session_id" not in client._inject_session("start_session", {})
         assert "client_session_id" not in client._inject_session("identity", {})
 
 
@@ -502,3 +502,39 @@ def test_delegate_omits_unspecified_host_in_rest_payload():
     client.call_tool = MagicMock(return_value={"success": True, "response": "answer"})
     client.delegate_inference("review this")
     assert "host_id" not in client.call_tool.call_args.args[1]
+
+
+def test_sync_onboard_tool_and_envelope_unwrapping():
+    assert SyncGovernanceClient.ONBOARD_TOOL == "start_session"
+
+    # Minimal envelope (no raw_governance)
+    client = SyncGovernanceClient(transport="rest")
+    client.call_tool = MagicMock(return_value={
+        "success": True,
+        "tool": "start_session",
+        "agent_uuid": "u-sync-min",
+        "client_session_id": "sid-sync-min",
+        "rebind": {"continuity_token": "v1.syncmin.sig"},
+    })
+    res = client.onboard("SyncMin", force_new=True)
+    assert client.call_tool.call_args.args[0] == "start_session"
+    assert res.uuid == "u-sync-min"
+    assert res.client_session_id == "sid-sync-min"
+    assert res.continuity_token == "v1.syncmin.sig"
+    assert client.agent_uuid == "u-sync-min"
+
+    # Full envelope (with raw_governance)
+    full_client = SyncGovernanceClient(transport="rest")
+    full_client.call_tool = MagicMock(return_value={
+        "success": True,
+        "tool": "start_session",
+        "agent_uuid": "u-sync-full",
+        "client_session_id": "sid-sync-full",
+        "rebind": {"continuity_token": "v1.syncfull.sig"},
+        "raw_governance": {"success": True, "is_new": True},
+    })
+    full_res = full_client.onboard("SyncFull", force_new=True)
+    assert full_res.uuid == "u-sync-full"
+    assert full_res.client_session_id == "sid-sync-full"
+    assert full_res.continuity_token == "v1.syncfull.sig"
+    assert full_res.is_new is True

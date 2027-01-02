@@ -72,7 +72,7 @@ def test_summary_detail_split_preserves_policy_history_in_describe_tool(
     from src.tool_descriptions import TOOL_DESCRIPTIONS, TOOL_DETAILS, TOOL_SUMMARIES
 
     for name, expected_detail_marker in (
-        ("onboard", "2026-05-23"),
+        ("start_session", "2026-05-23"),
         ("identity", "2026-04-18"),
     ):
         assert checker.check_description(name, TOOL_SUMMARIES[name]) == []

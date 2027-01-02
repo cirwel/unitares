@@ -427,7 +427,7 @@ BEHAVIORAL_EXCLUDED_META_TOOL_SET = call_set(
         "process_agent_update",
         "get_governance_metrics",
         "identity",
-        "onboard",
+        "start_session",
         "list_tools",
         "describe_tool",
         "health_check",

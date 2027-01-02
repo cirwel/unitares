@@ -648,7 +648,7 @@ class TestStickyRESTPath:
             "src.mcp_handlers.identity.handlers.resolve_session_identity",
             new_callable=AsyncMock,
         ) as mock_resolve:
-            result = await _resolve_http_bound_agent("call_model", arguments, signals)
+            result = await _resolve_http_bound_agent("consult", arguments, signals)
 
         assert result == "uuid-cached-rest"
         assert arguments["agent_id"] == "uuid-cached-rest"
@@ -677,7 +677,7 @@ class TestStickyRESTPath:
         update_transport_binding("sticky:7.7.7.7:ua-hit", "uuid-cached", "sk", "rest")
         signals = FakeSignals(ip_ua_fingerprint="7.7.7.7:ua-hit")
 
-        result = await _resolve_http_bound_agent("call_model", {}, signals)
+        result = await _resolve_http_bound_agent("consult", {}, signals)
 
         assert result == "uuid-cached"
         source = get_session_resolution_source()
@@ -714,7 +714,7 @@ class TestStickyRESTPath:
                 new_callable=AsyncMock,
                 return_value=mock_identity,
             ):
-                result = await _resolve_http_bound_agent("call_model", arguments, signals)
+                result = await _resolve_http_bound_agent("consult", arguments, signals)
 
         assert result == "uuid-rest-new"
         # Cache now populated for this fingerprint
@@ -732,7 +732,7 @@ class TestStickyRESTPath:
         signals = FakeSignals(ip_ua_fingerprint="9.9.9.9:ua3")
 
         # Skip tools return None immediately, no cache consultation
-        result = await _resolve_http_bound_agent("onboard", {}, signals)
+        result = await _resolve_http_bound_agent("start_session", {}, signals)
         assert result is None
 
         result = await _resolve_http_bound_agent("identity", {}, signals)
@@ -755,7 +755,7 @@ class TestStickyRESTPath:
         explicit_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"  # valid UUID shape
 
         result = await _resolve_http_bound_agent(
-            "call_model", {"agent_id": explicit_uuid}, signals
+            "consult", {"agent_id": explicit_uuid}, signals
         )
         assert result == "uuid-cached"
 
@@ -779,7 +779,7 @@ class TestStickyRESTPath:
             return_value={"agent_uuid": explicit_uuid, "created": False},
         ):
             result = await _resolve_http_bound_agent(
-                "call_model",
+                "consult",
                 {"agent_id": explicit_uuid, "client_session_id": "proof-of-onboard"},
                 signals,
             )
@@ -805,7 +805,7 @@ class TestStickyRESTPath:
                 return_value=mock_identity,
             ):
                 result = await _resolve_http_bound_agent(
-                    "call_model",
+                    "consult",
                     {"client_session_id": "my-session"},
                     signals,
                 )
@@ -1141,7 +1141,7 @@ class TestStickyCacheTierDecay:
         )
         signals = FakeSignals(ip_ua_fingerprint="s3-e2e:ua")
 
-        result = await _resolve_http_bound_agent("call_model", {}, signals)
+        result = await _resolve_http_bound_agent("consult", {}, signals)
         assert result == "uuid-strong-minted"
 
         source = get_session_resolution_source()

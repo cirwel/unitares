@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 
 from src.mcp_handlers.identity.handlers import (
     handle_identity_adapter,
-    handle_onboard_v2,
 )
 from src.mcp_handlers.core import (
     handle_process_agent_update,
@@ -315,7 +314,9 @@ _DIRECT_HTTP_TOOL_HANDLERS: Dict[str, ToolHandler] = {
     "get_governance_metrics": _execute_http_get_governance_metrics,
     "health_check": _execute_http_health_check,
     "identity": handle_identity_adapter,
-    "onboard": handle_onboard_v2,
+    # start_session is not direct: it must go through dispatch so the
+    # experience envelope its callers read is applied, as it was when the
+    # name was a workflow alias.
     "process_agent_update": handle_process_agent_update,
 }
 

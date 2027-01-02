@@ -64,8 +64,8 @@ def test_identity_description_drops_pre_part_c_recovery_framing():
         )
 
 
-def test_onboard_description_warns_against_continuity_token_auto_injection():
-    desc = _load()["onboard"]
+def test_start_session_description_warns_against_continuity_token_auto_injection():
+    desc = _load()["start_session"]
     assert "ANTI-PATTERN" in desc, "onboard description must flag the auto-injection anti-pattern"
     assert "auto-inject" in desc.lower() and "continuity_token" in desc, (
         "onboard description must explicitly call out auto-injecting continuity_token"
@@ -78,9 +78,9 @@ def test_onboard_description_warns_against_continuity_token_auto_injection():
     )
 
 
-def test_onboard_description_keeps_v2_ontology_framing():
+def test_start_session_description_keeps_v2_ontology_framing():
     """Pre-existing v2-ontology framing in onboard must survive future edits."""
-    desc = _load()["onboard"]
+    desc = _load()["start_session"]
     assert "v2 ontology" in desc, "onboard description must reference v2 ontology"
     assert "fresh process-instance" in desc, (
         "onboard description must state the fresh-process-instance posture"
@@ -113,8 +113,8 @@ def _served() -> dict:
     return TOOL_DESCRIPTIONS
 
 
-def test_served_onboard_description_warns_against_auto_injection():
-    desc = _served()["onboard"]
+def test_served_start_session_description_warns_against_auto_injection():
+    desc = _served()["start_session"]
     assert "ANTI-PATTERN" in desc, "served onboard description must flag the auto-injection anti-pattern"
     assert "auto-inject continuity_token" in desc, (
         "served onboard description must call out auto-injecting continuity_token"
@@ -152,7 +152,7 @@ def test_checked_in_json_identity_description_never_teaches_a_bare_read():
     # same way and is just as invisible to a TOOL_DESCRIPTIONS assertion. Its
     # cross-reference claimed identity "does not mint", which is the opposite
     # of what a bare call does.
-    assert "does not mint" not in raw["onboard"], (
+    assert "does not mint" not in raw["start_session"], (
         "checked-in onboard description must not claim identity() does not mint"
     )
 

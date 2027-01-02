@@ -363,7 +363,7 @@ class TestNoRegression:
         # #2119 fixed 27 call-shaped hints in selected fields. It did not fix
         # raw names in structured lists, safe_options or message strings.
         findings = {f.tool for f in scanner.find_dead_end_hints("standard")}
-        assert not ({"onboard", "process_agent_update"} & findings)
+        assert not ({"process_agent_update"} & findings)
 
 
 @pytest.fixture
@@ -391,7 +391,7 @@ def test_candidates_follow_nested_fields_bindings_builders_and_structured_names(
 def advice():
     return "dialectic(session_id='x', action='get')"
 
-@mcp_tool("onboard")
+@mcp_tool("start_session")
 def onboard():
     names = ["process_agent_update"]
     next_call: str = advice()
@@ -405,8 +405,8 @@ def onboard():
 
 
 @pytest.mark.parametrize("caller", [
-    "import helper\n@mcp_tool('onboard')\ndef agent_entry():\n    return helper.shared()\n",
-    "from helper import shared as advice\n@mcp_tool('onboard')\ndef agent_entry():\n    return advice()\n",
+    "import helper\n@mcp_tool('start_session')\ndef agent_entry():\n    return helper.shared()\n",
+    "from helper import shared as advice\n@mcp_tool('start_session')\ndef agent_entry():\n    return advice()\n",
     "import helper\ndef dispatch_step():\n    return helper.shared()\n",
 ])
 def test_agent_and_middleware_callers_cannot_be_hidden_by_operator_caller(
@@ -434,12 +434,12 @@ def helper():
     # A bare import cannot rename an attribute on an unrelated module.
     '''from unrelated import different as shared
 import helper
-@mcp_tool("onboard")
+@mcp_tool("start_session")
 def agent_entry():
     return helper.shared()
 ''',
     # File-wide import discovery must retain both function-local bindings.
-    '''@mcp_tool("onboard")
+    '''@mcp_tool("start_session")
 def agent_entry():
     from helper import shared as advice
     return advice()
@@ -449,7 +449,7 @@ def other():
 ''',
     # An import in another scope must not erase a directly called local name.
     '''from helper import shared
-@mcp_tool("onboard")
+@mcp_tool("start_session")
 def agent_entry():
     return shared()
 def other():

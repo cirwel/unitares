@@ -248,11 +248,12 @@ async def test_rest_onboard_with_a_forged_handoff_does_not_resume_the_named_agen
         return_value=fresh,
     ):
         result = await service.execute_http_tool(
-            "onboard",
+            "start_session",
             {"client_session_id": CALLER_SESSION, "force_new": False, **_forged()},
         )
 
     rendered = json.dumps(result, default=str)
+    assert "TOOL_NOT_FOUND" not in rendered, rendered[:2000]
     assert VICTIM not in rendered, rendered[:2000]
 
 

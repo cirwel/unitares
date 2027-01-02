@@ -137,7 +137,7 @@ async def http_health(request):
             "header": "X-Agent-Id",
             "description": (
                 "Compatibility hint only; never trusted as a REST identity binding. "
-                "Use X-Session-ID or the client_session_id returned by onboard."
+                "Use X-Session-ID or the client_session_id returned by start_session."
             )
         },
         "note": "Use /mcp for MCP clients (Streamable HTTP)."

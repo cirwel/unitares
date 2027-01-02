@@ -70,7 +70,7 @@ class GovernanceClient:
     # --- governance verbs ------------------------------------------------
     def onboard(self, display_name: str, *, spawn_reason: str = "new_session") -> Identity:
         res = self.call(
-            "onboard",
+            "start_session",
             {
                 "force_new": True,
                 "name": display_name,
@@ -82,7 +82,11 @@ class GovernanceClient:
         if not agent_uuid:
             raise GovernanceError(f"onboard returned no agent uuid; keys={list(res)}")
         csid = _first(res, "client_session_id", "session_id")
-        ct = res.get("continuity_token")
+        ct = (
+            res.get("continuity_token")
+            or (res.get("rebind") or {}).get("continuity_token")
+            or (res.get("raw_governance") or {}).get("continuity_token")
+        )
         return Identity(agent_uuid=str(agent_uuid), client_session_id=csid, raw=res, continuity_token=ct)
 
     def check_in(

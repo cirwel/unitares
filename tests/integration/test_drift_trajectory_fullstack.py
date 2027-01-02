@@ -164,10 +164,10 @@ def test_drift_trajectory_audit_and_signal():
 
     # 1. Onboard a synthetic agent over the real surface.
     onboard = _call(
-        "onboard",
+        "start_session",
         {"name": "itest-drift-trajectory", "model_type": "resident_agent", "force_new": True},
     )
-    agent_uuid = onboard["uuid"]
+    agent_uuid = onboard.get("agent_uuid") or onboard.get("uuid")
     session = onboard["client_session_id"]
     assert agent_uuid and session
 

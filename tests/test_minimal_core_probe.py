@@ -211,7 +211,7 @@ def test_lineage_graph_verifies_relational_core_identities(monkeypatch):
     monkeypatch.setattr(
         probe,
         "call",
-        lambda tool, args: {"success": True, "uuid": "child-uuid-1"} if tool == "onboard" else {},
+        lambda tool, args: {"success": True, "uuid": "child-uuid-1"} if tool == "start_session" else {},
     )
 
     class Out:

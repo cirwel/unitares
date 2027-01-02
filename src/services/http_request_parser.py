@@ -196,7 +196,7 @@ def parse_http_tool_request(
                 "success": False,
                 "error": (
                     "Missing 'name' field — pass the tool name as 'name', e.g. "
-                    '{"name": "onboard", "arguments": {...}}'
+                    '{"name": "start_session", "arguments": {...}}'
                 ),
             }
         )
