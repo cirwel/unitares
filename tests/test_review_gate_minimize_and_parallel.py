@@ -207,8 +207,23 @@ def test_successive_publications_restore_outdated_anchor_when_followup_activates
     assert state["IC_kwDOH1Clean"] == (True, "outdated")
     assert state["IC_kwDOH1Spam"] == (True, "spam")
 
-    # Step 2: H3 scope=fix follow-up anchored to H1 posts -> restores H1 (outdated) and keeps H2 expanded,
+    # Step 2: Revert back to K1 (same diff key as H1 while H2 record still exists) ->
+    #         minimizes H2 as outdated AND restores H1 (outdated), leaving spam collapsed.
+    live_head["headRefOid"] = h1
+    rec_h1_again = rg.Record(key=k1, verdict="CLEAN", findings=0, disposed=False,
+                             reviewer="antigravity", head=h1, base=base, scope="full")
+    assert rg.minimize_superseded_records(1, rec_h1_again, [c_h1, c_h1_spam, c_h2], equivalents=()) == 1
+    assert state["IC_kwDOH1Clean"] == (False, None)
+    assert state["IC_kwDOH2Clean"] == (True, "outdated")
+    assert state["IC_kwDOH1Spam"] == (True, "spam")
+
+    # Step 3: H2 re-minimizes H1, then H3 scope=fix follow-up anchored to H1 restores BOTH H1 and H2
     #         while leaving moderator-minimized spam comment collapsed.
+    live_head["headRefOid"] = h2
+    assert rg.minimize_superseded_records(1, rec_h2, [c_h1, c_h1_spam, c_h2], equivalents=()) == 1
+    assert state["IC_kwDOH1Clean"] == (True, "outdated")
+    assert state["IC_kwDOH2Clean"] == (False, None)
+
     live_head["headRefOid"] = h3
     rec_h3 = rg.Record(key=k3, verdict="CLEAN", findings=0, disposed=False,
                        reviewer="fix-verify:codex", head=h3, base=base,
@@ -327,7 +342,12 @@ def test_post_record_minimizes_superseded_after_posting_using_carry_context(monk
     monkeypatch.setattr(rg, "require_open", lambda pr: None)
     monkeypatch.setattr(rg, "pr_view", lambda pr: {"headRefOid": "h_live"})
     monkeypatch.setattr(rg, "post_comment", lambda pr, body: events.append("post"))
-    monkeypatch.setattr(rg, "_minimize_comment_nodes", lambda ids: events.append(f"min:{','.join(ids)}") or len(ids))
+    monkeypatch.setattr(
+        rg, "_minimize_comment_nodes",
+        lambda ids, *, restore_ids=(): (
+            events.append(f"min:{','.join(ids)}|restore:{','.join(restore_ids)}") or len(ids)
+        ),
+    )
     monkeypatch.setitem(rg._CARRY, ("o/r", 10), (k_active, []))
 
     # Same-key only -> zero GraphQL calls.
@@ -337,7 +357,7 @@ def test_post_record_minimizes_superseded_after_posting_using_carry_context(monk
         rg.post_record(10, rec, "CLEAN", "Looks good.\nVERDICT: CLEAN")
     assert events == ["post"]
 
-    # Older key present -> posts first, then minimizes older key.
+    # Older key present -> posts first, then minimizes older key and checks same-key for outdated restore.
     events.clear()
     mixed_comments = [
         _trusted(_rec_body(k_old, "CLEAN"), node_id="IC_kwDOOld1", url="https://g/1#1"),
@@ -345,7 +365,7 @@ def test_post_record_minimizes_superseded_after_posting_using_carry_context(monk
     ]
     with rg._minimize_context(10, mixed_comments, repo="o/r"):
         rg.post_record(10, rec, "CLEAN", "Looks good.\nVERDICT: CLEAN")
-    assert events == ["post", "min:IC_kwDOOld1"]
+    assert events == ["post", "min:IC_kwDOOld1|restore:IC_kwDOSame1"]
 
 
 # ---------------------------------------------------------------------------

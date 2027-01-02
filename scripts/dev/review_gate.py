@@ -4762,9 +4762,10 @@ def _partition_record_node_ids(comments: list[dict], active_key: str, *,
     - `superseded_ids`: older-key records not on `active_key`, not carried via
       `base_merge_equivalents`, and not an active `followup_sources` full-review
       anchor (including intervening full reviews in a native-anchored delta).
-    - `active_anchor_ids`: older-key records (`orig_key != active_key`) that ARE
-      active on `active_key` (carried equivalents or active `scope=fix` anchors)
-      and should be restored if previously auto-minimized as `outdated`.
+    - `active_anchor_ids`: kept records that should be restored if previously
+      auto-minimized as `outdated` (carried/anchor records, plus current-key
+      records whenever older-key records exist on the PR so reverting back to
+      a previously minimized key restores its reviews).
 
     Never selects untrusted comments or non-record comments (human discussion,
     handoffs, waivers, cycle grants, native reviews, queue notices).
@@ -4819,8 +4820,10 @@ def _partition_record_node_ids(comments: list[dict], active_key: str, *,
                     continue
     superseded: list[str] = []
     anchors_out: list[str] = []
+    same_key_kept: list[str] = []
     seen_sup: set[str] = set()
     seen_anc: set[str] = set()
+    seen_same: set[str] = set()
     for c in comments:
         if not trusted_review_comment(c):
             continue
@@ -4834,13 +4837,22 @@ def _partition_record_node_ids(comments: list[dict], active_key: str, *,
         kept = (parsed.key in keep_keys or orig_key in keep_keys
                 or (c.get("html_url") or "") in keep_urls)
         if kept:
-            if orig_key != active_key and nid not in seen_anc:
-                seen_anc.add(nid)
-                anchors_out.append(nid)
+            if orig_key != active_key:
+                if nid not in seen_anc:
+                    seen_anc.add(nid)
+                    anchors_out.append(nid)
+            elif nid not in seen_same:
+                seen_same.add(nid)
+                same_key_kept.append(nid)
             continue
         if nid not in seen_sup:
             seen_sup.add(nid)
             superseded.append(nid)
+    if superseded or anchors_out:
+        for nid in same_key_kept:
+            if nid not in seen_anc:
+                seen_anc.add(nid)
+                anchors_out.append(nid)
     return superseded, anchors_out
 
 
