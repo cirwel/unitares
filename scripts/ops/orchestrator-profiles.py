@@ -303,9 +303,12 @@ def _python_imports_cursor_sdk(python: str) -> bool:
 def _is_python_executable(path: str) -> bool:
     """Whether ``path`` names a Python interpreter rather than a standalone CLI."""
     base = os.path.basename(path).lower()
-    if base == "python":
+    if base in ("python", "pypy"):
         return True
-    return base.startswith("python") and len(base) > 6 and base[6] in "0123456789.-_"
+    for prefix in ("python", "pypy"):
+        if base.startswith(prefix) and len(base) > len(prefix) and base[len(prefix)] in "0123456789.-_":
+            return True
+    return False
 
 
 def find_cli(name: str, override: str, home: str, *, hermes_home: str = "") -> str | None:
@@ -421,15 +424,17 @@ def opencode_profile(*, repo_root: str, python: str, cli: str, user: str,
 
 
 def grok_profile(*, repo_root: str, python: str, cli: str, user: str,
-                 default_model: str | None = None) -> dict[str, Any]:
+                 default_model: str | None = None,
+                 use_sdk: bool | None = None) -> dict[str, Any]:
     # Grok consult runs the standalone `grok` CLI via the shared Python client
     # (preferred), or falls back to cursor_sdk when `cli` is a Python
-    # interpreter (which may differ from the shared profile Python).
+    # interpreter or SDK wrapper (which may differ from the shared profile Python).
     # CURSOR_API_KEY / XAI_API_KEY are not inherited.
-    fixed: dict[str, str] = {}
+    sdk_mode = _is_python_executable(cli) if use_sdk is None else use_sdk
+    fixed: dict[str, str] = {"HA_GROK_TRANSPORT": "sdk" if sdk_mode else "cli"}
     if default_model:
         fixed["HA_DEFAULT_MODEL"] = default_model
-    runner_python = cli if _is_python_executable(cli) else python
+    runner_python = cli if sdk_mode else python
     return host_profile(
         repo_root=repo_root, python=runner_python, client=GROK_CLIENT, cli=cli, user=user,
         inherit=["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"],
@@ -659,6 +664,7 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
                    muse_model: str | None = None,
                    grok_cli: str | None = None,
                    grok_model: str | None = None,
+                   grok_use_sdk: bool | None = None,
                    opencode_cli: str | None = None,
                    opencode_model: str | None = None,
                    codex_app_server: bool = True,
@@ -706,7 +712,7 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
             cli=muse_cli, default_model=muse_model, **common)
     if grok_cli:
         profiles["host.grok"] = grok_profile(
-            cli=grok_cli, default_model=grok_model, **common)
+            cli=grok_cli, default_model=grok_model, use_sdk=grok_use_sdk, **common)
     if opencode_cli:
         profiles["host.opencode"] = opencode_profile(
             cli=opencode_cli, default_model=opencode_model, **common)
@@ -910,6 +916,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"orchestrator-profiles: no {name} CLI found; host.{host} omitted",
                   file=sys.stderr)
     grok_override = settings.get("UNITARES_GROK_CLI", "").strip()
+    grok_use_sdk: bool | None = None
     if grok_override:
         grok_candidate = Path(os.path.expanduser(grok_override))
         if not grok_candidate.is_absolute():
@@ -919,14 +926,21 @@ def main(argv: list[str] | None = None) -> int:
             found["grok"] = None
         elif _is_python_executable(grok_path):
             found["grok"] = grok_path if _python_imports_cursor_sdk(grok_path) else None
+            grok_use_sdk = True
+        elif os.path.basename(grok_path).lower() != "grok" and _python_imports_cursor_sdk(grok_path):
+            found["grok"] = grok_path
+            grok_use_sdk = True
         else:
             found["grok"] = grok_path
+            grok_use_sdk = False
     else:
         standalone_grok = find_cli("grok", "", account.pw_dir)
         if standalone_grok is not None:
             found["grok"] = standalone_grok
+            grok_use_sdk = False
         elif _python_imports_cursor_sdk(python):
             found["grok"] = python
+            grok_use_sdk = True
             print(
                 "orchestrator-profiles: host.grok uses "
                 f"{python}; set UNITARES_GROK_CLI to that interpreter "
@@ -1002,6 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
         muse_model=settings.get("UNITARES_MUSE_MODEL", "").strip() or None,
         grok_cli=found.get("grok"),
         grok_model=settings.get("UNITARES_GROK_MODEL", "").strip() or None,
+        grok_use_sdk=grok_use_sdk,
         opencode_cli=found.get("opencode"),
         opencode_model=settings.get("UNITARES_OPENCODE_MODEL", "").strip() or None,
         codex_app_server=flag_on(settings.get("UNITARES_CODEX_APP_SERVER_INSTRUMENTATION")),

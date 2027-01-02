@@ -257,6 +257,11 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
         |> Map.put("cmd", python)
         |> Map.put("args", ["-I", Path.join(@support, client)])
         |> put_in(["env", "set", "HA_CLI"], shim)
+        |> then(fn p ->
+          if name == "host.grok",
+            do: put_in(p, ["env", "set", "HA_GROK_TRANSPORT"], "cli"),
+            else: p
+        end)
       end)
     end)
   end

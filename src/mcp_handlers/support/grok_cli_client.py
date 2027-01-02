@@ -29,7 +29,6 @@ import getpass
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -104,9 +103,12 @@ class Refusal(Exception):
 def is_python_executable(path: str) -> bool:
     """Whether ``path`` names a Python interpreter rather than a standalone CLI."""
     base = os.path.basename(path).lower()
-    if base == "python":
+    if base in ("python", "pypy"):
         return True
-    return base.startswith("python") and len(base) > 6 and base[6] in "0123456789.-_"
+    for prefix in ("python", "pypy"):
+        if base.startswith(prefix) and len(base) > len(prefix) and base[len(prefix)] in "0123456789.-_":
+            return True
+    return False
 
 
 def resolve_model(environ: dict[str, str]) -> str:
@@ -585,8 +587,13 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
         err.write(f"grok_cli_client: {refusal}\n")
         return refusal.code
 
+    transport = (environ.get("HA_GROK_TRANSPORT") or "").strip().lower()
     cli = (environ.get("HA_CLI") or "").strip()
-    if cli and not is_python_executable(cli):
+    use_cli = (
+        transport == "cli"
+        or (transport != "sdk" and bool(cli) and not is_python_executable(cli))
+    )
+    if use_cli:
         return _run_cli(
             cli,
             environ,

@@ -691,3 +691,68 @@ def test_grok_profile_mode_ignores_path_only_binary(monkeypatch, tmp_path):
     # Non-profile mode still finds a PATH-only grok binary.
     monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "0")
     assert ha._resolve_grok_python() == str(path_cli)
+
+
+def test_grok_profile_mode_matches_orchestrator_directory_order_and_usr_bin(monkeypatch, tmp_path):
+    from src.mcp_handlers.support import host_adapter as ha
+
+    home = tmp_path / "home"
+    grok_bin = home / ".grok" / "bin" / "grok"
+    local_bin = home / ".local" / "bin" / "grok"
+    for p in (grok_bin, local_bin):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("#!/bin/sh\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    monkeypatch.delenv("UNITARES_GROK_CLI", raising=False)
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setattr(ha.direct_runner, "runs_directly", lambda: False)
+    monkeypatch.setattr(ha.Path, "home", classmethod(lambda cls: home))
+    # ~/.grok/bin wins over ~/.local/bin (matching orchestrator-profiles.py:find_cli).
+    assert ha._resolve_grok_python() == str(grok_bin)
+
+    # /usr/bin/grok is also discovered when earlier dirs have no grok binary.
+    monkeypatch.setattr(ha.Path, "home", classmethod(lambda cls: tmp_path / "empty"))
+    monkeypatch.setattr(ha, "_is_executable", lambda p: p == "/usr/bin/grok")
+    assert ha._resolve_grok_python() == "/usr/bin/grok"
+
+
+def test_grok_sdk_override_supports_pypy_uppercase_python_and_custom_wrappers(monkeypatch, tmp_path):
+    from src.mcp_handlers.support import host_adapter as ha
+
+    pypy = tmp_path / "pypy3"
+    upper = tmp_path / "Python3"
+    wrapper = tmp_path / "grok-sdk-wrapper"
+    for p in (pypy, upper, wrapper):
+        p.write_text("#!/bin/sh\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    assert ha._is_python_executable(str(pypy)) is True
+    assert ha._is_python_executable(str(upper)) is True
+    assert gc.is_python_executable(str(pypy)) is True
+    assert gc.is_python_executable(str(upper)) is True
+
+    monkeypatch.setattr(ha, "grok_sdk_available", lambda path=None, force=False: path == str(wrapper))
+    assert ha._grok_uses_sdk(str(wrapper)) is True
+    spec = ha._raw_spawn_spec(
+        "grok:host-adapter",
+        ha._HOST_COMMANDS["grok:host-adapter"][1],
+        str(wrapper),
+        "hello",
+        timeout_s=30,
+        sandbox="read-only",
+        cd=None,
+        model=None,
+    )
+    assert spec["env"]["HA_GROK_TRANSPORT"] == "sdk"
+
+    # Explicit HA_GROK_TRANSPORT=sdk routes to _run_sdk even when HA_CLI is a wrapper name.
+    called = []
+    monkeypatch.setattr(gc, "_run_sdk", lambda **kw: (called.append(kw["model"]) or 0))
+    out, err = io.StringIO(), io.StringIO()
+    rc = gc.run(
+        {"HA_CLI": str(wrapper), "HA_GROK_TRANSPORT": "sdk", "HA_PROMPT": "advise"},
+        out=out, err=err,
+    )
+    assert rc == 0
+    assert called == [gc.DEFAULT_MODEL]

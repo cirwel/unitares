@@ -167,11 +167,10 @@ _HOST_COMMANDS = {
         "grok",
         # The client runs the standalone `grok` CLI in an isolated HOME with
         # explicit --deny rules (preferred), or falls back to `cursor_sdk` when
-        # HA_CLI points at a Python interpreter; see grok_cli_client.py.
-        'case "$(basename "$HA_CLI")" in '
-        'python|python[0-9._-]*) exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null ;; '
-        '*) exec "$HA_PYTHON" -I "$HA_GROK_CLIENT" </dev/null ;; '
-        'esac',
+        # HA_GROK_TRANSPORT=sdk; see grok_cli_client.py.
+        'if [ "$HA_GROK_TRANSPORT" = "sdk" ]; then '
+        'exec "$HA_CLI" -I "$HA_GROK_CLIENT" </dev/null; '
+        'else exec "$HA_PYTHON" -I "$HA_GROK_CLIENT" </dev/null; fi',
         "xai_grok",
     ),
     "opencode:host-adapter": (
@@ -407,27 +406,50 @@ def grok_sdk_available(python: Optional[str] = None, *, force: bool = False) -> 
 def _is_python_executable(path: str) -> bool:
     """Whether ``path`` names a Python interpreter rather than a standalone CLI."""
     base = os.path.basename(path).lower()
-    if base == "python":
+    if base in ("python", "pypy"):
         return True
-    return base.startswith("python") and len(base) > 6 and base[6] in "0123456789.-_"
+    for prefix in ("python", "pypy"):
+        if base.startswith(prefix) and len(base) > len(prefix) and base[len(prefix)] in "0123456789.-_":
+            return True
+    return False
+
+
+def _grok_uses_sdk(path: str, *, retry_timeout: bool = False) -> bool:
+    """Whether ``path`` should run grok_cli_client via the Python cursor_sdk path.
+
+    Recognizes Python/PyPy interpreter basenames directly, treats a basename of
+    ``grok`` as the standalone CLI without probing, and probes custom-named
+    override executables (for example a venv wrapper script) with ``-I -c
+    'import cursor_sdk'`` so existing SDK overrides keep working.
+    """
+    if _is_python_executable(path):
+        return True
+    if os.path.basename(path).lower() == "grok":
+        return False
+    return grok_sdk_available(
+        path,
+        force=retry_timeout and grok_sdk_probe_timed_out(path),
+    )
 
 
 def _find_standalone_grok_cli(*, allow_path: bool = True) -> Optional[str]:
     """Locate an installed standalone ``grok`` CLI executable, if present.
 
-    When ``allow_path`` is False (launch-profile mode), searches only the same
-    deterministic directories ``scripts/ops/orchestrator-profiles.py`` checks so
-    server readiness matches generated profiles instead of drifting on ``PATH``.
+    When ``allow_path`` is False (launch-profile mode), searches the exact same
+    deterministic directories in the same order as
+    ``scripts/ops/orchestrator-profiles.py:find_cli("grok", ...)`` so server
+    readiness matches generated profiles instead of drifting on ``PATH``.
     """
     if allow_path:
         discovered = shutil.which("grok")
         if discovered and _is_executable(discovered):
             return os.path.abspath(discovered)
     candidates = [
-        Path.home() / ".local" / "bin" / "grok",
         Path.home() / ".grok" / "bin" / "grok",
+        Path.home() / ".local" / "bin" / "grok",
         Path("/opt/homebrew/bin/grok"),
         Path("/usr/local/bin/grok"),
+        Path("/usr/bin/grok"),
     ]
     for candidate in candidates:
         candidate_text = str(candidate)
@@ -446,14 +468,16 @@ def _resolve_grok_python(*, retry_timeout: bool = False) -> Optional[str]:
         expanded = os.path.abspath(expanded)
         if not _is_executable(expanded):
             return None
-        if not _is_python_executable(expanded):
-            return expanded
-        if grok_sdk_available(
-            expanded,
-            force=retry_timeout and grok_sdk_probe_timed_out(expanded),
-        ):
-            return expanded
-        return None
+        if _is_python_executable(expanded):
+            if grok_sdk_available(
+                expanded,
+                force=retry_timeout and grok_sdk_probe_timed_out(expanded),
+            ):
+                return expanded
+            return None
+        # Either standalone `grok` CLI or a custom-named SDK wrapper script;
+        # _grok_uses_sdk distinguishes the two at dispatch time.
+        return expanded
     profile_mode = orchestrator_profiles_enabled() and not direct_runner.runs_directly()
     standalone = _find_standalone_grok_cli(allow_path=not profile_mode)
     if standalone is not None:
@@ -1324,6 +1348,7 @@ def _raw_spawn_spec(
         if default_model:
             spec["env"]["HA_DEFAULT_MODEL"] = default_model
     elif host_id == "grok:host-adapter":
+        spec["env"]["HA_GROK_TRANSPORT"] = "sdk" if _grok_uses_sdk(cli_path) else "cli"
         default_model = _configured_grok_model()
         if default_model:
             spec["env"]["HA_DEFAULT_MODEL"] = default_model

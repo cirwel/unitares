@@ -1149,12 +1149,7 @@ async def _run_thorough_with_failover(
         elapsed = _clock() - started
         if reason is None:
             return current, outcome
-        call_budget_s = (
-            float(request.timeout_s)
-            if request.timeout_s is not None
-            else (CONSULT_TIMEOUT_S - _CONSULT_CLEANUP_GRACE_S)
-        )
-        remaining_s = call_budget_s - elapsed
+        remaining_s = (CONSULT_TIMEOUT_S - _CONSULT_CLEANUP_GRACE_S) - elapsed
         nxt, passed = await asyncio.to_thread(
             _find_next_peer, current, tried, remaining_s=remaining_s
         )

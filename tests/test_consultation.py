@@ -3456,3 +3456,39 @@ async def test_consult_timeout_s_forwarded_validated_and_recorded(monkeypatch, h
         }))
         assert res["success"] is False
         assert res["error_code"] == "INVALID_CONSULT_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_consult_timeout_s_preserves_automatic_peer_failover(monkeypatch, hosts_file):
+    hosts_file(
+        "version: 1\n"
+        "jobs:\n"
+        "  consult.thorough:\n"
+        "    mode: first_answer\n"
+        "    prefer: [claude:host-adapter, codex:host-adapter]\n"
+    )
+    monkeypatch.setattr(co, "host_adapter_available", lambda _h: True)
+    monkeypatch.setattr(co, "_caller_family", lambda: "google")
+    now = [100.0]
+    monkeypatch.setattr(co, "_clock", lambda: now[0])
+    attempts = []
+
+    async def fake_thorough(request):
+        attempts.append((request.host_id, request.timeout_s))
+        now[0] += 1.5
+        if request.host_id == "claude:host-adapter":
+            return _quota_failure()
+        return _served_by(request.host_id)
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake_thorough)
+    parsed = _payload(await co.handle_consult({
+        "brief": "Need advice with short per-attempt timeout",
+        "effort": "thorough",
+        "privacy": "cloud_allowed",
+        "timeout_s": 45,
+    }))
+    assert parsed["success"] is True, parsed
+    assert attempts == [
+        ("claude:host-adapter", 45),
+        ("codex:host-adapter", 45),
+    ]
