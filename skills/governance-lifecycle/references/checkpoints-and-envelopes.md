@@ -137,10 +137,11 @@ New servers return `checkpoint` when neutral acceptance is known:
   `attempt_generation` (reconciling without re-stepping ODE/EMA or repeating
   post-update side effects if `core.agent_state` already committed, or running
   once cleanly when no state committed). Later checkpoints cannot overtake
-  active unresolved `pending` or unexpired `started` predecessors
-  (`CHECKPOINT_PREDECESSOR_PENDING`); expired abandoned predecessors are retired
-  when a later checkpoint claims so keyless or lost-key stalls cannot lock out
-  an identity.
+  active unresolved `pending` or `started` predecessors
+  (`CHECKPOINT_PREDECESSOR_PENDING`); expired keyless (`idempotency_key`
+  omitted) predecessors are retired when a later checkpoint claims so keyless
+  stalls cannot lock out an identity, while keyed predecessors without
+  committed state remain reclaimable by their original `idempotency_key`.
 - On a server with no assessor (`assessor: "none"`, the opt-in core profile)
   the status is `not_requested`, or `not_repeated` on a keyed replay, and no
   `state_persistence` receipt follows: no assessment row is written.

@@ -622,6 +622,25 @@ def _eisv_instrument_stamp(monitor) -> Optional[dict]:
 
     return stamp(monitor)
 
+
+def _ode_controller_snapshot(monitor) -> Optional[dict]:
+    """Snapshot committed ODE controller parameters (eta1, C1, pi_integral) for DB recovery."""
+    if monitor is None:
+        return None
+    try:
+        state = getattr(monitor, "state", None)
+        theta = getattr(state, "unitaires_theta", None) if state is not None else None
+        if state is None or theta is None:
+            return None
+        eta1 = float(theta.eta1)
+        c1 = float(theta.C1)
+        pi_integral = float(getattr(state, "pi_integral", 0.0))
+        if not (math.isfinite(eta1) and math.isfinite(c1) and math.isfinite(pi_integral)):
+            return None
+        return {"eta1": eta1, "C1": c1, "pi_integral": pi_integral}
+    except Exception:
+        return None
+
 def _build_state_record_envelopes(
     ctx: UpdateContext, *, deferred_meta_increment: bool = False,
 ) -> tuple[Optional[dict], Optional[dict]]:

@@ -30,6 +30,27 @@ STATE_SAVE_TIMEOUT_SECONDS = 2.0
 # Store monitors per agent (shared mutable dict)
 monitors: dict[str, UNITARESMonitor] = {}
 
+# Process-local registry of agents whose DB state may be ahead of in-memory
+# monitor state (e.g. commit cancellation or failed reconcile when no monitor
+# object was cached yet), so assess_eisv still fail-closes before stepping.
+_AGENTS_NEEDING_DB_RECONCILE: set[str] = set()
+
+
+def mark_agent_needs_db_reconcile(agent_id: str) -> None:
+    """Mark an agent as requiring PostgreSQL reconciliation before further ODE stepping."""
+    if agent_id:
+        _AGENTS_NEEDING_DB_RECONCILE.add(agent_id)
+
+
+def agent_needs_db_reconcile(agent_id: str) -> bool:
+    """Return True if this agent has a pending mandatory DB reconciliation."""
+    return bool(agent_id and agent_id in _AGENTS_NEEDING_DB_RECONCILE)
+
+
+def clear_agent_needs_db_reconcile(agent_id: str) -> None:
+    """Clear the process-local mandatory DB reconciliation mark after confirmed sync."""
+    _AGENTS_NEEDING_DB_RECONCILE.discard(agent_id)
+
 
 def get_state_file(agent_id: str) -> Path:
     """
@@ -622,6 +643,22 @@ def _apply_db_state_history(
     except Exception:
         logger.debug("Behavioral baseline restore during hydrate skipped", exc_info=True)
 
+    # Restore committed ODE controller parameters (eta1, C1, pi_integral) so
+    # post-crash reconciliation continues the exact committed parameter trajectory.
+    ctrl_blob = latest_sj.get("ode_controller") if isinstance(latest_sj, dict) else None
+    if isinstance(ctrl_blob, dict):
+        theta = getattr(monitor.state, "unitaires_theta", None)
+        if theta is not None:
+            raw_eta1 = ctrl_blob.get("eta1")
+            if isinstance(raw_eta1, (int, float)) and not isinstance(raw_eta1, bool) and math.isfinite(float(raw_eta1)):
+                theta.eta1 = float(raw_eta1)
+            raw_c1 = ctrl_blob.get("C1")
+            if isinstance(raw_c1, (int, float)) and not isinstance(raw_c1, bool) and math.isfinite(float(raw_c1)):
+                theta.C1 = float(raw_c1)
+        raw_pi = ctrl_blob.get("pi_integral")
+        if isinstance(raw_pi, (int, float)) and not isinstance(raw_pi, bool) and math.isfinite(float(raw_pi)):
+            monitor.state.pi_integral = float(raw_pi)
+
     _restore_stated_confidence(monitor, latest_sj)
     return used_exact_ode
 
@@ -632,6 +669,7 @@ async def reconcile_monitor_from_db(
     monitors_dict: dict[str, UNITARESMonitor] | None = None,
     checkpoint_id: str | None = None,
     only_if_stale: bool = False,
+    fail_closed_on_error: bool = False,
 ) -> bool:
     """Align the in-memory monitor with persisted ``core.agent_state`` rows.
 
@@ -644,8 +682,12 @@ async def reconcile_monitor_from_db(
 
     Returns True when the DB read succeeded and the monitor is synchronized
     (including when DB confirms 0 committed rows or no newer rows than the
-    current monitor); returns False if the DB could not be read.
+    current monitor); returns False if the DB is unavailable (or raises
+    ``CheckpointAssessmentCommitError`` when ``fail_closed_on_error=True`` and
+    a configured DB fails transiently or cannot prove freshness).
     """
+    from src.services.checkpoint_service import CheckpointAssessmentCommitError
+
     target = monitors_dict if monitors_dict is not None else monitors
     try:
         from src.db import get_db
@@ -653,23 +695,33 @@ async def reconcile_monitor_from_db(
         db = get_db()
         if db is None or not callable(getattr(db, "get_identity", None)):
             return False
-        identity = await db.get_identity(agent_id)
-        if identity is None or not callable(getattr(db, "get_agent_state_history", None)):
+        if not callable(getattr(db, "get_agent_state_history", None)):
             return False
+        identity = await db.get_identity(agent_id)
+        existing = target.get(agent_id)
+        if identity is None:
+            # DB answered cleanly: no identity/rows exist for this agent yet.
+            if existing is not None:
+                existing._needs_db_reconcile = False
+                existing._needs_startup_db_sync = False
+            clear_agent_needs_db_reconcile(agent_id)
+            return True
         rows = await db.get_agent_state_history(
             identity_id=identity.identity_id,
             limit=50,
             exclude_synthetic=True,
         )
-        existing = target.get(agent_id)
         if not rows:
             # DB query succeeded and confirmed 0 committed non-synthetic rows
             # (e.g. a first check-in rolled back). Existing monitor is in sync.
             if existing is not None:
                 existing._needs_db_reconcile = False
+                existing._needs_startup_db_sync = False
+            clear_agent_needs_db_reconcile(agent_id)
             return True
 
         total_db_count: int | None = None
+        count_failed = False
         count_fn = getattr(db, "count_agent_states", None)
         if callable(count_fn):
             try:
@@ -678,6 +730,7 @@ async def reconcile_monitor_from_db(
                     total_db_count = raw_count
             except Exception:
                 total_db_count = None
+                count_failed = True
 
         latest = rows[0]
         latest_sid = getattr(latest, "state_id", None)
@@ -704,6 +757,8 @@ async def reconcile_monitor_from_db(
             if prior_sid is not None and latest_sid_int is not None and latest_sid_int <= prior_sid:
                 existing._needs_db_reconcile = False
                 existing._needs_hydration = False
+                existing._needs_startup_db_sync = False
+                clear_agent_needs_db_reconcile(agent_id)
                 return True
 
             if only_if_stale:
@@ -731,9 +786,24 @@ async def reconcile_monitor_from_db(
                             ):
                                 is_stale = True
                         except Exception:
-                            pass
+                            if fail_closed_on_error:
+                                raise
+                            return False
                 if not is_stale:
+                    # For a pre-upgrade snapshot (no last_committed_state_id)
+                    # whose 50-row history window is saturated and count_agent_states
+                    # failed, we CANNOT prove the snapshot is fresh; fail closed
+                    # rather than clearing _needs_startup_db_sync.
+                    if prior_sid is None and len(rows) >= 50 and count_failed:
+                        if fail_closed_on_error:
+                            raise CheckpointAssessmentCommitError(
+                                "Startup monitor freshness check could not verify row count "
+                                "against PostgreSQL; refusing to advance potentially stale snapshot."
+                            )
+                        return False
                     existing._needs_db_reconcile = False
+                    existing._needs_startup_db_sync = False
+                    clear_agent_needs_db_reconcile(agent_id)
                     return True
 
             reconciled = existing.clone_for_staged_update()
@@ -759,6 +829,7 @@ async def reconcile_monitor_from_db(
         reconciled._needs_db_reconcile = False
         reconciled._needs_startup_db_sync = False
         reconciled._cold_start_confirmation_lineage_status = "db_reconciled"
+        clear_agent_needs_db_reconcile(agent_id)
         if not used_exact_ode or existing is None:
             from src.eisv_instrument import mark_hydrated
             mark_hydrated(reconciled)
@@ -825,8 +896,15 @@ async def reconcile_monitor_from_db(
         except Exception as save_err:
             logger.debug("Reconciled state file save skipped for %s: %s", agent_id, save_err)
         return True
+    except CheckpointAssessmentCommitError:
+        raise
     except Exception as exc:
         logger.debug("Monitor DB reconciliation skipped for %s: %s", agent_id, exc)
+        if fail_closed_on_error:
+            raise CheckpointAssessmentCommitError(
+                "Monitor state reconciliation could not read PostgreSQL; "
+                "refusing to advance potentially stale snapshot."
+            ) from exc
         return False
 
 

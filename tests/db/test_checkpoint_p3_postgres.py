@@ -777,14 +777,26 @@ async def test_postgres_p3_keyless_stalled_predecessor_retires_after_lease_expir
             "void": 0.5,
             "regime": "DIVERGENCE",
             "coherence": 0.3,
-            "state_json": {"E": 0.2, "verdict": "high-risk", "action": "pause"},
+            "state_json": {
+                "E": 0.2,
+                "verdict": "high-risk",
+                "action": "pause",
+                "eisv_telemetry": {
+                    "enforcement": {"applied": False, "effect": "none"},
+                },
+            },
             "risk_score": 0.95,
             "epistemic_class": "agent_report",
         },
         pause_effect={
             "agent_id": agent,
             "pause_token": pause_token,
-            "lifecycle_event": {"event": "paused", "timestamp": pause_token, "reason": "atomic enforce pause"},
+            "lifecycle_event": {
+                "event": "paused",
+                "timestamp": pause_token,
+                "reason": "atomic enforce pause",
+                "actuation_id": "act-pg-pause-1",
+            },
         },
         update_count_effect={"agent_id": agent, "extra_metadata": {"recent_decisions": ["pause"]}},
     )
@@ -801,3 +813,65 @@ async def test_postgres_p3_keyless_stalled_predecessor_retires_after_lease_expir
         assert await conn.fetchval(
             "SELECT metadata->>'paused_at' FROM core.identities WHERE agent_id = $1", agent,
         ) == pause_token
+        # Codex Round-3 P2 #4: persisted eisv_telemetry.enforcement truthfully reports applied=True!
+        persisted_enf = await conn.fetchval(
+            "SELECT state_json->'eisv_telemetry'->'enforcement' FROM core.agent_state WHERE checkpoint_id = $1",
+            uuid.UUID(cp6.checkpoint_id),
+        )
+        import json as _json
+        if isinstance(persisted_enf, str):
+            persisted_enf = _json.loads(persisted_enf)
+        assert persisted_enf["applied"] is True
+        assert persisted_enf["durable"] is True
+        assert persisted_enf["actor"] == "agent_loop_detection"
+        assert persisted_enf["actuation_id"] == "act-pg-pause-1"
+
+    # 5. Grok Round-3 P1 #1: An expired KEYED predecessor (retry_safe=TRUE) with NO
+    # committed core.agent_state MUST NOT be retired to 'failed' by a later checkpoint —
+    # seq=2 stays blocked (CHECKPOINT_PREDECESSOR_PENDING) and keyed retry of seq=1 still reclaims!
+    agent2, identity_id_2 = pg_identities[1]
+    k_cp1 = await backend.accept_checkpoint(
+        agent_id=agent2,
+        identity_id=identity_id_2,
+        idempotency_key="k-keyed-stall-1",
+        request_payload=b'{"step":"keyed-stalled"}',
+        report_excerpt="keyed stalled",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    assert k_cp1.retry_safe is True
+    kc1 = await backend.claim_checkpoint_assessment(
+        checkpoint_id=k_cp1.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert kc1.claimed is True
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE assessment.checkpoint_deliveries "
+            "SET lease_expires_at = clock_timestamp() - interval '15 seconds' "
+            "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(k_cp1.checkpoint_id),
+        )
+    k_cp2 = await backend.accept_checkpoint(
+        agent_id=agent2,
+        identity_id=identity_id_2,
+        idempotency_key="k-keyed-after-1",
+        request_payload=b'{"step":"keyed-seq2"}',
+        report_excerpt="keyed seq2",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    kc2_blocked = await backend.claim_checkpoint_assessment(
+        checkpoint_id=k_cp2.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert kc2_blocked.claimed is False
+    assert kc2_blocked.blocked_by_predecessor_seq == k_cp1.seq
+    assert await backend.get_checkpoint_assessment_status(
+        checkpoint_id=k_cp1.checkpoint_id, assessor="eisv-sync-v1",
+    ) == "started"
+    # Keyed retry of k_cp1 still reclaims cleanly with attempt_generation=2!
+    kc1_reclaim = await backend.claim_checkpoint_assessment(
+        checkpoint_id=k_cp1.checkpoint_id, assessor="eisv-sync-v1", allow_reclaim=True, lease_seconds=90.0,
+    )
+    assert kc1_reclaim.claimed is True
+    assert kc1_reclaim.reclaimed is True
+    assert kc1_reclaim.attempt_generation == 2

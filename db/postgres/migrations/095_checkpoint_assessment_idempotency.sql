@@ -7,6 +7,12 @@
 -- safely reclaimed without double-applying ODE/EMA or duplicating rows.
 BEGIN;
 
+ALTER TABLE core.checkpoints
+    ADD COLUMN IF NOT EXISTS retry_safe BOOLEAN NOT NULL DEFAULT TRUE;
+
+COMMENT ON COLUMN core.checkpoints.retry_safe IS
+    'TRUE when the caller supplied an explicit idempotency_key (reclaimable by keyed retry); FALSE for keyless check-ins (eligible for abandonment retirement after lease expiry).';
+
 ALTER TABLE core.agent_state
     ADD COLUMN IF NOT EXISTS checkpoint_id UUID;
 

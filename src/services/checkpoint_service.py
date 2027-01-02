@@ -225,7 +225,10 @@ async def accept_before_assessment(ctx) -> None:
             # saving its JSON snapshot), heal a stale in-memory monitor from DB
             # before returning the idempotent replay receipt.
             if isinstance(delivery, dict) and delivery.get("status") == "completed":
-                from src.agent_monitor_state import reconcile_monitor_from_db
+                from src.agent_monitor_state import (
+                    mark_agent_needs_db_reconcile,
+                    reconcile_monitor_from_db,
+                )
 
                 monitors_dict = getattr(getattr(ctx, "mcp_server", None), "monitors", None)
                 existing_mon = (
@@ -237,6 +240,7 @@ async def accept_before_assessment(ctx) -> None:
                     existing_mon is None
                     or getattr(existing_mon, "_needs_db_reconcile", False) is True
                     or getattr(existing_mon, "_needs_hydration", False) is True
+                    or getattr(existing_mon, "_needs_startup_db_sync", False) is True
                     or getattr(existing_mon, "_last_committed_checkpoint_id", None) != receipt.checkpoint_id
                 )
                 if mon_may_be_behind:
@@ -246,8 +250,10 @@ async def accept_before_assessment(ctx) -> None:
                         checkpoint_id=receipt.checkpoint_id,
                         only_if_stale=True,
                     )
-                    if not reconciled_ok and existing_mon is not None:
-                        existing_mon._needs_db_reconcile = True
+                    if not reconciled_ok:
+                        if existing_mon is not None:
+                            existing_mon._needs_db_reconcile = True
+                        mark_agent_needs_db_reconcile(ctx.agent_id)
             raise CheckpointBoundaryStop(
                 "CHECKPOINT_REPLAY",
                 "Returning the original accepted checkpoint; assessment was not repeated.",
@@ -289,17 +295,23 @@ async def accept_before_assessment(ctx) -> None:
         # An abandoned expired predecessor already had a committed core.agent_state
         # row and was finalized to 'completed'; force DB reconciliation before
         # stepping the current checkpoint so in-memory state stays aligned.
+        from src.agent_monitor_state import mark_agent_needs_db_reconcile
+
         monitors_dict = getattr(getattr(ctx, "mcp_server", None), "monitors", None)
         existing_mon = monitors_dict.get(ctx.agent_id) if isinstance(monitors_dict, dict) else None
         if existing_mon is not None:
             existing_mon._needs_db_reconcile = True
+        mark_agent_needs_db_reconcile(ctx.agent_id)
     existing_state_id = getattr(claim, "existing_state_id", None)
     if existing_state_id is not None:
         # Post-state-commit crash reconciliation: core.agent_state already holds
         # the assessed row for this checkpoint_id. Confirm the attempt_generation
         # fence in PostgreSQL FIRST before touching monitors[agent_id] or disk,
         # so a fenced/cancelled worker can never clobber live state.
-        from src.agent_monitor_state import reconcile_monitor_from_db
+        from src.agent_monitor_state import (
+            mark_agent_needs_db_reconcile,
+            reconcile_monitor_from_db,
+        )
         from src.state_persistence import StatePersistenceReceipt
 
         ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(existing_state_id)
@@ -314,6 +326,7 @@ async def accept_before_assessment(ctx) -> None:
             existing_mon = monitors_dict.get(ctx.agent_id) if isinstance(monitors_dict, dict) else None
             if existing_mon is not None:
                 existing_mon._needs_db_reconcile = True
+            mark_agent_needs_db_reconcile(ctx.agent_id)
             raise CheckpointAssessmentCommitError(
                 "Checkpoint assessment state exists, but completing its delivery "
                 "acknowledgement was interrupted; retry after lease expiry."
@@ -324,10 +337,13 @@ async def accept_before_assessment(ctx) -> None:
             monitors_dict=monitors_dict,
             checkpoint_id=receipt.checkpoint_id,
         )
-        if not reconciled_ok and isinstance(monitors_dict, dict):
-            existing_mon = monitors_dict.get(ctx.agent_id)
-            if existing_mon is not None:
-                existing_mon._needs_db_reconcile = True
+        ctx.monitor_reconciled = bool(reconciled_ok)
+        if not reconciled_ok:
+            if isinstance(monitors_dict, dict):
+                existing_mon = monitors_dict.get(ctx.agent_id)
+                if existing_mon is not None:
+                    existing_mon._needs_db_reconcile = True
+            mark_agent_needs_db_reconcile(ctx.agent_id)
         ctx.checkpoint_reconciled = True
         raise CheckpointAssessmentReconciled(
             "Reconciled already-persisted checkpoint assessment state without re-running ODE/EMA."
@@ -455,21 +471,34 @@ async def checkpoint_reconciled_response(ctx):
     from src.db import get_db
 
     receipt = ctx.checkpoint_receipt
+    monitor_reconciled = getattr(ctx, "monitor_reconciled", True)
     payload = {
         "success": True,
         "agent_id": ctx.agent_id,
         "reconciled": True,
+        "monitor_reconciled": bool(monitor_reconciled),
         "checkpoint": checkpoint_response(ctx),
         "assessment_repeated": False,
         "next_action": (
             "This check-in is recorded and its persisted assessment state has been "
             "reconciled; do not send it again."
+            if monitor_reconciled
+            else (
+                "This check-in's persisted state and delivery completion are confirmed in "
+                "PostgreSQL, but in-memory monitor refresh failed transiently; the next "
+                "check-in will reconcile from PostgreSQL before advancing."
+            )
         ),
         "message": (
             "Reconciled an abandoned checkpoint assessment delivery from its "
             "already-persisted state row without re-running ODE/EMA."
         ),
     }
+    if not monitor_reconciled:
+        payload["warnings"] = [
+            "In-memory monitor refresh from PostgreSQL failed transiently; "
+            "mandatory reconciliation is armed for the next check-in."
+        ]
     state_receipt = getattr(ctx, "state_persistence", None)
     if state_receipt is not None:
         payload["state_persistence"] = state_receipt.to_dict()

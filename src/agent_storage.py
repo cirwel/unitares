@@ -655,6 +655,7 @@ def _prepare_agent_state_row_payload(
     eisv_instrument: Optional[Mapping[str, Any]] = None,
     report_excerpt: Optional[str] = None,
     stated_confidence: Optional[Mapping[str, Any]] = None,
+    ode_controller: Optional[Mapping[str, Any]] = None,
 ) -> tuple[str, Dict[str, Any]]:
     """Coerce regime and construct the canonical state_json payload for core.agent_state."""
     allowed_regimes = {
@@ -710,6 +711,8 @@ def _prepare_agent_state_row_payload(
         state_json["eisv_instrument"] = dict(eisv_instrument)
     if report_excerpt:
         state_json["report_excerpt"] = report_excerpt
+    if ode_controller:
+        state_json["ode_controller"] = dict(ode_controller)
     return db_regime, state_json
 
 
@@ -740,6 +743,7 @@ async def commit_checkpoint_assessment(
     eisv_instrument: Optional[Mapping[str, Any]] = None,
     report_excerpt: Optional[str] = None,
     stated_confidence: Optional[Mapping[str, Any]] = None,
+    ode_controller: Optional[Mapping[str, Any]] = None,
     prediction: Optional[Mapping[str, Any]] = None,
     pause_effect: Optional[Mapping[str, Any]] = None,
     update_count_effect: Optional[Mapping[str, Any]] = None,
@@ -768,6 +772,7 @@ async def commit_checkpoint_assessment(
         eisv_instrument=eisv_instrument,
         report_excerpt=report_excerpt,
         stated_confidence=stated_confidence,
+        ode_controller=ode_controller,
     )
     commit_kwargs: Dict[str, Any] = {
         "checkpoint_id": checkpoint_id,
@@ -817,6 +822,7 @@ async def record_agent_state(
     eisv_instrument: Optional[Mapping[str, Any]] = None,
     report_excerpt: Optional[str] = None,
     stated_confidence: Optional[Mapping[str, Any]] = None,
+    ode_controller: Optional[Mapping[str, Any]] = None,
     checkpoint_id: Optional[str] = None,
 ) -> int:
     """
@@ -857,6 +863,7 @@ async def record_agent_state(
         eisv_instrument=eisv_instrument,
         report_excerpt=report_excerpt,
         stated_confidence=stated_confidence,
+        ode_controller=ode_controller,
     )
 
     record_kwargs: Dict[str, Any] = {

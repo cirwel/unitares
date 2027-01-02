@@ -158,10 +158,11 @@ class CheckpointMixin:
                     row = await conn.fetchrow(
                         "INSERT INTO core.checkpoints "
                         "(checkpoint_id, identity_id, seq, prev_checkpoint_id, idempotency_key_digest, "
-                        "request_digest, accepted_attempt_id, report_excerpt, provenance) "
-                        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb) RETURNING *",
+                        "request_digest, accepted_attempt_id, report_excerpt, provenance, retry_safe) "
+                        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10) RETURNING *",
                         uuid.uuid4(), identity_id, stream["last_seq"] + 1, stream["last_checkpoint_id"],
                         key_digest, request_digest, attempt_uuid, excerpt, json.dumps(provenance.to_dict()),
+                        retry_safe,
                     )
                     await conn.execute(
                         "INSERT INTO core.checkpoint_outbox (event_id, identity_id, seq, recorded_at) "
@@ -307,12 +308,19 @@ class CheckpointMixin:
                 reconciled_predecessor_state = False
 
                 if (can_claim_pending or can_reclaim_started) and cp_meta is not None:
-                    # Retire abandoned expired earlier deliveries before checking
-                    # overtake blocking, so a stalled keyless (or lost-key) check-in
-                    # cannot permanently brick later check-ins after its lease expires.
+                    # Handle expired earlier deliveries before overtake blocking:
+                    # - Any expired predecessor whose core.agent_state already committed
+                    #   is finalized to 'completed' (preserving committed state).
+                    # - Expired KEYLESS predecessors (retry_safe=FALSE) without committed
+                    #   state can never be retried by the caller, so they retire to 'failed'
+                    #   rather than permanently bricking the identity.
+                    # - Expired KEYED predecessors (retry_safe=TRUE) without committed
+                    #   state are NEVER retired to 'failed' by a later checkpoint; they
+                    #   remain reclaimable by their original idempotency_key and continue
+                    #   blocking later checkpoints (CHECKPOINT_PREDECESSOR_PENDING).
                     expired_preds = await conn.fetch(
                         """
-                        SELECT d.checkpoint_id
+                        SELECT d.checkpoint_id, c.retry_safe
                         FROM core.checkpoints c
                         JOIN assessment.checkpoint_deliveries d
                           ON d.checkpoint_id = c.checkpoint_id
@@ -329,6 +337,7 @@ class CheckpointMixin:
                               )
                               OR (
                                   d.status = 'pending'
+                                  AND c.retry_safe = FALSE
                                   AND c.recorded_at < clock_timestamp() - make_interval(secs => $4)
                               )
                           )
@@ -365,7 +374,7 @@ class CheckpointMixin:
                                 retire_token,
                             )
                             reconciled_predecessor_state = True
-                        else:
+                        elif not bool(pred["retry_safe"]):
                             await conn.execute(
                                 """
                                 UPDATE assessment.checkpoint_deliveries
@@ -587,6 +596,50 @@ class CheckpointMixin:
                         extra_metadata=update_count_effect.get("extra_metadata"),
                     )
 
+                # Reflect any durable pause committed above inside the persisted
+                # eisv_telemetry.enforcement block BEFORE writing core.agent_state
+                # so stored telemetry never contradicts the committed pause state.
+                persisted_state_json = state_row.get("state_json")
+                if isinstance(pause_result, dict) and isinstance(persisted_state_json, dict):
+                    durable_applied = bool(pause_result.get("applied"))
+                    reused_gen = False
+                    if (
+                        not durable_applied
+                        and pause_result.get("reason") == "already_paused_different_generation"
+                        and isinstance(pause_result.get("current_pause_token"), str)
+                        and pause_result["current_pause_token"].strip()
+                    ):
+                        durable_applied = True
+                        reused_gen = True
+                    if durable_applied:
+                        from src.cold_start_risk_confirmation import (
+                            CIRCUIT_BREAKER_DURABLE_EFFECT,
+                            CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT,
+                        )
+
+                        ev = pause_effect.get("lifecycle_event") if isinstance(pause_effect, dict) else {}
+                        persisted_state_json = dict(persisted_state_json)
+                        telemetry = persisted_state_json.get("eisv_telemetry")
+                        if isinstance(telemetry, dict):
+                            telemetry = dict(telemetry)
+                            enf = dict(telemetry.get("enforcement") or {})
+                            enf.update({
+                                "applied": True,
+                                "actor": "agent_loop_detection",
+                                "effect": (
+                                    CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
+                                    if reused_gen
+                                    else CIRCUIT_BREAKER_DURABLE_EFFECT
+                                ),
+                                "actuation_id": (ev or {}).get("actuation_id"),
+                                "applied_at": (ev or {}).get("timestamp") or pause_effect.get("pause_token"),
+                                "durable": True,
+                            })
+                            if reused_gen:
+                                enf["reused_pause_generation"] = True
+                            telemetry["enforcement"] = enf
+                            persisted_state_json["eisv_telemetry"] = telemetry
+
                 state_id = await insert_state(
                     conn,
                     identity_id=state_row["identity_id"],
@@ -595,7 +648,7 @@ class CheckpointMixin:
                     void=state_row["void"],
                     regime=state_row["regime"],
                     coherence=state_row["coherence"],
-                    state_json=state_row.get("state_json"),
+                    state_json=persisted_state_json,
                     risk_score=state_row.get("risk_score"),
                     epistemic_class=state_row.get("epistemic_class"),
                     checkpoint_id=checkpoint_id,

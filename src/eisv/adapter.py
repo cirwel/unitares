@@ -59,11 +59,16 @@ async def assess_eisv(request: EisvRequest) -> EisvAssessment:
     # Hydrate a missing file's monitor from the existing DB history before
     # advancing it, at the same await point as the legacy admitted execution.
     from src.agent_monitor_state import (
+        agent_needs_db_reconcile,
         hydrate_from_db_if_fresh,
         hydrate_resolved_authority_if_missing,
+        mark_agent_needs_db_reconcile,
         reconcile_monitor_from_db,
     )
-    if getattr(monitor, "_needs_db_reconcile", False) is True:
+    if (
+        getattr(monitor, "_needs_db_reconcile", False) is True
+        or agent_needs_db_reconcile(request.agent_id)
+    ):
         reconciled_ok = await reconcile_monitor_from_db(request.agent_id)
         if not reconciled_ok:
             # Fail closed: preserve _needs_db_reconcile = True and refuse to
@@ -71,6 +76,7 @@ async def assess_eisv(request: EisvRequest) -> EisvAssessment:
             from src.services.checkpoint_service import CheckpointAssessmentCommitError
 
             monitor._needs_db_reconcile = True
+            mark_agent_needs_db_reconcile(request.agent_id)
             raise CheckpointAssessmentCommitError(
                 "Monitor state requires database reconciliation after an uncertain "
                 "prior commit, but the database could not be read; retry once the "
@@ -85,15 +91,35 @@ async def assess_eisv(request: EisvRequest) -> EisvAssessment:
     ):
         # Cold-loaded snapshot may lag PostgreSQL if a previous process crashed
         # after an atomic checkpoint commit and before writing the JSON file.
-        # Clear _needs_startup_db_sync only after PostgreSQL confirms sync.
+        # Fail closed if a configured DB backend cannot confirm freshness.
         reconciled_ok = await reconcile_monitor_from_db(
-            request.agent_id, only_if_stale=True,
+            request.agent_id, only_if_stale=True, fail_closed_on_error=True,
         )
         if reconciled_ok:
             monitor = await loop.run_in_executor(
                 None, get_or_create_monitor, request.agent_id,
             )
             monitor._needs_startup_db_sync = False
+        else:
+            from src.db import get_db as _get_sync_db
+
+            _sync_db = None
+            try:
+                _sync_db = _get_sync_db()
+            except Exception:
+                _sync_db = None
+            if (
+                _sync_db is not None
+                and callable(getattr(_sync_db, "get_identity", None))
+                and callable(getattr(_sync_db, "get_agent_state_history", None))
+            ):
+                from src.services.checkpoint_service import CheckpointAssessmentCommitError
+
+                monitor._needs_startup_db_sync = True
+                raise CheckpointAssessmentCommitError(
+                    "Cold-loaded monitor snapshot could not verify freshness against "
+                    "PostgreSQL; refusing to advance potentially stale state."
+                )
     if getattr(monitor, "_needs_hydration", False) is True:
         try:
             if getattr(monitor.state, "update_count", 0) > 0:

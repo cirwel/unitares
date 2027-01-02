@@ -592,7 +592,7 @@ def build_result(
                 decision=decision['action'],
                 confidence=confidence,
             )
-            if getattr(monitor, '_staged_update', False):
+            if getattr(monitor, '_staged_update', False) is True:
                 monitor._pending_drift_telemetry = drift_kwargs
             else:
                 record_drift(**drift_kwargs)

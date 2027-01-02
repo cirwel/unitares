@@ -75,7 +75,7 @@ def run_calibration_recording(
                 "signal_source": "trajectory",
                 "include_in_aggregate": False,
             }
-            if getattr(monitor, "_staged_update", False):
+            if getattr(monitor, "_staged_update", False) is True:
                 monitor._pending_tactical_calibration = tactical_kwargs
             else:
                 calibration_checker.record_tactical_decision(**tactical_kwargs)

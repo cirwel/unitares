@@ -1,22 +1,22 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2027-01-02T11:37:18Z",
+  "verified_at": "2027-01-02T11:57:32Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-2 Codex+Grok fixes",
+  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-3 Codex+Grok+CI fixes",
   "source_digests": {
     "unitares/commands/closeout.md": "5eb82f6e8b71f6ef",
-    "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "45c01a5d452512cb",
+    "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "a62b10eef53641fb",
     "unitares/skills/governance-lifecycle/references/identity-and-recovery.md": "dd1e96868dc5216a",
     "unitares/skills/governance-lifecycle/references/tools-and-envelopes.md": "464f20e2ca39be5c",
     "unitares/src/agent_loop_detection.py": "adbff23652f822b9",
-    "unitares/src/agent_storage.py": "657a9161a43f5dad",
+    "unitares/src/agent_storage.py": "ba9f4c7d0f07e644",
     "unitares/src/checkpoints.py": "91cec647c2fbfb85",
-    "unitares/src/db/mixins/checkpoint.py": "5a3c211acc5b870d",
-    "unitares/src/db/mixins/identity.py": "9adef4b1f0575b8e",
+    "unitares/src/db/mixins/checkpoint.py": "28a90f3c6178c631",
+    "unitares/src/db/mixins/identity.py": "08cac7c57fe2856f",
     "unitares/src/dialectic_reviewed_work.py": "0c670806a8acabce",
-    "unitares/src/eisv/adapter.py": "0383a91a28b6d47e",
-    "unitares/src/governance_monitor.py": "26ef55562d4624ee",
+    "unitares/src/eisv/adapter.py": "0802d230cd05d669",
+    "unitares/src/governance_monitor.py": "39cdb4ad29156b6b",
     "unitares/src/interface_contract.py": "7d10b2661b794650",
     "unitares/src/mcp_handlers/admin/handlers.py": "cea440b60169b30f",
     "unitares/src/mcp_handlers/core.py": "6d62387342ec8cae",
@@ -34,11 +34,11 @@
     "unitares/src/mcp_handlers/support/pause_ttl.py": "8d7acad455a30fda",
     "unitares/src/mcp_handlers/tool_stability.py": "89f4f39f23bbee0b",
     "unitares/src/mcp_handlers/updates/enrichments.py": "1aad31c47dacb423",
-    "unitares/src/mcp_handlers/updates/phases.py": "113694894f6f51bf",
-    "unitares/src/monitor_calibration.py": "c5b0ea4598edfb20",
+    "unitares/src/mcp_handlers/updates/phases.py": "74675211c4026c4e",
+    "unitares/src/monitor_calibration.py": "5048fa2437d86696",
     "unitares/src/outcomes.py": "7b8539bcf4527687",
     "unitares/src/schema_brief.py": "401bbce563c30439",
-    "unitares/src/services/checkpoint_service.py": "a8bc7c2317d046fc",
+    "unitares/src/services/checkpoint_service.py": "03b58c1f09eae293",
     "unitares/src/services/update_response_service.py": "0e6c7afa3c754257",
     "unitares/src/state_persistence.py": "2d035b23c2d48c8b",
     "unitares/src/tool_meta.py": "cfec057ac9db34d3",
@@ -48,26 +48,32 @@
   },
   "skill_digest": "4f87aae370537357",
   "superseded_digests": {
-    "unitares/src/agent_loop_detection.py": [
-      "c9b8de6fef3a3c59"
+    "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": [
+      "45c01a5d452512cb"
     ],
     "unitares/src/agent_storage.py": [
-      "b31126e859f1ffe4"
+      "657a9161a43f5dad"
     ],
     "unitares/src/db/mixins/checkpoint.py": [
-      "53d3a131aa183a08"
+      "5a3c211acc5b870d"
     ],
     "unitares/src/db/mixins/identity.py": [
-      "d764a617267d1cf4"
+      "9adef4b1f0575b8e"
     ],
     "unitares/src/eisv/adapter.py": [
-      "8ac589da95e69b7e"
+      "0383a91a28b6d47e"
+    ],
+    "unitares/src/governance_monitor.py": [
+      "26ef55562d4624ee"
     ],
     "unitares/src/mcp_handlers/updates/phases.py": [
-      "991cc91e8a587df4"
+      "113694894f6f51bf"
+    ],
+    "unitares/src/monitor_calibration.py": [
+      "c5b0ea4598edfb20"
     ],
     "unitares/src/services/checkpoint_service.py": [
-      "cb9d5995a40f0d49"
+      "a8bc7c2317d046fc"
     ]
   }
 }

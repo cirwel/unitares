@@ -45,6 +45,7 @@ from .post_update_helpers import (
     _prepare_health_and_dialectic_for_commit,
     _post_update_health_and_baselines,
     _eisv_instrument_stamp,
+    _ode_controller_snapshot,
     _build_state_record_envelopes,
     _post_update_record_state,
     _recover_missing_agent_for_state_record,
@@ -1598,13 +1599,14 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
     # ODE-only time so A′.1 = ode_call_ms / total_ms is computable.
     ctx.agent_state["task_type"] = ctx.task_type
     _staged_publish_slot: dict[str, Any] = {}
-    ctx.agent_state["_staged_publish_slot"] = _staged_publish_slot
 
     _ode_start = time.perf_counter()
     from src.services.checkpoint_service import accept_before_assessment
 
     async def _accept_checkpoint():
         await accept_before_assessment(ctx)
+        if getattr(getattr(ctx, "checkpoint_assessment", None), "claimed", False):
+            ctx.agent_state["_staged_publish_slot"] = _staged_publish_slot
 
     try:
         ctx.result = await mcp_server.process_update_authenticated_async(
@@ -1694,36 +1696,54 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
                 )
             finished = True
         else:
-            state_ok = await _post_update_record_state(ctx)
-            ctx._state_record_aborted = not state_ok
-            if staged_monitor is not None and not getattr(ctx.state_persistence, "confirmed", False):
-                if base_monitor is not None:
-                    base_monitor._needs_db_reconcile = True
-                raise CheckpointAssessmentCommitError(
-                    "Checkpoint accepted, but assessment state persistence was not confirmed. "
-                    "Monitor state was not published; delivery remains open for reclaim."
-                )
-            await _persist_advertised_checkpoint_prediction(ctx)
-            finished = await finish_checkpoint_assessment(ctx)
-            if getattr(ctx, "checkpoint_assessment_fenced", False):
-                raise CheckpointBoundaryStop(
-                    "CHECKPOINT_ASSESSMENT_FENCED",
-                    "Assessment delivery generation was superseded by a newer attempt; "
-                    "local monitor state was not published.",
-                )
-            if not finished and staged_monitor is not None:
-                if base_monitor is not None:
-                    base_monitor._needs_db_reconcile = True
-                raise CheckpointAssessmentCommitError(
-                    "Checkpoint accepted, but delivery completion acknowledgement was lost. "
-                    "Monitor state was not published; retry or reconcile cleanly."
-                )
+            from src.agent_monitor_state import mark_agent_needs_db_reconcile
 
-        if (
-            finished
-            and staged_monitor is not None
-            and getattr(ctx.state_persistence, "confirmed", False)
-        ):
+            try:
+                state_ok = await _post_update_record_state(ctx)
+                ctx._state_record_aborted = not state_ok
+                if (
+                    has_claimed_checkpoint
+                    and staged_monitor is not None
+                    and not getattr(ctx.state_persistence, "confirmed", False)
+                ):
+                    if base_monitor is not None:
+                        base_monitor._needs_db_reconcile = True
+                    mark_agent_needs_db_reconcile(ctx.agent_id)
+                    raise CheckpointAssessmentCommitError(
+                        "Checkpoint accepted, but assessment state persistence was not confirmed. "
+                        "Monitor state was not published; delivery remains open for reclaim."
+                    )
+                await _persist_advertised_checkpoint_prediction(ctx)
+                finished = await finish_checkpoint_assessment(ctx)
+                if getattr(ctx, "checkpoint_assessment_fenced", False):
+                    raise CheckpointBoundaryStop(
+                        "CHECKPOINT_ASSESSMENT_FENCED",
+                        "Assessment delivery generation was superseded by a newer attempt; "
+                        "local monitor state was not published.",
+                    )
+                if has_claimed_checkpoint and not finished and staged_monitor is not None:
+                    if base_monitor is not None:
+                        base_monitor._needs_db_reconcile = True
+                    mark_agent_needs_db_reconcile(ctx.agent_id)
+                    raise CheckpointAssessmentCommitError(
+                        "Checkpoint accepted, but delivery completion acknowledgement was lost. "
+                        "Monitor state was not published; retry or reconcile cleanly."
+                    )
+            except asyncio.CancelledError:
+                if has_claimed_checkpoint:
+                    if base_monitor is not None:
+                        base_monitor._needs_db_reconcile = True
+                    mark_agent_needs_db_reconcile(ctx.agent_id)
+                raise
+
+        can_publish = (
+            staged_monitor is not None
+            and (
+                not has_claimed_checkpoint
+                or (finished and getattr(ctx.state_persistence, "confirmed", False))
+            )
+        )
+        if can_publish:
             # Because staged isolation prevented any pre-commit mutations or
             # post-update side effects on an earlier failed attempt (whereas a
             # post-state-commit crash took CheckpointAssessmentReconciled above
@@ -2036,15 +2056,26 @@ async def _atomic_commit_checkpoint_assessment(
             coherence_form=getattr(ctx, "coherence_form", None),
             eisv_instrument=_eisv_instrument_stamp(monitor),
             stated_confidence=_stated_confidence_snapshot(monitor),
+            ode_controller=_ode_controller_snapshot(monitor),
             report_excerpt=report_excerpt,
             prediction=prediction_payload,
             pause_effect=pause_effect,
             update_count_effect=update_count_effect,
         )
+    except asyncio.CancelledError:
+        from src.agent_monitor_state import mark_agent_needs_db_reconcile
+
+        if base_monitor is not None:
+            base_monitor._needs_db_reconcile = True
+        mark_agent_needs_db_reconcile(agent_id)
+        raise
     except Exception as exc:
         if _is_transient_db_error(exc):
+            from src.agent_monitor_state import mark_agent_needs_db_reconcile
+
             if base_monitor is not None:
                 base_monitor._needs_db_reconcile = True
+            mark_agent_needs_db_reconcile(agent_id)
             logger.warning(
                 "Atomic checkpoint assessment commit interrupted by transient DB error for %s: %s",
                 agent_id,
@@ -2196,6 +2227,7 @@ async def _persist_agent_state_row(
             coherence_form=getattr(ctx, "coherence_form", None),
             eisv_instrument=_eisv_instrument_stamp(monitor),
             stated_confidence=_stated_confidence_snapshot(monitor),
+            ode_controller=_ode_controller_snapshot(monitor),
             report_excerpt=report_excerpt,
             **cp_extra,
         )
@@ -2241,6 +2273,7 @@ async def _persist_agent_state_row(
                 coherence_form=getattr(ctx, "coherence_form", None),
                 eisv_instrument=_eisv_instrument_stamp(monitor),
                 stated_confidence=_stated_confidence_snapshot(monitor),
+                ode_controller=_ode_controller_snapshot(monitor),
                 report_excerpt=report_excerpt,
                 **cp_extra,
             )

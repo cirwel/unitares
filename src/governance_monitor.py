@@ -1208,7 +1208,7 @@ class UNITARESMonitor:
 
     def _emit_or_stage_audit(self, callback) -> None:
         """Execute an audit/shadow side effect immediately, or queue until staged DB commit."""
-        if getattr(self, "_staged_update", False):
+        if getattr(self, "_staged_update", False) is True:
             pending = getattr(self, "_pending_staged_audit_callbacks", None)
             if isinstance(pending, list):
                 pending.append(callback)
@@ -1789,13 +1789,16 @@ class UNITARESMonitor:
                 lambda1_skipped = True
                 self.state.lambda1_update_skips += 1
                 
-                # Log skip via audit logger
-                audit_logger.log_lambda1_skip(
+                # Log skip via audit logger (staged until DB commit if clone)
+                _l1_skip_kwargs = dict(
                     agent_id=self.agent_id,
                     confidence=confidence,
                     threshold=effective_conf_threshold,
                     update_count=self.state.update_count,
-                    reason=f"confidence {confidence:.3f} < threshold {effective_conf_threshold}"
+                    reason=f"confidence {confidence:.3f} < threshold {effective_conf_threshold}",
+                )
+                self._emit_or_stage_audit(
+                    lambda _kw=_l1_skip_kwargs: audit_logger.log_lambda1_skip(**_kw)
                 )
 
                 logger.debug(
@@ -2395,7 +2398,7 @@ class UNITARESMonitor:
                 f"gap-suppressed (was: {original_reason}); "
                 f"cycles_remaining={self._gap_recovery_cycles_remaining - 1}"
             )
-            audit_logger.log_attest_gap_suppressed(
+            _gap_supp_kwargs = dict(
                 agent_id=self.agent_id,
                 elapsed_seconds=elapsed_seconds,
                 risk_score=risk_score,
@@ -2406,6 +2409,9 @@ class UNITARESMonitor:
                 # suppression rate is measurable. Telemetry only.
                 original_action='pause',
                 original_sub_action=decision.get('sub_action'),
+            )
+            self._emit_or_stage_audit(
+                lambda _kw=_gap_supp_kwargs: audit_logger.log_attest_gap_suppressed(**_kw)
             )
         self._gap_recovery_cycles_remaining -= 1
         return decision
@@ -2495,13 +2501,16 @@ class UNITARESMonitor:
             f"{config.WARMUP_STRUCTURAL_GRACE_CYCLES}"
         )
         try:
-            audit_logger.log_warmup_structural_suppressed(
+            _warmup_supp_kwargs = dict(
                 agent_id=self.agent_id,
                 sub_action=original_sub,
                 original_reason=original_reason,
                 process_cycle=self._process_local_updates,
                 coherence=self.state.coherence,
                 void=self.state.V,
+            )
+            self._emit_or_stage_audit(
+                lambda _kw=_warmup_supp_kwargs: audit_logger.log_warmup_structural_suppressed(**_kw)
             )
         except Exception:
             logger.debug("warmup_structural_suppressed audit log skipped", exc_info=True)
@@ -2562,7 +2571,7 @@ class UNITARESMonitor:
         ``outcome_event`` is refused as PREDICTION_REUSE_CONFLICT while the
         check-in's real prediction expires unadvertised.
         """
-        if not getattr(self, "_staged_update", False):
+        if getattr(self, "_staged_update", False) is not True:
             _bind_agent_predictions(getattr(self, "agent_id", None), self._open_predictions)
         pid = _register_prediction(
             self._open_predictions, confidence,
@@ -2570,7 +2579,7 @@ class UNITARESMonitor:
             prediction_ttl_seconds=self._prediction_ttl_seconds,
             checkpoint_id=checkpoint_id,
         )
-        if not getattr(self, "_staged_update", False):
+        if getattr(self, "_staged_update", False) is not True:
             _bind_agent_predictions(getattr(self, "agent_id", None), self._open_predictions)
         if advertise:
             self._last_prediction_id = pid
@@ -2597,7 +2606,7 @@ class UNITARESMonitor:
         """Drop prediction records older than ttl_seconds. Returns count removed."""
         ttl = float(ttl_seconds if ttl_seconds is not None else self._prediction_ttl_seconds)
         removed = _expire_predictions(self._open_predictions, ttl)
-        if not self._open_predictions and not getattr(self, "_staged_update", False):
+        if not self._open_predictions and getattr(self, "_staged_update", False) is not True:
             _bind_agent_predictions(
                 getattr(self, "agent_id", None),
                 self._open_predictions,

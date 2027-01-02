@@ -27,6 +27,164 @@ class CheckpointIdentityRefused(ValueError):
         super().__init__(f"Checkpoint identity admission refused: {reason}")
 
 
+async def _pause_agent_with_token_in_tx(
+    conn,
+    agent_id: str,
+    *,
+    pause_token: str,
+    lifecycle_event: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Publish one pause generation on the caller's open transaction."""
+    if not isinstance(pause_token, str) or not pause_token.strip():
+        return {"applied": False, "reason": "pause_token_missing"}
+
+    row = await conn.fetchrow(
+        """
+        SELECT a.status AS agent_status,
+               i.status AS identity_status,
+               i.metadata
+          FROM core.agents a
+          JOIN core.identities i ON i.agent_id = a.id
+         WHERE a.id = $1
+         FOR UPDATE OF a, i
+        """,
+        agent_id,
+    )
+    if row is None:
+        return {"applied": False, "reason": "agent_not_found"}
+
+    metadata = row["metadata"] or {}
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    agent_status = row["agent_status"]
+    identity_status = row["identity_status"]
+    terminal_statuses = {"archived", "deleted"}
+    if (
+        agent_status in terminal_statuses
+        or identity_status in terminal_statuses
+    ):
+        return {
+            "applied": False,
+            "reason": "terminal_agent_status",
+            "agent_status": agent_status,
+            "identity_status": identity_status,
+        }
+
+    current_token = metadata.get("paused_at")
+    status_mismatch = agent_status != identity_status
+    missing_pause_token = (
+        agent_status == identity_status == "paused"
+        and not (
+            isinstance(current_token, str)
+            and current_token.strip()
+        )
+    )
+    if agent_status == identity_status == "paused" and not missing_pause_token:
+        if current_token == pause_token:
+            return {
+                "applied": True,
+                "idempotent": True,
+                "pause_token": pause_token,
+            }
+        return {
+            "applied": False,
+            "reason": "already_paused_different_generation",
+            "current_pause_token": current_token,
+        }
+
+    events = list(metadata.get("lifecycle_events") or [])
+    events.append(lifecycle_event)
+    try:
+        from src.agent_metadata_model import AgentMetadata
+
+        max_events = AgentMetadata.MAX_LIFECYCLE_EVENTS
+    except Exception:
+        max_events = 50
+    metadata_patch = {
+        "paused_at": pause_token,
+        "lifecycle_events": events[-max_events:],
+    }
+
+    agent_result = await conn.execute(
+        """
+        UPDATE core.agents
+           SET status = 'paused', updated_at = now()
+         WHERE id = $1 AND status = $2
+        """,
+        agent_id,
+        agent_status,
+    )
+    if agent_result != "UPDATE 1":
+        raise RuntimeError("pause CAS lost on core.agents")
+
+    identity_result = await conn.execute(
+        """
+        UPDATE core.identities
+           SET status = 'paused',
+               metadata = metadata || ($2::text)::jsonb,
+               updated_at = now()
+         WHERE agent_id = $1 AND status = $3
+        """,
+        agent_id,
+        json.dumps(metadata_patch),
+        identity_status,
+    )
+    if identity_result != "UPDATE 1":
+        raise RuntimeError("pause CAS lost on core.identities")
+
+    result = {"applied": True, "pause_token": pause_token}
+    if status_mismatch:
+        result.update({
+            "reconciled_status_mismatch": True,
+            "previous_agent_status": agent_status,
+            "previous_identity_status": identity_status,
+        })
+    if missing_pause_token:
+        result["repaired_missing_pause_token"] = True
+    return result
+
+
+async def _increment_update_count_in_tx(
+    conn,
+    agent_id: str,
+    extra_metadata: Dict[str, Any] | None = None,
+) -> int:
+    """Increment total_updates on the caller's connection/transaction."""
+    if extra_metadata:
+        new_count = await conn.fetchval(
+            """
+            UPDATE core.identities
+            SET metadata = jsonb_set(
+                    metadata || $2::jsonb,
+                    '{total_updates}',
+                    (COALESCE((metadata->>'total_updates')::int, 0) + 1)::text::jsonb
+                ),
+                updated_at = now(),
+                last_activity_at = now()
+            WHERE agent_id = $1
+            RETURNING (metadata->>'total_updates')::int
+            """,
+            agent_id, json.dumps(extra_metadata),
+        )
+    else:
+        new_count = await conn.fetchval(
+            """
+            UPDATE core.identities
+            SET metadata = jsonb_set(
+                    metadata,
+                    '{total_updates}',
+                    (COALESCE((metadata->>'total_updates')::int, 0) + 1)::text::jsonb
+                ),
+                updated_at = now(),
+                last_activity_at = now()
+            WHERE agent_id = $1
+            RETURNING (metadata->>'total_updates')::int
+            """,
+            agent_id,
+        )
+    return new_count or 0
+
+
 class IdentityMixin:
     """Identity CRUD operations."""
 
@@ -390,113 +548,12 @@ class IdentityMixin:
         lifecycle_event: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Publish one pause generation on the caller's open transaction."""
-        if not isinstance(pause_token, str) or not pause_token.strip():
-            return {"applied": False, "reason": "pause_token_missing"}
-
-        row = await conn.fetchrow(
-            """
-            SELECT a.status AS agent_status,
-                   i.status AS identity_status,
-                   i.metadata
-              FROM core.agents a
-              JOIN core.identities i ON i.agent_id = a.id
-             WHERE a.id = $1
-             FOR UPDATE OF a, i
-            """,
+        return await _pause_agent_with_token_in_tx(
+            conn,
             agent_id,
+            pause_token=pause_token,
+            lifecycle_event=lifecycle_event,
         )
-        if row is None:
-            return {"applied": False, "reason": "agent_not_found"}
-
-        metadata = row["metadata"] or {}
-        if isinstance(metadata, str):
-            metadata = json.loads(metadata)
-        agent_status = row["agent_status"]
-        identity_status = row["identity_status"]
-        terminal_statuses = {"archived", "deleted"}
-        if (
-            agent_status in terminal_statuses
-            or identity_status in terminal_statuses
-        ):
-            return {
-                "applied": False,
-                "reason": "terminal_agent_status",
-                "agent_status": agent_status,
-                "identity_status": identity_status,
-            }
-
-        current_token = metadata.get("paused_at")
-        status_mismatch = agent_status != identity_status
-        missing_pause_token = (
-            agent_status == identity_status == "paused"
-            and not (
-                isinstance(current_token, str)
-                and current_token.strip()
-            )
-        )
-        if agent_status == identity_status == "paused" and not missing_pause_token:
-            if current_token == pause_token:
-                return {
-                    "applied": True,
-                    "idempotent": True,
-                    "pause_token": pause_token,
-                }
-            return {
-                "applied": False,
-                "reason": "already_paused_different_generation",
-                "current_pause_token": current_token,
-            }
-
-        events = list(metadata.get("lifecycle_events") or [])
-        events.append(lifecycle_event)
-        try:
-            from src.agent_metadata_model import AgentMetadata
-
-            max_events = AgentMetadata.MAX_LIFECYCLE_EVENTS
-        except Exception:
-            max_events = 50
-        metadata_patch = {
-            "paused_at": pause_token,
-            "lifecycle_events": events[-max_events:],
-        }
-
-        agent_result = await conn.execute(
-            """
-            UPDATE core.agents
-               SET status = 'paused', updated_at = now()
-             WHERE id = $1 AND status = $2
-            """,
-            agent_id,
-            agent_status,
-        )
-        if agent_result != "UPDATE 1":
-            raise RuntimeError("pause CAS lost on core.agents")
-
-        identity_result = await conn.execute(
-            """
-            UPDATE core.identities
-               SET status = 'paused',
-                   metadata = metadata || ($2::text)::jsonb,
-                   updated_at = now()
-             WHERE agent_id = $1 AND status = $3
-            """,
-            agent_id,
-            json.dumps(metadata_patch),
-            identity_status,
-        )
-        if identity_result != "UPDATE 1":
-            raise RuntimeError("pause CAS lost on core.identities")
-
-        result = {"applied": True, "pause_token": pause_token}
-        if status_mismatch:
-            result.update({
-                "reconciled_status_mismatch": True,
-                "previous_agent_status": agent_status,
-                "previous_identity_status": identity_status,
-            })
-        if missing_pause_token:
-            result["repaired_missing_pause_token"] = True
-        return result
 
     async def pause_agent_with_token(
         self,
@@ -515,7 +572,7 @@ class IdentityMixin:
 
         async with self.acquire() as conn:
             async with conn.transaction():
-                return await self.pause_agent_with_token_in_tx(
+                return await _pause_agent_with_token_in_tx(
                     conn,
                     agent_id,
                     pause_token=pause_token,
@@ -881,39 +938,9 @@ class IdentityMixin:
         extra_metadata: Dict[str, Any] | None = None,
     ) -> int:
         """Increment total_updates on the caller's connection/transaction."""
-        if extra_metadata:
-            new_count = await conn.fetchval(
-                """
-                UPDATE core.identities
-                SET metadata = jsonb_set(
-                        metadata || $2::jsonb,
-                        '{total_updates}',
-                        (COALESCE((metadata->>'total_updates')::int, 0) + 1)::text::jsonb
-                    ),
-                    updated_at = now(),
-                    last_activity_at = now()
-                WHERE agent_id = $1
-                RETURNING (metadata->>'total_updates')::int
-                """,
-                agent_id, json.dumps(extra_metadata),
-            )
-        else:
-            new_count = await conn.fetchval(
-                """
-                UPDATE core.identities
-                SET metadata = jsonb_set(
-                        metadata,
-                        '{total_updates}',
-                        (COALESCE((metadata->>'total_updates')::int, 0) + 1)::text::jsonb
-                    ),
-                    updated_at = now(),
-                    last_activity_at = now()
-                WHERE agent_id = $1
-                RETURNING (metadata->>'total_updates')::int
-                """,
-                agent_id,
-            )
-        return new_count or 0
+        return await _increment_update_count_in_tx(
+            conn, agent_id, extra_metadata=extra_metadata,
+        )
 
     async def increment_update_count(
         self,
@@ -922,7 +949,7 @@ class IdentityMixin:
     ) -> int:
         """Atomically increment total_updates in PostgreSQL and return the new value."""
         async with self.acquire() as conn:
-            return await self.increment_update_count_in_tx(
+            return await _increment_update_count_in_tx(
                 conn, agent_id, extra_metadata=extra_metadata,
             )
 

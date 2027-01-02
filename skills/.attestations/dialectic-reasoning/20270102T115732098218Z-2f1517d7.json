@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "dialectic-reasoning",
-  "verified_at": "2027-01-02T11:37:18Z",
+  "verified_at": "2027-01-02T11:57:32Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-2 Codex+Grok fixes",
+  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-3 Codex+Grok+CI fixes",
   "source_digests": {
     "unitares/db/postgres/migrations/075_dialectic_resolution_effects.sql": "7c3ad9308fb77a3e",
     "unitares/db/postgres/migrations/077_dialectic_transcript_revision.sql": "c74d05125d80f7b2",
@@ -29,10 +29,5 @@
     "unitares/src/mcp_handlers/schemas/dialectic.py": "ac05dbef1858f77e",
     "unitares/src/mcp_handlers/tool_stability.py": "89f4f39f23bbee0b"
   },
-  "skill_digest": "08c619fbb54c39f4",
-  "superseded_digests": {
-    "unitares/src/agent_loop_detection.py": [
-      "c9b8de6fef3a3c59"
-    ]
-  }
+  "skill_digest": "08c619fbb54c39f4"
 }
