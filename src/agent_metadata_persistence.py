@@ -11,10 +11,13 @@ import json
 import time
 import fcntl
 import asyncio
+from copy import copy
+from dataclasses import dataclass, replace
 from pathlib import Path
 from datetime import datetime, timezone
 
 from src.logging_utils import get_logger
+from src.loop_rules import to_utc
 from src.agent_metadata_model import (
     project_root,
     AgentMetadata,
@@ -38,16 +41,6 @@ UNITARES_METADATA_WRITE_JSON_SNAPSHOT = os.getenv("UNITARES_METADATA_WRITE_JSON_
 )
 
 _metadata_backend_resolved: str | None = None
-
-# Prevent fire-and-forget tasks from being GC'd (P001). See
-# src/agent_loop_detection.py:40 for the canonical pattern.
-_background_tasks: set[asyncio.Task] = set()
-
-
-def _track_background_task(task: asyncio.Task) -> None:
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
-
 
 def _resolve_metadata_backend() -> str:
     """
@@ -94,13 +87,47 @@ def _write_metadata_snapshot_json_sync() -> None:
 _LOAD_PAGE_SIZE = 5000
 
 
+def _event_time(event: object) -> datetime | None:
+    return _time(event.get("timestamp")) if isinstance(event, dict) else None
+
+
+def _resets_detector(event: object) -> bool:
+    if not isinstance(event, dict):
+        return False
+    # Dialectic and response resumes share the name "resumed", but only
+    # response transitions clear history. Safety-net releases predate the flag.
+    return event.get("detector_reset") is True or event.get("event") in (
+        "safety_net_resumed", "unstuck", "quick_resumed", "operator_resumed",
+    )
+
+
+def _latest_detector_reset(meta: AgentMetadata) -> datetime | None:
+    events = getattr(meta, "lifecycle_events", None) or ()
+    return max((at for event in events if _resets_detector(event) and (at := _event_time(event))), default=None)
+
+
+def _trim_detector_window(meta: AgentMetadata) -> None:
+    """Apply one reset boundary to stored, refreshed and newly committed windows."""
+    timestamps = getattr(meta, "recent_update_timestamps", None)
+    if not timestamps:
+        return
+    reset = _latest_detector_reset(meta)
+    if reset is None:
+        return
+    keep = [i for i, stamp in enumerate(timestamps) if (at := _time(stamp)) is None or at > reset]
+    if len(keep) != len(timestamps):
+        meta.recent_update_timestamps = [timestamps[i] for i in keep]
+        decisions = meta.recent_decisions or []
+        meta.recent_decisions = [decisions[i] for i in keep if i < len(decisions)]
+
+
 def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
     """Build the in-memory ``AgentMetadata`` for one ``AgentRecord``.
 
     Shared by the bulk cold-start loader and the single-agent loader so the
     two cannot disagree about which persisted fields reach the cache.
     """
-    return AgentMetadata(
+    meta = AgentMetadata(
         agent_id=agent.agent_id,
         status=agent.status or "active",
         created_at=agent.created_at.isoformat() if agent.created_at else now,
@@ -131,6 +158,8 @@ def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
         # Runtime state fields — see agent_storage.persist_runtime_state().
         # Without these, the in-memory mutations in lifecycle/operations.py
         # are clobbered on every force-reload (Watcher P011).
+        archived_at=(agent.disabled_at.isoformat() if agent.status == "archived"
+                     and getattr(agent, "disabled_at", None) else None),
         paused_at=agent.metadata.get("paused_at"),
         last_response_at=agent.metadata.get("last_response_at"),
         response_completed=agent.metadata.get("response_completed", False),
@@ -138,6 +167,12 @@ def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
         loop_detected_at=agent.metadata.get("loop_detected_at"),
         loop_cooldown_until=agent.metadata.get("loop_cooldown_until"),
     )
+    # Both loaders read this in the same SELECT as status and metadata.
+    # Keep ordering evidence outside public AgentMetadata serialization.
+    meta._registry_version = getattr(agent, "registry_version", 0)
+    meta._loop_clear_id = agent.metadata.get("loop_clear_id")
+    _trim_detector_window(meta)
+    return meta
 
 
 async def load_agent_lifecycle_from_postgres(agent_id: str) -> Optional[AgentMetadata]:
@@ -149,13 +184,17 @@ async def load_agent_lifecycle_from_postgres(agent_id: str) -> Optional[AgentMet
     """
     from src import agent_storage
 
+    started = generation(agent_id)
     agent = await agent_storage.get_agent(agent_id)
-    if agent is None or agent.status == "deleted":
+    if agent is None:
+        return None
+    if agent.status == "deleted" and generation(agent_id) == started:
+        evict(agent_id, deletion=True)
         return None
     return _metadata_from_agent_record(agent, datetime.now(timezone.utc).isoformat())
 
 
-async def load_agent_metadata_from_postgres(agent_id: str) -> Optional[AgentMetadata]:
+async def _read_agent_metadata(agent_id: str) -> Optional[AgentMetadata]:
     """Read one agent's metadata from PostgreSQL, or None if it is not registered.
 
     ``agent_metadata`` is a cache of the registry, not the registry. An agent
@@ -164,14 +203,12 @@ async def load_agent_metadata_from_postgres(agent_id: str) -> Optional[AgentMeta
     first. One indexed read on ``core.identities`` plus the latest state row,
     then the same label, profile and trust-tier steps the bulk loader applies.
 
-    Does not write the cache; the caller decides where the entry goes. A
-    ``deleted`` identity is reported as not registered, matching the bulk
-    loader. Database errors propagate so the caller can fail closed.
+    Deleted rows carry their version to the installer. Database errors propagate.
     """
     from src import agent_storage
 
     agent = await agent_storage.get_agent(agent_id)
-    if agent is None or agent.status == "deleted":
+    if agent is None:
         return None
     meta = _metadata_from_agent_record(agent, datetime.now(timezone.utc).isoformat())
     # The display label's home is core.agents; the bulk loader merges it over
@@ -210,14 +247,7 @@ async def _load_metadata_from_postgres_async() -> dict:
     """
     Load agent metadata from PostgreSQL into AgentMetadata dict.
 
-    Cold-start path: shaped to avoid per-agent awaits. With ~3000 agents
-    the prior per-agent provisional-lineage fetch + per-agent
-    `metadata_cache.set` produced a ~17s first-call tax on observe (see
- `` v0.2 RESOLUTION). Now:
-    bulk PG reads up front (list_agents, get_identities_batch,
-    get_provisional_lineage_set), per-agent computation is sync
-    (compute_trust_tier with prefetched_provisional), and redis
-    hydration is fire-and-forget after the in-memory dict is ready.
+    Fetch the profile and trust inputs in batches, including on cold start.
     """
     from src import agent_storage
 
@@ -245,7 +275,7 @@ async def _load_metadata_from_postgres_async() -> dict:
             # applied at user/dashboard-facing listing surfaces, not here.
             include_unparticipated=True,
         )
-        agents.extend(a for a in page if a.status != "deleted")
+        agents.extend(page)
         if len(page) < _LOAD_PAGE_SIZE:
             break
         offset += _LOAD_PAGE_SIZE
@@ -257,7 +287,7 @@ async def _load_metadata_from_postgres_async() -> dict:
         meta = _metadata_from_agent_record(agent, now)
         result[agent.agent_id] = meta
 
-    agent_ids = list(result.keys())
+    agent_ids = [key for key, meta in result.items() if meta.status != "deleted"]
 
     # Single batch identity read shared by profile hydration + trust-tier
     # resolution. Replaces two get_identities_batch calls and removes the
@@ -315,29 +345,14 @@ async def _load_metadata_from_postgres_async() -> dict:
     return result
 
 
-async def _hydrate_metadata_cache_async(snapshot: dict) -> None:
-    """Fire-and-forget redis cache hydration after the in-memory dict is
-    populated. Sequential `await metadata_cache.set` for ~3000 agents was
-    the dominant cold-start cost; doing it after `_metadata_loaded=True`
-    means observe handlers don't block on it. Errors are swallowed —
-    redis is a cross-process optimization, not the source of truth.
-    """
-    try:
-        from src.cache import get_metadata_cache
-        metadata_cache = get_metadata_cache()
-    except Exception:
-        return
-    if metadata_cache is None:
-        return
-    set_count = 0
-    for agent_id, meta in snapshot.items():
-        try:
-            await metadata_cache.set(agent_id, meta.to_dict(), ttl=300)
-            set_count += 1
-        except Exception as e:
-            logger.debug(f"Failed to cache metadata for {agent_id[:8]}...: {e}")
-    if set_count:
-        logger.debug(f"Hydrated metadata cache for {set_count} agents (deferred)")
+def _positive_version(version: object) -> int:
+    """Zero denotes an occupied slot without usable ordering evidence."""
+    return version if type(version) is int and version > 0 else 0
+
+
+def _registry_version(meta: AgentMetadata | None) -> int | None:
+    """Reserve None exclusively for a cold slot."""
+    return None if meta is None else _positive_version(getattr(meta, "_registry_version", None))
 
 
 def _parse_metadata_dict(data: dict) -> dict:
@@ -413,54 +428,218 @@ def _acquire_metadata_read_lock(timeout: float = 2.0) -> tuple[int, bool]:
     return lock_fd, lock_acquired
 
 
-async def load_metadata_async(force: bool = False) -> None:
-    """
-    Async version of load_metadata() for use in async contexts.
+_Transition = tuple[str, str | None]
 
-    Directly calls the async PostgreSQL loader without sync wrappers.
-    Set force=True to reload from DB even if already loaded.
+
+@dataclass(frozen=True)
+class CommittedUpdate:
+    """The bounded detector window sent with one atomic count increment."""
+
+    count: int
+    timestamp: str
+    timestamps: tuple[str, ...]
+    decisions: tuple[str, ...]
+
+    def apply(self, target: AgentMetadata) -> None:
+        if target.total_updates >= self.count:
+            return
+        target.total_updates = self.count
+        stamp = _time(self.timestamp)
+        recent = target.recent_update_timestamps
+        if not stamp or (recent and (_time(recent[-1]) or stamp) > stamp):
+            return
+        if (_time(target.last_update) or stamp) <= stamp:
+            target.last_update = self.timestamp
+        target.recent_update_timestamps = list(self.timestamps)
+        target.recent_decisions = list(self.decisions)
+        _trim_detector_window(target)
+
+    def publish(self, agent_id: str, started: int) -> None:
+        unchanged = started == generation(agent_id)
+        mark_registry_change(agent_id)
+        current = agent_metadata.get(agent_id)
+        if unchanged and current is not None:
+            self.apply(current)
+
+
+# These clocks belong to the process, never to a disposable metadata object.
+_generations: dict[str, int] = {}
+_tombstones: dict[str, int] = {}
+
+
+def generation(key: str) -> int:
+    return _generations.get(key, 0)
+
+
+def deleted(key: str) -> bool:
+    return key in _tombstones
+
+
+def mark_registry_change(key: str) -> None:
+    _generations[key] = generation(key) + 1
+
+
+@dataclass(frozen=True)
+class LocalHold:
+    pause: str | None = None
+    cooldown: str | None = None
+    attempt: str | None = None
+
+
+_holds: dict[str, LocalHold] = {}
+
+
+def local_hold(key: str) -> LocalHold:
+    return _holds.get(key, LocalHold())
+
+
+def hold_pause(key: str, token: str) -> None:
+    mark_registry_change(key)
+    _holds[key] = replace(local_hold(key), pause=token)
+
+
+def hold_cooldown(key: str, until: str | None) -> None:
+    _holds[key] = replace(local_hold(key), cooldown=until)
+
+
+def record_attempt(key: str, stamp: str) -> None:
+    current = local_hold(key)
+    if not current.attempt or stamp > current.attempt:
+        _holds[key] = replace(current, attempt=stamp)
+
+
+def effective_metadata(key: str, meta: AgentMetadata | None) -> AgentMetadata | None:
+    """Overlay local admission state without writing it into a registry row."""
+    hold = _holds.get(key)
+    if not hold or meta is None:
+        return meta
+    view = copy(meta)
+    if hold.pause and meta.status in ("active", "waiting_input"):
+        view.status, view.paused_at = "paused", hold.pause
+        view._local_pause = True
+    if hold.cooldown and (not getattr(meta, "loop_cooldown_until", None) or hold.cooldown > meta.loop_cooldown_until):
+        view.loop_cooldown_until = hold.cooldown
+    keep_recovery_attempt(view, hold.attempt)
+    return view
+
+
+def evict(key: str, *, deletion: bool = False, release: LocalHold | None = None) -> None:
+    """Invalidate even an empty slot. A delayed release cannot clear a later hold."""
+    mark_registry_change(key)
+    agent_metadata.pop(key, None)
+    if deletion:
+        _tombstones[key] = generation(key)
+    if release is not None and _holds.get(key) is release:
+        _holds.pop(key, None)
+
+
+def _install(key: str, row: AgentMetadata, started: int, cache: dict) -> None:
+    # No await between checking both clocks and installing or evicting.
+    if deleted(key) or generation(key) != started:
+        return
+    if (_registry_version(row) or 0) < (_registry_version(cache.get(key)) or 0):
+        return
+    if row.status == "deleted":
+        evict(key, deletion=True)
+        cache.pop(key, None)
+        return
+    cache[key] = row
+    if row.status == "paused" and getattr(row, "paused_at", None) and local_hold(key).pause:
+        _holds[key] = replace(_holds[key], pause=None)
+
+
+async def fill_registry(key: str, *, force: bool = False, cache=None) -> AgentMetadata | None:
+    cache = agent_metadata if cache is None else cache
+    if deleted(key):
+        return None
+    if not force and (current := cache.get(key)) is not None:
+        return current
+    # A committed write can empty the slot during a read. Retry once against
+    # the new generation. Persistent churn is a lookup failure, not absence.
+    for _ in range(2):
+        started = generation(key)
+        row = await _read_agent_metadata(key)
+        if deleted(key):
+            return None
+        if started != generation(key):
+            if key in cache:
+                return cache[key]
+            continue
+        if row is not None:
+            _install(key, row, started, cache)
+        elif force and key in cache:
+            evict(key, deletion=True)
+            cache.pop(key, None)
+        return cache.get(key)
+    raise RuntimeError("Agent registry changed repeatedly during lookup")
+
+
+async def load_agent_metadata_from_postgres(agent_id: str) -> AgentMetadata | None:
+    return await fill_registry(agent_id, force=True)
+
+
+def _time(value: str | datetime | None) -> datetime | None:
+    try:
+        return to_utc(value) if value else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None  # Legacy events can lack a comparable timestamp.
+
+
+def keep_recovery_attempt(target: AgentMetadata, attempt: str | None) -> None:
+    """Recovery grace starts at the most recent attempt, independently of resume."""
+    if attempt and attempt != getattr(target, "recovery_attempt_at", None):
+        old, new = _time(getattr(target, "recovery_attempt_at", None)), _time(attempt)
+        if new and (not old or new > old):
+            target.recovery_attempt_at = attempt
+
+
+async def read_metadata(key: str, *, cache=None) -> AgentMetadata | None:
+    """Read a lifecycle view. Missing identities return None, failed reads raise."""
+    return effective_metadata(key, await fill_registry(key, cache=cache))
+
+
+async def registry_snapshot(cache: dict, *, omitted: set[str] | None = None) -> dict[str, AgentMetadata]:
+    """Refill invalidated identities, then overlay holds in one synchronous pass."""
+    pending = _generations.keys() - cache.keys() - _tombstones.keys()
+    failed = set()
+    if pending:
+        # Leave pool capacity for check-ins during large archive sweeps.
+        slots = asyncio.Semaphore(8)
+
+        async def refill(key):
+            async with slots:
+                try:
+                    await fill_registry(key, cache=cache)
+                except Exception as exc:
+                    failed.add(key)
+                    logger.warning("Skipping unavailable registry row %s: %s", key[:8], type(exc).__name__)
+
+        await asyncio.gather(*(refill(key) for key in pending))
+    if omitted is not None:
+        omitted.update(failed)
+    return {
+        key: effective_metadata(key, meta) for key, meta in cache.items()
+        if key not in failed and not deleted(key)
+    }
+
+
+async def load_metadata_async(force: bool = False) -> None:
+    """Merge each row independently, including explicit soft-delete records.
+
+    A missing key in offset-paged results is not proof of deletion.
     """
-    # Fast path: already loaded (unless forced)
     if _model._metadata_loaded and not force:
         return
-
     try:
-        cached_before = set(agent_metadata)
+        started = _generations.copy()
         result = await _load_metadata_from_postgres_async()
-        # An entry that appeared while the read was in flight and is absent
-        # from its result is newer than the snapshot: an identity minted
-        # meanwhile, or one a check-in read individually on a cache miss.
-        # Dropping it would make a registered agent look unregistered until
-        # the next load. Entries cached before the read and absent from the
-        # result are still dropped, which is how a deletion leaves the cache.
-        added_during_load = {
-            agent_id: meta
-            # list(): other threads insert into the cache (get_or_create_metadata
-            # runs in an executor), and iterating the live dict could raise.
-            for agent_id, meta in list(agent_metadata.items())
-            if agent_id not in cached_before and agent_id not in result
-        }
-        # CRITICAL: Use .clear()/.update() to preserve the dict reference
-        # across all modules that imported agent_metadata. No await separates
-        # the three calls, so no reader sees a partial cache.
-        agent_metadata.clear()
-        agent_metadata.update(result)
-        agent_metadata.update(added_during_load)
+        for key, row in result.items():
+            _install(key, row, started.get(key, 0), agent_metadata)
         _metadata_cache_state["last_load_time"] = time.time()
         _metadata_cache_state["dirty"] = False
         _model._metadata_loaded = True
         _metadata_loaded_event.set()
         logger.debug(f"Loaded {len(agent_metadata)} agents from PostgreSQL (async)")
-        # Redis cache hydration is fire-and-forget — happens after the
-        # in-memory dict is ready and the loaded event is set, so cold-
-        # start observe calls don't block on it. Snapshot the dict so
-        # later mutations don't race the hydration loop.
-        try:
-            _track_background_task(
-                asyncio.create_task(_hydrate_metadata_cache_async(dict(result)))
-            )
-        except RuntimeError:
-            pass
     except Exception as e:
         logger.error(f"Could not load metadata from PostgreSQL: {e}", exc_info=True)
         _metadata_loaded_event.set()
@@ -550,6 +729,8 @@ def get_or_create_metadata(
     """
     ensure_metadata_loaded()
 
+    if agent_id not in agent_metadata and generation(agent_id):
+        raise ValueError("Evicted agent requires a PostgreSQL lookup")
     if agent_id not in agent_metadata:
         from src.agent_identity_auth import generate_api_key
         now = datetime.now(timezone.utc).isoformat()
@@ -626,6 +807,9 @@ def register_minted_agent_in_dict(
     self-healing path may pass a label. Consistency is per-callsite, not
     enforced here.
     """
+    if deleted(agent_uuid):
+        return False
+    mark_registry_change(agent_uuid)
     if agent_uuid in agent_metadata:
         # Existing entry — typically from an auto-mint path that ran with
         # thread_id=None default. Backfill thread_id / node_index when this
@@ -668,24 +852,4 @@ def register_minted_agent_in_dict(
         node_index=node_index,
         api_key=api_key,
     )
-    return True
-
-
-def mirror_status_to_dict(agent_uuid: str, status: str) -> bool:
-    """Mirror a `core.identities.status` write into the in-memory dict.
-
-    S21-b §3: `db.update_identity_status` writes only PG. Without this
-    mirror, the in-memory copy stays at the prior status and
-    `require_registered_agent` returns stale-positive (live verification
-    observed 67 active/archived inversions).
-
-    Returns True if the in-memory entry was updated, False if the UUID
-    is not currently in the dict (nothing to mirror — the next bulk
-    reload will pick up the PG state).
-    """
-    meta = agent_metadata.get(agent_uuid)
-    if meta is None:
-        return False
-    meta.status = status
-    meta.last_update = datetime.now(timezone.utc).isoformat()
     return True

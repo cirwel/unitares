@@ -116,9 +116,7 @@ from src.agent_state import (
     agent_metadata,
     process_mgr,
     load_metadata_async,
-    load_metadata,
-    get_or_create_metadata,
-    generate_api_key,
+    load_metadata,  # noqa: F401 - public compatibility export
     init_server_process,
     remove_pid_file,
     _normalize_http_proxy_base,
@@ -449,39 +447,21 @@ async def inject_lightweight_heartbeat(
 ) -> None:
     """Inject a lightweight governance heartbeat (non-blocking, fire-and-forget)."""
     try:
-        load_metadata()
-
-        if agent_id not in agent_metadata:
-            # #425 Path E: when STRICT_IDENTITY_REQUIRED is on, do NOT
-            # auto-create metadata for an unknown agent. Heartbeat for
-            # an unbound agent_id is itself a side-effect of an upstream
-            # auto-mint that the contract refuses; minting metadata here
-            # would re-introduce the leak outside the middleware. Default
-            # off; gated by env flag for staged rollout.
+        from src.agent_metadata_persistence import read_metadata
+        meta = await read_metadata(agent_id, cache=agent_metadata)
+        if meta is None:
+            # #425 Path E runs outside middleware. Even in compatibility
+            # mode a background heartbeat must never mint an identity.
             from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
             if is_strict_identity_required():
-                logger.debug(
-                    "[HEARTBEAT] STRICT_IDENTITY_REQUIRED=true and "
-                    "agent_id %s... not in metadata cache — skipping "
-                    "heartbeat (#425 Path E)",
-                    (agent_id or "")[:12],
-                )
-                return
-            get_or_create_metadata(agent_id)
-
-        meta = agent_metadata.get(agent_id)
-        if not meta:
+                logger.debug("[HEARTBEAT] Skipping unknown identity %s (#425 Path E)", (agent_id or "")[:12])
             return
 
+        # A verifier-only row can authenticate a caller, but cannot supply
+        # a credential for a server-initiated heartbeat.
         api_key = meta.api_key
         if not api_key:
-            api_key = generate_api_key()
-            meta.api_key = api_key
-            try:
-                from src import agent_storage
-                await agent_storage.update_agent(agent_id, api_key=api_key)
-            except Exception as e:
-                logger.debug(f"PostgreSQL API key update failed: {e}")
+            return
 
         from src.mcp_handlers.core import handle_process_agent_update
 

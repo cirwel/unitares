@@ -967,3 +967,21 @@ def test_discontinuity_keeps_the_full_record_even_when_strong(outcome):
     for key in CONTRACT_KEYS:
         assert key in context
 
+
+
+@pytest.mark.parametrize("status", ["paused", "waiting_input"])
+def test_archived_hold_retains_proven_reactivation_claim(status):
+    payload = build_onboard_response_data(**_onboard_kwargs(
+        is_new=False, was_archived=True, restored_status=status,
+        identity_resolution_outcome="resumed", continuity_source="operator_token",
+        proof_origin="caller_asserted",
+    ))
+    context = payload["identity_context"]
+    assert context["identity_status"] == status
+    assert context["continuity_claim"] == "resumed_archived_identity_reactivated"
+    signature = dict(session_resolution_source="operator_token", identity_status=status, was_archived=True)
+    assert _sig(**signature)["identity_context"]["detail"] == "compact"
+    assert "detail" not in _full_sig(**signature)["identity_context"]
+    # An ordinary held identity alone is no evidence of a committed reactivation.
+    ordinary = _sig(session_resolution_source="operator_token", identity_status=status)
+    assert ordinary["identity_context"]["continuity_claim"] == "heuristic_or_fallback_resolution"

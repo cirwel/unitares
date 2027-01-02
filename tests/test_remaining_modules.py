@@ -1392,7 +1392,7 @@ class _FakeMetaForResolution:
     status: str = "paused"
     paused_at: Optional[str] = "2025-01-01"
     dialectic_conditions: list = field(default_factory=list)
-    def add_lifecycle_event(self, event_type, details):
+    def add_lifecycle_event(self, event_type, details, *, timestamp):
         pass
 
 
@@ -1411,6 +1411,7 @@ class TestExecuteResolution:
         resolution.hash.return_value = "abc123"
 
         meta = _FakeMetaForResolution(status=status)
+        meta._registry_version = 1
         mock_server = MagicMock()
         mock_server.agent_metadata = {"agent-1": meta}
         mock_server.load_metadata = MagicMock()
@@ -1422,6 +1423,7 @@ class TestExecuteResolution:
     async def test_successful_resolution(self):
         session, resolution, mock_server = self._make_session_and_resolution()
         with patch("src.mcp_handlers.dialectic.resolution.mcp_server", mock_server), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), \
              patch("src.mcp_handlers.dialectic.resolution.parse_condition") as mock_parse, \
              patch("src.mcp_handlers.dialectic.resolution.apply_condition", new_callable=AsyncMock, return_value={"status": "applied"}), \
              patch("src.agent_storage.persist_runtime_state", new_callable=AsyncMock, return_value=True), \

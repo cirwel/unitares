@@ -2933,6 +2933,9 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     existing_identity = None
     created_fresh_identity = False  # Track if we got a fresh identity to persist
     _was_archived = False  # Track if agent was auto-unarchived
+    _cache_sync_warning = None
+    _reactivation_superseded = False
+    _restored_meta = None
     if not force_new:
         # Token-based resume is the only name-free resume path (PATH 2.8).
         # Name-based reconnection was removed 2026-04-17 — a label alone is
@@ -3071,44 +3074,76 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     agent_id = existing_identity.get("agent_id", agent_uuid)
                     label = existing_identity.get("label")
                     logger.info(f"[ONBOARD] Found archived agent {agent_uuid[:8]}... — auto-unarchiving")
+                    from src.db.mixins.identity import ArchivedPausePending
+                    from src.agent_metadata_persistence import evict, fill_registry
+
                     try:
                         db = get_db()
-                        await db.update_agent_fields(agent_uuid, status="active")
-                        # S21-b §3: also write core.identities.status. The pre-S21-b
-                        # auto-unarchive only touched core.agents, generating the
-                        # 88-row identity='archived'/agent='active' inversion class
-                        # the reconciler has to clean up. Mirror both surfaces here.
+                        _restored_status = await db.reactivate_archived_agent(agent_uuid)
+                        if not _restored_status:
+                            raise RuntimeError("Could not reactivate the archived agent")
+                        evict(agent_uuid)
+                        cache = get_mcp_server().agent_metadata
+                        cache.pop(agent_uuid, None)
                         try:
-                            await db.update_identity_status(agent_uuid, "active", None)
-                        except Exception as _us_err:
-                            logger.warning(f"[ONBOARD] Could not sync core.identities.status: {_us_err}")
+                            _restored_meta = await fill_registry(agent_uuid, cache=cache)
+                        except Exception as exc:
+                            logger.warning("[ONBOARD] Reactivation cache sync failed: %s", type(exc).__name__)
+                            _cache_sync_warning = (
+                                "Reactivation committed. Local cache sync failed. "
+                                "The next check-in will reload the identity."
+                            )
+                        else:
+                            locked_status = _restored_status
+                            _restored_status = getattr(_restored_meta, "status", "deleted")
+                            # A registry reload reads only the identity. Confirm a
+                            # release against both rows before binding the session.
+                            if _restored_status in ("active", "waiting_input"):
+                                if _restored_meta.paused_at is not None:
+                                    _restored_status = "paused"
+                                elif locked_status == "paused":
+                                    try:
+                                        binding = await db.read_authoritative_pause_binding(agent_uuid)
+                                    except ValueError:
+                                        # The joined registry row no longer exists.
+                                        _restored_status = "deleted"
+                                    except Exception as exc:
+                                        logger.warning("[ONBOARD] Cannot confirm release: %s", type(exc).__name__)
+                                        _restored_status = "paused"
+                                    else:
+                                        _restored_status = binding.get("status") or "paused"
+                                    if _restored_status != _restored_meta.status:
+                                        if cache.get(agent_uuid) is _restored_meta:
+                                            evict(agent_uuid, deletion=_restored_status == "deleted")
+                                        _restored_meta = None
+                            if _restored_status in ("archived", "deleted"):
+                                return error_response(
+                                    "Reactivation committed and was then overtaken by a later change. "
+                                    f"The identity is now {_restored_status}.",
+                                    details={"status": _restored_status},
+                                    recovery={"reason": "reactivation_superseded"},
+                                    error_code="REACTIVATION_SUPERSEDED",
+                                    error_category="state_error",
+                                )
+                            _reactivation_superseded = _restored_status != locked_status
                         try:
-                            srv = get_mcp_server()
-                            if agent_uuid in srv.agent_metadata:
-                                srv.agent_metadata[agent_uuid].status = "active"
-                                srv.agent_metadata[agent_uuid].archived_at = None
-                        except Exception:
-                            pass
-                        try:
-                            from src.cache import get_metadata_cache
-                            await get_metadata_cache().invalidate(agent_uuid)
-                        except Exception:
-                            pass
-                        # Wave 2 audit: force=True dropped per PR #350 precedent.
-                        # The in-memory mutation 10 lines above (status='active',
-                        # archived_at=None) is the actual consistency mechanism;
-                        # the cache invalidation above covers external readers.
-                        # The full PG reload here was redundant belt-and-suspenders
-                        # and triggered 3221 sequential cache.set awaits per onboard
-                        # of an archived agent.
-                        try:
-                            await srv.load_metadata_async()
+                            await get_mcp_server().load_metadata_async()
                         except Exception:
                             pass
                         logger.info(f"[ONBOARD] Auto-unarchived agent {agent_uuid[:8]}...")
                         _was_archived = True
+                    except ArchivedPausePending:
+                        return error_response(
+                            "Cannot verify the archived pause history. Ask the operator to follow "
+                            "docs/operations/archived-pause-recovery.md before retrying.",
+                            recovery={"reason": "archived_pause_pending"},
+                        )
                     except Exception as e:
-                        logger.warning(f"[ONBOARD] Could not unarchive agent: {e}")
+                        logger.warning("[ONBOARD] Could not unarchive agent: %s", type(e).__name__)
+                        return error_response(
+                            "Could not reactivate the archived identity.",
+                            recovery={"reason": "resume_failed"},
+                        )
                 # If resume=False, archived agent is ignored — fall through to create new
             elif resume:
                 # Explicit resume: reuse existing UUID
@@ -3630,6 +3665,8 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         force_new=force_new,
         client_hint=client_hint,
         was_archived=_was_archived,
+        restored_status=_restored_status if _was_archived else "active",
+        reactivation_superseded=_reactivation_superseded,
         trajectory_result=trajectory_result,
         parent_agent_id=_parent_agent_id,
         thread_context=thread_context,
@@ -3650,6 +3687,24 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         onboard_origin_basis=recorded_onboard_origin_basis,
     )
 
+    if _was_archived:
+        from src.mcp_handlers.support.pause_ttl import describe_write_gate, paused_refusal_recovery
+
+        result["status"] = _restored_status
+        if _reactivation_superseded:
+            result["reactivation_superseded"] = True
+            result["reactivation_note"] = "A later lifecycle change superseded the committed reactivation."
+        if _restored_status == "paused":
+            result["recovery"] = paused_refusal_recovery(_restored_meta, agent_uuid)
+            result["next_step"] = "Call self_recovery(action='check') to check recovery eligibility."
+        elif _restored_status == "waiting_input":
+            from src.mcp_handlers.support.pause_ttl import WAITING_INPUT_GUIDANCE
+            result["next_step"] = WAITING_INPUT_GUIDANCE
+        elif _reactivation_superseded:
+            gate = describe_write_gate(_restored_meta)
+            result["next_step"] = gate.get("held") or gate.get("note") or "Check the current lifecycle status."
+        if _cache_sync_warning:
+            result["cache_sync_warning"] = _cache_sync_warning
     await _maybe_write_bootstrap_checkin(arguments, agent_uuid, client_hint, result)
 
     # S1-a (2026-04-24): grace-period deprecation surface. onboard() called

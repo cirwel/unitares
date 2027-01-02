@@ -117,6 +117,7 @@ from src.mcp_handlers.middleware.envelope_helpers import (
     _metrics_identity_assurance,
     _needs_attention,  # noqa: F401
     _compact_eisv,
+    _intervening_lifecycle_note,
     _recovery_hint,
     _resolves,  # noqa: F401
     _verdict_caveat,
@@ -1449,7 +1450,13 @@ def build_experience_envelope(
         warnings = source_payload.get("warnings")
         if isinstance(warnings, list) and warnings and not include_raw:
             envelope["warnings"] = list(warnings)
-        if state_summary.get("action") == "pause":
+        transition_note = _intervening_lifecycle_note(source_payload)
+        if transition_note:
+            state_summary["lifecycle_status"] = source_payload["enforcement"]["lifecycle_status"]
+        if transition_note and state_summary.get("action") == "pause":
+            sync_stop_guidance = True
+            next_action = transition_note
+        elif state_summary.get("action") == "pause":
             # The generic continuation text below was emitted on pause verdicts
             # too, telling a paused agent to "keep working". Match recovery_hint.
             sync_stop_guidance = True

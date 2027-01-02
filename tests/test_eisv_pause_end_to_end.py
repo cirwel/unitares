@@ -27,6 +27,7 @@ The contract under test (src/agent_loop_detection.py):
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -108,20 +109,66 @@ def _patch_checkin_identity(monkeypatch) -> AsyncMock:
 
 
 async def _check_in_through_real_estimator(
-    monkeypatch, posture: str, agent_state: dict, confidence: float
+    monkeypatch, posture: str, agent_state: dict, confidence: float,
+    *, auto_recovery=False, held_key=None, after_pause="paused", reused=False,
 ):
     """Run one authenticated update with a real monitor; return the pieces."""
     monkeypatch.setenv("UNITARES_POLICY_ACTUATION", posture)
-    monkeypatch.setenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "0")
+    monkeypatch.setenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1" if auto_recovery else "0")
 
     meta = _fresh_meta()
+    meta._registry_version = 1
+    meta.api_key = held_key
     monitor = UNITARESMonitor(AGENT_UUID, load_state=False)
     cache = {AGENT_UUID: meta}
     db = MagicMock()
     db.increment_update_count = AsyncMock(return_value=1)
-    durable_pause = AsyncMock(return_value={"applied": True})
+    durable_pause = db.pause_agent_with_token = AsyncMock(return_value={"applied": True})
+    db.init = AsyncMock()
+    if reused:
+        durable_pause.return_value = {
+            "applied": False, "reason": "already_paused_different_generation",
+            "current_pause_token": "existing-token",
+        }
+
+    def pause_token():
+        return "existing-token" if reused else durable_pause.await_args.kwargs["pause_token"]
+
+    async def read_binding(key):
+        assert key == AGENT_UUID and key not in cache
+        if after_pause == "missing":
+            raise ValueError("no durable identity")
+        if after_pause == "unavailable":
+            raise ConnectionError("database unavailable")
+        if after_pause == "other_token":
+            return {"status": "paused", "pause_token": "other-token"}
+        if after_pause == "evicted":
+            return {"status": "paused", "pause_token": pause_token()}
+        if after_pause == "paused":
+            # A concurrent reader refills the evicted slot while the authoritative
+            # read is pending. PostgreSQL returns only a verifier.
+            await ald.read_metadata(key)
+            return {"status": "paused", "pause_token": pause_token()}
+        return {"status": after_pause, "pause_token": None}
+
+    db.read_authoritative_pause_binding = AsyncMock(side_effect=read_binding)
+    broadcast = AsyncMock()
+
+    async def read_identity(key):
+        from tests.test_agent_storage import _make_identity
+
+        assert key == AGENT_UUID and key not in cache
+        return _make_identity(key, status="paused", metadata={
+            "paused_at": pause_token(),
+            "lifecycle_events": [durable_pause.await_args.kwargs["lifecycle_event"]],
+        })
+
+    db.get_identity = AsyncMock(side_effect=read_identity)
+    db.get_latest_agent_state = AsyncMock(return_value=None)
+    db.get_agent_label = AsyncMock(return_value=None)
 
     with patch.object(ald, "agent_metadata", cache), \
+         patch("src.agent_metadata_persistence.agent_metadata", cache), \
          patch.object(ald, "monitors", {AGENT_UUID: monitor}), \
          patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
          patch.object(ald, "detect_loop_pattern", return_value=(False, "")), \
@@ -132,10 +179,10 @@ async def _check_in_through_real_estimator(
              AsyncMock(return_value=False),
          ), \
          patch.object(agent_storage, "get_db", return_value=db), \
-         patch.object(agent_storage, "pause_agent_with_token", durable_pause), \
+         patch("src.db.get_db", return_value=db), \
          patch(
              "src.broadcaster.broadcaster_instance.broadcast_event",
-             AsyncMock(),
+             broadcast,
          ):
         result = await ald.process_update_authenticated_async(
             AGENT_UUID,
@@ -147,8 +194,137 @@ async def _check_in_through_real_estimator(
     # The estimator really ran: its state advanced past the fresh monitor.
     assert monitor.state.update_count >= 1
     return SimpleNamespace(
-        result=result, meta=meta, cache=cache, durable_pause=durable_pause
+        result=result, meta=cache.get(AGENT_UUID), cache=cache, durable_pause=durable_pause,
+        broadcast=broadcast, binding=db.read_authoritative_pause_binding,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_key", ["test-key", None])
+@pytest.mark.parametrize("after_pause", ["paused", "evicted"])
+async def test_recovery_requires_local_credential_after_pause_refill(monkeypatch, held_key, after_pause):
+    from src.mcp_handlers.response_formatter import _compact_enforcement
+
+    tasks = set()
+    worker = AsyncMock(wraps=ald._auto_initiate_dialectic_recovery)
+    request = AsyncMock()
+    with (
+        patch.object(ald, "_background_tasks", tasks),
+        patch.object(ald, "_auto_initiate_dialectic_recovery", worker),
+        patch.object(ald.asyncio, "sleep", AsyncMock()),
+        patch.object(ald, "load_metadata_async", AsyncMock()),
+        patch("src.mcp_handlers.dialectic.reviewer.select_reviewer", AsyncMock(return_value="peer")),
+        patch("src.mcp_handlers.dialectic.handlers.handle_request_dialectic_review", request),
+    ):
+        run = await _check_in_through_real_estimator(
+            monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE,
+            auto_recovery=True, held_key=held_key, after_pause=after_pause,
+        )
+        await asyncio.gather(*tasks)
+
+    if after_pause == "paused":
+        assert run.meta.api_key_hash and not run.meta.api_key
+    else:
+        assert run.meta is None
+    compact = _compact_enforcement(run.result["enforcement"])
+    for response in (run.result, compact):
+        assert response["auto_recovery_initiated"] is bool(held_key)
+        if not held_key:
+            assert "no credential" in response["auto_recovery_note"]
+            assert "self_recovery(action='check')" in response["auto_recovery_note"]
+    if held_key:
+        worker.assert_awaited_once()
+        request.assert_awaited_once()
+        assert request.await_args.args[0]["api_key"] == held_key
+    else:
+        worker.assert_not_called()
+        request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["active", "waiting_input", "archived", "deleted", "missing"])
+@pytest.mark.parametrize("reused", [False, True])
+async def test_pause_overtaken_before_reporting(monkeypatch, status, reused):
+    from src.mcp_handlers.response_formatter import _compact_enforcement
+
+    trips = []
+    worker = AsyncMock()
+    monkeypatch.setattr(ald, "_governance_pause_timestamps", trips)
+    monkeypatch.setattr(ald, "_auto_initiate_dialectic_recovery", worker)
+    run = await _check_in_through_real_estimator(
+        monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE,
+        auto_recovery=True, after_pause=status, reused=reused,
+    )
+    result = run.result
+    released = status in ("active", "waiting_input")
+    action = "proceed" if released and not reused else "pause"
+    assert result["decision"]["action"] == action
+    assert result["policy_evaluation"]["action"] == "pause"
+    assert result["paused"] is result["circuit_breaker_triggered"] is False
+    receipt = result["enforcement"]
+    assert receipt["applied"] is receipt["durable"] is (not reused)
+    assert receipt["effective_action"] == action
+    if reused:
+        assert not receipt.get("actuation_id")
+        assert "applied and then released" not in str(result)
+    else:
+        assert receipt["actuation_id"] == run.durable_pause.await_args.kwargs["lifecycle_event"]["actuation_id"]
+    for response in (result, _compact_enforcement(receipt)):
+        assert response["auto_recovery_initiated"] is False
+        if released:
+            assert "released" in response["auto_recovery_note"]
+            assert "Do not continue check-ins" not in str(response)
+        else:
+            assert status in response["auto_recovery_note"]
+            assert "released" not in response["auto_recovery_note"]
+            assert receipt["lifecycle_status"] == status
+    assert "self_recovery" not in str(result)
+    assert not trips
+    run.binding.assert_awaited_once_with(AGENT_UUID)
+    run.broadcast.assert_not_called()
+    worker.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reused", [False, True])
+async def test_replacement_pause_still_holds_without_announcing_the_old_trip(monkeypatch, reused):
+    trips = []
+    monkeypatch.setattr(ald, "_governance_pause_timestamps", trips)
+    run = await _check_in_through_real_estimator(
+        monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE,
+        auto_recovery=True, after_pause="other_token", reused=reused,
+    )
+    assert run.result["paused"] is True
+    assert run.result["decision"]["action"] == "pause"
+    receipt = run.result["enforcement"]
+    assert receipt["applied"] and receipt["effective_action"] == "pause"
+    assert "newer" in receipt["note"]
+    assert run.result["auto_recovery_initiated"] is False
+    assert not trips
+    run.broadcast.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reused", [True, False])
+async def test_unavailable_binding_does_not_announce_a_live_trip(monkeypatch, reused):
+    trips = []
+    monkeypatch.setattr(ald, "_governance_pause_timestamps", trips)
+    run = await _check_in_through_real_estimator(
+        monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE,
+        auto_recovery=True, after_pause="unavailable", reused=reused,
+    )
+    receipt = run.result["enforcement"]
+    from src.mcp_handlers.response_formatter import _compact_enforcement
+
+    assert receipt["applied"] is receipt["durable"] is True
+    assert run.result["paused"] is True
+    assert "unconfirmed" in _compact_enforcement(receipt)["note"]
+    assert run.result["decision"]["action"] == "pause"
+    assert run.result["auto_recovery_initiated"] is False
+    if reused:
+        assert receipt["failure"] == "pause_generation_unconfirmed"
+    assert not trips
+    run.broadcast.assert_not_called()
 
 
 async def _gates_refuse(monkeypatch, cache: dict) -> tuple[bool, bool]:
@@ -235,3 +411,38 @@ async def test_benign_estimator_verdict_never_holds_writes(monkeypatch, posture)
     run.durable_pause.assert_not_awaited()
     assert run.meta.status == "active"
     assert await _gates_refuse(monkeypatch, run.cache) == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_pause_event_keeps_pre_eviction_label(monkeypatch):
+    emit = MagicMock()
+    monkeypatch.setattr("src.agent_metadata_model._emit_lifecycle_event", emit)
+    await _check_in_through_real_estimator(
+        monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE, after_pause="evicted",
+    )
+    assert emit.call_args.kwargs["label"] == "e2e-pause-agent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["archived", "deleted", "missing", "waiting_input", "active"])
+@pytest.mark.parametrize("reused", [False, True])
+async def test_formatted_transition_does_not_offer_recovery_without_a_hold(monkeypatch, status, reused):
+    from copy import deepcopy
+    from src.mcp_handlers.middleware.envelope_step import build_experience_envelope
+    from src.mcp_handlers.response_formatter import format_response
+
+    run = await _check_in_through_real_estimator(
+        monkeypatch, "enforce", PAUSE_INPUT, PAUSE_CONFIDENCE, after_pause=status, reused=reused,
+    )
+    open_gate = status in ("active", "waiting_input")
+    for mode in ("compact", "receipt", "mirror", "minimal", "standard", "full"):
+        args = {"response_mode": mode}
+        formatted = format_response(deepcopy(run.result), args)
+        envelope = build_experience_envelope("sync_state", "process_agent_update", formatted, args)
+        state = envelope.get("state_summary", envelope)
+        assert state["action"] == ("proceed" if open_gate and not reused else "pause"), mode
+        assert "self_recovery" not in str(envelope), mode
+        if not open_gate:
+            assert status in envelope["next_action"], mode
+        elif reused:
+            assert "released" in envelope["next_action"], mode

@@ -27,8 +27,6 @@ from tests.helpers import (
 from src.monitor_decision import make_decision
 
 
-
-
 # ============================================================================
 # handle_self_recovery_review
 # ============================================================================
@@ -41,11 +39,12 @@ class TestSelfRecoveryReview:
 
     @pytest.mark.asyncio
     async def test_recovery_success(self, server):
-        meta = make_agent_meta(status="paused")
+        meta = make_agent_meta(_registry_version=1, status="paused")
         server.agent_metadata = {"agent-1": meta}
         server.get_or_create_monitor.return_value = make_monitor(coherence=0.8, I=0.3, S=0.5)
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
             mock_storage.transition_response_state = AsyncMock(return_value="paused")
@@ -58,7 +57,7 @@ class TestSelfRecoveryReview:
             data = _parse(result)
             assert data["success"] is True
             assert data["action"] == "resumed"
-            assert meta.status == "active"
+            assert meta.status == "paused"  # no detached publication
 
     @pytest.mark.asyncio
     async def test_recovery_reflection_is_written_ephemeral(self, server):
@@ -93,7 +92,7 @@ class TestSelfRecoveryReview:
     async def test_reviewed_recovery_untraps_exact_non_authored_phi_cold_start(
         self, server
     ):
-        meta = make_agent_meta(status="paused")
+        meta = make_agent_meta(_registry_version=1, status="paused")
         server.agent_metadata = {"agent-1": meta}
         server.get_or_create_monitor.return_value = make_monitor(
             coherence=0.8,
@@ -165,6 +164,8 @@ class TestSelfRecoveryReview:
 
         with patch_lifecycle_server(
             server, require_registered=("agent-1", None)
+        ), patch(
+            "src.agent_metadata_persistence.agent_metadata", server.agent_metadata,
         ), patch_agent_storage() as mock_storage, patch(
             "src.mcp_handlers.utils.verify_agent_ownership", return_value=True
         ), patch(
@@ -196,7 +197,7 @@ class TestSelfRecoveryReview:
             "circuit_breaker_applied"
         ] is True
         assert data["metrics"]["risk_score"] == pytest.approx(0.79)
-        assert meta.status == "active"
+        assert meta.status == "paused"  # no detached publication
         mock_storage.transition_response_state.assert_awaited_once()
         assert mock_storage.transition_response_state.await_args.args == ("agent-1",)
         assert mock_storage.transition_response_state.await_args.kwargs["transition"] == "resume_paused"
@@ -635,8 +636,6 @@ class TestPingAgent:
 # ============================================================================
 # ADDITIONAL TESTS - Covering missed lines
 # ============================================================================
-
-
 
 
 # ============================================================================
@@ -1308,8 +1307,7 @@ class TestGetAgentMetadataAdditional:
         server.agent_metadata = {"uuid-in-memory": meta}
         server.monitors = {}
 
-        with patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("no cache")):
+        with patch_lifecycle_server(server):
             from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
             result = await handle_get_agent_metadata({"target_agent": "uuid-in-memory"})
             data = _parse(result)
@@ -1321,8 +1319,7 @@ class TestGetAgentMetadataAdditional:
         server.agent_metadata = {}
         server.monitors = {}
 
-        with patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("no cache")):
+        with patch_lifecycle_server(server):
             from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
             result = await handle_get_agent_metadata({"target_agent": "nonexistent"})
             data = _parse(result)
@@ -1343,24 +1340,6 @@ class TestGetAgentMetadataAdditional:
             data = _parse(result)
             assert data["days_since_update"] is not None
             assert data["days_since_update"] == 0
-
-    @pytest.mark.asyncio
-    async def test_get_metadata_cache_set_failure(self, server):
-        """Lines 647-648: Redis cache set failure doesn't block response."""
-        meta = make_agent_meta(label="Agent", total_updates=10)
-        server.agent_metadata = {"agent-1": meta}
-        server.monitors = {}
-
-        mock_cache = AsyncMock()
-        mock_cache.set = AsyncMock(side_effect=RuntimeError("Redis down"))
-
-        with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
-             patch("src.cache.get_metadata_cache", return_value=mock_cache):
-            from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
-            result = await handle_get_agent_metadata({})
-            data = _parse(result)
-            # Still succeeds despite cache failure
-            assert data["status"] == "active"
 
 
 class TestDetectStuckAgentsAutoRecoverAdditional:

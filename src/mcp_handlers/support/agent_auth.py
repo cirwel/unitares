@@ -197,6 +197,8 @@ async def check_agent_can_operate_async(agent_uuid: str) -> Optional[TextContent
         )
     # A local pause published during the read must still block. Never hydrate
     # or replace the cache here: either snapshot may predate a committed resume.
+    if refusal := local_write_refusal(agent_uuid):
+        return refusal
     current = server.agent_metadata.get(agent_uuid)
     if current is not None:
         blocked = _check_agent_status(agent_uuid, current)
@@ -215,6 +217,8 @@ def check_agent_can_operate(agent_uuid: str) -> Optional[TextContent]:
     from ..error_handling import error_response
     mcp_server = get_mcp_server()
 
+    if refusal := local_write_refusal(agent_uuid):
+        return refusal
     if agent_uuid not in mcp_server.agent_metadata:
         return error_response(
             "Agent status is not cached; use the registry-aware operation gate.",
@@ -223,6 +227,19 @@ def check_agent_can_operate(agent_uuid: str) -> Optional[TextContent]:
         )
 
     return _check_agent_status(agent_uuid, mcp_server.agent_metadata[agent_uuid])
+
+
+def local_write_refusal(key: str) -> Optional[TextContent]:
+    from src.agent_metadata_persistence import deleted, local_hold
+    from ..error_handling import error_response
+    if deleted(key):
+        return error_response("Agent is deleted", error_code="AGENT_DELETED")
+    if local_hold(key).pause:
+        return error_response(
+            "Agent is paused locally. Use self_recovery before writing.",
+            error_code="AGENT_PAUSED", error_category="state_error",
+        )
+    return None
 
 
 def _check_agent_status(agent_uuid: str, meta: Any) -> Optional[TextContent]:
@@ -405,6 +422,21 @@ def require_agent_id(arguments: Dict[str, Any]) -> Tuple[str, Optional[TextConte
     return validated_id, None
 
 
+async def require_registered_agent_async(arguments: Dict[str, Any]):
+    """Load the registered row before entering the synchronous identity resolver."""
+    from ..context import get_context_agent_id
+    from ..error_handling import error_response
+    from ..shared import get_mcp_server
+    from src.agent_metadata_persistence import fill_registry
+    key = arguments.get("agent_id") or get_context_agent_id()
+    if key:
+        try:
+            await fill_registry(key, cache=get_mcp_server().agent_metadata)
+        except Exception:
+            return None, error_response("Could not read agent registry", error_code="REGISTRY_UNAVAILABLE")
+    return require_registered_agent(arguments)
+
+
 def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[TextContent]]:
     """
     Get required agent_id AND verify the agent is registered in the system.
@@ -525,11 +557,20 @@ def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[T
                 )
                 else None
             )
-            if core_status is not None:
+            from src.agent_metadata_persistence import deleted, effective_metadata
+            current = effective_metadata(actual_uuid, mcp_server.agent_metadata.get(actual_uuid))
+            if deleted(actual_uuid) or getattr(current, "status", None) == "deleted":
+                agent_status = "deleted"
+            elif current is not None and getattr(current, "_local_pause", None) is True and (
+                core_status is None or core_status in _REGISTERED_AGENT_ALLOWED_STATUSES
+            ):
+                # Paused agents can still register to request recovery.
+                agent_status = "paused"
+            elif core_status is not None:
                 agent_status = core_status
             elif actual_uuid in mcp_server.agent_metadata:
                 agent_status = getattr(
-                    mcp_server.agent_metadata[actual_uuid], "status", "active"
+                    current, "status", "active"
                 )
             else:
                 agent_status = "active"

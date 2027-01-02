@@ -72,6 +72,57 @@ def _thesis_response(payload: dict):
     return [TextContent(type="text", text=json.dumps(payload))]
 
 
+@pytest.mark.asyncio
+async def test_start_session_then_request_review_without_checkin(monkeypatch):
+    from src import agent_metadata_persistence as registry, agent_storage
+    from src.mcp_handlers.dialectic.handlers import handle_request_dialectic_review
+    from src.mcp_handlers.middleware import DispatchContext
+    from src.mcp_handlers.middleware.params_step import resolve_alias
+    from tests.helpers import onboard_producer
+    from tests.test_agent_storage import _make_identity
+
+    cache = {}
+    monkeypatch.setattr(registry, "agent_metadata", cache)
+    args = {"force_new": True}
+    minted = await onboard_producer.mint(args)
+    session, _ = await onboard_producer.start_session(args, minted)
+    key = session["agent_uuid"]
+    assert key not in cache and registry.generation(key) > 0  # tag write evicted the mint
+    server = MagicMock(agent_metadata=cache, monitors={})
+    server.load_metadata_async = AsyncMock()
+    db = AsyncMock()
+    db.get_identity.return_value = _make_identity(key, metadata={"tags": ["ephemeral"]})
+    db.get_latest_agent_state.return_value = None
+    db.get_agent_label.return_value = None
+    db.read_authoritative_pause_binding.return_value = {
+        "pause_effect_required": False, "pause_token": None, "status": "active",
+    }
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    monkeypatch.setattr("src.mcp_handlers.shared.get_mcp_server", lambda: server)
+    monkeypatch.setattr("src.mcp_handlers.context.get_context_agent_id", lambda: key)
+    monkeypatch.setattr("src.mcp_handlers.context.get_session_context", lambda: {})
+    name, request, _ = await resolve_alias("request_review", {
+        "client_session_id": session["client_session_id"],
+        "issue_description": "Check the durable review flow",
+    }, DispatchContext())
+    assert name == "dialectic" and request["action"] == "request"
+    with (
+        patch(f"{PHASE}.pg_create_session", new_callable=AsyncMock) as create,
+        patch(f"{PHASE}.beam_create_session", return_value=None),
+        patch(f"{PHASE}.is_agent_in_active_session", return_value=False),
+        patch(f"{PHASE}.select_reviewer", return_value=None),
+        patch(f"{DIALECTIC}.handle_submit_thesis", return_value=_thesis_response({
+            "success": True, "phase": "antithesis",
+        })) as thesis,
+    ):
+        data = parse_result(await handle_request_dialectic_review(request))
+    assert data["success"] and data["one_call_review"], data.get("error")
+    assert create.await_args.kwargs["paused_agent_id"] == key
+    assert thesis.await_args.args[0]["agent_id"] == key
+    assert cache[key].total_updates == 0
+
+
 class TestOneCallReview:
     @pytest.mark.asyncio
     async def test_friendly_alias_defaults_lone_brief_to_thesis(self):

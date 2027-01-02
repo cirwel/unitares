@@ -17,7 +17,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.mcp_handlers.support.pause_ttl import (
-    _apply_in_memory_expire,
     _pause_is_stale,
     maybe_auto_expire_pause_async,
     maybe_auto_expire_pause_sync,
@@ -99,28 +98,6 @@ def test_pause_is_stale_respects_env_var_override(monkeypatch):
         importlib.reload(pause_ttl)
 
 
-# ─── _apply_in_memory_expire ───────────────────────────────────────────
-
-
-def test_apply_in_memory_expire_flips_status_and_clears_paused_at():
-    """Clears paused_at to preserve the system invariant
-    (status==paused ⟺ paused_at truthy). Original is returned for audit."""
-    meta = MagicMock()
-    meta.status = "paused"
-    meta.paused_at = "2026-05-09T04:38:00+00:00"
-    meta.add_lifecycle_event = MagicMock()
-
-    original = _apply_in_memory_expire(meta)
-
-    assert meta.status == "active"
-    assert meta.paused_at is None
-    assert original == "2026-05-09T04:38:00+00:00"
-    meta.add_lifecycle_event.assert_called_once()
-    event_args = meta.add_lifecycle_event.call_args[0]
-    assert event_args[0] == "pause_auto_expired"
-    assert "aged out" in event_args[1]
-
-
 # ─── maybe_auto_expire_pause_async (process_agent_update path) ─────────
 
 
@@ -139,7 +116,7 @@ async def test_async_entry_point_no_op_on_fresh_pause():
 
 @pytest.mark.asyncio
 async def test_async_entry_point_expires_stale_pause():
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
     meta.__dict__["_pause_ttl_recovery_refusal"] = {
@@ -148,16 +125,16 @@ async def test_async_entry_point_expires_stale_pause():
     }
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-stale-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new_callable=AsyncMock,
         return_value={"applied": True, "pause_token": meta.paused_at},
-    ) as mock_persist:
+    ) as mock_persist, patch("src.agent_metadata_persistence.fill_registry", return_value=MagicMock(status="active")):
         expired = await maybe_auto_expire_pause_async("uuid-stale-12", meta)
 
     assert expired is True
-    assert meta.status == "active"
-    assert meta.paused_at is None
+    assert meta.status == "paused"  # detached object stays untouched
+    assert meta.paused_at
     assert "_pause_ttl_recovery_refusal" not in meta.__dict__
     mock_persist.assert_awaited_once()
     persist_kwargs = mock_persist.call_args.kwargs
@@ -167,14 +144,17 @@ async def test_async_entry_point_expires_stale_pause():
 
 @pytest.mark.asyncio
 async def test_async_entry_point_reconciles_already_active_without_expiry_event():
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (
         datetime.now(timezone.utc) - timedelta(hours=73)
     ).isoformat()
+    meta.loop_detected_at = detected = datetime.now(timezone.utc).isoformat()
+    meta.loop_cooldown_until = until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
     meta.add_lifecycle_event = MagicMock()
 
     with (
+        patch("src.agent_metadata_persistence.agent_metadata", {"uuid-active-12": meta}),
         patch(
             "src.agent_storage.expire_pause_if_token",
             new=AsyncMock(return_value={
@@ -187,21 +167,23 @@ async def test_async_entry_point_reconciles_already_active_without_expiry_event(
         patch(
             "src.mcp_handlers.support.pause_ttl._emit_audit"
         ) as emit_audit,
+        patch("src.agent_metadata_persistence.fill_registry", return_value=MagicMock(status="active")),
     ):
         expired = await maybe_auto_expire_pause_async(
             "uuid-active-12", meta
         )
 
     assert expired is True
-    assert meta.status == "active"
-    assert meta.paused_at is None
+    assert meta.status == "paused"  # detached object stays untouched
+    assert meta.paused_at
+    assert (meta.loop_detected_at, meta.loop_cooldown_until) == (detected, until)
     meta.add_lifecycle_event.assert_not_called()
     emit_audit.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_async_entry_point_reconciles_cleaned_stale_durable_token():
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (
         datetime.now(timezone.utc) - timedelta(hours=73)
@@ -209,6 +191,7 @@ async def test_async_entry_point_reconciles_cleaned_stale_durable_token():
     meta.add_lifecycle_event = MagicMock()
 
     with (
+        patch("src.agent_metadata_persistence.agent_metadata", {"uuid-active-12": meta}),
         patch(
             "src.agent_storage.expire_pause_if_token",
             new=AsyncMock(return_value={
@@ -220,14 +203,16 @@ async def test_async_entry_point_reconciles_cleaned_stale_durable_token():
         patch(
             "src.mcp_handlers.support.pause_ttl._emit_audit"
         ) as emit_audit,
+        patch("src.agent_metadata_persistence.fill_registry", return_value=MagicMock(status="active")),
     ):
         expired = await maybe_auto_expire_pause_async(
             "uuid-active-12", meta
         )
 
     assert expired is True
-    assert meta.status == "active"
-    assert meta.paused_at is None
+    assert meta.status == "paused"  # detached object stays untouched
+    assert meta.paused_at
+    meta.add_lifecycle_event.assert_not_called()
     meta.add_lifecycle_event.assert_not_called()
     emit_audit.assert_not_called()
 
@@ -255,12 +240,12 @@ async def test_async_entry_point_keeps_pause_when_durable_resume_fails():
 @pytest.mark.asyncio
 async def test_async_entry_point_preserves_concurrent_newer_pause_generation():
     old_token = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
-    meta = MagicMock(status="paused", paused_at=old_token)
+    meta = MagicMock(_registry_version=1, status="paused", paused_at=old_token)
     meta.status = "paused"
     meta.paused_at = old_token
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-raced-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new=AsyncMock(return_value={
             "applied": False,
@@ -274,7 +259,7 @@ async def test_async_entry_point_preserves_concurrent_newer_pause_generation():
 
     assert expired is False
     assert meta.status == "paused"
-    assert meta.paused_at == "pause-new"
+    assert meta.paused_at != "pause-new"  # stale entry evicted, never patched
     meta.add_lifecycle_event.assert_not_called()
 
 
@@ -320,12 +305,12 @@ async def test_async_entry_point_names_required_durable_repair(
     reason, expected_text
 ):
     token = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
-    meta = MagicMock(status="paused", paused_at=token)
+    meta = MagicMock(_registry_version=1, status="paused", paused_at=token)
     meta.status = "paused"
     meta.paused_at = token
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-repair-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new=AsyncMock(return_value={
             "applied": False,
@@ -456,12 +441,12 @@ def test_sync_entry_point_no_op_on_fresh_pause():
 @pytest.mark.asyncio
 async def test_sync_entry_point_expires_stale_pause_under_running_loop():
     """The current sync call stays blocked until the scheduled CAS commits."""
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-stale-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new_callable=AsyncMock,
         return_value={"applied": True, "pause_token": meta.paused_at},
@@ -473,22 +458,22 @@ async def test_sync_entry_point_expires_stale_pause_under_running_loop():
         import asyncio
         await asyncio.sleep(0)
 
-    assert meta.status == "active"
-    assert meta.paused_at is None
+    assert meta.status == "paused"  # detached object stays untouched
+    assert meta.paused_at
     # Persistence was scheduled — the AsyncMock was awaited via the task
     mock_persist.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_sync_entry_point_records_repair_guidance_after_failed_attempt():
-    meta = MagicMock()
+    meta = MagicMock(_registry_version=1)
     meta.status = "paused"
     meta.paused_at = (
         datetime.now(timezone.utc) - timedelta(hours=73)
     ).isoformat()
     meta.add_lifecycle_event = MagicMock()
 
-    with patch(
+    with patch("src.agent_metadata_persistence.agent_metadata", {"uuid-repair-12": meta}), patch(
         "src.agent_storage.expire_pause_if_token",
         new=AsyncMock(return_value={
             "applied": False,
@@ -504,3 +489,40 @@ async def test_sync_entry_point_records_repair_guidance_after_failed_attempt():
 
     recovery = paused_refusal_recovery(meta, "uuid-repair-12")
     assert recovery["durable_reconciliation"]["required"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("superseded", [True, False])
+@pytest.mark.parametrize("replacement", ["same_version", "removed", "unchanged"])
+async def test_ttl_refusal_targets_current_entry(monkeypatch, superseded, replacement):
+    from src import agent_metadata_persistence as persistence
+    from src.mcp_handlers.support.pause_ttl import _expire_pause_durably
+
+    old = MagicMock(_registry_version=1, status="paused", paused_at="first")
+    current = MagicMock(_registry_version=1, status="paused", paused_at="first")
+    cache = {"agent": old}
+    monkeypatch.setattr(persistence, "agent_metadata", cache)
+    reason = "pause_generation_superseded" if superseded else "operator_reconciliation_required"
+
+    async def expire(key, **kwargs):
+        if replacement == "removed":
+            cache.pop(key)
+        elif replacement == "same_version":
+            cache[key] = current
+        return {"applied": False, "reason": reason, "current_pause_token": "second",
+                "agent_status": "paused", "identity_status": "paused"}
+
+    monkeypatch.setattr("src.agent_storage.expire_pause_if_token", expire)
+    assert not await _expire_pause_durably("agent", old, "first")
+    if replacement == "unchanged":
+        current = old
+    else:
+        assert old.paused_at == "first"
+        assert "_pause_ttl_recovery_refusal" not in vars(old)
+    if replacement == "removed":
+        assert not cache
+    elif superseded:
+        assert "agent" not in cache
+        assert persistence.generation("agent") > 0
+    else:
+        assert vars(current)["_pause_ttl_recovery_refusal"]["reason"] == reason

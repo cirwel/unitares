@@ -684,15 +684,18 @@ def _decision_action(payload: Dict[str, Any]) -> Optional[str]:
         v for v in (payload.get("verdict"), metrics.get("verdict")) if isinstance(v, dict)
     ]
     enforcement = payload.get("enforcement")
-    enforced_pause = (
-        "pause"
-        if isinstance(enforcement, dict) and enforcement.get("applied") is True
-        else None
-    )
+    # "applied" records the original write. A later release can already
+    # have changed the action by the time the receipt is returned.
+    enforced_action = None
+    if isinstance(enforcement, dict):
+        if enforcement.get("lifecycle_status"):
+            enforced_action = enforcement.get("effective_action")
+        elif enforcement.get("applied") is True:
+            enforced_action = "pause"
     policy = payload.get("policy_evaluation")
     decided = [
         (decision or {}).get("action"),
-        enforced_pause,
+        enforced_action,
         *(v.get("decision_action") for v in verdicts),
         payload.get("last_decision_action"),
         policy.get("action") if isinstance(policy, dict) else None,
@@ -1270,6 +1273,14 @@ def _compact_eisv(snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return compact or None
 
 
+def _intervening_lifecycle_note(payload: Dict[str, Any]) -> Optional[str]:
+    """A release or terminal transition leaves no pause for self-recovery."""
+    receipt = payload.get("enforcement")
+    if not isinstance(receipt, dict) or receipt.get("lifecycle_status") in (None, "paused"):
+        return None
+    return receipt.get("note") or receipt.get("auto_recovery_note")
+
+
 def _recovery_hint(
     payload: Dict[str, Any],
     coherence: Optional[float],
@@ -1290,6 +1301,8 @@ def _recovery_hint(
     here are unchanged (_RECOVERY_RISK_CEILING still mirrors
     QUICK_RESUME_MAX_RISK in lifecycle/self_recovery.py).
     """
+    if _intervening_lifecycle_note(payload):
+        return None
     risky = risk is not None and risk >= _RECOVERY_RISK_CEILING
     attention = _needs_attention(payload)
     if not (risky or attention):

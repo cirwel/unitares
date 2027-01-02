@@ -138,6 +138,7 @@ async def test_authentication_failures():
 
     # First call auto-binds an identity
     result = await dispatch_tool("process_agent_update", {
+        "response_mode": "full",  # The compact receipt omits the bound UUID.
         "response_text": "test update",
         "complexity": 0.5,
         "confidence": 0.9
@@ -180,6 +181,7 @@ async def test_authentication_failures():
     # Test using the bound agent works
     result = await dispatch_tool("process_agent_update", {
         # No agent_id - uses bound identity
+        "response_mode": "full",
         "response_text": "test update",
         "complexity": 0.5,
         "confidence": 0.9
@@ -187,6 +189,7 @@ async def test_authentication_failures():
     assert result is not None, "Should return result"
     response_data = json.loads(result[0].text)
     assert response_data.get("success") == True, "Should succeed with bound identity"
+    assert response_data["agent_id"] == bound_agent
     print("✅ Bound identity auto-retrieved")
 
 

@@ -211,7 +211,8 @@ async def test_recovery_checks_the_locked_status_and_pause_generation(
 
     db, agent = Backend(), identities[0][0]
     monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
-    meta = make_agent_meta(status=cached, paused_at="original" if cached == "paused" else None)
+    meta = make_agent_meta(_registry_version=1, status=cached, paused_at="original" if cached == "paused" else None)
+    monkeypatch.setattr("src.agent_metadata_persistence.agent_metadata", {agent: meta})
     fields = {"response_completed": durable == "waiting_input", "paused_at": token}
     async with db.acquire() as conn:
         await conn.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent, durable)
@@ -233,7 +234,9 @@ async def test_recovery_checks_the_locked_status_and_pause_generation(
     if allowed:
         assert previous == durable and error is None
         assert after == ("active", "active", False, "quick_resumed")
-        assert meta.status == "active" and stored.get("paused_at") is None
+        from src.agent_metadata_persistence import agent_metadata
+        assert agent not in agent_metadata
+        assert meta.status == cached and stored.get("paused_at") is None
     else:
         assert previous is None and json.loads(error[0].text)["error_code"] == "AGENT_NOT_RESUMABLE"
         assert after == before and stored == fields

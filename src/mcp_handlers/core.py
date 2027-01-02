@@ -355,24 +355,14 @@ def _unbound_next_action(caller_sent_session_id: bool) -> dict:
 
 
 async def metrics_agent_is_known(agent_id: str) -> bool:
-    """True when ``agent_id`` names an onboarded identity.
-
-    Once the cold-start load has finished, ``agent_metadata`` holds every
-    identity that is not deleted, so absence from it means "no such agent".
-    It is complete for two reasons: ``_load_metadata_from_postgres_async``
-    pages until a short page, so no row count truncates it (#3246), and it
-    passes ``include_unparticipated=True``, so never-participated agents are
-    not filtered out. Completeness holds only after the load finishes, so a
-    cache miss awaits ``load_metadata_async`` before answering. That call
-    fast-paths on a bool once the registry is warm; it is here so a read
-    during the start-up load cannot refuse a real agent.
-    """
+    """Cold startup may populate the registry. A lifecycle eviction needs a single fill."""
     from src.agent_state import load_metadata_async
+    from src.agent_metadata_persistence import fill_registry
 
-    if mcp_server.agent_metadata.get(agent_id) is not None:
-        return True
-    await load_metadata_async()
-    return mcp_server.agent_metadata.get(agent_id) is not None
+    cache = mcp_server.agent_metadata
+    if agent_id not in cache:
+        await load_metadata_async()
+    return await fill_registry(agent_id, cache=cache) is not None
 
 
 def unknown_agent_error(agent_id: str):
@@ -525,7 +515,8 @@ async def handle_simulate_update(arguments: ToolArgumentsDict) -> Sequence[TextC
 
     if agent_id:
         # Check if this agent exists
-        meta = mcp_server.agent_metadata.get(agent_id)
+        from src.agent_metadata_persistence import fill_registry
+        meta = await fill_registry(agent_id, cache=mcp_server.agent_metadata)
         if meta:
             # Agent exists - use their monitor with existing state
             monitor = mcp_server.get_or_create_monitor(agent_id)

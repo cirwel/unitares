@@ -47,7 +47,7 @@ def _session(session_type="recovery", discovery_id=None, synthesis_round=1):
 
 
 def _patch_targets(emit_mock):
-    meta = make_agent_meta(status="paused", paused_at="2026-04-16T10:00:00+00:00")
+    meta = make_agent_meta(_registry_version=1, status="paused", paused_at="2026-04-16T10:00:00+00:00")
     server = make_mock_server()
     server.agent_metadata = {AGENT_ID: meta}
     server.load_metadata_async = AsyncMock(return_value=None)
@@ -146,8 +146,8 @@ class TestExecuteResolutionEmitsOutcomeEvent:
         session = _session()
         resolution = _resolution()
 
-        _, storage, p_module, p_storage = _patch_targets(emit)
-        with p_module, p_storage:
+        server, storage, p_module, p_storage = _patch_targets(emit)
+        with p_module, p_storage, patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata):
             from src.mcp_handlers.dialectic.resolution import execute_resolution
             result = await execute_resolution(session, resolution)
 

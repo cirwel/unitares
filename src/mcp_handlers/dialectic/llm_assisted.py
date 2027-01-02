@@ -11,7 +11,8 @@ from src.dialectic_protocol import (
     DialecticPhase,
 )
 from src.dialectic_reviewed_work import embed_reviewed_work_authorship
-from ..utils import success_response, error_response, require_registered_agent
+from ..utils import success_response, error_response
+from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..support.coerce import resolve_agent_uuid
 from .responses import (
     llm_failed_recovery,
@@ -727,7 +728,7 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
     from src.local_inference_env import ENDPOINT_NOT_LOCAL
 
     # Require registered agent
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 

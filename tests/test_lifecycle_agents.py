@@ -695,8 +695,7 @@ class TestGetAgentMetadata:
         server.agent_metadata = {"agent-1": meta}
         server.monitors = {}
 
-        with patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("no cache")):
+        with patch_lifecycle_server(server):
             from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
             result = await handle_get_agent_metadata({"target_agent": "agent-1"})
             data = _parse(result)
@@ -708,8 +707,7 @@ class TestGetAgentMetadata:
         server.agent_metadata = {"uuid-123": meta}
         server.monitors = {}
 
-        with patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("no cache")):
+        with patch_lifecycle_server(server):
             from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
             result = await handle_get_agent_metadata({"target_agent": "Alpha"})
             data = _parse(result)
@@ -719,8 +717,7 @@ class TestGetAgentMetadata:
     async def test_get_metadata_target_not_found(self, server):
         server.agent_metadata = {}
 
-        with patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("no cache")):
+        with patch_lifecycle_server(server):
             from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
             result = await handle_get_agent_metadata({"target_agent": "nonexistent"})
             data = _parse(result)
@@ -792,8 +789,7 @@ class TestGetAgentMetadata:
         }
         server.monitors = {}
 
-        with patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("no cache")):
+        with patch_lifecycle_server(server):
             from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
             result = await handle_get_agent_metadata({"target_agent": child_uuid})
             data = _parse(result)
@@ -895,7 +891,8 @@ class TestUpdateAgentMetadata:
             data = _parse(result)
             assert data["success"] is True
             assert data["tags"] == ["new-tag"]
-            assert meta.tags == ["new-tag"]
+            assert mock_storage.update_agent.await_args.kwargs["tags"] == ["new-tag"]
+            assert "status" not in mock_storage.update_agent.await_args.kwargs
 
     @pytest.mark.asyncio
     async def test_update_notes(self, server):
@@ -915,7 +912,7 @@ class TestUpdateAgentMetadata:
             data = _parse(result)
             assert data["success"] is True
             assert data["notes"] == "new notes"
-            assert meta.notes == "new notes"
+            assert mock_storage.update_agent.await_args.kwargs["notes"] == "new notes"
 
     @pytest.mark.asyncio
     async def test_update_notes_append_mode(self, server):
@@ -934,8 +931,8 @@ class TestUpdateAgentMetadata:
             })
             data = _parse(result)
             assert data["success"] is True
-            assert "existing notes" in meta.notes
-            assert "appended" in meta.notes
+            assert "existing notes" in mock_storage.update_agent.await_args.kwargs["notes"]
+            assert "appended" in mock_storage.update_agent.await_args.kwargs["notes"]
 
     @pytest.mark.asyncio
     async def test_update_purpose(self, server):
@@ -955,7 +952,7 @@ class TestUpdateAgentMetadata:
             data = _parse(result)
             assert data["success"] is True
             assert data["purpose"] == "Code review agent"
-            assert meta.purpose == "Code review agent"
+            assert mock_storage.update_agent.await_args.kwargs["purpose"] == "Code review agent"
 
     @pytest.mark.asyncio
     async def test_update_purpose_null_clears(self, server):
@@ -974,7 +971,7 @@ class TestUpdateAgentMetadata:
             })
             data = _parse(result)
             assert data["success"] is True
-            assert meta.purpose is None
+            assert mock_storage.update_agent.await_args.kwargs["purpose"] is None
 
     @pytest.mark.asyncio
     async def test_update_preferences_valid(self, server):
@@ -993,7 +990,7 @@ class TestUpdateAgentMetadata:
             })
             data = _parse(result)
             assert data["success"] is True
-            assert meta.preferences == {"verbosity": "minimal"}
+            assert mock_storage.update_agent.await_args.kwargs["preferences"] == {"verbosity": "minimal"}
 
     @pytest.mark.asyncio
     async def test_update_preferences_invalid_verbosity(self, server):
@@ -1066,12 +1063,12 @@ class TestUpdateAgentMetadata:
             })
             data = _parse(result)
             assert data["success"] is True
-            assert meta.notes == "from kwargs"
+            assert mock_storage.update_agent.await_args.kwargs["notes"] == "from kwargs"
 
     @pytest.mark.asyncio
-    async def test_update_status_reactivate_archived(self, server):
-        """status='active' reactivates an archived agent."""
-        meta = make_agent_meta(status="archived")
+    async def test_update_status_requires_verified_archived_resume(self, server):
+        """A metadata edit cannot bypass an archived pause."""
+        meta = make_agent_meta(status="archived", paused_at="held")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
@@ -1082,11 +1079,12 @@ class TestUpdateAgentMetadata:
             mock_storage.persist_runtime_state = AsyncMock()
             from src.mcp_handlers.lifecycle.handlers import handle_update_agent_metadata
             result = await handle_update_agent_metadata({
-                "agent_id": "agent-1", "status": "active",
+                "agent_id": "agent-1", "status": "active", "notes": "also editing notes",
             })
             data = _parse(result)
-            assert data["success"] is True
-            assert meta.status == "active"
+            assert "start_session(resume=true)" in data["error"]
+            assert meta.status == "archived" and meta.paused_at == "held"
+            mock_storage.update_agent.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_update_status_invalid_transition(self, server):
@@ -1109,7 +1107,7 @@ class TestUpdateAgentMetadata:
 
     @pytest.mark.asyncio
     async def test_update_status_invalid_value(self, server):
-        """Only status='active' is accepted."""
+        """Lifecycle transitions cannot be requested as metadata edits."""
         meta = make_agent_meta(status="archived")
         server.agent_metadata = {"agent-1": meta}
 
@@ -1158,9 +1156,8 @@ class TestArchiveAgent:
             data = _parse(result)
             assert data["success"] is True
             assert data["lifecycle_status"] == "archived"
-            assert meta.status == "archived"
-            assert meta.archived_at is not None
-            meta.add_lifecycle_event.assert_called_once()
+            mock_storage.archive_agent.assert_awaited_once()
+            assert meta.status == "active"
 
     @pytest.mark.asyncio
     async def test_archive_already_archived(self, server):
@@ -1319,8 +1316,8 @@ class TestDeleteAgent:
             })
             data = _parse(result)
             assert data["success"] is True
-            assert meta.status == "deleted"
-            meta.add_lifecycle_event.assert_called_once()
+            mock_storage.delete_agent.assert_awaited_once()
+            meta.add_lifecycle_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_delete_not_found(self, server):
@@ -1696,7 +1693,7 @@ class TestArchiveOrphanAgents:
         assert archived_ids == [low_update_id]
         assert data["archived_count"] == 1
         assert server.agent_metadata[high_update_id].status == "active"
-        assert server.agent_metadata[low_update_id].status == "archived"
+        assert low_update_id not in server.monitors
 
     @pytest.mark.asyncio
     async def test_max_age_hours_scales_thresholds(self, server):
@@ -1748,10 +1745,11 @@ class TestMarkResponseComplete:
 
     @pytest.mark.asyncio
     async def test_mark_complete_success(self, server):
-        meta = make_agent_meta(status="active")
+        meta = make_agent_meta(_registry_version=1, status="active")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
@@ -1761,14 +1759,15 @@ class TestMarkResponseComplete:
             data = _parse(result)
             assert data["success"] is True
             assert data["status"] == "waiting_input"
-            assert meta.status == "waiting_input"
+            assert mock_storage.transition_response_state.await_args.kwargs["transition"] == "complete"
 
     @pytest.mark.asyncio
     async def test_mark_complete_with_summary(self, server):
-        meta = make_agent_meta(status="active")
+        meta = make_agent_meta(_registry_version=1, status="active")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
@@ -1779,8 +1778,7 @@ class TestMarkResponseComplete:
             })
             data = _parse(result)
             assert data["success"] is True
-            meta.add_lifecycle_event.assert_called_once()
-            call_args = meta.add_lifecycle_event.call_args
+            call_args = mock_storage.transition_response_state.await_args.kwargs["lifecycle_event"]
             assert "Done with refactoring" in str(call_args)
 
     @pytest.mark.asyncio
@@ -1846,10 +1844,11 @@ class TestResumeAgent:
 
     @pytest.mark.asyncio
     async def test_resume_paused_agent(self, server):
-        meta = make_agent_meta(status="paused", paused_at="2026-01-01T00:00:00+00:00")
+        meta = make_agent_meta(_registry_version=1, status="paused", paused_at="2026-01-01T00:00:00+00:00")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch_agent_storage() as mock_storage:
             mock_storage.transition_response_state = AsyncMock(return_value="paused")
             mock_storage.persist_runtime_state = AsyncMock()
@@ -1859,9 +1858,8 @@ class TestResumeAgent:
             data = _parse(result)
             assert data["success"] is True
             assert data["lifecycle_status"] == "active"
-            assert meta.status == "active"
-            assert meta.paused_at is None
-            meta.add_lifecycle_event.assert_called_once()
+            assert mock_storage.transition_response_state.await_args.kwargs["transition"] == "resume_paused"
+            assert meta.status == "paused"
 
     @pytest.mark.asyncio
     async def test_rejects_non_resumable_agent(self, server):
@@ -2380,160 +2378,6 @@ class TestGetAgentMetadataEdgeCases:
     def server(self):
         return make_mock_server()
 
-    @pytest.mark.asyncio
-    async def test_get_metadata_redis_cache_hit(self, server):
-        """Lines 506-531: Redis cache hit returns directly without in-memory lookup.
-
-        NOTE: The source imports AgentMetadata from src.metadata_db (line 509) but
-        the class is actually AgentMetadataDB. We patch it at the import target to
-        exercise the cache-hit code path.
-        """
-        from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
-
-        cached_data = {
-            "status": "active",
-            "label": "CachedAgent",
-            "tags": [],
-            "notes": "",
-            "purpose": None,
-            "total_updates": 10,
-            "last_update": datetime.now(timezone.utc).isoformat(),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-
-        mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(return_value=cached_data)
-
-        # Mock AgentMetadata class at the target location
-        mock_meta = MagicMock()
-        mock_meta.to_dict.return_value = cached_data
-
-        server.monitors = {}
-
-        # Patch AgentMetadata at the import target (src.mcp_server_std)
-        with patch("src.agent_state.AgentMetadata", MagicMock(return_value=mock_meta)), \
-             patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", return_value=mock_cache), \
-             patch("src.governance_monitor.UNITARESMonitor") as mock_um:
-            mock_um.get_eisv_labels.return_value = {"E": "Entropy"}
-            result = await handle_get_agent_metadata({"target_agent": "agent-uuid-123"})
-            data = _parse(result)
-            assert data["status"] == "active"
-
-    @pytest.mark.asyncio
-    async def test_get_metadata_redis_cache_hit_with_monitor(self, server):
-        """Lines 517-526: Cache hit with monitor state."""
-        cached_data = {
-            "status": "active", "label": "Cached", "tags": [], "notes": "",
-            "purpose": None, "total_updates": 10,
-            "last_update": datetime.now(timezone.utc).isoformat(),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-
-        mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(return_value=cached_data)
-
-        mock_meta = MagicMock()
-        mock_meta.to_dict.return_value = cached_data.copy()
-
-        mock_monitor = MagicMock()
-        mock_monitor.state = SimpleNamespace(
-            lambda1=0.1, coherence=0.9, void_active=False,
-            E=0.8, I=0.2, S=0.6, V=0.0, coherence_history=[],
-        )
-        server.monitors = {"agent-uuid-123": mock_monitor}
-
-        with patch("src.agent_state.AgentMetadata", MagicMock(return_value=mock_meta)), \
-             patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", return_value=mock_cache), \
-             patch("src.governance_monitor.UNITARESMonitor") as mock_um:
-            mock_um.get_eisv_labels.return_value = {"E": "Entropy"}
-            from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
-            result = await handle_get_agent_metadata({"target_agent": "agent-uuid-123"})
-            data = _parse(result)
-            assert "current_state" in data
-            assert data["current_state"]["coherence"] == 0.9
-
-    @pytest.mark.asyncio
-    async def test_get_metadata_live_record_beats_stale_cache(self, server):
-        """A snapshot cached before a check-in must not be served, or written
-        back over the live record, once this process holds a newer one.
-
-        Seen live 2026-11-12: agent(action='get') cached total_updates=0, a
-        check-in moved the database and the live record to 1, and every get
-        for the rest of the TTL still answered 0 with the old last_update.
-        """
-        live = make_agent_meta(label="Live", total_updates=1)
-        server.agent_metadata = {"agent-uuid-123": live}
-        server.monitors = {}
-
-        stale = {
-            "status": "active", "label": "Live", "tags": [], "notes": "",
-            "purpose": None, "total_updates": 0,
-            "last_update": "2026-01-01T00:00:00+00:00",
-            "created_at": "2026-01-01T00:00:00+00:00",
-        }
-        mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(return_value=stale)
-        # What the cache-hit path would rebuild from the stale snapshot.
-        stale_meta = make_agent_meta(
-            label="Live", total_updates=0, last_update=stale["last_update"]
-        )
-
-        with patch("src.agent_state.AgentMetadata", MagicMock(return_value=stale_meta)), \
-             patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", return_value=mock_cache):
-            from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
-            result = await handle_get_agent_metadata({"target_agent": "agent-uuid-123"})
-            data = _parse(result)
-
-        assert data["total_updates"] == 1
-        assert server.agent_metadata["agent-uuid-123"] is live
-        mock_cache.get.assert_not_awaited()
-        # The slow path refreshes the cache from the live record.
-        mock_cache.set.assert_awaited_once()
-        assert mock_cache.set.await_args.args[0] == "agent-uuid-123"
-
-    @pytest.mark.asyncio
-    async def test_get_metadata_live_record_installed_during_cache_read_wins(self, server):
-        """A live record that appears while the cache read is awaited must win:
-        the stale snapshot is neither returned nor written over it.
-
-        Interleaving from the #3242 review: the mapping starts empty, so the
-        cache is read; during that await a check-in installs total_updates=1,
-        and the read then returns the older total_updates=0.
-        """
-        live = make_agent_meta(label="Live", total_updates=1)
-        server.agent_metadata = {}
-        server.monitors = {}
-
-        stale = {
-            "status": "active", "label": "Live", "tags": [], "notes": "",
-            "purpose": None, "total_updates": 0,
-            "last_update": "2026-01-01T00:00:00+00:00",
-            "created_at": "2026-01-01T00:00:00+00:00",
-        }
-
-        async def get_while_checkin_lands(key):
-            server.agent_metadata[key] = live
-            return stale
-
-        mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(side_effect=get_while_checkin_lands)
-        stale_meta = make_agent_meta(
-            label="Live", total_updates=0, last_update=stale["last_update"]
-        )
-
-        with patch("src.agent_state.AgentMetadata", MagicMock(return_value=stale_meta)), \
-             patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", return_value=mock_cache):
-            from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
-            result = await handle_get_agent_metadata({"target_agent": "agent-uuid-123"})
-            data = _parse(result)
-
-        mock_cache.get.assert_awaited_once()
-        assert data["total_updates"] == 1
-        assert server.agent_metadata["agent-uuid-123"] is live
 
     @pytest.mark.asyncio
     async def test_get_metadata_label_lookup_in_memory(self, server):
@@ -2543,8 +2387,7 @@ class TestGetAgentMetadataEdgeCases:
         server.agent_metadata = {"uuid-456": meta}
         server.monitors = {}
 
-        with patch_lifecycle_server(server), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("no cache")):
+        with patch_lifecycle_server(server):
             from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
             result = await handle_get_agent_metadata({"target_agent": "FoundInMemory"})
             data = _parse(result)
@@ -2623,27 +2466,32 @@ class TestUpdateAgentMetadataEdgeCases:
             })
             data = _parse(result)
             assert data["success"] is True
-            assert meta.purpose is None
+            assert data["purpose"] is None
 
     @pytest.mark.asyncio
-    async def test_update_postgres_failure_still_returns_success(self, server):
-        """Lines 741-744: PostgreSQL update failure is logged but doesn't block response."""
-        meta = make_agent_meta(notes="old")
+    @pytest.mark.parametrize("raises", [False, True])
+    async def test_update_postgres_failure_preserves_cached_fields(self, server, raises):
+        meta = make_agent_meta(tags=["old"], notes="old", purpose="old", status="archived")
         server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.identity.shared.require_write_permission", return_value=(True, None)), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
-            mock_storage.update_agent = AsyncMock(side_effect=RuntimeError("PG down"))
+            mock_storage.update_agent = AsyncMock(return_value=False)
+            if raises:
+                mock_storage.update_agent.side_effect = RuntimeError("PG down")
             from src.mcp_handlers.lifecycle.handlers import handle_update_agent_metadata
             result = await handle_update_agent_metadata({
-                "agent_id": "agent-1", "notes": "new notes",
+                "agent_id": "agent-1", "tags": ["new"], "notes": "new notes",
+                "purpose": "new",
             })
             data = _parse(result)
-            # Still returns success since in-memory update worked
-            assert data["success"] is True
-            assert meta.notes == "new notes"
+            mock_storage.update_agent.assert_awaited_once()
+            assert "status" not in mock_storage.update_agent.await_args.kwargs
+            assert data["success"] is False
+            assert "not saved" in data["error"]
+            assert (meta.tags, meta.notes, meta.purpose, meta.status) == (["old"], "old", "old", "archived")
 
 
 # ============================================================================
@@ -2778,7 +2626,6 @@ class TestDeleteAgentEdgeCases:
         with patch_lifecycle_server(server, require_registered=("aaaaaaaa-0000-4000-8000-000000000001", None)), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
-             patch("src.mcp_handlers.lifecycle.mutation._invalidate_agent_cache", new_callable=AsyncMock) as invalidate, \
              patch("src.audit_log.audit_logger._write_entry") as audit:
             mock_storage.delete_agent = AsyncMock(
                 side_effect=RuntimeError("PG down") if raises else None,
@@ -2794,7 +2641,6 @@ class TestDeleteAgentEdgeCases:
             assert meta.status == "active"
             assert server.monitors[agent_id] is monitor
             meta.add_lifecycle_event.assert_not_called()
-            invalidate.assert_not_awaited()
             audit.assert_not_called()
 
     @pytest.mark.asyncio
@@ -2813,8 +2659,7 @@ class TestDeleteAgentEdgeCases:
             return True
 
         with patch_lifecycle_server(server, require_registered=(agent_id, None)), \
-             patch_agent_storage() as mock_storage, \
-             patch("src.mcp_handlers.lifecycle.mutation._invalidate_agent_cache", new_callable=AsyncMock) as invalidate:
+             patch_agent_storage() as mock_storage:
             mock_storage.delete_agent = AsyncMock(side_effect=persist)
             from src.mcp_handlers.lifecycle.handlers import handle_delete_agent
             result = await handle_delete_agent({
@@ -2822,10 +2667,9 @@ class TestDeleteAgentEdgeCases:
             })
             assert _parse(result)["success"] is True
             mock_storage.delete_agent.assert_awaited_once_with(agent_id)
-            assert meta.status == "deleted"
+            assert meta.status == "active"  # Detached object is never published.
             assert agent_id not in server.monitors
-            meta.add_lifecycle_event.assert_called_once_with("deleted", "Manual deletion")
-            invalidate.assert_awaited_once_with(agent_id)
+            meta.add_lifecycle_event.assert_not_called()
 
 
 # ============================================================================

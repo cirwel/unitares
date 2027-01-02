@@ -10,10 +10,11 @@ from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
 from src import agent_storage
+from src.agent_metadata_persistence import read_metadata, record_attempt, registry_snapshot
 from src.checkin_assessor import assessor_enabled
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..utils import (
-    require_registered_agent,
     success_response,
     error_response,
 )
@@ -29,8 +30,6 @@ from config.governance_config import GovernanceConfig
 
 from .helpers import (
     _archive_one_agent,
-    _cached_lifecycle,
-    _invalidate_agent_cache,
     _is_test_agent,
     _recovery_target,
     _response_lock,
@@ -60,7 +59,7 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
     refused with ``PAUSE_SELF_RESUME_REFUSED``, because this path has no
     risk gate and would let it skip self_recovery.
     """
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -68,10 +67,9 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
 
     await mcp_server.load_metadata_async()
 
-    if agent_uuid not in mcp_server.agent_metadata:
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
+    if meta is None:
         return agent_not_found_error(agent_id)
-
-    meta = mcp_server.agent_metadata[agent_uuid]
 
     denied = require_owner_or_operator(agent_uuid, arguments, action="resume", display_id=agent_id)
     if denied:
@@ -153,7 +151,7 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
 async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Mark agent as having completed response, waiting for input"""
     # SECURITY FIX: Require registered agent (prevents phantom agent_ids)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -172,7 +170,7 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
             caller_agent_id=caller_id,
         )
 
-    meta = mcp_server.agent_metadata.get(agent_uuid)
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
     if meta is None:
         return agent_not_found_error(agent_id)
     summary = arguments.get("summary", "")
@@ -185,11 +183,11 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
     }
 
     async with _response_lock(agent_uuid):
-        observed = _cached_lifecycle(meta)
         try:
-            if not await agent_storage.transition_response_state(
+            previous = await agent_storage.transition_response_state(
                 agent_uuid, transition="complete", lifecycle_event=event_entry,
-            ):
+            )
+            if not previous:
                 return [error_response(
                     "Cannot complete a response in the current lifecycle state.",
                     error_code="AGENT_NOT_COMPLETABLE", error_category="state_error",
@@ -202,13 +200,6 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
                 error_category="system_error",
                 details={"agent_id": agent_id, "cause": str(e)},
             )]
-
-        if _cached_lifecycle(meta) == observed:
-            meta.status = "waiting_input"
-            meta.last_response_at = now_iso
-            meta.response_completed = True
-            meta.add_lifecycle_event("response_completed", event_details)
-    await _invalidate_agent_cache(agent_uuid)
 
     # MAINTENANCE PROMPT: Surface open discoveries from this session
     # Behavioral nudge: Remind agent to resolve discoveries before ending session
@@ -311,7 +302,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     """
 
     # 1. Require registered agent
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
     agent_uuid = resolve_agent_uuid(arguments, agent_id)
@@ -342,7 +333,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         )]
 
     # 4. Get current metrics
-    meta = mcp_server.agent_metadata.get(agent_uuid)
+    meta = await read_metadata(agent_uuid, cache=mcp_server.agent_metadata)
     if not meta:
         return agent_not_found_error(agent_id)
 
@@ -368,11 +359,11 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
     # force-reload in the interim would clobber an in-memory-only mutation.
     from datetime import timezone as _tz
     recovery_ts = datetime.now(_tz.utc).isoformat()
+    record_attempt(agent_uuid, recovery_ts)
     try:
         await agent_storage.persist_runtime_state(agent_uuid, recovery_attempt_at=recovery_ts)
     except Exception as e:
         logger.warning(f"persist_runtime_state(recovery_attempt_at) failed: {e}")
-    meta.recovery_attempt_at = recovery_ts
 
     if no_assessor:
         # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) has no
@@ -390,7 +381,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
         metrics = monitor.get_metrics()
 
         coherence = safe_float(monitor.state.coherence, 0.5)
-        risk_authority = read_risk_authority(metrics)
+        risk_authority = read_risk_authority(metrics, meta=meta)
         risk_score = risk_authority.risk
         void_active = bool(monitor.state.void_active)
         void_value = safe_float(monitor.state.V, 0.0)
@@ -696,7 +687,7 @@ async def handle_ping_agent(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             return [error_response("agent_id required or must be bound to session")]
 
         # Check if agent exists
-        meta = mcp_server.agent_metadata.get(agent_id)
+        meta = await read_metadata(agent_id, cache=mcp_server.agent_metadata)
         if not meta:
             return [error_response(f"Agent {agent_id} not found")]
 
@@ -829,7 +820,7 @@ async def handle_archive_old_test_agents(arguments: Dict[str, Any]) -> Sequence[
     archived_agents = []
     candidates = []
 
-    for agent_id, meta in list(mcp_server.agent_metadata.items()):
+    for agent_id, meta in (await registry_snapshot(mcp_server.agent_metadata)).items():
         if meta.status in ("archived", "deleted"):
             continue
 
@@ -931,7 +922,7 @@ async def handle_archive_orphan_agents(arguments: Dict[str, Any]) -> Sequence[Te
 
     eligible_metadata = {
         agent_id: meta
-        for agent_id, meta in mcp_server.agent_metadata.items()
+        for agent_id, meta in (await registry_snapshot(mcp_server.agent_metadata)).items()
         if agent_update_count(meta) <= max_updates
     }
 

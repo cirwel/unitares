@@ -364,7 +364,7 @@ class TestCheckRecoveryOptions:
             "mean_risk": risk,
         }
         mock_server.get_or_create_monitor.return_value = mock_monitor
-        mock_server.agent_metadata = {"test-uuid": MagicMock(status=status)}
+        mock_server.agent_metadata = {"test-uuid": MagicMock(status=status, total_updates=0)}
         return mock_server
 
     @pytest.mark.asyncio
@@ -556,7 +556,7 @@ class TestQuickResume:
         }
         mock_server.get_or_create_monitor.return_value = mock_monitor
 
-        mock_meta = MagicMock()
+        mock_meta = MagicMock(_registry_version=1)
         mock_meta.status = status
         mock_meta.paused_at = None
         metadata = MagicMock()
@@ -717,7 +717,7 @@ class TestQuickResume:
         from src.mcp_handlers.lifecycle.self_recovery import handle_quick_resume
         mock_server = self._make_mock_server(status=status)
 
-        with patch(
+        with patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), patch(
             "src.mcp_handlers.lifecycle.self_recovery.require_registered_agent",
             return_value=("test-agent", None),
         ), patch(
@@ -752,7 +752,7 @@ class TestQuickResume:
             assert transition.await_args.args == ("test-uuid",)
             kwargs = transition.await_args.kwargs
             assert kwargs["transition"] == ("resume_paused" if status == "paused" else "recover")
-            assert mock_server.agent_metadata.get("test-uuid").response_completed is False
+            assert mock_server.agent_metadata.get("test-uuid").status == status
             event = kwargs["lifecycle_event"]
             assert event["event"] == "quick_resumed"
             assert "soak passed" in event["reason"]

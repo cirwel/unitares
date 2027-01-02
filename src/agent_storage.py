@@ -105,6 +105,8 @@ class AgentRecord:
 
     # Extra metadata (from core.identities.metadata JSONB)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    disabled_at: Optional[datetime] = None
+    registry_version: int = 0
 
 
 async def get_agent(agent_id: str) -> Optional[AgentRecord]:
@@ -140,6 +142,8 @@ async def get_agent(agent_id: str) -> Optional[AgentRecord]:
         status=identity.status,
         created_at=identity.created_at,
         updated_at=identity.updated_at,
+        registry_version=getattr(identity, "registry_version", 0),
+        disabled_at=getattr(identity, "disabled_at", None),
         last_activity_at=identity.last_activity_at,
         tags=identity.metadata.get("tags", []),
         notes=identity.metadata.get("notes"),
@@ -185,9 +189,10 @@ async def create_agent(
 
     created_at = created_at or datetime.now(timezone.utc)
 
+    from src.agent_metadata_persistence import evict
     # Create in core.agents first (FK constraint)
     if hasattr(db, "upsert_agent"):
-        await db.upsert_agent(
+        if not await db.upsert_agent(
             agent_id=agent_id,
             api_key=api_key,
             status=status,
@@ -197,10 +202,12 @@ async def create_agent(
             created_at=created_at,
             parent_agent_id=parent_agent_id,
             spawn_reason=spawn_reason,
-        )
+        ):
+            raise RuntimeError("Agent creation failed")
+        evict(agent_id)
 
     # Create in core.identities
-    await db.upsert_identity(
+    identity_id = await db.upsert_identity(
         agent_id=agent_id,
         api_key_hash=api_key_hash,
         metadata={
@@ -211,6 +218,9 @@ async def create_agent(
             "total_updates": 0,  # Initialize counter for persistence
         },
     )
+    if not identity_id:
+        raise RuntimeError("Agent identity creation failed")
+    evict(agent_id)
 
     logger.info(f"Created agent: {agent_id}")
 
@@ -259,6 +269,8 @@ async def update_agent(
     purpose: Optional[str] = None,
     parent_agent_id: Optional[str] = None,
     spawn_reason: Optional[str] = None,
+    preferences: Any = ...,
+    dialectic_conditions: Any = ...,
 ) -> bool:
     """
     Update agent metadata.
@@ -269,9 +281,10 @@ async def update_agent(
     await _ensure_db_ready()
     db = get_db()
 
+    from src.agent_metadata_persistence import evict
     # Update core.agents
     if hasattr(db, "update_agent_fields"):
-        await db.update_agent_fields(
+        if not await db.update_agent_fields(
             agent_id=agent_id,
             status=status,
             purpose=purpose,
@@ -279,10 +292,16 @@ async def update_agent(
             tags=tags,
             parent_agent_id=parent_agent_id,
             spawn_reason=spawn_reason,
-        )
+        ):
+            return False
+        evict(agent_id)
 
     # Update core.identities metadata
     metadata_updates = {}
+    if preferences is not ...:
+        metadata_updates["preferences"] = preferences
+    if dialectic_conditions is not ...:
+        metadata_updates["dialectic_conditions"] = dialectic_conditions
     if tags is not None:
         metadata_updates["tags"] = tags
     if notes is not None:
@@ -292,22 +311,45 @@ async def update_agent(
     metadata_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
 
     if metadata_updates:
-        await db.update_identity_metadata(agent_id, metadata_updates, merge=True)
+        if not await db.update_identity_metadata(agent_id, metadata_updates, merge=True):
+            return False
+        evict(agent_id)
 
     # Update status if provided
     if status is not None:
         disabled_at = datetime.now(timezone.utc) if status in ("archived", "deleted") else None
-        await db.update_identity_status(agent_id, status, disabled_at)
-        # S21-b §3: mirror PG status into the in-memory dict so the auth
-        # check doesn't return stale-positive (live verification's 67-row
-        # active/archived inversion class).
-        try:
-            from src.agent_metadata_persistence import mirror_status_to_dict
-            mirror_status_to_dict(agent_id, status)
-        except Exception as e:
-            logger.debug("Status mirror failed: %s", type(e).__name__)
+        if not await db.update_identity_status(agent_id, status, disabled_at):
+            return False
+        evict(agent_id, deletion=status == "deleted")
 
     return True
+
+
+async def _transition_label(agent_id: str, db) -> str:
+    """Capture the broadcast filter before a write can evict the registry row."""
+    from src.agent_metadata_model import agent_metadata
+
+    row = agent_metadata.get(agent_id)
+    if row is not None:
+        return getattr(row, "label", None) or ""
+    try:
+        label = await db.get_agent_label(agent_id)
+        return label if isinstance(label, str) else ""
+    except Exception as exc:
+        # An unavailable display label must not prevent a lifecycle write.
+        logger.debug("Transition label unavailable: %s", type(exc).__name__)
+        return ""
+
+
+def notify_transition(agent_id: str, event: dict[str, Any], *, label: str) -> None:
+    """Emit the existing audit/broadcast without mutating a detached registry entry."""
+    from src.agent_metadata_model import _emit_lifecycle_event
+
+    _emit_lifecycle_event(
+        agent_id, event.get("event", ""), event.get("reason"),
+        event.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+        label=label or "", actuation_id=event.get("actuation_id"),
+    )
 
 
 async def transition_response_state(
@@ -316,10 +358,18 @@ async def transition_response_state(
 ) -> str | None:
     """Persist one guarded transition and return its previous status, or None if refused."""
     await _ensure_db_ready()
-    return await get_db().transition_response_state(
+    from src.agent_metadata_persistence import evict, local_hold
+    observed = local_hold(agent_id)
+    db = get_db()
+    label = await _transition_label(agent_id, db)
+    result = await db.transition_response_state(
         agent_id, transition=transition, lifecycle_event=lifecycle_event,
         expected_pause_token=expected_pause_token,
     )
+    if result:
+        notify_transition(agent_id, lifecycle_event, label=label)
+        evict(agent_id, release=observed if transition != "complete" else None)
+    return result
 
 
 _RUNTIME_STATE_UNSET = object()
@@ -363,6 +413,11 @@ async def persist_runtime_state(
         if value is not _RUNTIME_STATE_UNSET:
             updates[name] = value
 
+    if loop_cooldown_until is None:
+        updates["loop_clear_id"] = (
+            (append_lifecycle_event or {}).get("timestamp") or datetime.now(timezone.utc).isoformat()
+        )
+
     if append_lifecycle_event is not None:
         identity = None
         try:
@@ -387,7 +442,11 @@ async def persist_runtime_state(
     if not updates:
         return True
 
-    return await db.update_identity_metadata(agent_id, updates, merge=True)
+    persisted = await db.update_identity_metadata(agent_id, updates, merge=True)
+    if persisted:
+        from src.agent_metadata_persistence import evict
+        evict(agent_id)
+    return persisted
 
 
 async def pause_agent_with_token(
@@ -405,11 +464,16 @@ async def pause_agent_with_token(
     transaction therefore owns the status transition, token and audit event.
     """
     await _ensure_db_ready()
-    return await get_db().pause_agent_with_token(
+    from src.agent_metadata_persistence import evict, local_hold
+    observed = local_hold(agent_id)
+    result = await get_db().pause_agent_with_token(
         agent_id,
         pause_token=pause_token,
         lifecycle_event=lifecycle_event,
     )
+    if result.get("applied"):
+        evict(agent_id, release=observed)
+    return result
 
 
 async def resume_agent_if_pause_token(
@@ -429,12 +493,21 @@ async def resume_agent_if_pause_token(
     PostgreSQL transaction.
     """
     await _ensure_db_ready()
-    return await get_db().resume_agent_if_pause_token(
+    from src.agent_metadata_persistence import evict, local_hold
+    observed = local_hold(agent_id)
+    db = get_db()
+    label = await _transition_label(agent_id, db)
+    result = await db.resume_agent_if_pause_token(
         agent_id,
         expected_pause_token=expected_pause_token,
         dialectic_condition_additions=dialectic_condition_additions,
         lifecycle_event=lifecycle_event,
     )
+    if result.get("applied"):
+        if not (result.get("already_active") or result.get("repaired_stale_pause_token")):
+            notify_transition(agent_id, lifecycle_event, label=label)
+        evict(agent_id, release=observed)
+    return result
 
 
 async def expire_pause_if_token(
@@ -451,11 +524,20 @@ async def expire_pause_if_token(
     operator repair.
     """
     await _ensure_db_ready()
-    return await get_db().expire_pause_if_token(
+    from src.agent_metadata_persistence import evict, local_hold
+    observed = local_hold(agent_id)
+    db = get_db()
+    label = await _transition_label(agent_id, db)
+    result = await db.expire_pause_if_token(
         agent_id,
         expected_pause_token=expected_pause_token,
         lifecycle_event=lifecycle_event,
     )
+    if result.get("applied"):
+        if not (result.get("already_active") or result.get("repaired_stale_pause_token")):
+            notify_transition(agent_id, lifecycle_event, label=label)
+        evict(agent_id, release=observed)
+    return result
 
 
 async def read_authoritative_pause_binding(agent_id: str) -> Dict[str, Any]:
@@ -488,27 +570,14 @@ async def archive_agent(
         datetime.fromisoformat(archived_at) if archived_at
         else datetime.now(timezone.utc)
     )
-    await db.update_identity_status(
-        agent_id=agent_id,
-        status="archived",
-        disabled_at=disabled_at,
-    )
-
-    if hasattr(db, "update_agent_fields"):
-        # Write archived_at alongside status so core.agents stays
-        # self-consistent (previously the timestamp landed only in
-        # core.identities.disabled_at + audit.events, leaving
-        # core.agents.archived_at NULL).
-        await db.update_agent_fields(
-            agent_id=agent_id, status="archived", archived_at=disabled_at
-        )
-
-    # S21-b §3
-    try:
-        from src.agent_metadata_persistence import mirror_status_to_dict
-        mirror_status_to_dict(agent_id, "archived")
-    except Exception as e:
-        logger.debug("Status mirror failed during archive: %s", type(e).__name__)
+    from src.agent_metadata_persistence import evict
+    label = await _transition_label(agent_id, db)
+    if not await db.archive_agent(agent_id, disabled_at):
+        return False
+    notify_transition(agent_id, {
+        "event": "archived", "reason": lifecycle_event, "timestamp": disabled_at.isoformat(),
+    }, label=label)
+    evict(agent_id)
 
     logger.info("Archived agent")
     return True
@@ -521,12 +590,13 @@ async def delete_agent(agent_id: str) -> bool:
     Sets status to 'deleted' and records disabled_at timestamp.
     Does NOT physically delete the data (soft delete).
     Returns True if both durable writes succeed. They use separate database
-    calls, so a failure can leave a partial durable update; in-memory status
-    is mirrored only after both calls succeed.
+    calls. The committed identity deletion fences reads even on partial failure.
     """
     await _ensure_db_ready()
     db = get_db()
 
+    from src.agent_metadata_persistence import evict
+    label = await _transition_label(agent_id, db)
     persisted = await db.update_identity_status(
         agent_id=agent_id,
         status="deleted",
@@ -534,17 +604,13 @@ async def delete_agent(agent_id: str) -> bool:
     )
     if not persisted:
         return False
+    evict(agent_id, deletion=True)
     if hasattr(db, "update_agent_fields"):
         if not await db.update_agent_fields(agent_id=agent_id, status="deleted"):
             return False
+        evict(agent_id, deletion=True)
 
-    # S21-b §3
-    try:
-        from src.agent_metadata_persistence import mirror_status_to_dict
-        mirror_status_to_dict(agent_id, "deleted")
-    except Exception as e:
-        logger.debug("Status mirror failed during delete: %s", type(e).__name__)
-
+    notify_transition(agent_id, {"event": "deleted", "reason": "Manual deletion"}, label=label)
     logger.info("Deleted agent")
     return True
 
@@ -622,6 +688,8 @@ async def list_agents(
             status=identity.status,
             created_at=identity.created_at,
             updated_at=identity.updated_at,
+            registry_version=getattr(identity, "registry_version", 0),
+            disabled_at=getattr(identity, "disabled_at", None),
             last_activity_at=identity.last_activity_at,
             tags=identity.metadata.get("tags", []),
             notes=identity.metadata.get("notes"),

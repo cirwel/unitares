@@ -13,8 +13,8 @@ from datetime import datetime, timezone
 from src import agent_storage
 from src.grounding.class_indicator import DEPRECATED_EMBODIED_ALIAS
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
+from ..support.agent_auth import require_registered_agent_async as require_registered_agent
 from ..utils import (
-    require_registered_agent,
     success_response,
     error_response,
 )
@@ -26,7 +26,7 @@ from ..decorators import mcp_tool
 from ..support.coerce import resolve_agent_uuid
 from src.logging_utils import get_logger
 
-from .helpers import _invalidate_agent_cache, require_owner_or_operator
+from .helpers import require_owner_or_operator
 
 logger = get_logger(__name__)
 
@@ -208,7 +208,7 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
         return [write_error]
 
     # SECURITY FIX: Require registered agent_id (prevents phantom agent_ids)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -233,21 +233,20 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
             caller_agent_id=caller_id,
         )
 
-    # Update status if provided (reactivation from archived)
+    # Stage edits off the live entry until validation and persistence succeed.
+    changes: Dict[str, Any] = {}
+
+    # Metadata edits must never restore an archived identity or replay a
+    # cached status over a newer lifecycle transition.
     if "status" in arguments:
-        new_status = arguments["status"]
-        if new_status != "active":
-            return [error_response(
-                f"Only status='active' is supported (to reactivate archived agents). Got '{new_status}'.",
-                error_code="INVALID_STATUS_TRANSITION",
-            )]
-        if getattr(meta, "status", None) != "archived":
-            return [error_response(
-                f"Agent is already '{getattr(meta, 'status', 'unknown')}', no status change needed.",
-                error_code="INVALID_STATUS_TRANSITION",
-            )]
-        meta.status = "active"
-        meta.archived_at = None
+        if arguments["status"] == "active" and meta.status != "archived":
+            message = f"Agent is already '{meta.status}'. Metadata updates cannot change status."
+        else:
+            message = (
+                "This operation updates metadata only. To restore an archived agent, "
+                "use start_session(resume=true) so any outstanding pause is checked."
+            )
+        return [error_response(message, error_code="INVALID_STATUS_TRANSITION")]
 
     # Update tags if provided
     if "tags" in arguments:
@@ -275,32 +274,33 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
                     ),
                 },
             )]
-        meta.tags = requested_tags
+        changes["tags"] = requested_tags
 
     # Update notes if provided
     if "notes" in arguments:
         append_notes = arguments.get("append_notes", False)
         if append_notes:
             timestamp = datetime.now(timezone.utc).isoformat()
-            meta.notes = f"{meta.notes}\n[{timestamp}] {arguments['notes']}" if meta.notes else f"[{timestamp}] {arguments['notes']}"
+            entry = f"[{timestamp}] {arguments['notes']}"
+            changes["notes"] = f"{meta.notes}\n{entry}" if meta.notes else entry
         else:
-            meta.notes = arguments["notes"]
+            changes["notes"] = arguments["notes"]
 
     # Update purpose if provided
     if "purpose" in arguments:
         purpose = arguments.get("purpose")
         if purpose is None:
             # Allow explicit null to clear purpose
-            meta.purpose = None
+            changes["purpose"] = None
         elif isinstance(purpose, str):
             purpose_str = purpose.strip()
-            meta.purpose = purpose_str if purpose_str else None
+            changes["purpose"] = purpose_str if purpose_str else None
 
     # Update preferences if provided (v2.5.0+)
     if "preferences" in arguments:
         prefs = arguments.get("preferences")
         if prefs is None:
-            meta.preferences = None
+            changes["preferences"] = None
         elif isinstance(prefs, dict):
             # Validate verbosity if present
             if "verbosity" in prefs:
@@ -310,24 +310,33 @@ async def handle_update_agent_metadata(arguments: Dict[str, Any]) -> Sequence[Te
                         f"Invalid verbosity '{prefs['verbosity']}'. Valid options: {', '.join(valid_verbosity)}",
                         error_code="INVALID_PREFERENCE"
                     )]
-            meta.preferences = prefs
+            changes["preferences"] = prefs
 
     # PostgreSQL: Update metadata (single source of truth)
     try:
-        await agent_storage.update_agent(
+        saved = await agent_storage.update_agent(
             agent_id=agent_id,
-            status=getattr(meta, "status", None),
-            tags=meta.tags,
-            notes=meta.notes,
-            purpose=getattr(meta, "purpose", None),
+            **({"preferences": changes["preferences"]} if "preferences" in changes else {}),
+            tags=changes.get("tags", meta.tags),
+            notes=changes.get("notes", meta.notes),
+            purpose=changes.get("purpose", getattr(meta, "purpose", None)),
             parent_agent_id=getattr(meta, "parent_agent_id", None),
             spawn_reason=getattr(meta, "spawn_reason", None),
         )
-        logger.debug("PostgreSQL: Updated metadata")
+    except Exception as exc:
+        logger.warning("PostgreSQL update_agent failed: %s", type(exc).__name__)
+        saved = False
 
-        await _invalidate_agent_cache(agent_id)
-    except Exception as e:
-        logger.warning(f"PostgreSQL update_agent failed: {e}", exc_info=True)
+    if not saved:
+        return [error_response(
+            "Agent metadata update was not saved in full. Reload the agent before retrying.",
+            error_code="METADATA_UPDATE_FAILED",
+        )]
+
+    from copy import copy
+    meta = copy(meta)
+    for field, value in changes.items():
+        setattr(meta, field, value)
 
     return success_response({
         "success": True,
@@ -355,7 +364,7 @@ async def handle_archive_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
         return [missing]
 
     # SECURITY FIX: Require registered agent_id (prevents phantom agent_ids)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -458,7 +467,6 @@ async def handle_archive_agent(arguments: Dict[str, Any]) -> Sequence[TextConten
             error_code="ARCHIVE_PERSIST_FAILED",
         )]
 
-    await _invalidate_agent_cache(agent_id)
 
     # Audit trail for archive operation
     try:
@@ -550,7 +558,7 @@ async def handle_delete_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
         return [missing]
 
     # SECURITY FIX: Require registered agent_id (prevents phantom agent_ids)
-    agent_id, error = require_registered_agent(arguments)
+    agent_id, error = await require_registered_agent(arguments)
     if error:
         return [error]
 
@@ -630,14 +638,10 @@ async def handle_delete_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
             error_code="DELETE_PERSIST_FAILED",
         )]
 
-    meta.status = "deleted"
-    meta.add_lifecycle_event("deleted", "Manual deletion")
-
     # Remove from monitors
     if agent_id in mcp_server.monitors:
         del mcp_server.monitors[agent_id]
 
-    await _invalidate_agent_cache(agent_id)
 
     # Audit trail for delete operation
     try:

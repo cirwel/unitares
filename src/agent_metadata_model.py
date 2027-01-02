@@ -303,7 +303,7 @@ class AgentMetadata:
         *,
         actuation_id: str | None = None,
     ):
-        """Add a lifecycle event with timestamp. Broadcasts via event bus."""
+        """Append a local event and notify lifecycle observers."""
         ts = datetime.now(timezone.utc).isoformat()
         entry = {
             "event": event,

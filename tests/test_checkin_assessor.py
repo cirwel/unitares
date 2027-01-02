@@ -871,6 +871,7 @@ def _paused_recovery_server(agent_uuid):
         agent_id=agent_uuid, status="paused", created_at=now, last_update=now,
         total_updates=4, paused_at=now,
     )
+    meta._registry_version = 1
     server = SimpleNamespace(
         agent_metadata={agent_uuid: meta}, monitors={},
         get_or_create_monitor=MagicMock(side_effect=AssertionError("monitor created")),
@@ -883,13 +884,11 @@ def _recovery_patches(module, server, agent_uuid, store):
 
     stack = ExitStack()
     stack.enter_context(patch(f"{module}.mcp_server", server))
+    stack.enter_context(patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata))
     stack.enter_context(patch(f"{module}.require_registered_agent", return_value=(agent_uuid, None)))
     stack.enter_context(patch("src.mcp_handlers.knowledge.handlers.store_discovery_internal", store))
     stack.enter_context(patch("src.agent_storage.transition_response_state", return_value="paused"))
     stack.enter_context(patch("src.agent_storage.persist_runtime_state", new_callable=AsyncMock))
-    stack.enter_context(patch(
-        "src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", new_callable=AsyncMock,
-    ))
     return stack
 
 
@@ -907,7 +906,7 @@ async def test_quick_resume_on_a_no_assessor_server_reads_and_records_no_state(n
         data = json.loads((await handle_quick_resume({"_agent_uuid": agent_uuid}))[0].text)
 
     assert data["recovered"] is True and data["assessor"] == "none", data
-    assert meta.status == "active"
+    assert meta.status == "paused"  # the transition never rewrites detached metadata
     _assert_no_assessment(data)
     assert "recovery_policy" not in data
     details = json.loads(store.await_args.kwargs["details"])
@@ -934,7 +933,7 @@ async def test_reviewed_recovery_on_a_no_assessor_server_reads_and_records_no_st
 
     assert data["action"] == "resumed" and data["assessor"] == "none", data
     assert data["recovery_basis"] == "no_assessor"
-    assert meta.status == "active"
+    assert meta.status == "paused"  # the transition never rewrites detached metadata
     _assert_no_reading(data)
     assert "recovery_policy" not in data
     stored = store.await_args.kwargs
@@ -1063,7 +1062,7 @@ async def test_operator_resume_on_a_no_assessor_server_reads_and_records_no_stat
 
     assert data["action"] == "operator_resume" and data["assessor"] == "none", data
     assert ("failed" in data["audit_note"]) == audit_fails
-    assert meta.status == "active"
+    assert meta.status == "paused"  # the transition never rewrites detached metadata
     _assert_no_reading(data)
     assert "target_metrics" not in data and "recovery_policy" not in data
     details = json.loads(store.await_args.kwargs["details"])

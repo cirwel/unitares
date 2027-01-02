@@ -51,7 +51,7 @@ class RiskAuthority:
         return self.state == RISK_AUTHORITY_LOST
 
 
-def read_risk_authority(metrics: Mapping[str, Any]) -> RiskAuthority:
+def read_risk_authority(metrics: Mapping[str, Any], *, meta=None) -> RiskAuthority:
     """Read decision risk without promoting Φ trend telemetry.
 
     ``risk`` is populated only in the ``resolved`` state: the pair that produced
@@ -86,8 +86,9 @@ def read_risk_authority(metrics: Mapping[str, Any]) -> RiskAuthority:
         return RiskAuthority(None, RISK_AUTHORITY_LOST)
 
     if value is None:
-        # No source and no headline risk: an uninitialized monitor, or a durable
-        # row that carries no risk at all.  Nothing was ever measured.
+        # An empty monitor cannot prove a paused agent never checked in.
+        if getattr(meta, "status", None) == "paused" and int(getattr(meta, "total_updates", 0) or 0) > 0:
+            return RiskAuthority(None, RISK_AUTHORITY_LOST)
         return RiskAuthority(None, RISK_AUTHORITY_UNMEASURED)
 
     try:

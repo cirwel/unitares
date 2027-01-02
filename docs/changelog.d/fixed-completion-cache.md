@@ -1,0 +1,1 @@
+- **Response status during startup.** A background metadata refresh preserves a completion or resume that finishes while it reads the registry. Working-state guidance and agent details now reflect the newer transition (#3837).

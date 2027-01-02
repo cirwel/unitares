@@ -1233,9 +1233,11 @@ class TestMarkResponseComplete:
     async def test_successful_mark_complete(self, mock_server):
         """Happy path: marks response as complete."""
         meta = _make_metadata()
+        meta._registry_version = 1
         mock_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch_agent_storage() as mock_storage:
             mock_storage.transition_response_state = AsyncMock(return_value="active")
@@ -1245,25 +1247,29 @@ class TestMarkResponseComplete:
             data = _parse(result)
             assert data.get("status") == "waiting_input"
             assert data.get("response_completed") is True
-            assert meta.status == "waiting_input"
+            assert mock_storage.transition_response_state.await_args.kwargs["transition"] == "complete"
 
     @pytest.mark.asyncio
     async def test_includes_summary_in_lifecycle(self, mock_server):
         """Summary argument is recorded in lifecycle event."""
         meta = _make_metadata()
+        meta._registry_version = 1
         mock_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch_agent_storage() as mock_storage:
             mock_storage.transition_response_state = AsyncMock(return_value="active")
 
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
-            result = await handle_mark_response_complete({"summary": "Done with tests"})
+            await handle_mark_response_complete({"summary": "Done with tests"})
 
-            meta.add_lifecycle_event.assert_called_once_with(
-                "response_completed", "Done with tests"
-            )
+            mock_storage.transition_response_state.assert_awaited_once()
+            event = mock_storage.transition_response_state.await_args.kwargs["lifecycle_event"]
+            assert event["reason"] == "Done with tests"
+            assert event["timestamp"]
+            meta.add_lifecycle_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_postgres_failure_returns_error_without_mutating_meta(self, mock_server):

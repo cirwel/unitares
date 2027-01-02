@@ -856,7 +856,6 @@ class TestHealthCheck:
         per_pattern_keys = {
             "session:*": 25,        # over cap (10) → "10+"
             "rate_limit:*": 3,
-            "agent_meta:*": 5,
             "lock:*": 0,
         }
 
@@ -893,7 +892,7 @@ class TestHealthCheck:
         keys = data["checks"]["redis_cache"]["keys"]
         assert keys["sessions"] == "10+", f"expected over-cap marker, got {keys['sessions']!r}"
         assert keys["rate_limits"] == 3
-        assert keys["metadata"] == 5
+        assert "metadata" not in keys
         assert keys["locks"] == 0
 
     @pytest.mark.asyncio

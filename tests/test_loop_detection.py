@@ -48,10 +48,10 @@ def _make_metadata(
         last_update=now.isoformat(),
     )
 
-    def add_lifecycle_event(event_type, detail):
+    def add_lifecycle_event(event_type, detail, *, timestamp=None):
         if not hasattr(meta, "_lifecycle_events"):
             meta._lifecycle_events = []
-        meta._lifecycle_events.append((event_type, detail))
+        meta._lifecycle_events.append((event_type, detail, timestamp))
 
     meta.add_lifecycle_event = add_lifecycle_event
     return meta
@@ -371,6 +371,7 @@ class TestSafetyNetResume:
     async def test_safe_agent_is_resumed(self, safe_monitor):
         """Low-risk/no-void agent resumes regardless of legacy C(V) direction."""
         meta = _make_metadata(status="paused")
+        meta._registry_version = 1
         pause_token = meta.paused_at
         resume = AsyncMock(return_value={
             "applied": True,
@@ -379,7 +380,8 @@ class TestSafetyNetResume:
         })
 
         with (
-            patch("src.agent_loop_detection.agent_metadata", {"agent-1": meta}),
+            patch("src.agent_loop_detection.agent_metadata", {"agent-1": meta}) as cache,
+            patch("src.agent_metadata_persistence.agent_metadata", cache),
             patch("src.agent_loop_detection.monitors", {"agent-1": safe_monitor}),
             patch(
                 "src.agent_storage.resume_agent_if_pause_token",
@@ -389,11 +391,10 @@ class TestSafetyNetResume:
             from src.agent_loop_detection import _safety_net_resume
             await _safety_net_resume("agent-1", reason="LLM unavailable")
 
-        assert meta.status == "active"
-        assert meta.paused_at is None
-        assert meta.loop_cooldown_until is None
-        assert any("safety_net_resumed" in str(e) for e in meta._lifecycle_events)
+        assert meta.status == "paused" and meta.paused_at == pause_token
         resume.assert_awaited_once()
+        event = resume.await_args.kwargs["lifecycle_event"]
+        assert event["event"] == "safety_net_resumed"
         assert resume.await_args.kwargs["expected_pause_token"] == pause_token
 
     @pytest.mark.asyncio
@@ -508,7 +509,7 @@ class TestAutoInitiateDialecticRecovery:
             ),
         ):
             await ald._auto_initiate_dialectic_recovery(
-                "agent-1", "circuit breaker"
+                "agent-1", "circuit breaker", api_key=meta.api_key
             )
 
         assert meta.status == "paused"

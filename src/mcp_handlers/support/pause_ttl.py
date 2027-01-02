@@ -67,27 +67,6 @@ def _pause_is_stale(paused_at: Optional[str]) -> bool:
         return False
 
 
-def _apply_in_memory_expire(meta: Any) -> Optional[str]:
-    """Flip status and clear paused_at in-memory; record a lifecycle event.
-
-    Returns the original paused_at string for use by callers that need
-    to log it. Preserves the system invariant that
-    `status == "paused" ⟺ paused_at is truthy` (asserted at
-    `src/agent_metadata_model.py:260` and read at
-    `src/auto_ground_truth.py:285`).
-    """
-    original_paused_at = meta.paused_at
-    meta.status = "active"
-    meta.paused_at = None
-    meta.add_lifecycle_event(
-        "pause_auto_expired",
-        f"pause from {original_paused_at} aged out beyond "
-        f"PAUSE_AUTO_EXPIRE_SECONDS; categorizer re-evaluation triggered "
-        f"on this gate-traversal",
-    )
-    return original_paused_at
-
-
 _TTL_RECOVERY_REFUSAL_ATTR = "_pause_ttl_recovery_refusal"
 
 
@@ -184,7 +163,7 @@ async def _expire_pause_durably(
     *,
     sync_path: bool = False,
 ) -> bool:
-    """Consume one exact stale pause, then publish the committed cache state."""
+    """Return the durable expiry result independently of local publication."""
     if not isinstance(original_paused_at, str) or not original_paused_at.strip():
         return False
 
@@ -199,7 +178,6 @@ async def _expire_pause_durably(
     }
     try:
         from src import agent_storage
-
         resume = await agent_storage.expire_pause_if_token(
             agent_uuid,
             expected_pause_token=original_paused_at,
@@ -212,70 +190,60 @@ async def _expire_pause_durably(
         )
         return False
 
+    # Audit and recovery guidance describe the durable result even if
+    # a competing change prevents us from publishing it to the cache.
     if not resume.get("applied"):
-        # A concurrent durable transition won. Reconcile only facts the locked
-        # read proved; never clear a newer pause generation from stale cache.
+        logger.warning(
+            "[pause-ttl] durable pause expiry refused (%s); keeping cache paused",
+            resume.get("reason") or "unknown",
+        )
+        from src.agent_metadata_persistence import agent_metadata, evict
+
+        # A refresh can replace the object without changing its version.
+        current = agent_metadata.get(agent_uuid)
+        if current is None:
+            return False
         if resume.get("reason") == "pause_generation_superseded":
+            # A newer generation supersedes the old refusal. Only adopt its
+            # token if both durable copies agree and our observation still holds.
+            _clear_ttl_recovery_refusal(current, original_paused_at)
             current_token = resume.get("current_pause_token")
             if (
                 resume.get("agent_status") == "paused"
                 and resume.get("identity_status") == "paused"
                 and isinstance(current_token, str)
                 and current_token.strip()
-                and getattr(meta, "paused_at", None) == original_paused_at
+                and current.status == "paused"
+                and current.paused_at == original_paused_at
             ):
-                meta.paused_at = current_token
-            _clear_ttl_recovery_refusal(meta, original_paused_at)
-        elif resume.get("reason") in {
-            "durable_identity_missing",
-            "operator_reconciliation_required",
-            "terminal_agent_status",
-        }:
+                evict(agent_uuid)
+        else:
             _record_ttl_recovery_refusal(
-                meta,
+                current,
                 pause_token=original_paused_at,
                 resume=resume,
             )
-        logger.warning(
-            "[pause-ttl] durable pause expiry refused (%s); keeping cache paused",
-            resume.get("reason") or "unknown",
-        )
         return False
 
     _clear_ttl_recovery_refusal(meta, original_paused_at)
-    if resume.get("already_active") or resume.get("repaired_stale_pause_token"):
+    reconciled = resume.get("already_active") or resume.get("repaired_stale_pause_token")
+    if reconciled:
         logger.warning(
             "[pause-ttl] reconciled stale cache pause against active durable "
             "state (paused_at=%s)%s",
             original_paused_at,
             " (sync path)" if sync_path else "",
         )
-        if (
-            getattr(meta, "status", None) == "paused"
-            and getattr(meta, "paused_at", None) == original_paused_at
-        ):
-            meta.status = "active"
-            meta.paused_at = None
-            return True
-        return getattr(meta, "status", None) != "paused"
+    else:
+        logger.warning(
+            "[pause-ttl] auto-expired stale pause (paused_at=%s); categorizer will "
+            "re-evaluate%s",
+            original_paused_at,
+            " (sync path)" if sync_path else "",
+        )
+        _emit_audit(agent_uuid, original_paused_at)
 
-    logger.warning(
-        "[pause-ttl] auto-expired stale pause (paused_at=%s); categorizer will "
-        "re-evaluate%s",
-        original_paused_at,
-        " (sync path)" if sync_path else "",
-    )
-    _emit_audit(agent_uuid, original_paused_at)
-    if (
-        getattr(meta, "status", None) == "paused"
-        and getattr(meta, "paused_at", None) == original_paused_at
-    ):
-        _apply_in_memory_expire(meta)
-        return True
-    # Another process published a newer cache pause while the transaction was
-    # in flight. The old durable generation did expire, but this traversal must
-    # still respect the newer local pause.
-    return getattr(meta, "status", None) != "paused"
+    return True
 
 
 async def maybe_auto_expire_pause_async(agent_uuid: str, meta: Any) -> bool:
@@ -290,7 +258,17 @@ async def maybe_auto_expire_pause_async(agent_uuid: str, meta: Any) -> bool:
         return False
 
     original_paused_at = meta.paused_at
-    return await _expire_pause_durably(agent_uuid, meta, original_paused_at)
+    if not await _expire_pause_durably(agent_uuid, meta, original_paused_at):
+        return False
+
+    # Expiring one generation cannot authorize a check-in through a newer hold.
+    from src.agent_metadata_persistence import effective_metadata, fill_registry
+
+    try:
+        current = effective_metadata(agent_uuid, await fill_registry(agent_uuid))
+    except Exception:
+        return False
+    return current is not None and current.status in ("active", "waiting_input")
 
 
 # ─── Sync entry point (check_agent_can_operate path) ───────────────────
@@ -375,10 +353,9 @@ def _parse_utc(value: Any) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-# A pause's lifecycle event is stamped at or after paused_at: exactly at it when
-# persisted, and after it in memory (add_lifecycle_event takes its own clock,
-# after at least one database round trip). An older pause's event is always
-# before the current paused_at, since a later pause moves paused_at forward.
+# A pause shares its persisted timestamp with the local event. Older
+# clients stamped the local event after the database round trip.
+# An older pause's event precedes the current paused_at.
 # So the current pause's event is the latest "paused" event not earlier than
 # paused_at; the slack only absorbs sub-second clock and serialization noise.
 _PAUSE_EVENT_EARLY_SLACK_SECONDS = 1.0
@@ -474,6 +451,12 @@ def describe_write_gate(meta: Any) -> dict:
         return {"paused": False, "writes_held": False, "note": WAITING_INPUT_GUIDANCE}
     if status == "paused":
         paused_at = getattr(meta, "paused_at", None)
+        if getattr(meta, "_local_pause", None) is True:
+            return {
+                "paused": True, "writes_held": True, "expiry_eligible": False,
+                "held": "Check-ins and new shared-memory entries are refused.",
+                "note": "The server could not persist this pause. Use self_recovery to resume.",
+            }
         if _pause_is_stale(paused_at):
             gate = {
                 "paused": True,

@@ -11,6 +11,54 @@ from src.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
+# Migration 093 orders both registry tables at commit. Keep the version in
+# the identity SELECT so paging and single-row reads use the same snapshot.
+_REGISTRY_IDENTITY_SQL = """
+    SELECT i.identity_id, i.agent_id, i.api_key_hash, i.created_at, i.updated_at,
+           i.status, i.parent_agent_id, i.spawn_reason, i.disabled_at, i.last_activity_at, i.metadata,
+           COALESCE(rv.version, 0) AS registry_version
+      FROM core.identities i
+      LEFT JOIN core.registry_versions rv ON rv.agent_id = i.agent_id
+"""
+
+
+class ArchivedPausePending(RuntimeError):
+    """The archived pause cannot be restored or verified as released."""
+
+
+def _archive_resume_status(agent_id: str, row) -> str:
+    """Classify the latest pause under the same locks as the archive write."""
+    token = row.get("pause_token")
+    if token is None and row["agent_status"] == "paused":
+        raise ArchivedPausePending(agent_id)
+    if token is not None and not token.strip():
+        raise ArchivedPausePending(agent_id)
+    events = row.get("events")
+    if isinstance(events, str):
+        events = json.loads(events)
+    released = False
+    for event in reversed(events if isinstance(events, list) else []):
+        if not isinstance(event, dict):
+            if token is not None:
+                raise ArchivedPausePending(agent_id)
+            continue
+        kind = event.get("event")
+        if kind == "paused":
+            if not token or event.get("timestamp") != token:
+                raise ArchivedPausePending(agent_id)
+            return "active" if released else "paused"
+        if kind in ("resumed", "operator_resumed", "quick_resumed", "safety_net_resumed",
+                    "pause_auto_expired", "pause_metadata_reconciled"):
+            if token is None:
+                return "active"
+            if event.get("pause_token", token) != token:
+                raise ArchivedPausePending(agent_id)
+            released = True
+    if token is not None:
+        raise ArchivedPausePending(agent_id)
+    return "active"
+
+
 class CheckpointIdentityRefused(ValueError):
     """A new checkpoint cannot be accepted under this durable lifecycle state."""
 
@@ -125,12 +173,7 @@ class IdentityMixin:
     async def get_identity(self, agent_id: str) -> Optional[IdentityRecord]:
         async with self.acquire() as conn:
             row = await conn.fetchrow(
-                """
-                SELECT identity_id, agent_id, api_key_hash, created_at, updated_at,
-                       status, parent_agent_id, spawn_reason, disabled_at, last_activity_at, metadata
-                FROM core.identities
-                WHERE agent_id = $1
-                """,
+                _REGISTRY_IDENTITY_SQL + " WHERE i.agent_id = $1",
                 agent_id,
             )
             if not row:
@@ -203,9 +246,7 @@ class IdentityMixin:
             if status:
                 rows = await conn.fetch(
                     f"""
-                    SELECT i.identity_id, i.agent_id, i.api_key_hash, i.created_at, i.updated_at,
-                           i.status, i.parent_agent_id, i.spawn_reason, i.disabled_at, i.last_activity_at, i.metadata
-                    FROM core.identities i
+                    {_REGISTRY_IDENTITY_SQL}
                     WHERE i.status = $1{participated_clause}
                     ORDER BY i.created_at DESC
                     LIMIT $2 OFFSET $3
@@ -223,9 +264,7 @@ class IdentityMixin:
                 )
                 rows = await conn.fetch(
                     f"""
-                    SELECT i.identity_id, i.agent_id, i.api_key_hash, i.created_at, i.updated_at,
-                           i.status, i.parent_agent_id, i.spawn_reason, i.disabled_at, i.last_activity_at, i.metadata
-                    FROM core.identities i{no_status_where}
+                    {_REGISTRY_IDENTITY_SQL}{no_status_where}
                     ORDER BY i.created_at DESC
                     LIMIT $1 OFFSET $2
                     """,
@@ -251,6 +290,74 @@ class IdentityMixin:
                 cutoff, limit,
             )
             return [self._row_to_identity(r) for r in rows]
+
+    async def archive_agent(self, agent_id: str, archived_at) -> bool:
+        """Archive both registry rows together, retaining any pause evidence."""
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                agent = await conn.execute(
+                    """UPDATE core.agents SET status = 'archived', archived_at = $2, updated_at = now()
+                       WHERE id = $1""",
+                    agent_id, archived_at,
+                )
+                if agent != "UPDATE 1":
+                    return False
+                identity = await conn.execute(
+                    """UPDATE core.identities SET status = 'archived', disabled_at = $2, updated_at = now()
+                       WHERE agent_id = $1""",
+                    agent_id, archived_at,
+                )
+                if identity != "UPDATE 1":
+                    # A normal return here would commit the first update.
+                    raise RuntimeError("Archived identity update failed")
+        return True
+
+    async def reactivate_archived_agent(self, agent_id: str) -> str | None:
+        """Return the restored status, or None if the locked rows refuse reactivation."""
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT a.status AS agent_status, i.status AS identity_status,
+                           i.metadata->>'paused_at' AS pause_token,
+                           i.metadata->'lifecycle_events' AS events
+                      FROM core.agents a JOIN core.identities i ON i.agent_id = a.id
+                     WHERE a.id = $1 AND (
+                         (i.status = 'archived' AND a.status IN ('archived', 'active', 'waiting_input', 'paused'))
+                         OR (i.status IN ('active', 'waiting_input', 'paused')
+                             AND a.status IN ('active', 'waiting_input', 'paused')
+                             AND i.disabled_at IS NULL AND a.archived_at IS NULL)
+                     )
+                     FOR UPDATE OF a, i
+                    """,
+                    agent_id,
+                )
+                if row is None:
+                    return None
+                if row["identity_status"] != "archived":
+                    # Another proved resume won the locks. Never write over it.
+                    if row.get("pause_token") is not None or row["agent_status"] == "paused":
+                        return "paused"
+                    return row["identity_status"]
+                target = _archive_resume_status(agent_id, row)
+                agent = await conn.execute(
+                    """UPDATE core.agents SET status = $3, archived_at = NULL, updated_at = now()
+                       WHERE id = $1 AND status = $2""",
+                    agent_id, row["agent_status"], target,
+                )
+                if agent != "UPDATE 1":
+                    raise RuntimeError("Archived agent reactivation failed")
+                identity = await conn.execute(
+                    """UPDATE core.identities SET status = $2, disabled_at = NULL,
+                              metadata = (CASE WHEN $2 = 'paused' THEN metadata ELSE metadata - 'paused_at' END)
+                                         || '{"response_completed":false}'::jsonb,
+                              updated_at = now()
+                       WHERE agent_id = $1 AND status = 'archived'""",
+                    agent_id, target,
+                )
+                if identity != "UPDATE 1":
+                    raise RuntimeError("Archived identity reactivation failed")
+        return target
 
     async def update_identity_status(
         self,
@@ -349,6 +456,7 @@ class IdentityMixin:
                 else:
                     patch.update(
                         loop_detected_at=None, loop_cooldown_until=None,
+                        loop_clear_id=lifecycle_event.get("timestamp"),
                         recent_update_timestamps=[], recent_decisions=[],
                     )
 
@@ -583,10 +691,15 @@ class IdentityMixin:
                 metadata_patch = {
                     "paused_at": None,
                     "loop_cooldown_until": None,
+                    "loop_clear_id": lifecycle_event.get("timestamp"),
                     "loop_detected_at": None,
                     "lifecycle_events": events[-max_events:],
                     "dialectic_conditions": dialectic_conditions,
                 }
+                if lifecycle_event.get("event") == "safety_net_resumed":
+                    # Reset the detector in the same transaction as the release.
+                    # An ordinary dialectic resume retains its update history.
+                    metadata_patch.update(recent_update_timestamps=[], recent_decisions=[])
 
                 agent_result = await conn.execute(
                     """
@@ -757,6 +870,7 @@ class IdentityMixin:
                 metadata_patch = {
                     "paused_at": None,
                     "loop_cooldown_until": None,
+                    "loop_clear_id": lifecycle_event.get("timestamp"),
                     "loop_detected_at": None,
                     "lifecycle_events": events[-max_events:],
                 }
@@ -1605,6 +1719,7 @@ class IdentityMixin:
             spawn_reason=row["spawn_reason"],
             disabled_at=row["disabled_at"],
             last_activity_at=row.get("last_activity_at"),
+            registry_version=row.get("registry_version", 0),
             metadata=json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"],
         )
 

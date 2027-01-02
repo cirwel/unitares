@@ -6,9 +6,10 @@ Applies conditions and resumes agents based on peer agreement.
 """
 
 from typing import Dict, Any, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
+from src.agent_metadata_persistence import fill_registry, local_hold, evict
 from src.dialectic_protocol import DialecticSession, Resolution
 from src.dialectic_reviewed_work import read_reviewed_work_authorship
 from src.logging_utils import get_logger
@@ -44,8 +45,7 @@ async def agent_pause_is_live(agent_id: str) -> bool:
     read plainly is recorded the same as a reflection. Safety must not key on
     a string that a caller writes.
     """
-    await mcp_server.load_metadata_async()
-    meta = mcp_server.agent_metadata.get(agent_id)
+    meta = await fill_registry(agent_id, cache=mcp_server.agent_metadata)
     return bool(meta is not None and getattr(meta, "status", None) == "paused")
 
 
@@ -137,16 +137,11 @@ async def execute_resolution(
     """
     agent_id = session.paused_agent_id
     
-    # Wave 2 audit: force=True dropped per PR #350 precedent. In-memory
-    # cache is kept current by process_agent_update / onboard / background
-    # load paths; force-reload here triggered 3221 sequential per-agent
-    # cache.set awaits (~16s) on every resolution call.
-    await mcp_server.load_metadata_async()
-
-    if agent_id not in mcp_server.agent_metadata and not enforce_pause_token:
-        raise ValueError(f"Agent '{agent_id}' not found")
-
     meta = mcp_server.agent_metadata.get(agent_id)
+    if not enforce_pause_token and meta is None:
+        meta = await fill_registry(agent_id, cache=mcp_server.agent_metadata)
+        if meta is None:
+            raise ValueError(f"Agent '{agent_id}' not found")
 
     # Legacy callers execute against the live cache as before. Durable callers
     # use the PostgreSQL pause-token CAS below as authority; a cache status read
@@ -268,7 +263,7 @@ async def execute_resolution(
         resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
         lifecycle_event = {
             "event": "resumed",
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "reason": resume_reason,
         }
         from src import agent_storage
@@ -306,51 +301,36 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        durable_conditions = list(resume.get("dialectic_conditions") or [])
-        if meta is not None:
-            # Publish only after commit. The locked durable writer owns the
-            # bounded condition list; merging the pre-commit cache here would
-            # resurrect entries that the durable 20-item cap just evicted.
-            meta.dialectic_conditions = durable_conditions
-            cached_pause_token = getattr(meta, "paused_at", None)
-            if (
-                getattr(meta, "status", None) == "paused"
-                and (
-                    not cached_pause_token
-                    or cached_pause_token == expected_pause_token
-                )
-            ):
-                # A tokenless paused cache is a legacy-invalid snapshot that
-                # the durable pause writer repairs. The successful exact-token
-                # CAS above proves that repaired generation was consumed. A
-                # different non-empty cache token may be a newer pause, so it
-                # remains write-held.
-                meta.status = "active"
-                meta.paused_at = None
-                meta.add_lifecycle_event("resumed", resume_reason)
         status_changed = True
     elif meta.status == "paused":
+        observed = local_hold(agent_id)
+        label = getattr(meta, "label", None) or ""
         resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
         lifecycle_event = {
             "event": "resumed",
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "reason": resume_reason,
         }
         from src import agent_storage
 
-        # Legacy direct callers predate durable dialectic effects. Preserve
-        # their call shape, but a persistence refusal is a failed execution,
-        # never a successful resolution.
-        runtime_persisted = await agent_storage.persist_runtime_state(
-            agent_id,
-            paused_at=None,
-            append_lifecycle_event=lifecycle_event,
-        )
-        status_persisted = await agent_storage.update_agent(
-            agent_id, status="active"
-        )
-        if runtime_persisted is not True or status_persisted is not True:
-            meta.dialectic_conditions = original_conditions
+        status_persisted = False
+        try:
+            runtime_persisted = await agent_storage.persist_runtime_state(
+                agent_id,
+                paused_at=None,
+                loop_detected_at=None,
+                loop_cooldown_until=None,
+                append_lifecycle_event=lifecycle_event,
+            )
+            if runtime_persisted is True:
+                status_persisted = await agent_storage.update_agent(
+                    agent_id, status="active", dialectic_conditions=getattr(meta, "dialectic_conditions", []),
+                )
+        finally:
+            if status_persisted is not True:
+                # Legacy conditions were applied directly to this object.
+                meta.dialectic_conditions = original_conditions
+        if status_persisted is not True:
             return {
                 "success": False,
                 "warning": "The resume could not be persisted authoritatively.",
@@ -358,9 +338,8 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        meta.status = "active"
-        meta.paused_at = None
-        meta.add_lifecycle_event("resumed", resume_reason)
+        agent_storage.notify_transition(agent_id, lifecycle_event, label=label)
+        evict(agent_id, release=observed)
         status_changed = True
 
     # If linked to discovery, update discovery status based on resolution
@@ -407,10 +386,12 @@ async def execute_resolution(
             logger.warning(f"Could not update discovery {session.discovery_id}: {e}")
             # Don't fail resolution if discovery update fails
 
+    # A registry reload can replace the object while persistence is awaited.
+    meta = mcp_server.agent_metadata.get(agent_id)
     result = {
         "success": True,
         "agent_id": agent_id,
-        "new_status": getattr(meta, "status", "active"),
+        "new_status": getattr(meta, "status", "active" if status_changed else "unknown"),
         "applied_conditions": applied_conditions,
         "resolution_hash": resolution.hash(),
         "status_changed": status_changed,

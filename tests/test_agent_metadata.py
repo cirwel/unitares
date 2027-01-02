@@ -399,26 +399,3 @@ class TestRegisterMintedAgentInDict:
         assert added is False
         assert agent_metadata[uid].thread_id == "t-existing000000"
         assert agent_metadata[uid].node_index == 3
-
-
-class TestMirrorStatusToDict:
-    def setup_method(self):
-        from src.agent_metadata_model import agent_metadata
-        agent_metadata.clear()
-
-    def test_updates_existing(self):
-        from src.agent_metadata_persistence import mirror_status_to_dict
-        from src.agent_metadata_model import agent_metadata, AgentMetadata
-        uid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
-        agent_metadata[uid] = AgentMetadata(
-            agent_id="X", status="active", created_at="2026-01-01",
-            last_update="2026-01-01",
-        )
-        ok = mirror_status_to_dict(uid, "archived")
-        assert ok is True
-        assert agent_metadata[uid].status == "archived"
-
-    def test_returns_false_when_missing(self):
-        from src.agent_metadata_persistence import mirror_status_to_dict
-        ok = mirror_status_to_dict("ffffffff-ffff-4fff-8fff-ffffffffffff", "deleted")
-        assert ok is False

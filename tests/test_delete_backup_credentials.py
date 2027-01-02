@@ -91,8 +91,7 @@ async def _delete(tmp_path: Path, meta: AgentMetadata) -> dict:
     with operator_caller(), \
          patch_lifecycle_server(server, require_registered=(AGENT, None)), \
          patch_agent_storage() as storage, \
-         patch("src.agent_metadata_model._emit_lifecycle_event"), \
-         patch("src.mcp_handlers.lifecycle.mutation._invalidate_agent_cache", new_callable=AsyncMock):
+         patch("src.agent_metadata_model._emit_lifecycle_event"):
         storage.delete_agent = AsyncMock(return_value=True)
         result = await handle_delete_agent(
             {"agent_id": AGENT, "confirm": True, "backup_first": True}

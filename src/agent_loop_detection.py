@@ -23,7 +23,10 @@ from src.agent_metadata_model import agent_metadata
 from src import eisv_instrument
 from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_state_async
 from src.agent_identity_auth import verify_agent_ownership
-from src.agent_metadata_persistence import load_metadata_async
+from src.agent_metadata_persistence import (
+    CommittedUpdate, effective_metadata, evict, fill_registry, generation, hold_cooldown,
+    hold_pause, load_metadata_async, local_hold, read_metadata,
+)
 from src.perf_monitor import record_ms as _perf_record_ms
 from src.loop_rules import LoopWindow, evaluate_loop_rules, to_utc
 from src.mcp_handlers.lifecycle.recovery_policy import read_risk_authority, render_risk
@@ -40,6 +43,12 @@ _governance_pause_timestamps: deque[datetime] = deque(maxlen=100)
 
 # prevent fire-and-forget tasks from being GC'd (P001)
 _background_tasks: set[asyncio.Task] = set()
+
+
+_NO_RECOVERY_CREDENTIAL = (
+    "Automatic recovery was not started because this process holds no credential "
+    "for the agent. Run self_recovery(action='check')."
+)
 
 
 _POLICY_ACTUATION_MODES = frozenset({"observe", "enforce"})
@@ -76,7 +85,7 @@ def policy_actuation_posture() -> str:
 
 
 def _rewrap_behavioral_verdict(
-    result: Dict[str, Any], decision: Dict[str, Any]
+    result: Dict[str, Any], decision: Dict[str, Any], *, next_action: str | None = None,
 ) -> None:
     """Keep the nested behavioral directive aligned with the effective action."""
     try:
@@ -88,6 +97,8 @@ def _rewrap_behavioral_verdict(
             assessment["verdict"] = explain_verdict(
                 verdict["value"], decision_action=decision.get("action")
             )
+            if next_action:
+                assessment["verdict"]["next_action"] = next_action
     except Exception as exc:
         logger.debug("Behavioral verdict re-wrap skipped: %s", exc)
 
@@ -235,7 +246,7 @@ def mark_circuit_breaker_enforcement_applied(
 
     ``monitor_result`` records policy evaluation and an unapplied enforcement
     candidate. The authenticated update boundary is where that candidate becomes
-    an actual circuit breaker by mutating agent metadata. Keep the mutation
+    an actual circuit breaker by committing a pause or holding locally. Keep this
     explicit so measurement, policy, and actuator state remain inspectable.
     """
     prior = result.get("enforcement")
@@ -315,22 +326,21 @@ def _skip_rapid_rules(meta, server_start_time: datetime) -> bool:
         return False
 
 
-def detect_loop_pattern(agent_id: str) -> tuple[bool, str]:
+def detect_loop_pattern(agent_id: str, admission_row=None) -> tuple[bool, str]:
     """Detect update-loop patterns through the ordered pure rule engine."""
     from src.agent_process_mgmt import SERVER_START_TIME
 
-    if agent_id not in agent_metadata:
-        return False, ""
-
-    meta = agent_metadata[agent_id]
-    if meta.loop_cooldown_until:
-        cooldown_until = to_utc(meta.loop_cooldown_until)
-        now_utc = datetime.now(timezone.utc)
-        if now_utc < cooldown_until:
-            remaining = (cooldown_until - now_utc).total_seconds()
+    # An executor may start after the registry slot was evicted. Keep the
+    # admitted window, but read process-local holds at detection time.
+    row = admission_row if admission_row is not None else agent_metadata.get(agent_id)
+    meta = effective_metadata(agent_id, row)
+    cooldown = meta.loop_cooldown_until if meta is not None else local_hold(agent_id).cooldown
+    if cooldown:
+        remaining = (to_utc(cooldown) - datetime.now(timezone.utc)).total_seconds()
+        if remaining > 0:
             return True, f"Loop cooldown active. Wait {remaining:.1f}s before retrying."
 
-    if len(meta.recent_update_timestamps) < 3:
+    if meta is None or len(meta.recent_update_timestamps) < 3:
         return False, ""
 
     now = datetime.now(timezone.utc)
@@ -465,6 +475,11 @@ async def validate_update_admission_async(
     """
 
     loop = asyncio.get_running_loop()
+    if local_hold(agent_id).pause:
+        raise PermissionError("Agent is paused. Use self_recovery before checking in.")
+    if agent_id not in agent_metadata and generation(agent_id):
+        if await read_metadata(agent_id, cache=agent_metadata) is None:
+            raise PermissionError("Agent is not registered")
     _t0 = time.perf_counter()
     is_valid, error_msg = await loop.run_in_executor(
         None, verify_agent_ownership, agent_id, api_key, session_bound
@@ -483,8 +498,18 @@ async def validate_update_admission_async(
     # (a plugin-hosted resident, for example) reach us directly and would otherwise
     # silently resurrect archived identities. Refuse here so the gate is
     # uniform across all paths.
-    meta = agent_metadata.get(agent_id)
-    if meta is not None and getattr(meta, "status", None) == "archived":
+    # Ownership verification yields. A transition may have evicted the row.
+    # The effective view can be a copy. Keep the actual row for incident
+    # bookkeeping and pass its detector window across the executor boundary.
+    meta = None
+    if agent_id in agent_metadata or generation(agent_id):
+        meta = await fill_registry(agent_id, cache=agent_metadata)
+        if meta is None:
+            raise PermissionError("Agent is not registered")
+    status = getattr(effective_metadata(agent_id, meta), "status", None)
+    if status in ("paused", "deleted"):
+        raise PermissionError(f"Agent is {status} and cannot be updated.")
+    if status == "archived":
         raise AgentArchivedError(
             f"Agent '{agent_id}' is archived and cannot be updated. "
             f"Reclaim it with start_session(resume=true) from the same live "
@@ -493,16 +518,20 @@ async def validate_update_admission_async(
 
     # Check for loop pattern BEFORE processing
     _t_loop = time.perf_counter()
-    is_loop, loop_reason = await loop.run_in_executor(None, detect_loop_pattern, agent_id)
+    is_loop, loop_reason = await loop.run_in_executor(None, detect_loop_pattern, agent_id, meta)
     _perf_record_ms("ode.loop_detect_ms", (time.perf_counter() - _t_loop) * 1000.0)
+    if local_hold(agent_id).pause:
+        raise PermissionError("Agent is paused. Use self_recovery before checking in.")
+    if is_loop and meta is None:
+        raise PermissionError("Agent metadata unavailable during loop detection")
     if is_loop and posture == "observe":
         # Under observe a loop pattern is advice, not a refusal: record the
         # incident (telemetry, and what enrich_warnings returns to the agent)
         # and let the check-in through. No cooldown is set.
-        meta = agent_metadata[agent_id]
         if "Loop cooldown active" in loop_reason:
             # A cooldown left over from enforce has no force under observe;
             # clear it so the response does not tell the agent to wait.
+            hold_cooldown(agent_id, None)
             meta.loop_cooldown_until = None
         else:
             if not hasattr(meta, 'loop_incidents') or meta.loop_incidents is None:
@@ -523,8 +552,6 @@ async def validate_update_admission_async(
         is_loop = False
 
     if is_loop:
-        meta = agent_metadata[agent_id]
-
         if "Loop cooldown active" in loop_reason:
             match = re.search(r'Wait ([\d.]+)s', loop_reason)
             if match:
@@ -545,12 +572,13 @@ async def validate_update_admission_async(
             cooldown_seconds = 30
 
         cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown_seconds)
-        meta.loop_cooldown_until = cooldown_until.isoformat()
+        hold_cooldown(agent_id, cooldown_until.isoformat())
 
         if not hasattr(meta, 'loop_incidents') or meta.loop_incidents is None:
             meta.loop_incidents = []
 
         incident = {
+            'registry_version': getattr(meta, '_registry_version', 0),
             'detected_at': datetime.now(timezone.utc).isoformat(),
             'reason': loop_reason,
             'cooldown_seconds': cooldown_seconds,
@@ -599,6 +627,60 @@ async def validate_update_admission_async(
     return _UpdateAdmission(agent_id=agent_id, posture=posture)
 
 
+async def _confirm_pause(agent_id: str, token: str) -> str:
+    """Only a matching live token authorizes trip effects and recovery."""
+    try:
+        from src import agent_storage
+        binding = await agent_storage.get_db().read_authoritative_pause_binding(agent_id)
+        status = binding["status"] or "unconfirmed"
+        if status == "paused" and binding["pause_token"] != token:
+            return "replacement"
+        return status
+    except ValueError:
+        return "missing"
+    except Exception as exc:
+        logger.warning("Cannot confirm current pause: %s", type(exc).__name__)
+        return "unconfirmed"
+
+
+def _report_intervening_state(result, state, effect, actuation_id, now):
+    """Preserve the durable receipt while reporting the current write gate."""
+    held = state in ("replacement", "unconfirmed")
+    released = state in ("active", "waiting_input")
+    reused = effect == CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
+    applied = not reused or held
+    action = "proceed" if released and not reused else "pause"
+    if released and reused:
+        # Releasing the earlier generation cannot clear this check-in's
+        # independent recommendation. Our attempted write was refused.
+        note = "The earlier pause was released. Stop this line of work. No new pause was applied."
+    elif released:
+        note = "The circuit breaker pause was applied and then released."
+    elif state == "replacement":
+        note = "A newer durable pause is in effect."
+    elif state == "unconfirmed":
+        note = "Durable pause in force. Current generation unconfirmed."
+        result["enforcement"]["failure"] = "pause_generation_unconfirmed"
+    else:
+        note = f"Agent identity is {state}. Do not continue check-ins."
+    status = "paused" if held else state
+    result.update(paused=held, circuit_breaker_triggered=False, lifecycle_status=status)
+    result["enforcement"].update(
+        applied=applied, durable=applied, mode="circuit_breaker",
+        actor="agent_loop_detection" if applied else None,
+        effect=effect if applied else None, actuation_id=None if reused else actuation_id,
+        applied_at=None if reused else now,
+        effective_action=action, lifecycle_status=status, note=note,
+    )
+    result["decision"] = {"action": action, "reason": note}
+    if action == "proceed":
+        result["decision"]["sub_action"] = "guide"
+    # An unavailable identity cannot act on the generic self-recovery hint.
+    _rewrap_behavioral_verdict(
+        result, result["decision"], next_action=note if not held and action == "pause" else None,
+    )
+
+
 async def execute_admitted_update_async(
     admission: _UpdateAdmission,
     agent_state: dict,
@@ -637,22 +719,27 @@ async def execute_admitted_update_async(
         now = datetime.now(timezone.utc).isoformat()
 
         meta = agent_metadata.get(agent_id)
+        started = generation(agent_id)
         if meta is not None:
-            meta.last_update = now
-            meta.add_recent_update(now, decision_action)
+            from copy import copy
+            window = copy(meta)
+            window.recent_update_timestamps = list(meta.recent_update_timestamps)
+            window.recent_decisions = list(meta.recent_decisions)
+            window.add_recent_update(now, decision_action)
 
         # Atomically increment total_updates in PostgreSQL
         _t_persist = time.perf_counter()
         try:
             from src import agent_storage
             db = agent_storage.get_db()
+            # Freeze exactly what is sent. The registry can be replaced or
+            # receive another update while the count increment is in flight.
+            timestamps = window.recent_update_timestamps if meta else [now]
+            decisions = window.recent_decisions if meta else [decision_action]
             new_count = await db.increment_update_count(agent_id, extra_metadata={
-                "recent_update_timestamps": meta.recent_update_timestamps if meta else [now],
-                "recent_decisions": meta.recent_decisions if meta else [decision_action],
+                "recent_update_timestamps": timestamps,
+                "recent_decisions": decisions,
             })
-            _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
-            if meta is not None:
-                meta.total_updates = new_count
         except Exception as e:
             # Record the failed-persist sample under a distinct key so the
             # success-path series (`ode.persist_ms`) reflects only successful
@@ -660,26 +747,41 @@ async def execute_admitted_update_async(
             # fired" in perf_monitor snapshots.
             _perf_record_ms("ode.persist_failed_ms", (time.perf_counter() - _t_persist) * 1000.0)
             logger.warning(f"Failed to increment update count for {agent_id[:8]}...: {e}")
-            if meta is not None:
+            meta = agent_metadata.get(agent_id)
+            if meta is not None and generation(agent_id) == started:
                 meta.total_updates += 1
+                meta.last_update = now
+                meta.add_recent_update(now, decision_action)
+        else:
+            # Cache publication cannot turn a committed increment into a failed write.
+            _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
+            meta = agent_metadata.get(agent_id)
+            if type(new_count) is int and new_count > 0:
+                CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, started)
+            else:
+                logger.warning("No confirmed update count for %s; skipping cache publication", agent_id[:8])
 
         # Enforce pause decisions (circuit breaker)
-        if (
-            policy_actuation_authorized
-            and decision_action == 'pause'
-            and meta is not None
-        ):
+        # Eviction cannot cancel the durable actuator or authorize local
+        # effects on the now-detached pre-increment object.
+        if policy_actuation_authorized and decision_action == 'pause':
             decision_reason = result.get('decision', {}).get('reason', 'Circuit breaker triggered')
             actuation_id = str(uuid4())
+            # Sample the token at actuation, after the count write.
+            now = datetime.now(timezone.utc).isoformat()
             pause_event = {
                 "event": "paused",
                 "timestamp": now,
                 "reason": decision_reason,
                 "actuation_id": actuation_id,
             }
+            # The pause commit evicts the row. Retain only this call's local
+            # credential until the durable binding confirms the exact pause.
+            held_key = getattr(meta, "api_key", None)
+            pause_label = getattr(meta, "label", None) or ""
             durable_pause_applied = False
             reused_pause_generation = False
-            cache_pause_token = now
+            expected_pause_token_for_trip = now
             pause_persistence_error = None
             try:
                 from src import agent_storage
@@ -704,9 +806,8 @@ async def execute_admitted_update_async(
                         # process already committed the pause. Reuse that
                         # generation; publishing ``now`` would invent an
                         # uncommitted token and make recovery fail closed.
-                        durable_pause_applied = True
                         reused_pause_generation = True
-                        cache_pause_token = existing_token
+                        expected_pause_token_for_trip = existing_token
                         pause_persistence_error = None
             except Exception as e:
                 pause_persistence_error = type(e).__name__
@@ -716,80 +817,96 @@ async def execute_admitted_update_async(
                     e,
                 )
 
-            # Preserve the historical fail-safe local circuit breaker if the
-            # database is unavailable, but never auto-resolve that degraded
-            # pause: no session may be bound to a generation that was not
-            # committed durably.  The request handler detects cache/durable
-            # disagreement and refuses rather than minting an active no-op.
-            meta_state = getattr(meta, "__dict__", {})
-            ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")
-            if (
-                not isinstance(ttl_refusal, dict)
-                or ttl_refusal.get("pause_token") != cache_pause_token
-            ):
-                meta_state.pop("_pause_ttl_recovery_refusal", None)
-            meta.status = "paused"
-            meta.paused_at = cache_pause_token
-            actuation_id = mark_circuit_breaker_enforcement_applied(
-                result,
-                actor="agent_loop_detection",
-                effect=(
-                    CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
-                    if reused_pause_generation
-                    else CIRCUIT_BREAKER_DURABLE_EFFECT
-                    if durable_pause_applied
-                    else CIRCUIT_BREAKER_IN_MEMORY_EFFECT
-                ),
-                actuation_id=actuation_id,
-                applied_at=now,
+            # Only the durable row can establish a live token or a later release.
+            # A failed persistence attempt instead leaves a process-local hold.
+            intervening = None
+            if durable_pause_applied or reused_pause_generation:
+                if reused_pause_generation:
+                    evict(agent_id)
+                    # The write observed an existing durable pause even if the
+                    # follow-up read cannot verify its generation.
+                    durable_pause_applied = True
+                state = await _confirm_pause(agent_id, expected_pause_token_for_trip)
+                if state != "paused":
+                    intervening = state
+                meta = agent_metadata.get(agent_id)
+            else:
+                hold_pause(agent_id, now)
+            effect = (
+                CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT if reused_pause_generation
+                else CIRCUIT_BREAKER_DURABLE_EFFECT if durable_pause_applied
+                else CIRCUIT_BREAKER_IN_MEMORY_EFFECT
             )
-            result["enforcement"]["durable"] = durable_pause_applied
-            if reused_pause_generation:
-                result["enforcement"]["reused_pause_generation"] = True
-            if pause_persistence_error:
-                result["enforcement"]["persistence_error"] = (
-                    pause_persistence_error
-                )
-            if not reused_pause_generation:
-                meta.add_lifecycle_event(
-                    "paused",
-                    decision_reason,
+            if intervening is not None:
+                _report_intervening_state(result, intervening, effect, actuation_id, now)
+            else:
+                actuation_id = mark_circuit_breaker_enforcement_applied(
+                    result,
+                    actor="agent_loop_detection",
+                    effect=effect,
                     actuation_id=actuation_id,
+                    applied_at=now,
                 )
-            logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
+                if reused_pause_generation:
+                    result["enforcement"]["reused_pause_generation"] = True
+                else:
+                    agent_storage.notify_transition(agent_id, pause_event, label=pause_label)
+                logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
 
-            # Telemetry: record governance pause timestamp
-            _governance_pause_timestamps.append(datetime.now(timezone.utc))
+                _governance_pause_timestamps.append(datetime.now(timezone.utc))
 
-            # Broadcast circuit_breaker_trip event
-            try:
-                from src.broadcaster import broadcaster_instance
-                task = loop.create_task(broadcaster_instance.broadcast_event(
-                    "circuit_breaker_trip",
-                    agent_id=agent_id,
-                    payload={
-                        "reason": decision_reason,
-                        "actuation_id": actuation_id,
-                    },
-                ))
-                _background_tasks.add(task)
-                task.add_done_callback(_background_tasks.discard)
-            except Exception as e:
-                logger.debug(f"Could not broadcast circuit_breaker_trip: {e}")
+                # Broadcast circuit_breaker_trip event
+                try:
+                    from src.broadcaster import broadcaster_instance
+                    task = loop.create_task(broadcaster_instance.broadcast_event(
+                        "circuit_breaker_trip",
+                        agent_id=agent_id,
+                        payload={
+                            "reason": decision_reason,
+                            "actuation_id": actuation_id,
+                        },
+                    ))
+                    _background_tasks.add(task)
+                    task.add_done_callback(_background_tasks.discard)
+                except Exception as e:
+                    logger.debug(f"Could not broadcast circuit_breaker_trip: {e}")
+            if intervening is None:
+                result["enforcement"]["durable"] = durable_pause_applied
+            if pause_persistence_error:
+                result["enforcement"]["persistence_error"] = pause_persistence_error
 
             try:
                 auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
-                if auto_recovery and durable_pause_applied:
-                    task = loop.create_task(_auto_initiate_dialectic_recovery(agent_id, decision_reason))
-                    _background_tasks.add(task)
-                    task.add_done_callback(_background_tasks.discard)
-                    result["auto_recovery_initiated"] = True
-                    result["auto_recovery_note"] = "Dialectic recovery auto-initiated (self-governance mode)"
+                if intervening is not None:
+                    result["auto_recovery_initiated"] = False
+                    result["auto_recovery_note"] = result["enforcement"]["note"]
+                elif auto_recovery and durable_pause_applied:
+                    # A reloaded row carries only a verifier. Pass the credential
+                    # held at scheduling time so eviction during the delay cannot
+                    # turn a reported start into a missing-key return.
+                    held_key = getattr(meta, "api_key", None) or held_key
+                    if isinstance(held_key, str) and held_key:
+                        task = loop.create_task(_auto_initiate_dialectic_recovery(
+                            agent_id, decision_reason, api_key=held_key,
+                        ))
+                        _background_tasks.add(task)
+                        task.add_done_callback(_background_tasks.discard)
+                        result["auto_recovery_initiated"] = True
+                        result["auto_recovery_note"] = "Dialectic recovery auto-initiated (self-governance mode)"
+                    else:
+                        result["auto_recovery_initiated"] = False
+                        result["auto_recovery_note"] = _NO_RECOVERY_CREDENTIAL
                 elif auto_recovery:
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = (
                         "Dialectic recovery not started because the pause "
                         "generation was not committed durably."
+                    )
+                if auto_recovery or intervening is not None:
+                    # The compact response carries enforcement, not all result keys.
+                    result["enforcement"].update(
+                        auto_recovery_initiated=result["auto_recovery_initiated"],
+                        auto_recovery_note=result["auto_recovery_note"],
                     )
             except Exception as e:
                 logger.warning(f"Could not auto-initiate dialectic recovery: {e}")
@@ -806,13 +923,18 @@ async def execute_admitted_update_async(
     return result
 
 
-async def _auto_initiate_dialectic_recovery(agent_id: str, reason: str) -> None:
+async def _auto_initiate_dialectic_recovery(
+    agent_id: str, reason: str, *, api_key: str | None,
+) -> None:
     """
     SELF-GOVERNANCE: Auto-initiate dialectic recovery for paused agents.
 
     Tries peer review first. If no peers are available, falls back to
     LLM-assisted dialectic (Ollama) as synthetic reviewer.
     """
+    if not api_key:
+        logger.warning("Agent %s: %s", agent_id, _NO_RECOVERY_CREDENTIAL)
+        return
     await asyncio.sleep(2)
 
     try:
@@ -823,13 +945,6 @@ async def _auto_initiate_dialectic_recovery(agent_id: str, reason: str) -> None:
         from src.mcp_handlers.dialectic.reviewer import select_reviewer
 
         logger.info(f"Auto-initiating dialectic recovery for paused agent '{agent_id}'")
-
-        meta = agent_metadata.get(agent_id)
-        api_key = meta.api_key if meta else None
-
-        if not api_key:
-            logger.warning(f"Cannot auto-initiate dialectic for '{agent_id}': no API key")
-            return
 
         # Wave 2 audit: force=True dropped per PR #350 precedent. Reviewer
         # selection scans the in-memory fleet; cache is fresh enough.
@@ -932,8 +1047,8 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
     operator_resume_agent.
     """
     try:
-        meta = agent_metadata.get(agent_id)
-        if not meta or meta.status != "paused":
+        meta = await read_metadata(agent_id, cache=agent_metadata)
+        if not meta or meta.status != "paused" or getattr(meta, "_local_pause", False) is True:
             return
 
         expected_pause_token = getattr(meta, "paused_at", None)
@@ -951,13 +1066,15 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
         if not monitor or not hasattr(monitor, 'state'):
             return
 
+        from src.agent_monitor_state import ensure_hydrated
+        await ensure_hydrated(monitor, agent_id)
         coherence = getattr(monitor.state, 'coherence', None) or 0.0
         void_active = bool(getattr(monitor.state, 'void_active', False))
         metrics = monitor.get_metrics()
         # Unknown/non-resolved risk must never authorize this last-resort
         # auto-resume.  In particular, do not promote Φ trend telemetry, and do
         # not stand in a scalar for a reading that does not exist.
-        risk_authority = read_risk_authority(metrics)
+        risk_authority = read_risk_authority(metrics, meta=meta)
         risk = risk_authority.risk
 
         state_safe = risk_authority.is_unmeasured or (
@@ -971,7 +1088,7 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
             )
             lifecycle_event = {
                 "event": "safety_net_resumed",
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
                 "reason": resume_reason,
             }
             try:
@@ -1001,35 +1118,7 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
                 )
                 return
 
-            # Publish the committed transition only if this process still
-            # holds the same pause generation. A newer local pause wins.
-            if (
-                getattr(meta, "status", None) == "paused"
-                and getattr(meta, "paused_at", None) == expected_pause_token
-            ):
-                meta.status = "active"
-                meta.paused_at = None
-                meta.loop_cooldown_until = None
-                meta.loop_detected_at = None
-                meta.recent_update_timestamps = []
-                meta.recent_decisions = []
-                meta.add_lifecycle_event("safety_net_resumed", resume_reason)
-                logger.info(
-                    "Agent '%s' safety-net resumed "
-                    "(risk=%s, void_active=%s, coherence=%.2f "
-                    "diagnostic-only, dialectic failure: %s)",
-                    agent_id,
-                    render_risk(risk, places=2),
-                    void_active,
-                    coherence,
-                    reason,
-                )
-            else:
-                logger.warning(
-                    "Safety-net resume committed for %s..., but the local pause "
-                    "generation changed; leaving the newer cache state untouched",
-                    agent_id[:8],
-                )
+            logger.info("Agent %s safety-net resumed after dialectic failure", agent_id)
         else:
             logger.warning(
                 f"Agent '{agent_id}' NOT safe for safety-net resume "

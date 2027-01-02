@@ -73,7 +73,8 @@ class TestInProcessArchiveGate:
         # Patch detect_loop_pattern to return no-loop so we exit cleanly right
         # after the archive check. The function then hits get_or_create_monitor
         # etc. which we don't want to wire up — raise a sentinel instead.
-        def _sentinel_loop(agent_id):
+        def _sentinel_loop(agent_id, admission_row):
+            assert admission_row is meta
             raise AssertionError("reached-loop-detection-phase")
 
         with patch(
@@ -100,7 +101,8 @@ class TestInProcessArchiveGate:
         """Sanity: agents missing from the in-memory dict aren't treated as archived."""
         agent_id = "test-uuid-not-in-dict"
 
-        def _sentinel_loop(agent_id):
+        def _sentinel_loop(agent_id, admission_row):
+            assert admission_row is None
             raise AssertionError("reached-loop-detection-phase")
 
         with patch(

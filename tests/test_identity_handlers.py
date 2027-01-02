@@ -4031,11 +4031,82 @@ class TestHandleOnboardV2:
         assert data.get("agent_id") is not None
 
     @pytest.mark.asyncio
-    async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis):
+    @pytest.mark.parametrize("verbose", [False, True])
+    @pytest.mark.parametrize("reactivated", [
+        True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived",
+        "cache_failure", "cold_failure", "paused", "later_pause", "deleted", "split_hold", "later_active",
+        "unchanged_snapshot", "waiting_input", "agent_only_pause", "waiting_token", "waiting_agent_pause",
+    ])
+    async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated, verbose):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
+        from src import agent_metadata_persistence as persistence
         from src.mcp_handlers.identity.handlers import handle_onboard_v2
 
         test_uuid = str(uuid.uuid4())
+        archived = SimpleNamespace(_registry_version=1, status="archived", archived_at="earlier", paused_at="resolved")
+        patch_onboard_deps.agent_metadata[test_uuid] = archived
+        patch_onboard_deps.load_metadata_async = AsyncMock()
+        monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
+        from src.db.mixins.identity import ArchivedPausePending
+
+        outcome = ArchivedPausePending(test_uuid) if reactivated == "held" else reactivated
+        if reactivated is True:
+            outcome = "active"
+        sync_failure = reactivated in ("cache_failure", "cold_failure")
+        unavailable = reactivated in ("rearchived", "deleted", "unchanged_snapshot")
+        split_pause = reactivated in ("agent_only_pause", "waiting_token", "waiting_agent_pause")
+        held = split_pause or reactivated in ("paused", "later_pause", "split_hold")
+        raced = reactivated is True or sync_failure or unavailable or held or reactivated in ("cold", "warm", "later_active", "waiting_input")
+        if raced:
+            if reactivated in ("cold", "cold_failure"):
+                patch_onboard_deps.agent_metadata.clear()
+            else:
+                archived.archived_at = None
+
+            async def commit(key):
+                if reactivated == "waiting_input":
+                    return "waiting_input"
+                if reactivated == "unchanged_snapshot":
+                    # The local writer never saw the intermediate lifecycle.
+                    # The invalidation alone must force a registry reread.
+                    persistence.mark_registry_change(key)
+                    return "active"
+                if reactivated == "cold_failure":
+                    return "active"
+                if split_pause or reactivated in ("paused", "later_active"):
+                    return "paused"
+                # A refresh read the original archive, then finished before
+                # the reactivation transaction returned to this handler.
+                patch_onboard_deps.agent_metadata[key] = SimpleNamespace(
+                    status="archived", archived_at="earlier", paused_at=None,
+                )
+                return "active"
+
+            row = SimpleNamespace(_registry_version=2, status="active", archived_at=None, paused_at=None)
+            if reactivated == "waiting_input":
+                row.status, row.response_completed = "waiting_input", True
+            elif reactivated == "rearchived":
+                row.status, row.archived_at = "archived", "later"
+            elif split_pause:
+                row.status = "active" if reactivated == "agent_only_pause" else "waiting_input"
+                if reactivated == "waiting_token":
+                    row.paused_at = "2026-12-31T22:00:00Z"
+                mock_db.read_authoritative_pause_binding.side_effect = RuntimeError("durable agent status copies disagree")
+            elif reactivated == "later_active":
+                mock_db.read_authoritative_pause_binding.return_value = {"status": "active", "pause_token": None}
+            elif held:
+                row.status = "active" if reactivated == "split_hold" else "paused"
+                row.paused_at = "2026-12-31T22:00:00Z"
+                row.lifecycle_events = [{"event": "paused", "timestamp": row.paused_at, "reason": "breaker"}]
+            elif reactivated in ("deleted", "unchanged_snapshot"):
+                row = None
+            lookup = AsyncMock(return_value=row)
+            if sync_failure:
+                lookup.side_effect = RuntimeError("private database failure")
+            monkeypatch.setattr(persistence, "_read_agent_metadata", lookup)
+            mock_db.reactivate_archived_agent = AsyncMock(side_effect=commit)
+        else:
+            mock_db.reactivate_archived_agent = AsyncMock(side_effect=[outcome])
         mock_redis.get.return_value = {
             "agent_id": test_uuid,
             "display_agent_id": "Claude_20260207",
@@ -4045,18 +4116,152 @@ class TestHandleOnboardV2:
             identity_id="i1", metadata={}, status="archived"
         )
         mock_db.get_agent_label.return_value = "ArchivedAgent"
-        mock_db.update_agent_fields.return_value = True
 
-        result = await handle_onboard_v2({"client_session_id": "onboard-archived", "resume": True})
+        result = await handle_onboard_v2({
+            "client_session_id": "onboard-archived", "resume": True, "verbose": verbose,
+        })
         data = parse_result(result)
 
+        mock_db.reactivate_archived_agent.assert_awaited_once_with(test_uuid)
+        if raced:
+            if sync_failure:
+                assert data["success"] and data["auto_resumed"]
+                assert data["previous_status"] == "archived"
+                assert "cache" in data["cache_sync_warning"].lower()
+                assert "private database failure" not in str(data)
+                assert test_uuid not in patch_onboard_deps.agent_metadata
+                # The next check-in can now fetch the committed active row.
+                from src.mcp_handlers.updates.phases import _hydrate_registered_agent
+                lookup.side_effect = None
+                ctx = SimpleNamespace(agent_uuid=test_uuid, mcp_server=patch_onboard_deps)
+                assert await _hydrate_registered_agent(ctx) is None
+                assert patch_onboard_deps.agent_metadata[test_uuid].status == "active"
+                return
+            if unavailable:
+                assert data["success"] is False
+                assert data["recovery"]["reason"] == "reactivation_superseded"
+                assert data["status"] == ("archived" if row else "deleted")
+                assert "committed" in data["error"] and "overtaken" in data["error"]
+                assert "Could not reactivate" not in data["error"]
+                assert not {"client_session_id", "continuity_token", "next_calls", "welcome"} & data.keys()
+                if row is None:
+                    assert test_uuid not in patch_onboard_deps.agent_metadata
+                else:
+                    assert patch_onboard_deps.agent_metadata[test_uuid] is row
+                return
+            if reactivated == "waiting_input":
+                assert data["success"] and data["status"] == "waiting_input"
+                assert not data["auto_resumed"] and "next_calls" not in data
+                assert "resume" in data["next_step"]
+                assert patch_onboard_deps.agent_metadata[test_uuid] is row
+                assert row.response_completed
+                return
+            if split_pause:
+                assert data["success"] and not data["auto_resumed"]
+                assert data["status"] == "paused"
+                assert "self_recovery" in data["next_step"]
+                assert "self_recovery" in data["recovery"]["action"]
+                assert "next_calls" not in data and "self_recovery" in data["welcome"]
+                if verbose:
+                    assert data["identity_context"]["identity_status"] == "paused"
+                return
+            if held or reactivated == "later_active":
+                assert data["success"] and data["auto_resumed"] is False
+                assert data["previous_status"] == "archived"
+                assert data["status"] == ("paused" if held else "active")
+                assert "next_calls" not in data
+                if verbose:
+                    assert data["identity_context"]["identity_status"] == data["status"]
+                for field in (("welcome", "welcome_message") if verbose else ("welcome",)):
+                    message = data[field].lower()
+                    assert data["status"] in message
+                    assert "reactivated" not in message
+                    if data["status"] == "paused":
+                        assert "self_recovery" in message
+                    if reactivated != "paused":
+                        assert "superseded" in message
+                assert bool(data.get("reactivation_superseded")) == (reactivated != "paused")
+                if reactivated != "paused":
+                    assert "superseded" in data["reactivation_note"]
+                assert patch_onboard_deps.agent_metadata[test_uuid] is row
+                if held:
+                    assert "self_recovery" in data["next_step"]
+                    assert "self_recovery" in data["recovery"]["action"]
+                    assert data["recovery"]["why"] == "breaker"
+                else:
+                    assert "recovery" not in data
+                return
+            archived = patch_onboard_deps.agent_metadata[test_uuid]
+            assert archived.status == "active"
+            lookup.assert_awaited_once_with(test_uuid)
+        elif reactivated is not True:
+            assert data["success"] is False
+            if reactivated == "held":
+                assert "docs/operations/archived-pause-recovery.md" in data["error"]
+                assert data["recovery"]["reason"] == "archived_pause_pending"
+            else:
+                assert "reactivate" in data["error"]
+            assert persistence.generation(test_uuid) == 0
+            assert (archived.status, archived.archived_at) == ("archived", "earlier")
+            return
         assert data["success"] is True
         assert data["is_new"] is False
         assert data.get("auto_resumed") is True
+        if verbose:
+            assert data["identity_context"]["identity_status"] == "reactivated"
+            assert any(call["tool"] == "process_agent_update" for call in data["next_calls"])
         assert data.get("previous_status") == "archived"
         assert "reactivated" in data.get("welcome", "").lower()
-        # Verify DB update was called
-        mock_db.update_agent_fields.assert_called_with(test_uuid, status="active")
+        assert archived.paused_at is None
+        assert persistence.generation(test_uuid) == 1
+        assert (archived.status, archived.archived_at) == ("active", None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["active", "waiting_input", "paused", "archived", "deleted", "missing"])
+    async def test_post_release_binding_decides_onboard_status(
+        self, patch_onboard_deps, mock_db, mock_redis, monkeypatch, status,
+    ):
+        from src import agent_metadata_persistence as persistence
+        from src.mcp_handlers.identity import handlers
+        from src.mcp_handlers.support.pause_ttl import WAITING_INPUT_GUIDANCE
+
+        key = str(uuid.uuid4())
+        mock_redis.get.return_value = {"agent_id": key, "display_agent_id": "ArchivedAgent"}
+        mock_db.get_identity.return_value = SimpleNamespace(identity_id="i1", metadata={}, status="archived")
+        mock_db.get_agent_label.return_value = "ArchivedAgent"
+        mock_db.reactivate_archived_agent = AsyncMock(return_value="paused")
+        # A release wins the registry reread, then the durable state changes again.
+        row = SimpleNamespace(_registry_version=2, status="waiting_input" if status == "active" else "active",
+                              archived_at=None, paused_at=None)
+        monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
+        monkeypatch.setattr(persistence, "_read_agent_metadata", AsyncMock(return_value=row))
+        patch_onboard_deps.load_metadata_async = AsyncMock()
+        if status == "missing":
+            mock_db.read_authoritative_pause_binding.side_effect = ValueError("no durable identity")
+        else:
+            mock_db.read_authoritative_pause_binding.return_value = {
+                "status": status, "pause_token": "new" if status == "paused" else None,
+            }
+        bind = AsyncMock()
+        monkeypatch.setattr(handlers, "_perform_session_bind", bind)
+        data = parse_result(await handlers.handle_onboard_v2({
+            "client_session_id": "onboard-archived", "resume": True,
+        }))
+        mock_db.read_authoritative_pause_binding.assert_awaited_once_with(key)
+        assert data["status"] == ("deleted" if status == "missing" else status)
+        assert patch_onboard_deps.agent_metadata.get(key) is not row
+        if status in ("archived", "deleted", "missing"):
+            assert not data["success"] and data["recovery"]["reason"] == "reactivation_superseded"
+            assert "client_session_id" not in data
+            bind.assert_not_awaited()
+            return
+        assert data["success"] and data["client_session_id"]
+        if status == "paused":
+            assert "self_recovery" in data["recovery"]["action"]
+        elif status == "waiting_input":
+            assert data["next_step"] == WAITING_INPUT_GUIDANCE
+        else:
+            assert "recovery" not in data and data["next_step"] != WAITING_INPUT_GUIDANCE
 
     @pytest.mark.asyncio
     async def test_archived_token_without_explicit_resume_returns_s1c_reject(

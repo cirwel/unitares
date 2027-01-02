@@ -259,7 +259,8 @@ class TestArchiveAgent:
 
             data = json.loads(result[0].text)
             assert data["success"] is True
-            assert meta.status == "archived"
+            mock_storage.archive_agent.assert_awaited_once()
+            assert data["lifecycle_status"] == "archived"
 
     @pytest.mark.asyncio
     async def test_archive_already_archived(self, mock_mcp_server):
@@ -365,7 +366,7 @@ class TestDeleteAgent:
 
             data = json.loads(result[0].text)
             assert data["success"] is True
-            assert meta.status == "deleted"
+            mock_storage.delete_agent.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_delete_not_found(self, mock_mcp_server):
@@ -408,10 +409,11 @@ class TestMarkResponseComplete:
 
     @pytest.mark.asyncio
     async def test_mark_complete_success(self, mock_mcp_server):
-        meta = make_agent_meta(status="active")
+        meta = make_agent_meta(_registry_version=1, status="active")
         mock_mcp_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_mcp_server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_mcp_server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
@@ -425,14 +427,15 @@ class TestMarkResponseComplete:
             assert data["success"] is True
             assert data["status"] == "waiting_input"
             assert "agent(action='resume')" in data["next_action"]
-            assert meta.status == "waiting_input"
+            assert mock_storage.transition_response_state.await_args.kwargs["transition"] == "complete"
 
     @pytest.mark.asyncio
     async def test_mark_complete_with_summary(self, mock_mcp_server):
-        meta = make_agent_meta(status="active")
+        meta = make_agent_meta(_registry_version=1, status="active")
         mock_mcp_server.agent_metadata = {"agent-1": meta}
 
         with patch_lifecycle_server(mock_mcp_server, require_registered=("agent-1", None)), \
+             patch("src.agent_metadata_persistence.agent_metadata", mock_mcp_server.agent_metadata), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
@@ -445,7 +448,7 @@ class TestMarkResponseComplete:
             data = json.loads(result[0].text)
             assert data["success"] is True
             # lifecycle event should have been called with summary
-            meta.add_lifecycle_event.assert_called_once()
+            assert mock_storage.transition_response_state.await_args.kwargs["lifecycle_event"]["reason"] == "Finished refactoring"
 
     @pytest.mark.asyncio
     async def test_mark_complete_requires_registration(self, mock_mcp_server):

@@ -273,8 +273,8 @@ async def _hydrate_registered_agent(ctx: UpdateContext) -> Optional[Sequence[Tex
     if not agent_uuid or agent_uuid in cache:
         return None
     try:
-        from src.agent_metadata_persistence import load_agent_metadata_from_postgres
-        meta = await load_agent_metadata_from_postgres(agent_uuid)
+        from src.agent_metadata_persistence import fill_registry
+        meta = await fill_registry(agent_uuid, cache=cache)
     except Exception as e:
         logger.warning(
             "[PROCESS_UPDATE] registry lookup failed for %s...: %s",
@@ -298,10 +298,6 @@ async def _hydrate_registered_agent(ctx: UpdateContext) -> Optional[Sequence[Tex
         return None
     if meta is None:
         return None
-    # setdefault: the bulk load may have landed while the read was in flight,
-    # and its entry is the complete one. If it lands later instead,
-    # load_metadata_async keeps entries added while it was reading.
-    cache.setdefault(agent_uuid, meta)
     logger.info(
         "[PROCESS_UPDATE] agent %s... registered in PG but not cached; "
         "hydrated one record",
@@ -455,6 +451,10 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
     registry_error = await _hydrate_registered_agent(ctx)
     if registry_error is not None:
         return registry_error
+
+    from ..support.agent_auth import local_write_refusal
+    if refusal := local_write_refusal(ctx.agent_uuid):
+        return [refusal]
 
     # Circuit breaker: paused / archived agents cannot update.
     # Pause TTL: stale pauses auto-expire via the shared helper, letting
@@ -1218,17 +1218,11 @@ async def _ensure_registered_agent(ctx: UpdateContext) -> Optional[Sequence[Text
             )
             pg_create_succeeded = True
             logger.debug(f"PostgreSQL: Created agent {ctx.agent_id}")
-            await ctx.loop.run_in_executor(
-                None,
-                lambda: mcp_server.get_or_create_metadata(
-                    ctx.agent_id,
-                    purpose=purpose_str,
-                    emit_lifecycle_created=created_agent,
-                )
-            )
-            ctx.meta = mcp_server.agent_metadata.get(ctx.agent_id)
-            if ctx.meta:
-                ctx.meta.api_key = ctx.api_key
+            from src.agent_metadata_persistence import fill_registry
+            ctx.meta = await fill_registry(ctx.agent_id, cache=mcp_server.agent_metadata)
+            if ctx.meta is None:
+                raise RuntimeError("Agent registration could not be confirmed")
+            ctx.meta.api_key = ctx.api_key
             # S8a Phase-2: stamp default class tag on the auto-create path so
             # process_agent_update-first agents land in the same class partition
             # as onboard-first agents. Without this, the day-7 audit found 72 of
@@ -1250,11 +1244,28 @@ async def _ensure_registered_agent(ctx: UpdateContext) -> Optional[Sequence[Text
                         f"[PROCESS_UPDATE] default-stamp failed (non-fatal): {stamp_err}"
                     )
         except Exception as e:
-            logger.warning(f"PostgreSQL create agent failed: {e}", exc_info=True)
-            ctx.meta = await ctx.loop.run_in_executor(
-                None,
-                lambda: mcp_server.get_or_create_metadata(ctx.agent_id, purpose=purpose_str)
-            )
+            logger.warning("Agent registration failed: %s", type(e).__name__)
+            # Once either insert has committed, synthesizing metadata could
+            # authorize a partial identity or overwrite its stored credential.
+            from src.agent_metadata_persistence import generation
+
+            def unavailable():
+                return [error_response(
+                    "Could not confirm agent registration. Retry when the registry is available.",
+                    error_code="REGISTRY_UNAVAILABLE",
+                    error_category="system_error",
+                )]
+
+            if generation(ctx.agent_id):
+                return unavailable()
+            try:
+                ctx.meta = await ctx.loop.run_in_executor(
+                    None,
+                    lambda: mcp_server.get_or_create_metadata(ctx.agent_id, purpose=purpose_str)
+                )
+            except ValueError:
+                # The registry may have changed while scheduling the fallback.
+                return unavailable()
             if pg_create_succeeded:
                 # PG already has the freshly-generated ctx.api_key — sync the
                 # fallback metadata to match instead of overwriting ctx with a
@@ -1272,7 +1283,8 @@ async def _ensure_registered_agent(ctx: UpdateContext) -> Optional[Sequence[Text
             if agent_record:
                 ctx.api_key = agent_record.api_key if agent_record.api_key else None
                 if ctx.agent_id not in mcp_server.agent_metadata:
-                    await ctx.loop.run_in_executor(None, mcp_server.get_or_create_metadata, ctx.agent_id)
+                    from src.agent_metadata_persistence import fill_registry
+                    await fill_registry(ctx.agent_id, cache=mcp_server.agent_metadata)
                 ctx.meta = mcp_server.agent_metadata.get(ctx.agent_id)
                 if ctx.meta and ctx.api_key:
                     ctx.meta.api_key = ctx.api_key

@@ -18,6 +18,8 @@ agent_storage.persist_runtime_state() so values survive force-reload.
 
 import asyncio
 import json
+from copy import deepcopy
+from functools import partial
 
 import pytest
 from tests.lifecycle_auth import operator_caller, no_operator, bound_caller
@@ -30,7 +32,7 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from tests.helpers import (
-    make_agent_meta,
+    make_agent_meta as make_meta,
     make_mock_server,
     make_monitor,
     patch_agent_storage,
@@ -39,6 +41,7 @@ from tests.helpers import (
 
 
 AGENT_ID = "agent-under-test"
+make_agent_meta = partial(make_meta, _registry_version=1)
 
 
 def _server_with_agent(meta):
@@ -57,33 +60,6 @@ class TestResumeAgentPersistsRuntimeState:
         with operator_caller():
             yield
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("repause_during", ["commit", "invalidation"])
-    async def test_resume_preserves_newer_in_process_pause(self, repause_during):
-        from src.mcp_handlers.lifecycle.helpers import _resume_with_persistence
-
-        meta = make_agent_meta(status="paused", paused_at="first")
-
-        async def finish_transition(*args, **kwargs):
-            if repause_during == "commit":
-                meta.paused_at = "newer"
-            return "paused"
-
-        async def invalidate(_agent_id):
-            if repause_during == "invalidation":
-                meta.status, meta.paused_at = "paused", "newer"
-
-        with patch_agent_storage() as storage, patch(
-            "src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", invalidate,
-        ):
-            storage.transition_response_state = finish_transition
-            previous, error = await _resume_with_persistence(
-                meta, agent_uuid=AGENT_ID, event_name="resumed", reason="test",
-                target=("resume_paused", "first"), error_response_id=AGENT_ID,
-                error_action="resume", storage_module=storage,
-            )
-        assert previous == "paused" and error is None
-        assert (meta.status, meta.paused_at) == ("paused", "newer")
 
     @pytest.mark.asyncio
     async def test_resume_persists_paused_at_and_lifecycle_event(self):
@@ -110,50 +86,7 @@ class TestResumeAgentPersistsRuntimeState:
 
 
 class TestMarkResponseCompletePersistsRuntimeState:
-    @pytest.mark.asyncio
-    async def test_resume_cannot_publish_ahead_of_an_earlier_completion(self):
-        from src.mcp_handlers.lifecycle.operations import handle_mark_response_complete, handle_resume_agent
 
-        meta = make_agent_meta(status="active")
-        server = _server_with_agent(meta)
-        committed, release = asyncio.Event(), asyncio.Event()
-        graph = AsyncMock()
-        graph.query.return_value = []
-
-        async def transition(agent_id, *, transition, **kwargs):
-            assert agent_id == AGENT_ID
-            if transition == "complete":
-                # The database has committed the wait, but its caller has not
-                # yet returned from the database connection context.
-                committed.set()
-                await release.wait()
-                return "active"
-            assert transition == "resume"
-            return "waiting_input"
-
-        with (
-            patch_agent_storage() as storage,
-            patch_lifecycle_server(server, require_registered=(AGENT_ID, None)),
-            patch("src.mcp_handlers.lifecycle.operations.resolve_agent_uuid", return_value=AGENT_ID),
-            patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True),
-            patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=graph)),
-            patch("src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", AsyncMock()),
-            patch("src.mcp_handlers.lifecycle.operations._invalidate_agent_cache", AsyncMock()),
-        ):
-            storage.transition_response_state = transition
-            async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-                completion = tasks.create_task(handle_mark_response_complete({"agent_id": AGENT_ID}))
-                await committed.wait()
-                # Start the resume before returning control to the completing task.
-                asyncio.get_running_loop().call_soon(release.set)
-                resumed = await handle_resume_agent({"agent_id": AGENT_ID})
-
-        assert json.loads(completion.result()[0].text)["success"]
-        assert json.loads(resumed[0].text)["previous_status"] == "waiting_input"
-        assert meta.status == "active" and meta.response_completed is False
-        assert [call.args[0] for call in meta.add_lifecycle_event.call_args_list] == [
-            "response_completed", "resumed",
-        ]
 
     @pytest.mark.asyncio
     async def test_mark_complete_persists_response_fields(self):
@@ -161,6 +94,7 @@ class TestMarkResponseCompletePersistsRuntimeState:
         server = _server_with_agent(meta)
 
         with patch_agent_storage() as storage, \
+             patch("src.agent_metadata_persistence.agent_metadata", server.agent_metadata), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", MagicMock(return_value=True)), \
              patch_lifecycle_server(server,
                                     require_registered=(AGENT_ID, None),
@@ -175,15 +109,21 @@ class TestMarkResponseCompletePersistsRuntimeState:
             kwargs = storage.transition_response_state.await_args.kwargs
             assert kwargs["transition"] == "complete"
             event = kwargs["lifecycle_event"]
-            assert event["timestamp"] == meta.last_response_at
+            assert datetime.fromisoformat(event["timestamp"]).tzinfo == timezone.utc
             assert event["event"] == "response_completed"
 
 
 class TestSelfRecoveryReviewPersistsRecoveryAttempt:
     @pytest.mark.asyncio
-    async def test_recovery_attempt_at_persisted_before_safety_checks(self):
+    @pytest.mark.parametrize("replace", [False, True])
+    async def test_recovery_attempt_at_persisted_before_safety_checks(self, replace):
         meta = make_agent_meta(status="paused", paused_at="2026-04-16T10:00:00+00:00")
         server = _server_with_agent(meta)
+
+        async def persist(*args, **kwargs):
+            if replace:
+                server.agent_metadata[AGENT_ID] = make_agent_meta(status="paused", paused_at=meta.paused_at)
+            return True
 
         with patch_agent_storage() as storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", MagicMock(return_value=True)), \
@@ -192,7 +132,7 @@ class TestSelfRecoveryReviewPersistsRecoveryAttempt:
                                     **{"src.mcp_handlers.lifecycle.operations.resolve_agent_uuid":
                                        MagicMock(return_value=AGENT_ID)}):
             storage.update_agent = AsyncMock(return_value=True)
-            storage.persist_runtime_state = AsyncMock(return_value=True)
+            storage.persist_runtime_state = AsyncMock(side_effect=persist)
 
             from src.mcp_handlers.lifecycle.operations import handle_self_recovery_review
             await handle_self_recovery_review({
@@ -206,13 +146,21 @@ class TestSelfRecoveryReviewPersistsRecoveryAttempt:
             first_call = storage.persist_runtime_state.await_args_list[0].kwargs
             assert first_call.get("recovery_attempt_at"), \
                 "recovery_attempt_at must be persisted BEFORE the safety-check gate"
+            from src.agent_metadata_persistence import local_hold
+            assert local_hold(AGENT_ID).attempt == first_call["recovery_attempt_at"]
 
 
 class TestQuickResumePersistsRecoveryAttempt:
     @pytest.mark.asyncio
-    async def test_recovery_attempt_at_persisted_before_safety_checks(self):
+    @pytest.mark.parametrize("replace", [False, True])
+    async def test_recovery_attempt_at_persisted_before_safety_checks(self, replace):
         meta = make_agent_meta(status="paused", paused_at="2026-04-16T10:00:00+00:00")
         server = _server_with_agent(meta)
+
+        async def persist(*args, **kwargs):
+            if replace:
+                server.agent_metadata[AGENT_ID] = make_agent_meta(status="paused", paused_at=meta.paused_at)
+            return True
 
         with patch_agent_storage() as storage, \
              patch("src.mcp_handlers.lifecycle.self_recovery.verify_agent_ownership",
@@ -222,7 +170,7 @@ class TestQuickResumePersistsRecoveryAttempt:
                                     **{"src.mcp_handlers.lifecycle.self_recovery.resolve_agent_uuid":
                                        MagicMock(return_value=AGENT_ID)}):
             storage.update_agent = AsyncMock(return_value=True)
-            storage.persist_runtime_state = AsyncMock(return_value=True)
+            storage.persist_runtime_state = AsyncMock(side_effect=persist)
 
             from src.mcp_handlers.lifecycle.self_recovery import handle_quick_resume
             await handle_quick_resume({"agent_id": AGENT_ID})
@@ -232,7 +180,8 @@ class TestQuickResumePersistsRecoveryAttempt:
             first_call = storage.persist_runtime_state.await_args_list[0].kwargs
             assert first_call.get("recovery_attempt_at"), \
                 "recovery_attempt_at must be persisted BEFORE the safety-check gate"
-            assert meta.recovery_attempt_at == first_call["recovery_attempt_at"]
+            from src.agent_metadata_persistence import local_hold
+            assert local_hold(AGENT_ID).attempt == first_call["recovery_attempt_at"]
 
 
 class TestOperatorResumePersistsRuntimeState:
@@ -278,10 +227,14 @@ class TestOperatorResumePersistsRuntimeState:
 
 class TestExecuteResolutionPersistsRuntimeState:
     @pytest.mark.asyncio
-    async def test_execute_resolution_persists_paused_at_and_lifecycle_event(self):
+    @pytest.mark.parametrize("replaced", [False, True])
+    async def test_execute_resolution_persists_paused_at_and_lifecycle_event(self, replaced):
         from src.dialectic_protocol import Resolution
+        from src import agent_metadata_persistence as persistence
 
         meta = make_agent_meta(status="paused", paused_at="2026-04-16T10:00:00+00:00")
+        meta.label = "cli-pytest-legacy"
+        meta.dialectic_conditions = [{"condition": "review correction"}]
 
         session = MagicMock()
         session.paused_agent_id = AGENT_ID
@@ -303,179 +256,77 @@ class TestExecuteResolutionPersistsRuntimeState:
         mock_server.agent_metadata = {AGENT_ID: meta}
         mock_server.load_metadata_async = AsyncMock(return_value=None)
 
+        async def update(agent_id, *, status, dialectic_conditions):
+            assert status == "active" and dialectic_conditions == meta.dialectic_conditions
+            if replaced:
+                mock_server.agent_metadata[agent_id] = make_agent_meta(
+                    status="paused", paused_at=meta.paused_at, loop_cooldown_until="old",
+                )
+            return True
+
         mock_storage = MagicMock()
-        mock_storage.update_agent = AsyncMock(return_value=True)
+        mock_storage.update_agent = update
         mock_storage.persist_runtime_state = AsyncMock(return_value=True)
 
         with patch("src.mcp_handlers.dialectic.resolution.mcp_server", mock_server), \
+             patch.object(persistence, "agent_metadata", mock_server.agent_metadata), \
              patch("src.agent_storage", mock_storage):
             from src.mcp_handlers.dialectic.resolution import execute_resolution
-            await execute_resolution(session, resolution)
+            result = await execute_resolution(session, resolution)
 
+        assert AGENT_ID not in mock_server.agent_metadata
+        assert result["new_status"] == "active"
+        assert mock_storage.notify_transition.call_args.kwargs["label"] == "cli-pytest-legacy"
         mock_storage.persist_runtime_state.assert_awaited_once()
         kwargs = mock_storage.persist_runtime_state.await_args.kwargs
         assert kwargs.get("paused_at") is None, \
             "execute_resolution must persist paused_at=None so it survives force-reload (P011)"
         event = kwargs.get("append_lifecycle_event")
         assert event and event.get("event") == "resumed"
+        assert datetime.fromisoformat(event["timestamp"]).tzinfo == timezone.utc
         assert "agreed root cause" in event.get("reason", "")
 
     @pytest.mark.asyncio
-    async def test_token_resume_publishes_exact_durable_condition_tail(self):
-        old_conditions = [
-            {"condition": f"old-{index}"} for index in range(20)
-        ]
-        new_conditions = [
-            {"condition": f"new-{index}"} for index in range(15)
-        ]
-        durable_conditions = old_conditions[-5:] + new_conditions
-        pause_token = "2026-04-16T10:00:00+00:00"
-        meta = make_agent_meta(status="paused", paused_at=pause_token)
-        meta.dialectic_conditions = list(old_conditions)
-        meta.add_lifecycle_event = MagicMock()
+    @pytest.mark.parametrize("failed", ["runtime", "unversioned", "exception", "status"])
+    async def test_legacy_resolution_stops_on_refused_write(self, monkeypatch, failed):
+        from src.mcp_handlers.dialectic import resolution as handler
 
-        session = MagicMock()
-        session.paused_agent_id = AGENT_ID
-        session.reviewer_agent_id = "independent-reviewer"
-        session.paused_agent_state = {}
-        session.discovery_id = None
-        session.session_id = "sess-durable-conditions"
+        meta = make_agent_meta(status="paused", paused_at="generation")
+        if failed == "unversioned":
+            meta._registry_version = 0
+        meta.dialectic_conditions = [{"condition": "original"}]
+        server = _server_with_agent(meta)
+        server.load_metadata_async = AsyncMock()
+        session = MagicMock(paused_agent_id=AGENT_ID, reviewer_agent_id="independent",
+                            paused_agent_state={}, discovery_id=None)
+        resolution = MagicMock(action="resume", conditions=["new"], root_cause="correction")
 
-        resolution = MagicMock()
-        resolution.action = "resume"
-        resolution.conditions = []
-        resolution.root_cause = "reviewed correction"
-        resolution.hash.return_value = "resolution-hash"
+        async def apply(*args):
+            meta.dialectic_conditions.append({"condition": "new"})
+            return {"status": "applied"}
 
-        mock_server = make_mock_server()
-        mock_server.agent_metadata = {AGENT_ID: meta}
-        mock_server.load_metadata_async = AsyncMock(return_value=None)
-
-        with patch(
-            "src.mcp_handlers.dialectic.resolution.mcp_server", mock_server
-        ), patch(
-            "src.agent_storage.resume_agent_if_pause_token",
-            new=AsyncMock(return_value={
-                "applied": True,
-                "pause_token": pause_token,
-                "dialectic_conditions": durable_conditions,
-            }),
-        ):
-            from src.mcp_handlers.dialectic.resolution import execute_resolution
-
-            result = await execute_resolution(
-                session,
-                resolution,
-                record_outcome=False,
-                expected_pause_token=pause_token,
-                enforce_pause_token=True,
-            )
-
-        assert result["success"] is True
-        assert meta.dialectic_conditions == durable_conditions
-        assert old_conditions[0] not in meta.dialectic_conditions
-        assert all(item in meta.dialectic_conditions for item in new_conditions)
-
-    @pytest.mark.asyncio
-    async def test_token_resume_clears_legacy_tokenless_paused_cache(self):
-        pause_token = "2026-04-16T10:00:00+00:00"
-        meta = make_agent_meta(status="paused", paused_at=None)
-        meta.add_lifecycle_event = MagicMock()
-
-        session = MagicMock()
-        session.paused_agent_id = AGENT_ID
-        session.reviewer_agent_id = "independent-reviewer"
-        session.paused_agent_state = {}
-        session.discovery_id = None
-        session.session_id = "sess-tokenless-cache"
-
-        resolution = MagicMock()
-        resolution.action = "resume"
-        resolution.conditions = []
-        resolution.root_cause = "reviewed correction"
-        resolution.hash.return_value = "resolution-hash"
-
-        mock_server = make_mock_server()
-        mock_server.agent_metadata = {AGENT_ID: meta}
-        mock_server.load_metadata_async = AsyncMock(return_value=None)
-
-        with patch(
-            "src.mcp_handlers.dialectic.resolution.mcp_server", mock_server
-        ), patch(
-            "src.agent_storage.resume_agent_if_pause_token",
-            new=AsyncMock(return_value={
-                "applied": True,
-                "pause_token": pause_token,
-                "dialectic_conditions": [],
-            }),
-        ):
-            from src.mcp_handlers.dialectic.resolution import execute_resolution
-
-            result = await execute_resolution(
-                session,
-                resolution,
-                record_outcome=False,
-                expected_pause_token=pause_token,
-                enforce_pause_token=True,
-            )
-
-        assert result["success"] is True
-        assert result["status_changed"] is True
-        assert meta.status == "active"
-        assert meta.paused_at is None
-        meta.add_lifecycle_event.assert_called_once_with(
-            "resumed", "Resumed via dialectic synthesis: reviewed correction"
-        )
-
-    @pytest.mark.asyncio
-    async def test_token_resume_preserves_newer_cached_pause_generation(self):
-        consumed_token = "2026-04-16T10:00:00+00:00"
-        newer_token = "2026-04-16T10:05:00+00:00"
-        meta = make_agent_meta(status="paused", paused_at=newer_token)
-        meta.add_lifecycle_event = MagicMock()
-
-        session = MagicMock()
-        session.paused_agent_id = AGENT_ID
-        session.reviewer_agent_id = "independent-reviewer"
-        session.paused_agent_state = {}
-        session.discovery_id = None
-        session.session_id = "sess-newer-cache-generation"
-
-        resolution = MagicMock()
-        resolution.action = "resume"
-        resolution.conditions = []
-        resolution.root_cause = "reviewed correction"
-        resolution.hash.return_value = "resolution-hash"
-
-        mock_server = make_mock_server()
-        mock_server.agent_metadata = {AGENT_ID: meta}
-        mock_server.load_metadata_async = AsyncMock(return_value=None)
-
-        with patch(
-            "src.mcp_handlers.dialectic.resolution.mcp_server", mock_server
-        ), patch(
-            "src.agent_storage.resume_agent_if_pause_token",
-            new=AsyncMock(return_value={
-                "applied": True,
-                "pause_token": consumed_token,
-                "dialectic_conditions": [],
-            }),
-        ):
-            from src.mcp_handlers.dialectic.resolution import execute_resolution
-
-            result = await execute_resolution(
-                session,
-                resolution,
-                record_outcome=False,
-                expected_pause_token=consumed_token,
-                enforce_pause_token=True,
-            )
-
-        assert result["success"] is True
-        assert result["status_changed"] is True
+        status = AsyncMock(return_value=failed != "status")
+        monkeypatch.setattr(handler, "mcp_server", server)
+        monkeypatch.setattr("src.agent_metadata_persistence.agent_metadata", server.agent_metadata)
+        monkeypatch.setattr(handler, "apply_condition", apply)
+        persist = AsyncMock(return_value=failed == "status")
+        if failed == "exception":
+            persist.side_effect = RuntimeError("storage unavailable")
+        monkeypatch.setattr("src.agent_storage.persist_runtime_state", persist)
+        monkeypatch.setattr("src.agent_storage.update_agent", status)
+        if failed == "exception":
+            with pytest.raises(RuntimeError, match="storage unavailable"):
+                await handler.execute_resolution(session, resolution, record_outcome=False)
+            assert meta.dialectic_conditions == [{"condition": "original"}]
+            return
+        result = await handler.execute_resolution(session, resolution, record_outcome=False)
+        assert result["success"] is result["status_changed"] is False
+        assert result["applied_conditions"] == [{"status": "applied"}]
+        assert status.await_count == int(failed == "status")
         assert meta.status == "paused"
-        assert meta.paused_at == newer_token
-        meta.add_lifecycle_event.assert_not_called()
+        assert meta.dialectic_conditions == [{"condition": "original"}]
+        assert (meta.status, meta.paused_at) == ("paused", "generation")
+
 
     @pytest.mark.asyncio
     async def test_token_resume_refusal_leaves_condition_cache_unchanged(self):
@@ -604,8 +455,7 @@ class TestLoaderHydratesRuntimeFields:
         }
 
         from src import agent_storage as storage_mod
-        with patch.object(storage_mod, "list_agents", AsyncMock(return_value=[agent])), \
-             patch("src.cache.get_metadata_cache", side_effect=Exception("no cache"), create=True):
+        with patch.object(storage_mod, "list_agents", AsyncMock(return_value=[agent])):
             result = await persistence._load_metadata_from_postgres_async()
 
         meta = result[AGENT_ID]
@@ -618,80 +468,15 @@ class TestLoaderHydratesRuntimeFields:
 class TestCircuitBreakerPersistsRuntimeState:
     """The pause actuator publishes status, token and event atomically."""
 
-    @pytest.mark.asyncio
-    async def test_pause_decision_persists_generation_and_lifecycle_event(self):
-        from src import agent_loop_detection as ald
-        from src import agent_storage
-
-        meta = make_agent_meta(status="active")
-        meta.recent_update_timestamps = []
-        meta.recent_decisions = []
-        meta.loop_cooldown_until = None
-        meta._pause_ttl_recovery_refusal = {
-            "pause_token": "older-pause",
-            "reason": "operator_reconciliation_required",
-        }
-        meta.add_recent_update = MagicMock()
-        meta.add_lifecycle_event = MagicMock()
-
-        monitor = make_monitor()
-        monitor.process_update = MagicMock(return_value={
-            "decision": {
-                "action": "pause",
-                "reason": "UNITARES high-risk verdict (risk_score=0.65)",
-            },
-            "metrics": {"coherence": 0.45, "risk_score": 0.65},
-        })
-
-        mock_db = MagicMock()
-        mock_db.increment_update_count = AsyncMock(return_value=42)
-
-        with patch.object(ald, "agent_metadata", {AGENT_ID: meta}), \
-             patch.object(ald, "monitors", {AGENT_ID: monitor}), \
-             patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
-             patch.object(ald, "detect_loop_pattern", return_value=(False, "")), \
-             patch("src.agent_lifecycle.get_or_create_monitor", return_value=monitor), \
-             patch.object(agent_storage, "get_db", return_value=mock_db), \
-             patch.object(agent_storage, "pause_agent_with_token",
-                          AsyncMock(return_value={
-                              "applied": True,
-                              "pause_token": "durable",
-                          })) as pause_mock, \
-             patch.object(ald, "save_monitor_state_async", AsyncMock()):
-            # Disable auto-recovery to avoid touching unrelated code paths
-            with patch.dict("os.environ", {
-                "UNITARES_AUTO_DIALECTIC_RECOVERY": "0",
-                "UNITARES_POLICY_ACTUATION": "enforce",
-            }):
-                result = await ald.process_update_authenticated_async(
-                    AGENT_ID, "test-key", {"task_type": "mixed"}
-                )
-
-        pause_mock.assert_awaited_once()
-        kwargs = pause_mock.await_args.kwargs
-        assert kwargs.get("pause_token")
-        event = kwargs.get("lifecycle_event")
-        assert event and event.get("event") == "paused"
-        assert "high-risk" in (event.get("reason") or ""), \
-            "lifecycle event reason must carry the decision reason"
-        assert event.get("actuation_id"), \
-            "persisted pause event must carry the runtime actuation id"
-        assert result["enforcement"]["actuation_id"] == event["actuation_id"]
-        assert result["enforcement"]["applied_at"] == kwargs["pause_token"]
-        assert result["enforcement"]["durable"] is True
-        assert "_pause_ttl_recovery_refusal" not in meta.__dict__
-        meta.add_lifecycle_event.assert_called_once_with(
-            "paused",
-            "UNITARES high-risk verdict (risk_score=0.65)",
-            actuation_id=event["actuation_id"],
-        )
 
     @pytest.mark.asyncio
-    async def test_pause_storage_failure_stays_local_and_skips_auto_recovery(self):
+    @pytest.mark.parametrize("replace", [False, True])
+    @pytest.mark.parametrize("outage", [None, "unversioned", "invalidated"])
+    async def test_pause_storage_failure_stays_local_and_skips_auto_recovery(self, replace, outage, monkeypatch):
         from src import agent_loop_detection as ald
-        from src import agent_storage
+        from src import agent_metadata_persistence as persistence, agent_storage
 
-        meta = make_agent_meta(status="active")
+        meta = make_meta(status="active") if outage == "unversioned" else make_agent_meta(status="active")
         meta.recent_update_timestamps = []
         meta.recent_decisions = []
         meta.loop_cooldown_until = None
@@ -706,7 +491,22 @@ class TestCircuitBreakerPersistsRuntimeState:
         mock_db.increment_update_count = AsyncMock(return_value=42)
         auto_recovery = AsyncMock()
 
-        with patch.object(ald, "agent_metadata", {AGENT_ID: meta}), \
+        cache = {AGENT_ID: meta}
+
+        read = AsyncMock(side_effect=ConnectionError("database unavailable"))
+        monkeypatch.setattr(persistence, "_read_agent_metadata", read)
+        if outage:
+            mock_db.increment_update_count.side_effect = ConnectionError("database unavailable")
+
+        async def fail_pause(*args, **kwargs):
+            if replace:
+                cache[AGENT_ID] = make_agent_meta(loop_cooldown_until=None)
+            if outage == "invalidated":
+                persistence.mark_registry_change(AGENT_ID)
+            raise RuntimeError("database unavailable")
+
+        with patch.object(ald, "agent_metadata", cache), \
+             patch("src.agent_metadata_persistence.agent_metadata", cache), \
              patch.object(ald, "monitors", {AGENT_ID: monitor}), \
              patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
              patch.object(ald, "detect_loop_pattern", return_value=(False, "")), \
@@ -715,7 +515,7 @@ class TestCircuitBreakerPersistsRuntimeState:
              patch.object(
                  agent_storage,
                  "pause_agent_with_token",
-                 AsyncMock(side_effect=RuntimeError("database unavailable")),
+                 AsyncMock(side_effect=fail_pause),
              ), \
              patch.object(ald, "_auto_initiate_dialectic_recovery", auto_recovery), \
              patch.object(ald, "save_monitor_state_async", AsyncMock()):
@@ -727,66 +527,18 @@ class TestCircuitBreakerPersistsRuntimeState:
                     AGENT_ID, "test-key", {"task_type": "mixed"}
                 )
 
-        assert meta.status == "paused"
-        assert meta.paused_at
+        read.assert_not_awaited()
+        if replace:
+            assert meta.status == "active"
+        meta = cache[AGENT_ID]
+        assert meta.status == "active"
+        assert persistence.local_hold(AGENT_ID).pause
         assert result["enforcement"]["durable"] is False
         assert result["enforcement"]["effect"] == "in_memory_pause_only"
         assert result["enforcement"]["persistence_error"] == "RuntimeError"
         assert result["auto_recovery_initiated"] is False
         auto_recovery.assert_not_awaited()
 
-    @pytest.mark.asyncio
-    async def test_existing_durable_pause_generation_is_reused(self):
-        from src import agent_loop_detection as ald
-        from src import agent_storage
-
-        meta = make_agent_meta(status="active")
-        meta.recent_update_timestamps = []
-        meta.recent_decisions = []
-        meta.loop_cooldown_until = None
-        meta.add_recent_update = MagicMock()
-        meta.add_lifecycle_event = MagicMock()
-        monitor = make_monitor()
-        monitor.process_update = MagicMock(return_value={
-            "decision": {"action": "pause", "reason": "high risk"},
-            "metrics": {"coherence": 0.45, "risk_score": 0.65},
-        })
-        mock_db = MagicMock()
-        mock_db.increment_update_count = AsyncMock(return_value=42)
-
-        with patch.object(ald, "agent_metadata", {AGENT_ID: meta}), \
-             patch.object(ald, "monitors", {AGENT_ID: monitor}), \
-             patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
-             patch.object(ald, "detect_loop_pattern", return_value=(False, "")), \
-             patch("src.agent_lifecycle.get_or_create_monitor", return_value=monitor), \
-             patch.object(agent_storage, "get_db", return_value=mock_db), \
-             patch.object(
-                 agent_storage,
-                 "pause_agent_with_token",
-                 AsyncMock(return_value={
-                     "applied": False,
-                     "reason": "already_paused_different_generation",
-                     "current_pause_token": "pause-existing",
-                 }),
-             ), \
-             patch.object(ald, "save_monitor_state_async", AsyncMock()):
-            with patch.dict("os.environ", {
-                "UNITARES_AUTO_DIALECTIC_RECOVERY": "0",
-                "UNITARES_POLICY_ACTUATION": "enforce",
-            }):
-                result = await ald.process_update_authenticated_async(
-                    AGENT_ID, "test-key", {"task_type": "mixed"}
-                )
-
-        assert meta.status == "paused"
-        assert meta.paused_at == "pause-existing"
-        assert result["enforcement"]["durable"] is True
-        assert result["enforcement"]["reused_pause_generation"] is True
-        assert (
-            result["enforcement"]["effect"]
-            == "durable_pause_generation_already_present"
-        )
-        meta.add_lifecycle_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_safety_net_resume_persists_paused_at_clear_and_event(self):
@@ -804,6 +556,7 @@ class TestCircuitBreakerPersistsRuntimeState:
         monitor = make_monitor(coherence=0.55, mean_risk=0.40)
 
         with patch.object(ald, "agent_metadata", {AGENT_ID: meta}), \
+             patch("src.agent_metadata_persistence.agent_metadata", ald.agent_metadata), \
              patch.object(ald, "monitors", {AGENT_ID: monitor}), \
              patch.object(
                  agent_storage,
@@ -821,17 +574,15 @@ class TestCircuitBreakerPersistsRuntimeState:
              ) as persist_mock:
             await ald._safety_net_resume(AGENT_ID, reason="dialectic-failed")
 
-        assert meta.status == "active"
+        assert meta.status == "paused"
         resume_mock.assert_awaited_once()
         kwargs = resume_mock.await_args.kwargs
         assert kwargs["expected_pause_token"] == pause_token
         assert kwargs["dialectic_condition_additions"] == []
         assert kwargs["lifecycle_event"]["event"] == "safety_net_resumed"
+        assert datetime.fromisoformat(kwargs["lifecycle_event"]["timestamp"]).tzinfo == timezone.utc
         persist_mock.assert_not_awaited()
-        meta.add_lifecycle_event.assert_called_once_with(
-            "safety_net_resumed",
-            kwargs["lifecycle_event"]["reason"],
-        )
+        meta.add_lifecycle_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_safety_net_resume_refusal_leaves_pause_untouched(self):

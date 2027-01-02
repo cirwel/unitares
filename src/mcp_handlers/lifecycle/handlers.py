@@ -15,7 +15,7 @@ work with ``from .handlers import handle_X`` unchanged.
 """
 
 # Shared helpers (importable for backward compat and tests that patch them)
-from .helpers import _invalidate_agent_cache, _is_test_agent
+from .helpers import _is_test_agent
 
 # --- Re-export: query handlers ---
 from .query import handle_list_agents, handle_get_agent_metadata

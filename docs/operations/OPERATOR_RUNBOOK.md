@@ -134,7 +134,7 @@ kept distinct.
 
 UUID is an identity anchor, not sufficient proof that the current execution context owns that identity. The `identity()` response includes:
 
-- `identity_status` (`created`, `resumed`, or `reactivated`)
+- `identity_status` normally reports `created`, `resumed`, or `reactivated`. For an archived identity, `start_session(resume=true)` can also report `paused` or `waiting_input`, or `active` if a later transition superseded reactivation. Follow the returned `next_step` when `auto_resumed=false`. See [archived pause recovery](archived-pause-recovery.md).
 - `bound_identity` (`uuid`, `agent_id`, `display_name`)
 - `session_resolution_source` (for diagnosing unexpected forks)
 

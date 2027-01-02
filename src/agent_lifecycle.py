@@ -13,7 +13,7 @@ from datetime import datetime
 from src.logging_utils import get_logger
 from src.agent_metadata_model import AgentMetadata, agent_metadata
 from src.agent_monitor_state import monitors, load_monitor_state
-from src.agent_metadata_persistence import get_or_create_metadata
+from src.agent_metadata_persistence import generation, get_or_create_metadata
 from src.governance_monitor import UNITARESMonitor
 
 logger = get_logger(__name__)
@@ -24,16 +24,20 @@ def get_or_create_monitor(agent_id: str) -> UNITARESMonitor:
 
     Sync by design — async-cascading would force ~28 callers (background tasks,
     CLI, sync handler internals) to become async. When the file snapshot is
-    missing but metadata indicates prior activity (`total_updates > 0`), the
+    missing and prior activity is positive or unknown, the
     monitor is marked `_needs_hydration=True`; async handlers drain that mark
     via `ensure_hydrated(monitor, agent_id)` at their entry point. Sync callers
     skip hydration and see the same seed-default behavior they always have.
     """
-    meta = get_or_create_metadata(agent_id)
+    meta = agent_metadata.get(agent_id)
+    if meta is None and not generation(agent_id):
+        # Preserve synchronous initialization for first use. A placeholder
+        # created now cannot tell us whether there is already a state history.
+        get_or_create_metadata(agent_id)
 
     if agent_id not in monitors:
         monitor = UNITARESMonitor(agent_id)
-        prior_activity = int(getattr(meta, "total_updates", 0) or 0) > 0
+        prior_activity = meta is None or int(getattr(meta, "total_updates", 0) or 0) > 0
 
         # The stated-confidence history (display only) is restored from the
         # latest durable row by ensure_hydrated, on either branch below.
@@ -53,9 +57,7 @@ def get_or_create_monitor(agent_id: str) -> UNITARESMonitor:
             monitor._cold_start_confirmation_lineage_status = "restored_snapshot"
             logger.info(f"Loaded persisted state for {agent_id} ({len(persisted_state.V_history)} history entries)")
         else:
-            # File snapshot missing. Mark for DB hydration only if metadata says
-            # we've seen prior activity — fresh-onboard agents stay update_count=0
-            # so downstream "no measured trajectory" guards still trigger.
+            # Only a known zero-update identity can skip database hydration.
             # Lineage is recorded via meta.parent_agent_id but never transplants
             # state; design note: `git show ce8879dc3^:docs/specs/2026-04-16-sever-fingerprint-eisv-inheritance-design.md`
             # (removed from the public tree in ce8879dc3)

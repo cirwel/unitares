@@ -26,6 +26,7 @@ class IdentityRecord:
     disabled_at: Optional[datetime] = None
     last_activity_at: Optional[datetime] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    registry_version: int = 0
 
 
 @dataclass

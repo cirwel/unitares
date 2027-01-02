@@ -150,14 +150,13 @@ async def test_bulk_load_keeps_entries_added_while_it_was_reading(monkeypatch):
     monkeypatch.setattr(model, "_metadata_loaded", False)
     saved = dict(cache)
     cache.clear()
-    stale, hydrated, fresh = object(), object(), object()
+    stale, hydrated, fresh = object(), object(), SimpleNamespace(status="active")
     cache["gone-before-load"] = stale
 
     async def _snapshot():
         cache["hydrated-mid-load"] = hydrated
-        return {"in-snapshot": fresh}
+        return {"in-snapshot": fresh, "gone-before-load": SimpleNamespace(status="deleted")}
     monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", _snapshot)
-    monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
     try:
         await persistence.load_metadata_async(force=True)
         assert dict(cache) == {"in-snapshot": fresh, "hydrated-mid-load": hydrated}
@@ -189,8 +188,8 @@ async def test_deleted_identity_is_not_registered(monkeypatch):
     _registry(monkeypatch, _record(status="deleted"))
     ctx = _cold_ctx()
 
-    assert await resolve_identity_and_guards(ctx) is None
-    assert ctx.is_new_agent is True
+    assert parse_result(await resolve_identity_and_guards(ctx))["error_code"] == "AGENT_DELETED"
+    assert AGENT_UUID not in ctx.mcp_server.agent_metadata
 
 
 @pytest.mark.asyncio
@@ -230,7 +229,7 @@ async def test_bulk_load_landing_mid_lookup_keeps_its_entry(monkeypatch):
     _patch_context(monkeypatch)
     ctx = _cold_ctx()
     ctx.agent_uuid = AGENT_UUID
-    bulk = SimpleNamespace(status="active", paused_at=None, label="resident", tags=[])
+    bulk = SimpleNamespace(status="active", paused_at=None, label="resident", tags=[], _registry_version=9)
 
     async def _get_agent(agent_id):
         ctx.mcp_server.agent_metadata[agent_id] = bulk

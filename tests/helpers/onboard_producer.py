@@ -133,7 +133,6 @@ async def mint(
          patch("src.mcp_handlers.identity.resolution.get_db", return_value=db), \
          patch("src.mcp_handlers.identity.persistence.get_db", return_value=db), \
          patch("src.cache.redis_client.get_redis", new=_get_raw_redis), \
-         patch("src.cache.metadata_cache.get_redis", new=_get_raw_redis), \
          patch("src.mcp_handlers.context.get_mcp_session_id", return_value=None), \
          patch("src.mcp_handlers.context.get_context_session_key",
                return_value="203.0.113.7:ua-0f3e"), \
@@ -144,7 +143,7 @@ async def mint(
          patch("asyncio.create_task", side_effect=_discard_task), \
          patch("src.mcp_handlers.shared.get_mcp_server", return_value=server), \
          patch("src.mcp_handlers.identity.shared._register_uuid_prefix"), \
-         patch("src.agent_storage.update_agent", AsyncMock(return_value=True)):
+         patch("src.agent_storage.get_db", return_value=db):
         result = await handlers.handle_onboard_v2(dict(resolved))
     return json.loads(result[0].text)
 

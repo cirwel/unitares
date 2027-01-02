@@ -301,11 +301,18 @@ def _compact_enforcement(value: Any) -> Optional[dict]:
             "mode",
             "basis",
             "actuation_id",
+            "auto_recovery_initiated",
+            "auto_recovery_note",
             "applied_at",
             "failure",
             "error",
         ),
     )
+    if "lifecycle_status" in value:
+        result["lifecycle_status"] = value["lifecycle_status"]
+        result["effective_action"] = value.get("effective_action")
+    if value.get("failure") == "pause_generation_unconfirmed" and value.get("note"):
+        result["note"] = value["note"]
     result["_detail_level"] = "summary"
     result["_full_available"] = "Use response_mode='full' for complete enforcement diagnostics."
     return result
@@ -607,6 +614,7 @@ def format_response(
             response_data["held_axes"] = held
         return response_data
 
+    enforcement = response_data.get("enforcement")
     # MIRROR MODE: Actionable self-awareness signals
     if response_mode == "mirror":
         response_data = _format_mirror(response_data, saved_trust_tier, meta=meta)
@@ -629,6 +637,16 @@ def format_response(
     elif response_mode == "receipt":
         response_data = _format_compact(response_data, False, saved_trust_tier)
         response_data["_mode"] = "receipt"
+
+    if isinstance(enforcement, dict) and enforcement.get("lifecycle_status"):
+        # Minimal normally omits enforcement. Preserve an intervening state
+        # so even that mode can distinguish a terminal stop from a live pause.
+        if response_mode == "minimal":
+            response_data["enforcement"] = _compact_enforcement(enforcement)
+        if enforcement["lifecycle_status"] != "paused" and enforcement.get("note"):
+            for container in (response_data, response_data.get("metrics")):
+                if isinstance(container, dict) and isinstance(container.get("verdict"), dict):
+                    container["verdict"]["next_action"] = enforcement["note"]
 
     # Filtered check-in responses still expose bare E/I/S/V values. Keep one
     # compact in-band contract so schema-only clients can interpret every

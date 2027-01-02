@@ -274,6 +274,7 @@ def build_identity_signature_payload(
     client_hint: Optional[str] = None,
     model_type: Optional[str] = None,
     proof_origin: Optional[str] = None,
+    was_archived: bool = False,
 ) -> Dict[str, Any]:
     """Build the shared caller ``agent_signature`` identity envelope.
 
@@ -309,6 +310,7 @@ def build_identity_signature_payload(
             session_resolution_source=session_resolution_source,
             identity_status=identity_status,
             identity_resolution_outcome=identity_resolution_outcome,
+            was_archived=was_archived,
             client_hint=client_hint,
             model_type=model_type,
             proof_origin=proof_origin,
@@ -371,6 +373,7 @@ def build_identity_signature_payload(
 _ROUTINE_CONTINUITY_CLAIMS = frozenset({
     "resumed_by_explicit_session",
     "resumed_by_continuity_token",
+    "resumed_archived_identity_reactivated",
     "fresh_uuid_minted_by_force_new",
     "fresh_uuid_minted",
 })
@@ -385,9 +388,9 @@ def _signature_is_routine(
     A caller-proven strong binding is the expected state. A weak, medium or
     server-inferred binding is not, and a rejected runtime-provenance value
     (#1872) is diagnostic, so either keeps the full record. So does a
-    continuity_claim outside the explicit-session, continuity-token and fresh-
-    mint allowlist. The production signature caller currently supplies neither
-    identity status nor resolution outcome, so its claims describe the binding
+    continuity_claim outside the explicit-session, continuity-token, archive
+    reactivation and fresh-mint allowlist. The production signature caller
+    supplies neither identity status nor resolution outcome, so its claims describe the binding
     source; the broader check remains fail-closed for callers that do supply
     those fields.
     """
@@ -415,6 +418,8 @@ def build_onboard_response_data(
     force_new: bool,
     client_hint: str,
     was_archived: bool,
+    restored_status: str = "active",
+    reactivation_superseded: bool = False,
     trajectory_result: Optional[dict],
     parent_agent_id: Optional[str],
     thread_context: Optional[dict],
@@ -448,12 +453,16 @@ def build_onboard_response_data(
       `verbose` extras. Use this when the caller just needs "who am I and is
       my binding trustworthy" without the full self-description.
     """
-    identity_status = "created" if is_new else ("reactivated" if was_archived else "resumed")
+    auto_resumed = was_archived and not reactivation_superseded and restored_status == "active"
+    identity_status = "created" if is_new else "resumed"
+    if was_archived:
+        identity_status = "reactivated" if auto_resumed else restored_status
     identity_context = build_identity_response_context(
         agent_uuid=agent_uuid,
         agent_id=response_agent_id,
         display_name=agent_label,
         session_resolution_source=continuity_source,
+        was_archived=was_archived,
         identity_status=identity_status,
         identity_resolution_outcome=identity_resolution_outcome,
         client_hint=client_hint,
@@ -528,7 +537,18 @@ def build_onboard_response_data(
     }
 
     friendly_name = agent_label or response_agent_id
-    if thread_context:
+    if was_archived and not auto_resumed:
+        if reactivation_superseded:
+            welcome_message = (
+                f"A later lifecycle change superseded the reactivation of '{friendly_name}'. "
+                f"The identity is now {restored_status}."
+            )
+        else:
+            welcome_message = f"Restored '{friendly_name}' from archive. The identity is still {restored_status}."
+        if restored_status == "paused":
+            welcome_message += " Call self_recovery(action='check') to check recovery eligibility."
+        welcome = f"{welcome_message} Session: `{stable_session_id}`."
+    elif thread_context:
         if thread_context["is_root"]:
             welcome = (
                 f"Your session ID is `{stable_session_id}`. "
@@ -611,7 +631,7 @@ def build_onboard_response_data(
         if thread_context:
             minimal["thread_context"] = thread_context
         if was_archived:
-            minimal["auto_resumed"] = True
+            minimal["auto_resumed"] = auto_resumed
             minimal["previous_status"] = "archived"
         trajectory_block = _build_trajectory_block(trajectory_result)
         if trajectory_block is not None:
@@ -671,8 +691,9 @@ def build_onboard_response_data(
             "resolution_source": continuity_source,
             "token_support": continuity_support,
         }
-        result["next_calls_ref"] = "unitares://skill#workflow"
-        result["next_calls"] = next_calls
+        if not was_archived or auto_resumed:
+            result["next_calls_ref"] = "unitares://skill#workflow"
+            result["next_calls"] = next_calls
         if system_activity is not None:
             result["system_activity"] = system_activity
         result["skill_resource"] = {
@@ -708,7 +729,7 @@ def build_onboard_response_data(
         }
 
     if was_archived:
-        result["auto_resumed"] = True
+        result["auto_resumed"] = auto_resumed
         result["previous_status"] = "archived"
 
     trajectory_block = _build_trajectory_block(trajectory_result)
@@ -752,6 +773,7 @@ def build_identity_response_context(
     runtime_provenance: Optional[Mapping[str, Any]] = None,
     proof_origin: Optional[str] = None,
     provenance_detail: bool = True,
+    was_archived: bool = False,
 ) -> Dict[str, Any]:
     """Build S22 response annotation for identity/onboard payloads.
 
@@ -781,6 +803,7 @@ def build_identity_response_context(
     identity_assurance = _identity_assurance_from_source(source_key, proof_origin)
     continuity_claim = _continuity_claim(
         source_key,
+        was_archived=was_archived,
         identity_status=identity_status,
         identity_resolution_outcome=identity_resolution_outcome,
     )
@@ -1041,6 +1064,7 @@ def _continuity_claim(
     *,
     identity_status: Optional[str],
     identity_resolution_outcome: Optional[str],
+    was_archived: bool = False,
 ) -> str:
     outcome = _normalize_source(identity_resolution_outcome)
     status = _normalize_source(identity_status)
@@ -1064,7 +1088,7 @@ def _continuity_claim(
         return "resumed_by_transport_session"
     if source_key == "pinned_onboard_session":
         return "resumed_by_recent_onboard_pin"
-    if status == "reactivated":
+    if status == "reactivated" or was_archived:
         return "resumed_archived_identity_reactivated"
     if status == "resumed":
         return "resumed_source_unknown"

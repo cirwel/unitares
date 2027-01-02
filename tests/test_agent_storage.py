@@ -83,6 +83,7 @@ def _mock_db(**overrides) -> MagicMock:
     db.upsert_agent = AsyncMock()
     db.upsert_identity = AsyncMock()
     db.update_agent_fields = AsyncMock()
+    db.archive_agent = AsyncMock(return_value=True)
     db.update_identity_metadata = AsyncMock()
     db.update_identity_status = AsyncMock()
     db.list_identities = AsyncMock(return_value=overrides.get("list_identities", []))
@@ -130,6 +131,8 @@ def _mock_transactional_db(*, row, execute_results=()):
     acquire = _AsyncContext(conn)
     db.acquire = MagicMock(return_value=acquire)
     for method_name in (
+        "archive_agent",
+        "reactivate_archived_agent",
         "pause_agent_with_token",
         "resume_agent_if_pause_token",
         "expire_pause_if_token",
@@ -192,6 +195,23 @@ class TestEnsureDbReady:
 # ---------------------------------------------------------------------------
 
 class TestGetAgent:
+
+    @pytest.mark.asyncio
+    async def test_archive_evidence_is_identical_on_single_and_paged_reads(self):
+        from src import agent_storage, agent_metadata_persistence as persistence
+
+        identity = _make_identity(status="archived")
+        identity.disabled_at = datetime.now(timezone.utc)
+        identity.registry_version = 71
+        db = _mock_db(get_identity=identity, list_identities=[identity])
+        with patch("src.agent_storage.get_db", return_value=db):
+            single = await agent_storage.get_agent(identity.agent_id)
+            paged, = await agent_storage.list_agents(include_archived=True)
+        for record in (single, paged):
+            meta = persistence._metadata_from_agent_record(record, "now")
+            assert meta.archived_at == identity.disabled_at.isoformat()
+            assert meta._registry_version == 71
+            assert "_registry_version" not in meta.to_dict()
 
     @pytest.mark.asyncio
     async def test_returns_none_when_not_found(self):
@@ -405,6 +425,137 @@ class TestGetOrCreateAgent:
 # ---------------------------------------------------------------------------
 
 class TestUpdateAgent:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["update_agent_fields", "update_identity_metadata", "update_identity_status"])
+    async def test_refused_write_never_mirrors_status(self, failure):
+        from src.agent_storage import update_agent
+        db = _mock_db()
+        getattr(db, failure).return_value = False
+        with patch("src.agent_storage.get_db", return_value=db), patch(
+            "src.agent_metadata_persistence.evict"
+        ) as mirror:
+            assert await update_agent("agent-1", status="active") is False
+        assert mirror.call_count == ["update_agent_fields", "update_identity_metadata", "update_identity_status"].index(failure)
+        if failure != "update_identity_status":
+            db.update_identity_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("results", [(), ("UPDATE 0",), ("UPDATE 1", "UPDATE 0"), ("UPDATE 1", "UPDATE 1")])
+    async def test_reactivation_requires_both_writes(self, results):
+        db, conn, transaction = _mock_transactional_db(
+            row={"agent_status": "archived", "identity_status": "archived"} if results else None, execute_results=results,
+        )
+        if "UPDATE 0" in results:
+            with pytest.raises(RuntimeError):
+                await db.reactivate_archived_agent("agent-1")
+            assert transaction.exit_exc_type is RuntimeError
+        else:
+            assert await db.reactivate_archived_agent("agent-1") == ("active" if results else None)
+            assert transaction.exit_exc_type is None
+        query = conn.fetchrow.await_args.args[0]
+        assert "FOR UPDATE OF a, i" in query
+        assert "i.status = 'archived'" in query
+        assert "paused_at" in query
+        assert conn.execute.await_count == len(results)
+        if len(results) == 2:
+            assert "archived_at = NULL" in conn.execute.await_args_list[0].args[0]
+            assert "disabled_at = NULL" in conn.execute.await_args_list[1].args[0]
+
+    @pytest.mark.asyncio
+    async def test_reactivation_accepts_archived_identity_with_active_agent(self):
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": "active", "identity_status": "archived"}, execute_results=("UPDATE 1", "UPDATE 1"),
+        )
+        assert await db.reactivate_archived_agent("agent-1")
+        # The SELECT and the guarded write must both allow a partial archive.
+        assert "a.status IN ('archived', 'active'," in conn.fetchrow.await_args.args[0]
+        assert "status = $2" in conn.execute.await_args_list[0].args[0]
+        assert conn.execute.await_args_list[0].args[2] == "active"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status", "token", "expected"), [
+        ("active", None, "active"), ("active", "hold", "paused"),
+        ("paused", "hold", "paused"), ("waiting_input", None, "waiting_input"),
+    ])
+    async def test_racing_reactivation_is_read_only_after_success(self, status, token, expected):
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": status, "identity_status": status, "pause_token": token},
+        )
+        assert await db.reactivate_archived_agent("agent-1") == expected
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["waiting_input", "paused"])
+    async def test_partial_archive_has_a_recovery_path(self, status):
+        from src.db.mixins.identity import ArchivedPausePending
+
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": status, "identity_status": "archived", "pause_token": None},
+            execute_results=("UPDATE 1", "UPDATE 1"),
+        )
+        if status == "paused":
+            with pytest.raises(ArchivedPausePending):
+                await db.reactivate_archived_agent("agent-1")
+            conn.execute.assert_not_awaited()
+        else:
+            assert await db.reactivate_archived_agent("agent-1")
+            assert "response_completed" in conn.execute.await_args_list[1].args[0]
+        assert f"'{status}'" in conn.fetchrow.await_args.args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("release", [
+        "resumed", "pause_auto_expired", "safety_net_resumed", "pause_metadata_reconciled",
+    ])
+    async def test_reactivation_repairs_resolved_pause(self, release):
+        token = "2026-01-01T00:00:00Z"
+        events = [
+            {"event": "paused", "timestamp": token},
+            {"event": release, "timestamp": "2026-01-01T00:01:00Z"},
+        ]
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": "archived", "identity_status": "archived",
+                 "pause_token": None if release == "pause_metadata_reconciled" else token,
+                 "events": json.dumps(events)},
+            execute_results=("UPDATE 1", "UPDATE 1"),
+        )
+        assert await db.reactivate_archived_agent("agent-1") == "active"
+        assert "lifecycle_events" in conn.fetchrow.await_args.args[0]
+        assert "metadata - 'paused_at'" in conn.execute.await_args_list[1].args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("events", [
+        [],
+        [{"event": "resumed"}],
+        [{"event": "paused", "timestamp": "old"}, {"event": "resumed"}],
+        [{"event": "paused", "timestamp": "held"}, "incomplete"],
+        [{"event": "paused", "timestamp": "held"}, {"event": "resumed"},
+         {"event": "paused", "timestamp": "newer"}],
+        [{"event": "paused", "timestamp": "held"}, {"event": "pause_auto_expired", "pause_token": "old"}],
+    ])
+    async def test_reactivation_reports_archived_pause_without_writing(self, events):
+        from src.db.mixins.identity import ArchivedPausePending
+
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": "archived", "identity_status": "archived", "pause_token": "held", "events": events},
+        )
+        with pytest.raises(ArchivedPausePending):
+            await db.reactivate_archived_agent("agent-1")
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("token", [None, "", "different"])
+    async def test_reactivation_refuses_unmatched_pause_history(self, token):
+        from src.db.mixins.identity import ArchivedPausePending
+
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": "archived", "identity_status": "archived", "pause_token": token,
+                 "events": [{"event": "paused", "timestamp": "original"}]},
+            execute_results=("UPDATE 1", "UPDATE 1"),
+        )
+        with pytest.raises(ArchivedPausePending):
+            await db.reactivate_archived_agent("agent-1")
+        conn.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_updates_metadata_and_status(self):
@@ -780,11 +931,12 @@ class TestReadAuthoritativePauseBinding:
 class TestResumeAgentIfPauseToken:
 
     @pytest.mark.asyncio
-    async def test_exact_token_merges_locked_conditions_and_updates_both_statuses(self):
+    @pytest.mark.parametrize("event", ["dialectic_resumed", "safety_net_resumed"])
+    async def test_exact_token_merges_locked_conditions_and_updates_both_statuses(self, event):
         existing_condition = {"condition": "preserve durable condition"}
         added_condition = {"condition": "add reviewer condition"}
         old_event = {"event": "paused"}
-        resume_event = {"event": "dialectic_resumed"}
+        resume_event = {"event": event, "timestamp": "resume-stamp"}
         db, conn, transaction = _mock_transactional_db(
             row={
                 "agent_status": "paused",
@@ -793,6 +945,8 @@ class TestResumeAgentIfPauseToken:
                     "paused_at": "pause-1",
                     "dialectic_conditions": [existing_condition],
                     "lifecycle_events": [old_event],
+                    "recent_update_timestamps": ["pre-pause"],
+                    "recent_decisions": ["pause"],
                 },
             },
             execute_results=("UPDATE 1", "UPDATE 1"),
@@ -822,10 +976,14 @@ class TestResumeAgentIfPauseToken:
         assert "status = 'active'" in identity_update.args[0]
         assert identity_update.args[1] == "agent-1"
         metadata_patch = json.loads(identity_update.args[2])
+        if event == "safety_net_resumed":
+            assert metadata_patch.pop("recent_update_timestamps", None) == []
+            assert metadata_patch.pop("recent_decisions", None) == []
         assert metadata_patch == {
             "paused_at": None,
             "loop_cooldown_until": None,
             "loop_detected_at": None,
+            "loop_clear_id": "resume-stamp",
             "lifecycle_events": [old_event, resume_event],
             "dialectic_conditions": [existing_condition, added_condition],
         }
@@ -947,7 +1105,7 @@ class TestExpirePauseIfToken:
     @pytest.mark.asyncio
     async def test_exact_paused_generation_expires_atomically(self):
         old_event = {"event": "paused"}
-        expiry_event = {"event": "pause_auto_expired"}
+        expiry_event = {"event": "pause_auto_expired", "timestamp": "expiry-stamp"}
         db, conn, transaction = _mock_transactional_db(
             row={
                 "agent_status": "paused",
@@ -977,6 +1135,7 @@ class TestExpirePauseIfToken:
             "paused_at": None,
             "loop_cooldown_until": None,
             "loop_detected_at": None,
+            "loop_clear_id": "expiry-stamp",
             "lifecycle_events": [old_event, expiry_event],
         }
         assert transaction.exit_exc_type is None
@@ -1271,31 +1430,30 @@ class TestArchiveAgent:
             result = await archive_agent("agent-1")
 
         assert result is True
-        db.update_identity_status.assert_awaited_once()
-        call_kwargs = db.update_identity_status.call_args.kwargs
-        assert call_kwargs.get("status") == "archived"
-        assert call_kwargs.get("disabled_at") is not None
+        db.archive_agent.assert_awaited_once()
+        key, stamp = db.archive_agent.await_args.args
+        assert key == "agent-1" and stamp.tzinfo == timezone.utc
+        db.update_identity_status.assert_not_awaited()
+        db.update_agent_fields.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_also_updates_agent_fields(self):
-        db = _mock_db()
-        with patch("src.agent_storage.get_db", return_value=db):
-            from src.agent_storage import archive_agent
-            await archive_agent("agent-1")
-
-        db.update_agent_fields.assert_awaited_once()
-        fields_call = db.update_agent_fields.call_args
-        assert fields_call.kwargs.get("status") == "archived"
-
-    @pytest.mark.asyncio
-    async def test_skips_update_agent_fields_when_missing(self):
-        db = _mock_db()
-        del db.update_agent_fields
-        with patch("src.agent_storage.get_db", return_value=db):
-            from src.agent_storage import archive_agent
-            result = await archive_agent("agent-1")
-            assert result is True
-            db.update_identity_status.assert_awaited_once()
+    @pytest.mark.parametrize("results", [("UPDATE 0",), ("UPDATE 1", "UPDATE 0"), ("UPDATE 1", "UPDATE 1")])
+    async def test_archive_requires_both_rows(self, results):
+        db, conn, transaction = _mock_transactional_db(row=None, execute_results=results)
+        stamp = datetime.now(timezone.utc)
+        if results == ("UPDATE 1", "UPDATE 0"):
+            with pytest.raises(RuntimeError, match="identity update failed"):
+                await db.archive_agent("agent-1", stamp)
+            assert transaction.exit_exc_type is RuntimeError
+        else:
+            assert await db.archive_agent("agent-1", stamp) is (len(results) == 2)
+        assert conn.execute.await_count == len(results)
+        assert "archived_at = $2" in conn.execute.await_args_list[0].args[0]
+        if len(results) == 2:
+            assert "disabled_at = $2" in conn.execute.await_args_list[1].args[0]
+        for call in conn.execute.await_args_list:
+            assert "status = 'archived'" in call.args[0]
+            assert call.args[1:] == ("agent-1", stamp)
 
 
 # ---------------------------------------------------------------------------
@@ -1316,31 +1474,32 @@ class TestDeleteAgent:
         if raises:
             failed.side_effect = RuntimeError("database unavailable")
         with patch("src.agent_storage.get_db", return_value=db), \
-             patch("src.agent_metadata_persistence.mirror_status_to_dict") as mirror:
+             patch("src.agent_metadata_persistence.evict") as mirror:
             from src.agent_storage import delete_agent
             if raises:
                 with pytest.raises(RuntimeError, match="database unavailable"):
                     await delete_agent("agent-1")
             else:
                 assert await delete_agent("agent-1") is False
-            mirror.assert_not_called()
+            assert mirror.called == (failure_step == "update_agent_fields")
             if failure_step == "update_identity_status":
                 db.update_agent_fields.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_memory_is_published_after_both_writes(self):
+    async def test_deletion_fenced_at_first_commit(self):
         db = _mock_db()
-        with patch("src.agent_storage.get_db", return_value=db), \
-             patch("src.agent_metadata_persistence.mirror_status_to_dict") as mirror:
+        with patch("src.agent_metadata_persistence.agent_metadata", {"agent-1": MagicMock(_registry_version=1)}), \
+             patch("src.agent_storage.get_db", return_value=db), \
+             patch("src.agent_metadata_persistence.evict") as mirror:
             async def write_fields(**kwargs):
                 db.update_identity_status.assert_awaited_once()
-                mirror.assert_not_called()
+                mirror.assert_called_once_with("agent-1", deletion=True)
                 return True
             db.update_identity_status = AsyncMock(return_value=True)
             db.update_agent_fields = AsyncMock(side_effect=write_fields)
             from src.agent_storage import delete_agent
             assert await delete_agent("agent-1") is True
-            mirror.assert_called_once_with("agent-1", "deleted")
+            assert mirror.call_count == 2
 
     @pytest.mark.asyncio
     async def test_sets_deleted_status(self):
@@ -2103,3 +2262,250 @@ class TestAgentRecord:
         assert rec.status == "paused"
         assert rec.identity_id == 7
         assert rec.metadata == {"extra": True}
+
+
+@pytest.mark.asyncio
+async def test_registry_loaders_accept_later_commit_with_earlier_timestamp(monkeypatch):
+    """The first transaction starts before the cached write but commits after it."""
+    from contextlib import asynccontextmanager
+    from src import agent_metadata_persistence as p, agent_storage
+    from tests.test_migration_093_registry_commit_versions import _cleanup, _live_db, _new_agent
+
+    async with _live_db() as connect:
+        a, b = await connect(), await connect()
+
+        class Registry(IdentityMixin):
+            @asynccontextmanager
+            async def acquire(self):
+                yield b
+
+        db = Registry()
+        db.get_latest_agent_state = AsyncMock(return_value=None)
+        db.get_agent_label = AsyncMock(return_value=None)
+        monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+        monkeypatch.setattr("src.db.get_db", lambda: db)
+        cache = {}
+        monkeypatch.setattr(p, "agent_metadata", cache)
+        key = await _new_agent(a)
+        first = a.transaction()
+        try:
+            await first.start()
+            await a.fetchval("SELECT now()")
+            async with b.transaction():
+                await b.execute("UPDATE core.identities SET status='waiting_input' WHERE agent_id=$1", key)
+            before = await db.get_identity(key)
+            baseline = await p.load_agent_metadata_from_postgres(key)
+            await a.execute("UPDATE core.identities SET status='paused' WHERE agent_id=$1", key)
+            await first.commit()
+            after = await db.get_identity(key)
+            assert after.updated_at < before.updated_at
+            latest = await p.load_agent_metadata_from_postgres(key)
+            page = await agent_storage.list_agents(status="paused", include_unparticipated=True)
+            bulk = p._metadata_from_agent_record(next(row for row in page if row.agent_id == key), "now")
+            assert latest.status == bulk.status == "paused"
+            assert latest._registry_version == bulk._registry_version == baseline._registry_version + 1
+            assert cache[key] is latest
+        finally:
+            await _cleanup(a, key, first)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["archive", "update", "same_stamp"])
+async def test_reactivation_does_not_lift_a_mirrored_rearchive(monkeypatch, method):
+    from src import agent_metadata_persistence as p, agent_storage
+    from src.agent_metadata_model import AgentMetadata
+
+    db = _mock_db()
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    old = "2025-01-01T00:00:00+00:00"
+    live = AgentMetadata(agent_id="agent", api_key="k", status="archived", created_at=old, last_update=old, archived_at=old)
+    live._registry_version = 1
+    monkeypatch.setattr(p, "agent_metadata", {"agent": live})
+    observed = p.generation("agent")
+    if method == "update":
+        await agent_storage.update_agent("agent", status="archived")
+        stamp = db.update_identity_status.await_args.args[2]
+    else:
+        await agent_storage.archive_agent("agent", archived_at=old if method == "same_stamp" else None)
+        stamp = db.archive_agent.await_args.args[1]
+    assert stamp
+    assert "agent" not in p.agent_metadata
+    assert p.generation("agent") > observed
+    p._install("agent", live, observed, p.agent_metadata)
+    assert "agent" not in p.agent_metadata
+    assert live.status == "archived"
+
+
+@pytest.mark.asyncio
+async def test_sweep_archive_restores_durable_pause_and_allows_recovery(monkeypatch):
+    from contextlib import asynccontextmanager
+    from src import agent_metadata_persistence as p, agent_storage
+    from src.db.mixins.agent import AgentMixin
+    from src.mcp_handlers.lifecycle.helpers import _archive_one_agent
+    from tests.test_migration_093_registry_commit_versions import _cleanup, _live_db, _new_agent
+
+    async with _live_db() as connect:
+        conn = await connect()
+
+        class Registry(IdentityMixin, AgentMixin):
+            @asynccontextmanager
+            async def acquire(self):
+                yield conn
+
+        db = Registry()
+        db.get_latest_agent_state = AsyncMock(return_value=None)
+        monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+        monkeypatch.setattr("src.db.get_db", lambda: db)
+        monkeypatch.setattr(p, "agent_metadata", {})
+        monkeypatch.setattr(p._model, "_emit_lifecycle_event", MagicMock())
+        key = await _new_agent(conn)
+        token = datetime.now(timezone.utc).isoformat()
+        event = {"event": "paused", "timestamp": token, "reason": "circuit breaker"}
+        try:
+            assert (await db.pause_agent_with_token(key, pause_token=token, lifecycle_event=event))["applied"]
+            meta = p.agent_metadata[key] = await p.load_agent_metadata_from_postgres(key)
+            assert await _archive_one_agent(key, meta, "Inactive for 72 hours")
+            assert (await db.get_identity(key)).status == "archived"
+            restored_status = await db.reactivate_archived_agent(key)
+            assert restored_status == "paused"
+            from src.services.identity_payloads import build_onboard_response_data
+            from tests.test_identity_payloads import _onboard_kwargs
+
+            payload = build_onboard_response_data(**_onboard_kwargs(
+                agent_uuid=key, is_new=False, was_archived=True, restored_status=restored_status,
+            ))
+            assert payload["auto_resumed"] is False
+            assert "still paused" in payload["welcome"]
+            assert "self_recovery" in payload["welcome_message"]
+            # A second caller observed the same archive before the first
+            # committed. Its locked read must succeed without another write.
+            version = "SELECT version FROM core.registry_versions WHERE agent_id = $1"
+            restored = await conn.fetchval(version, key)
+            assert await db.reactivate_archived_agent(key) == "paused"
+            assert await conn.fetchval(version, key) == restored
+            row = await conn.fetchrow(
+                """SELECT a.status, i.status, a.archived_at, i.disabled_at, i.metadata->>'paused_at'
+                     FROM core.agents a JOIN core.identities i ON i.agent_id = a.id WHERE a.id=$1""", key,
+            )
+            assert tuple(row) == ("paused", "paused", None, None, token)
+            assert (await db.get_identity(key)).metadata["lifecycle_events"] == [event]
+            assert await db.transition_response_state(
+                key, transition="resume_paused", expected_pause_token=token,
+                lifecycle_event={"event": "quick_resumed", "timestamp": datetime.now(timezone.utc).isoformat()},
+            ) == "paused"
+            assert (await db.get_identity(key)).status == "active"
+            # A later racing resume sees the winner's completed response.
+            assert await db.transition_response_state(
+                key, transition="complete",
+                lifecycle_event={"event": "response_completed", "timestamp": datetime.now(timezone.utc).isoformat()},
+            ) == "active"
+            completed = await conn.fetchval(version, key)
+            assert await db.reactivate_archived_agent(key) == "waiting_input"
+            assert await conn.fetchval(version, key) == completed
+        finally:
+            await _cleanup(conn, key)
+
+
+@pytest.mark.asyncio
+async def test_archive_refused_keeps_live_agent_and_monitor(monkeypatch):
+    from src import agent_metadata_persistence as p, agent_storage
+    from src.mcp_handlers.lifecycle.helpers import _archive_one_agent
+
+    db = _mock_db()
+    db.archive_agent.return_value = False
+    meta = MagicMock(_registry_version=1, status="active")
+    monitors = {"agent": object()}
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr(p, "agent_metadata", {"agent": meta})
+    assert not await _archive_one_agent("agent", meta, "inactive", monitors=monitors)
+    assert p.generation("agent") == 0
+    assert meta.status == "active" and "agent" in monitors
+    db.update_agent_fields.assert_not_awaited()
+    meta.add_lifecycle_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_archive_rolls_back_both_rows_on_second_write_failure(monkeypatch):
+    from contextlib import asynccontextmanager
+    from src import agent_storage
+    from src.db.mixins.agent import AgentMixin
+    from tests.test_migration_093_registry_commit_versions import _live_db, _new_agent
+
+    async with _live_db() as connect:
+        conn = await connect()
+        outer = conn.transaction()
+        await outer.start()
+        try:
+            key = await _new_agent(conn)
+            query = """SELECT a.status, i.status, a.archived_at, i.disabled_at
+                         FROM core.agents a JOIN core.identities i ON i.agent_id = a.id
+                        WHERE a.id = $1"""
+            before = tuple(await conn.fetchrow(query, key))
+            writes = []
+
+            async def execute(sql, *args):
+                writes.append(sql)
+                if len(writes) == 2:
+                    raise RuntimeError("second write failed")
+                return await conn.execute(sql, *args)
+
+            class Registry(IdentityMixin, AgentMixin):
+                @asynccontextmanager
+                async def acquire(self):
+                    yield MagicMock(wraps=conn, execute=execute)
+
+            monkeypatch.setattr(agent_storage, "get_db", lambda: Registry())
+            try:
+                archived = await agent_storage.archive_agent(key)
+            except RuntimeError as exc:
+                assert str(exc) == "second write failed"
+            else:
+                assert not archived
+            assert len(writes) == 2
+            assert tuple(await conn.fetchrow(query, key)) == before
+        finally:
+            await outer.rollback()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation,failed", [
+    ("update", "update_agent_fields"),
+    ("update", "update_identity_metadata"),
+    ("update", "update_identity_status"),
+    ("delete", "update_agent_fields"),
+    ("create", "upsert_agent"),
+    ("create", "upsert_identity"),
+])
+@pytest.mark.parametrize("raises", [False, True])
+async def test_partial_registry_write_evicts_committed_changes(monkeypatch, operation, failed, raises):
+    from src import agent_metadata_persistence as p, agent_storage
+
+    db = _mock_db()
+    redis = AsyncMock()
+    live = MagicMock(_registry_version=1, status="active")
+    cache = {"agent": live}
+    monkeypatch.setattr(agent_storage, "get_db", lambda: db)
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    if raises:
+        getattr(db, failed).side_effect = RuntimeError("write failed")
+    else:
+        getattr(db, failed).return_value = False
+    if operation == "delete":
+        call = agent_storage.delete_agent("agent")
+    elif operation == "create":
+        call = agent_storage.create_agent("agent", "test-key")
+    else:
+        call = agent_storage.update_agent("agent", status="archived")
+    if raises or operation == "create":
+        with pytest.raises(RuntimeError):
+            await call
+    else:
+        assert not await call
+    if failed == "upsert_agent":
+        db.upsert_identity.assert_not_awaited()
+    if (operation, failed) in {("update", "update_agent_fields"), ("create", "upsert_agent")}:
+        assert cache["agent"] is live
+        assert not p.generation("agent")
+    else:
+        assert "agent" not in cache
+        assert p.generation("agent")

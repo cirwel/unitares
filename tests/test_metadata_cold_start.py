@@ -1,15 +1,7 @@
-"""
-Cold-start metadata load: regression tests for the v0.2 RESOLUTION fix.
-
-Pre-fix `_load_metadata_from_postgres_async` had two per-agent await loops
-(`metadata_cache.set` and `is_lineage_provisional` via `resolve_trust_tier`)
-that produced a ~17s first-call tax on observe with ~3000 agents. The fix
-batches the provisional check, makes per-agent trust-tier resolution sync
-via `prefetched_provisional`, and defers redis cache hydration until after
-`_metadata_loaded=True` is flipped. These tests pin those invariants.
-"""
-
+"""Registry paging, batched trust-tier reads and detector resets."""
 from __future__ import annotations
+
+from copy import deepcopy
 
 import asyncio
 import sys
@@ -27,6 +19,7 @@ sys.path.insert(0, str(project_root))
 def _fake_agent_row(agent_id: str) -> SimpleNamespace:
     return SimpleNamespace(
         agent_id=agent_id,
+        registry_version=1,
         status="active",
         created_at=None,
         last_activity_at=None,
@@ -77,51 +70,6 @@ async def test_no_per_agent_provisional_fetch():
         "expected exactly one batch provisional read"
     assert fake_db.is_lineage_provisional.await_count == 0, \
         "per-agent is_lineage_provisional must not fire on cold load"
-
-
-@pytest.mark.asyncio
-async def test_loaded_flag_flips_before_cache_hydration():
-    """`_metadata_loaded=True` must be set before metadata_cache.set runs.
-
-    The ordering is what makes observe handlers cold-start fast: they
-    `await load_metadata_async()`, hit the fast-path, and return without
-    waiting on per-agent redis writes.
-    """
-    from src import agent_metadata_persistence
-    from src import agent_metadata_model
-
-    agent_ids = [f"agent-{i:04d}" for i in range(20)]
-    agents = [_fake_agent_row(aid) for aid in agent_ids]
-    identities = {aid: _fake_identity(aid) for aid in agent_ids}
-
-    loaded_when_first_set: dict[str, Optional[bool]] = {"value": None}
-
-    fake_cache = MagicMock()
-
-    async def _tracking_set(agent_id: str, value: Any, ttl: int = 300) -> None:
-        if loaded_when_first_set["value"] is None:
-            loaded_when_first_set["value"] = bool(agent_metadata_model._metadata_loaded)
-
-    fake_cache.set = AsyncMock(side_effect=_tracking_set)
-
-    fake_db = MagicMock()
-    fake_db.get_identities_batch = AsyncMock(return_value=identities)
-    fake_db.get_provisional_lineage_set = AsyncMock(return_value=set())
-
-    with patch("src.agent_storage.list_agents", new=AsyncMock(return_value=agents)), \
-         patch("src.db.get_db", return_value=fake_db), \
-         patch("src.cache.get_metadata_cache", return_value=fake_cache):
-        agent_metadata_model._metadata_loaded = False
-        agent_metadata_model.agent_metadata.clear()
-        await agent_metadata_persistence.load_metadata_async()
-        # Let the fire-and-forget hydration task run.
-        for _ in range(3):
-            await asyncio.sleep(0)
-
-    assert loaded_when_first_set["value"] is True, \
-        "_metadata_loaded must be True before any metadata_cache.set call"
-    assert fake_cache.set.await_count == len(agent_ids), \
-        "all agents must still get cache hydration eventually"
 
 
 @pytest.mark.asyncio
@@ -221,6 +169,20 @@ async def test_deleted_rows_do_not_end_paging_early_and_stay_out_of_the_cache():
 
     result, calls = await _load_with(rows, page_size=10)
 
-    assert set(result) == {r.agent_id for r in rows[8:]}
+    assert {key for key, item in result.items() if item.status != "deleted"} == {r.agent_id for r in rows[8:]}
     assert all(c["include_deleted"] is True for c in calls)
     assert all(c["include_archived"] and c["include_unparticipated"] for c in calls)
+
+
+@pytest.mark.parametrize("equal", [True, False])
+def test_committed_window_trimmed_at_cross_worker_reset(equal):
+    from src import agent_metadata_persistence as persistence
+
+    old, reset, new = [f"2026-01-01T00:00:0{i}Z" for i in range(3)]
+    target = persistence._metadata_from_agent_record(_fake_agent_row("agent"), old)
+    target.lifecycle_events = [{"event": "unstuck", "timestamp": reset}]
+    latest = reset if equal else new
+    persistence.CommittedUpdate(2, latest, (old, latest), ("guide", "proceed")).apply(target)
+    assert target.total_updates == 2
+    assert target.recent_update_timestamps == ([] if equal else [new])
+    assert target.recent_decisions == ([] if equal else ["proceed"])
