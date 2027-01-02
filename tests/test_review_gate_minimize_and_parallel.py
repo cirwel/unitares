@@ -147,6 +147,78 @@ def test_superseded_node_ids_preserves_real_followup_sources_and_later_anchors(t
     assert ids_native == ["IC_kwDOOldClean1"]
 
 
+def test_successive_publications_restore_outdated_anchor_when_followup_activates_it(tmp_path, monkeypatch):
+    """H1 full review (A) -> H2 full review (B) minimizes H1 as outdated -> H3 scope=fix
+    anchored to H1 restores H1 while leaving moderator-minimized (spam) comments untouched."""
+    monkeypatch.chdir(tmp_path)
+    base, h1, h2, h3, _, _ = _init_repo(tmp_path)
+    k1 = rg.diff_key(base, h1)
+    k2 = rg.diff_key(base, h2)
+    k3 = rg.diff_key(base, h3)
+
+    # Stateful fake GitHub comment minimization store: node_id -> (isMinimized, minimizedReason)
+    state: dict[str, tuple[bool, str | None]] = {
+        "IC_kwDOH1Clean": (False, None),
+        "IC_kwDOH2Clean": (False, None),
+        "IC_kwDOH1Spam": (True, "spam"),
+    }
+
+    real_launch = rg._launch
+
+    def fake_launch(cmd, **kwargs):
+        if cmd[:3] != ["gh", "api", "graphql"]:
+            return real_launch(cmd, **kwargs)
+        q = cmd[-1]
+        if q.startswith("query=query"):
+            ids = re.findall(r'"(IC_[^"]+)"', q)
+            nodes = [
+                {"id": nid, "isMinimized": state[nid][0], "minimizedReason": state[nid][1]}
+                for nid in ids if nid in state
+            ]
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"nodes": nodes}}), stderr="")
+        if "unminimizeComment(" in q:
+            out = {}
+            for j, nid in enumerate(re.findall(r'subjectId: "(IC_[^"]+)"', q)):
+                state[nid] = (False, None)
+                out[f"u{j}"] = {"unminimizedComment": {"isMinimized": False}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": out}), stderr="")
+        if "minimizeComment(" in q:
+            out = {}
+            for j, nid in enumerate(re.findall(r'subjectId: "(IC_[^"]+)"', q)):
+                state[nid] = (True, "outdated")
+                out[f"m{j}"] = {"minimizedComment": {"isMinimized": True}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": out}), stderr="")
+        raise AssertionError(f"unexpected graphql query: {q}")
+
+    monkeypatch.setattr(rg, "_launch", fake_launch)
+    c_h1 = _trusted(_rec_body(k1, "CLEAN", reviewer="codex", head=h1, base=base),
+                    node_id="IC_kwDOH1Clean", url="https://github.com/o/r/pull/1#issuecomment-1")
+    c_h1_spam = _trusted(_rec_body(k1, "CLEAN", reviewer="codex", head=h1, base=base),
+                         node_id="IC_kwDOH1Spam", url="https://github.com/o/r/pull/1#issuecomment-9")
+    c_h2 = _trusted(_rec_body(k2, "CLEAN", reviewer="antigravity", head=h2, base=base),
+                    node_id="IC_kwDOH2Clean", url="https://github.com/o/r/pull/1#issuecomment-2")
+
+    # Step 1: H2 full review posts -> minimizes H1 as outdated.
+    live_head = {"headRefOid": h2}
+    monkeypatch.setattr(rg, "pr_view", lambda pr: dict(live_head))
+    rec_h2 = rg.Record(key=k2, verdict="CLEAN", findings=0, disposed=False,
+                       reviewer="antigravity", head=h2, base=base, scope="full")
+    assert rg.minimize_superseded_records(1, rec_h2, [c_h1, c_h1_spam], equivalents=()) == 1
+    assert state["IC_kwDOH1Clean"] == (True, "outdated")
+    assert state["IC_kwDOH1Spam"] == (True, "spam")
+
+    # Step 2: H3 scope=fix follow-up anchored to H1 posts -> restores H1 (outdated) and keeps H2 expanded,
+    #         while leaving moderator-minimized spam comment collapsed.
+    live_head["headRefOid"] = h3
+    rec_h3 = rg.Record(key=k3, verdict="CLEAN", findings=0, disposed=False,
+                       reviewer="fix-verify:codex", head=h3, base=base,
+                       scope="fix", from_head=h1, from_key=k1)
+    assert rg.minimize_superseded_records(1, rec_h3, [c_h1, c_h1_spam, c_h2], equivalents=()) == 0
+    assert state["IC_kwDOH1Clean"] == (False, None)
+    assert state["IC_kwDOH2Clean"] == (False, None)
+    assert state["IC_kwDOH1Spam"] == (True, "spam")
+
+
 def test_minimize_comment_nodes_handles_already_minimized_partial_errors_and_bad_json(monkeypatch):
     launched: list[list[str]] = []
 

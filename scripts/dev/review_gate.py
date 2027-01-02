@@ -4758,17 +4758,21 @@ _MINIMIZE_BATCH = 20
 _MINIMIZE_TIMEOUT_S = 15
 
 
-def _superseded_record_node_ids(comments: list[dict], active_key: str, *,
-                                equivalents: Sequence[tuple[str, str]] = (),
-                                active_rec: Record | None = None) -> list[str]:
-    """GraphQL node IDs of trusted `<!-- unitares-review v1 ... -->` comments
-    superseded by `active_key`.
+def _partition_record_node_ids(comments: list[dict], active_key: str, *,
+                               equivalents: Sequence[tuple[str, str]] = (),
+                               active_rec: Record | None = None) -> tuple[list[str], list[str]]:
+    """Split trusted `<!-- unitares-review v1 ... -->` comment node IDs into
+    `(superseded_ids, active_anchor_ids)` for `active_key`.
 
-    Never selects comments on `active_key`, carried `base_merge_equivalents`
-    keys, active `followup_sources` full-review anchors (including intervening
-    full reviews in a native-anchored delta), untrusted comments, or
-    non-record comments (human discussion, handoffs, waivers, cycle grants,
-    native reviews, queue notices).
+    - `superseded_ids`: older-key records not on `active_key`, not carried via
+      `base_merge_equivalents`, and not an active `followup_sources` full-review
+      anchor (including intervening full reviews in a native-anchored delta).
+    - `active_anchor_ids`: older-key records (`orig_key != active_key`) that ARE
+      active on `active_key` (carried equivalents or active `scope=fix` anchors)
+      and should be restored if previously auto-minimized as `outdated`.
+
+    Never selects untrusted comments or non-record comments (human discussion,
+    handoffs, waivers, cycle grants, native reviews, queue notices).
     """
     keep_keys: set[str] = {active_key} | {k for k, _ in equivalents if k}
     keep_urls: set[str] = set()
@@ -4818,25 +4822,40 @@ def _superseded_record_node_ids(comments: list[dict], active_key: str, *,
                             keep_urls.add(url)
                 except (subprocess.SubprocessError, SystemExit, OSError):
                     continue
-    out: list[str] = []
-    seen: set[str] = set()
+    superseded: list[str] = []
+    anchors_out: list[str] = []
+    seen_sup: set[str] = set()
+    seen_anc: set[str] = set()
     for c in comments:
         if not trusted_review_comment(c):
             continue
         parsed = parse_record(c.get("body") or "")
         if parsed is None:
             continue
-        orig_key = c.get("_review_original_key") or parsed.key
-        if parsed.key in keep_keys or orig_key in keep_keys:
-            continue
-        if (c.get("html_url") or "") in keep_urls:
-            continue
         nid = c.get("node_id")
-        if not isinstance(nid, str) or not _NODE_ID_RE.fullmatch(nid) or nid in seen:
+        if not isinstance(nid, str) or not _NODE_ID_RE.fullmatch(nid):
             continue
-        seen.add(nid)
-        out.append(nid)
-    return out
+        orig_key = c.get("_review_original_key") or parsed.key
+        kept = (parsed.key in keep_keys or orig_key in keep_keys
+                or (c.get("html_url") or "") in keep_urls)
+        if kept:
+            if orig_key != active_key and nid not in seen_anc:
+                seen_anc.add(nid)
+                anchors_out.append(nid)
+            continue
+        if nid not in seen_sup:
+            seen_sup.add(nid)
+            superseded.append(nid)
+    return superseded, anchors_out
+
+
+def _superseded_record_node_ids(comments: list[dict], active_key: str, *,
+                                equivalents: Sequence[tuple[str, str]] = (),
+                                active_rec: Record | None = None) -> list[str]:
+    """GraphQL node IDs of trusted `<!-- unitares-review v1 ... -->` comments
+    superseded by `active_key`."""
+    return _partition_record_node_ids(
+        comments, active_key, equivalents=equivalents, active_rec=active_rec)[0]
 
 
 def _graphql_best_effort(query: str) -> dict:
@@ -4863,25 +4882,42 @@ def _graphql_best_effort(query: str) -> dict:
     raise ValueError(detail[:200])
 
 
-def _minimize_comment_nodes(node_ids: Sequence[str]) -> int:
-    """Fold unminimized IssueComment nodes as OUTDATED via GraphQL (best-effort)."""
-    valid = [nid for nid in node_ids if isinstance(nid, str) and _NODE_ID_RE.fullmatch(nid)]
-    if not valid:
+def _minimize_comment_nodes(node_ids: Sequence[str], *,
+                            restore_ids: Sequence[str] = ()) -> int:
+    """Fold unminimized superseded IssueComment nodes as OUTDATED and restore
+    active anchor/carried nodes previously minimized as OUTDATED (best-effort)."""
+    valid_min = list(dict.fromkeys(
+        nid for nid in node_ids if isinstance(nid, str) and _NODE_ID_RE.fullmatch(nid)))
+    valid_min_set = set(valid_min)
+    valid_restore = list(dict.fromkeys(
+        nid for nid in restore_ids
+        if isinstance(nid, str) and _NODE_ID_RE.fullmatch(nid) and nid not in valid_min_set))
+    valid_restore_set = set(valid_restore)
+    all_ids = valid_min + valid_restore
+    if not all_ids:
         return 0
     to_minimize: list[str] = []
-    for i in range(0, len(valid), 50):
-        batch = valid[i:i + 50]
+    to_restore: list[str] = []
+    for i in range(0, len(all_ids), 50):
+        batch = all_ids[i:i + 50]
         ids_lit = ", ".join(f'"{nid}"' for nid in batch)
-        query = f"query {{ nodes(ids: [{ids_lit}]) {{ ... on IssueComment {{ id isMinimized }} }} }}"
+        query = (f"query {{ nodes(ids: [{ids_lit}]) "
+                 "{ ... on IssueComment { id isMinimized minimizedReason } } }")
         data = _graphql_best_effort(query)
         nodes = data.get("nodes") or []
         if not isinstance(nodes, list):
             continue
         for node in nodes:
-            if (isinstance(node, dict) and node.get("isMinimized") is False
-                    and isinstance(node.get("id"), str)
-                    and _NODE_ID_RE.fullmatch(node["id"])):
-                to_minimize.append(node["id"])
+            if not isinstance(node, dict):
+                continue
+            nid = node.get("id")
+            if not isinstance(nid, str) or not _NODE_ID_RE.fullmatch(nid):
+                continue
+            if nid in valid_min_set and node.get("isMinimized") is False:
+                to_minimize.append(nid)
+            elif (nid in valid_restore_set and node.get("isMinimized") is True
+                  and str(node.get("minimizedReason") or "").casefold() == "outdated"):
+                to_restore.append(nid)
     minimized = 0
     for i in range(0, len(to_minimize), _MINIMIZE_BATCH):
         batch = to_minimize[i:i + _MINIMIZE_BATCH]
@@ -4898,6 +4934,15 @@ def _minimize_comment_nodes(node_ids: Sequence[str]) -> int:
             and isinstance(val.get("minimizedComment"), dict)
             and val["minimizedComment"].get("isMinimized") is True
         )
+    for i in range(0, len(to_restore), _MINIMIZE_BATCH):
+        batch = to_restore[i:i + _MINIMIZE_BATCH]
+        clauses = " ".join(
+            f'u{j}: unminimizeComment(input: {{subjectId: "{nid}"}}) '
+            f"{{ unminimizedComment {{ isMinimized }} }}"
+            for j, nid in enumerate(batch)
+        )
+        mutation = f"mutation {{ {clauses} }}"
+        _graphql_best_effort(mutation)
     return minimized
 
 
@@ -4954,10 +4999,12 @@ def minimize_superseded_records(pr: int, rec: Record, comments: list[dict] | Non
             comments = pr_comments(repo, pr)
         if not comments:
             return 0
-        candidates = _superseded_record_node_ids(
+        candidates, restore_ids = _partition_record_node_ids(
             comments, rec.key, equivalents=resolved_eq, active_rec=rec)
-        if not candidates:
+        if not candidates and not restore_ids:
             return 0
+        if restore_ids:
+            return _minimize_comment_nodes(candidates, restore_ids=restore_ids)
         return _minimize_comment_nodes(candidates)
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError,
             AttributeError, GhUnavailable, SystemExit) as exc:
