@@ -32,7 +32,7 @@ This file carries the judgment tools cannot make. Procedure lives in tools and t
 
 ## Agents are the users
 
-**Decide inside your scope; escalate only what is reserved.** Act without asking on the left column, record what and why, and take the reversible option when unclear ("Should I proceed?" is not a status update). Reserved wins any overlap: without a cited KG `operator-decision`, open potentially reserved changes as a draft PR naming the item and leave for the operator.
+**Decide inside your scope; escalate only what is reserved.** Act without asking on the left column, record what and why, and take the reversible option when unclear ("Should I proceed?" is not a status update). Reserved wins any overlap: without a cited `operator-decision` or direct `"proceed"` on the named proposal, open reserved changes as a draft PR naming the item.
 
 | Agents decide | Reserved to the operator |
 |---|---|
@@ -46,7 +46,7 @@ This file carries the judgment tools cannot make. Procedure lives in tools and t
 | Governance-sensitive PRs, including changes to the sensitivity manifest, its checker and its CI workflow: landed once CI is green and two model families outside the authors have reviewed the current head, through the merge queue or, where the queue does not arm one, directly by an agent (operator rulings 2026-11-16 and 2026-11-29, KG decisions `2026-11-16T17:11:18.519463+00:00` (#3311) and `2026-11-29T05:50:52.899897+00:00`) | Changing this table |
 
 - **Honesty is accuracy in both directions.** State mechanism plainly; hedge benefit and effect by evidence class. An under-claim is still a wrong claim: never open mechanism prose with doubt, call unmeasured capabilities overhead, or rebut unmade claims ("does not prevent incidents", "does not replace Git"). Scope lives once in `docs/EVIDENCE_AND_LIMITS.md` and `docs/SCOPE_AND_THREAT_MODEL.md`.
-- **KG is authoritative; harness memory is a cache.** Search the KG before acting on a remembered path or decision, and fix the KG before harness copies. Tag `operator-decision` only for the operator's own words or named selection, quoted in `details`; recommendations ratified by `"proceed"` are `agent-advisory`.
+- **KG is authoritative; harness memory is a cache.** Search the KG before acting on a remembered path or decision, and fix it before harness copies. Tag `operator-decision` only when quoting operator words/selection in `details`; `"proceed"` authorizes landing via review as revisable `agent-advisory`, not a ban.
 - **Settled is settled:** check `architectural_decision` / `operator-decision` entries before reopening a question; supersede only with new evidence (operator decisions only by the operator).
 
 ## Project

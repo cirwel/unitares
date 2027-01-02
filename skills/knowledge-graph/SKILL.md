@@ -153,12 +153,13 @@ non-owners may close them only via `resolved`, `closed`, or `wont_fix`.
 - **Decision provenance (`operator-decision` vs `agent-advisory`)**: tag
   `operator-decision` ONLY when the operator stated a constraint/policy in their
   own words or selected a named option — quote the exact words or choice in
-  `details` (any surrounding agent rationale stays advisory). When an agent or
-  council recommends a plan and the operator gives a terse go-ahead (`"proceed"`,
-  `"proceed best"`, `"sounds good"`), tag `agent-advisory` (never
-  `operator-decision` or headline `"Operator decision"`), record
+  `details` (any surrounding agent rationale stays advisory). A terse go-ahead
+  (`"proceed"`, `"proceed best"`, `"sounds good"`) on an explicit proposal
+  authorizes executing and landing it through normal CI and independent review
+  (no second confirmation needed), but tag the KG record `agent-advisory`
+  (never `operator-decision` or headline `"Operator decision"`), record
   `operator_go_ahead` in `details`, and state concrete revisit triggers rather
-  than `"indefinitely"`.
+  than `"indefinitely"` so later agents can revise it on new evidence.
 - Caps: max 50 tags, max 128 characters per tag after normalization.
 - **Lifecycle tags**: `ephemeral`, `temp`, `scratch`, `test`, `demo` archive
   after 7 days — never tag a durable finding about tests with `test`.
