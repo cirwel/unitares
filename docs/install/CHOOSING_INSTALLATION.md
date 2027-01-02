@@ -5,7 +5,8 @@ optional parts on or off rather than creating separate editions. The one-command
 install (`uvx unitares`) starts the local server with its own embedded
 PostgreSQL database, semantic search, and file lease service. The Docker
 Compose stack runs PostgreSQL, the server, and the separate lease plane in
-containers (with Redis strictly opt-in via `--profile redis`). Choose one
+containers (with Redis strictly opt-in via `--profile redis` and
+`REDIS_URL=redis://redis:6379/0`). Choose one
 primary installation per machine and connect clients to its endpoint.
 Installing a second copy does not migrate the first copy's data or switch its
 clients.
@@ -19,7 +20,8 @@ clients.
   the lease plane, and the server together and keeps data in Docker volumes
   (optional overlays: `docker-compose.core.yml` turns off check-in scoring and
   the lease plane; `docker-compose.full.yml` adds `bge-m3` with `pgvector`
-  HNSW; `--profile redis` adds the optional Redis cache). Follow the
+  HNSW; `--profile redis` with `REDIS_URL=redis://redis:6379/0` in `.env`
+  enables the optional Redis cache). Follow the
   [installation manual](../manual/02-install.md#on-a-server).
 - **Homebrew preview (advanced native `launchd` path for Apple Silicon Macs):**
   the published [cirwel/unitares tap](https://github.com/cirwel/homebrew-unitares)
