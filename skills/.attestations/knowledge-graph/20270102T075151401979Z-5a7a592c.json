@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2027-01-02T07:34:57Z",
+  "verified_at": "2027-01-02T07:51:51Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: updated governance-lifecycle contract version to 3.18.0 and re-verified affected skills after Grok 4.7 review fixes",
+  "verifier": "gemini-4-neon-xhigh: re-verified knowledge-graph after rewriting canonical paginated search discovery_id hint",
   "source_digests": {
     "unitares/db/postgres/migrations/074_knowledge_change_notices.sql": "af3d714755d077d4",
     "unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql": "5ca440873e255e47",
@@ -16,7 +16,7 @@
     "unitares/src/knowledge_graph_lifecycle.py": "e264ab6fda2f65b6",
     "unitares/src/knowledge_notices.py": "3bc429dde1269ec4",
     "unitares/src/mcp_handlers/consolidated.py": "f9a3a90595b4eb56",
-    "unitares/src/mcp_handlers/knowledge/handlers.py": "62dbbfca8e092c42",
+    "unitares/src/mcp_handlers/knowledge/handlers.py": "08164d599bead1a2",
     "unitares/src/mcp_handlers/knowledge/mutation_helpers.py": "2cd98d8053964d00",
     "unitares/src/mcp_handlers/knowledge/read_metadata.py": "e2fbee168992c99e",
     "unitares/src/mcp_handlers/knowledge/search_helpers.py": "732efda721ac2825",

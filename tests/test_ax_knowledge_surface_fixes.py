@@ -277,3 +277,40 @@ async def test_canonical_knowledge_search_discovery_id_bypasses_alias_envelope()
     )
     assert returned is raw_result
     assert json.loads(returned[0].text)["discovery"]["details"] == "Body"
+
+
+@pytest.mark.asyncio
+async def test_canonical_knowledge_search_discovery_id_rewrites_paginated_hint():
+    """Canonical `knowledge(action='search', discovery_id=...)` bypasses the
+    alias envelope, so the handler itself rewrites truncated pagination hints to
+    name `knowledge(action='details', ...)` instead of dropped offset/length."""
+    import json
+    from unittest.mock import AsyncMock, patch
+    from mcp.types import TextContent
+    from src.mcp_handlers.knowledge.handlers import handle_search_knowledge_graph
+
+    paginated = {
+        "success": True,
+        "discovery": {"id": "disc-big", "summary": "Big"},
+        "details": "x" * 2000,
+        "pagination": {
+            "offset": 0,
+            "length": 2000,
+            "total_length": 5000,
+            "has_more": True,
+            "next_offset": 2000,
+            "hint": "Pass offset=2000 to continue, or increase length (e.g. length=5000) to read more in one call.",
+        },
+    }
+    mock_details = AsyncMock(
+        return_value=[TextContent(type="text", text=json.dumps(paginated))]
+    )
+    with patch(
+        "src.mcp_handlers.knowledge.handlers.handle_get_discovery_details",
+        mock_details,
+    ):
+        res = await handle_search_knowledge_graph({"discovery_id": "disc-big"})
+    payload = json.loads(res[0].text)
+    hint = payload["pagination"]["hint"]
+    assert "knowledge(action='details', discovery_id='disc-big', offset=2000)" in hint
+    assert "Pass offset=2000 to continue" not in hint

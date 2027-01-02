@@ -1233,7 +1233,25 @@ async def handle_search_knowledge_graph(
         ):
             if arguments.get(passthrough_key) is not None:
                 detail_args[passthrough_key] = arguments[passthrough_key]
-        return await handle_get_discovery_details(detail_args)
+        details_result = await handle_get_discovery_details(detail_args)
+        # Canonical `knowledge(action="search", discovery_id=...)` skips the
+        # alias envelope, so rewrite truncated pagination hints here to point at
+        # `knowledge(action="details", ...)` rather than implying offset/length
+        # work on action="search".
+        if details_result and hasattr(details_result[0], "text"):
+            try:
+                parsed = json.loads(details_result[0].text)
+            except (TypeError, ValueError):
+                parsed = None
+            pagination = parsed.get("pagination") if isinstance(parsed, dict) else None
+            if isinstance(pagination, dict) and pagination.get("has_more"):
+                next_offset = pagination.get("next_offset")
+                pagination["hint"] = (
+                    f"Continue with knowledge(action='details', discovery_id='{cleaned_id}', "
+                    f"offset={next_offset}) or pass a larger length there."
+                )
+                return [TextContent(type="text", text=json.dumps(parsed, ensure_ascii=False))]
+        return details_result
     # The decorator's timeout started a moment earlier; the second pass's
     # response reserve covers the difference.
     deadline = time.monotonic() + KNOWLEDGE_SEARCH_TIMEOUT_S
