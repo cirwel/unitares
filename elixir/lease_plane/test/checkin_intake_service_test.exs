@@ -17,9 +17,14 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
   @bearer "test-bearer-token-do-not-use-in-prod"
   @env_keys [
     :checkin_intake_enabled,
+    :checkin_intake_observe,
+    :checkin_intake_draining,
     :checkin_intake_dir,
     :checkin_intake_start_error,
-    :checkin_intake_max_arguments_bytes
+    :checkin_intake_max_arguments_bytes,
+    :checkin_intake_parked_escalation_seconds,
+    :checkin_intake_max_bytes,
+    :checkin_intake_reserve_bytes
   ]
 
   setup do
@@ -96,7 +101,12 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       [
         deliver: deliver,
         lookup: fn _ -> :not_found end,
-        forwarder_opts: [observer: test, base_backoff_ms: 10, max_backoff_ms: 20]
+        forwarder_opts: [
+          observer: test,
+          base_backoff_ms: 10,
+          max_backoff_ms: 20,
+          max_attempts: 10_000
+        ]
       ]
       |> Keyword.merge(extra)
 
@@ -143,6 +153,9 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       refute File.exists?(dir)
       assert {404, %{"error" => "not_found"}} = submit("a", %{"x" => 1})
       assert health()["checkin_intake"] == %{"enabled" => false, "state" => "off"}
+      assert {404, %{"error" => "not_found"}} = call(:post, "/v1/checkin-intake/drain")
+      assert {404, %{"error" => "not_found"}} = call(:get, "/v1/checkin-intake/export")
+      assert {404, %{"error" => "not_found"}} = call(:post, "/v1/checkin-intake/clear-fence")
     end
 
     test "configure_from_env reads the two variables", %{dir: dir} do
@@ -762,6 +775,519 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       else
         flunk("the fence file was not honoured")
       end
+    end
+  end
+
+  describe "Exit Check 6: drain, export, and clear-fence tooling" do
+    test "UNITARES_CHECKIN_INTAKE=drain boots draining, refuses new submits, and drains held pending items",
+         %{parent: parent, dir: dir} do
+      # Seed pending items in a first run where delivery cannot succeed yet.
+      on(dir)
+      start(parent, deliver: fn _ -> {:error, :failed_connect} end)
+      assert {202, %{"intake_id" => id1}} = submit("agent-a", %{"response_text" => "held-1"})
+      assert {202, %{"intake_id" => id2}} = submit("agent-b", %{"response_text" => "held-2"})
+      assert health()["checkin_intake"]["journal"]["pending"] == 2
+      CheckinIntake.stop_under(parent)
+
+      # Reboot in drain mode with a working downstream server.
+      CheckinIntake.configure_from_env(%{
+        "UNITARES_CHECKIN_INTAKE" => "drain",
+        "UNITARES_CHECKIN_INTAKE_DIR" => dir
+      })
+
+      assert CheckinIntake.enabled?()
+      assert CheckinIntake.draining?()
+      refute CheckinIntake.observing?()
+
+      start(parent)
+
+      # New submissions are refused with 503 intake_draining.
+      assert {503, %{"ok" => false, "error" => "intake_draining"}} =
+               submit("agent-c", %{"response_text" => "new-during-drain"})
+
+      # Pre-existing pending items still drain cleanly via the forwarder.
+      assert_receive {:checkin_intake_settled, ^id1, {:delivered, _}}, 2_000
+      assert_receive {:checkin_intake_settled, ^id2, {:delivered, _}}, 2_000
+
+      status = health()["checkin_intake"]
+      assert status["state"] == "draining"
+      assert status["draining"] == true
+      assert status["journal"]["pending"] == 0
+      assert status["journal"]["parked"] == 0
+    end
+
+    test "runtime POST /v1/checkin-intake/drain stops new submits while draining in-flight and queued items",
+         %{parent: parent, dir: dir} do
+      on(dir)
+      test = self()
+      gate = :atomics.new(1, [])
+
+      deliver = fn item ->
+        if :atomics.get(gate, 1) == 1 do
+          send(test, {:delivered, item.id})
+
+          {:ok, 200,
+           %{
+             "result" => %{
+               "success" => true,
+               "checkpoint" => %{
+                 "status" => "accepted",
+                 "checkpoint_id" => "cp-" <> item.id,
+                 "assessment" => %{"status" => "completed"}
+               }
+             }
+           }}
+        else
+          {:error, :failed_connect}
+        end
+      end
+
+      start(parent, deliver: deliver)
+      assert {202, %{"intake_id" => id}} = submit("agent-a", %{"response_text" => "queued"})
+      assert health()["checkin_intake"]["state"] == "running"
+      assert health()["checkin_intake"]["draining"] == false
+
+      # Activate drain at runtime (works without JSON body/content-type too).
+      assert {200, drain_resp} =
+               capture_log(fn ->
+                 send(test, {:drain_resp, call(:post, "/v1/checkin-intake/drain")})
+               end)
+               |> then(fn _log ->
+                 assert_receive {:drain_resp, r}
+                 r
+               end)
+
+      assert drain_resp["ok"] == true
+      assert drain_resp["draining"] == true
+      assert drain_resp["state"] == "draining"
+      assert drain_resp["pending"] == 1
+      assert drain_resp["parked"] == 0
+
+      # Idempotent on repeated calls.
+      assert {200, %{"ok" => true, "draining" => true}} = call(:post, "/v1/checkin-intake/drain")
+
+      # New submits are refused immediately with 503 intake_draining.
+      assert {503, %{"error" => "intake_draining"}} = submit("agent-a", %{"response_text" => "no"})
+
+      # Downstream recovers: held item drains to completion while still draining.
+      :atomics.put(gate, 1, 1)
+      assert_receive {:delivered, ^id}, 2_000
+      assert_receive {:checkin_intake_settled, ^id, {:delivered, _}}, 2_000
+
+      status = health()["checkin_intake"]
+      assert status["state"] == "draining"
+      assert status["draining"] == true
+      assert status["journal"]["pending"] == 0
+    end
+
+    test "GET /v1/checkin-intake/export exports pending and parked entries with credentials redacted and without mutating",
+         %{parent: parent, dir: dir} do
+      on(dir)
+      test = self()
+      gate = :atomics.new(1, [])
+
+      deliver = fn item ->
+        cond do
+          item.queue_key == "agent-b" ->
+            {:ok, 200,
+             %{
+               "success" => true,
+               "result" => %{"success" => false, "error_code" => "AGENT_PAUSED"}
+             }}
+
+          :atomics.get(gate, 1) == 1 ->
+            send(test, {:delivered_args, item.id, item.payload["arguments"]})
+
+            {:ok, 200,
+             %{
+               "result" => %{
+                 "success" => true,
+                 "checkpoint" => %{
+                   "status" => "accepted",
+                   "checkpoint_id" => "cp-" <> item.id,
+                   "assessment" => %{"status" => "completed"}
+                 }
+               }
+             }}
+
+          true ->
+            {:error, :failed_connect}
+        end
+      end
+
+      start(parent, deliver: deliver)
+
+      assert {202, %{"intake_id" => id1}} =
+               submit("agent-a", %{
+                 "response_text" => "pending report",
+                 "max_tokens" => 512,
+                 "client_session_id" => "secret-session-1",
+                 "continuity_token" => "secret-token-1",
+                 "api_key" => "secret-api-key-1",
+                 "mcp_session_id" => "secret-mcp-session",
+                 "delivery_grant" => "secret-delivery-grant",
+                 "nested" => %{
+                   "X-API-Key" => "secret-nested-api",
+                   "client_secret" => "secret-nested-client",
+                   "cookie" => "secret-cookie",
+                   "safe_note" => "visible"
+                 },
+                 "idempotency_key" => "k-1"
+               })
+
+      assert {202, %{"intake_id" => id2}} =
+               submit("agent-b", %{
+                 "response_text" => "parked report",
+                 "client_session_id" => "secret-session-2",
+                 "idempotency_key" => "k-2"
+               })
+
+      assert_receive {:checkin_intake_settled, ^id2, {:parked, "AGENT_PAUSED"}}, 2_000
+
+      assert {200, exported} = call(:get, "/v1/checkin-intake/export?limit=1")
+      assert exported["ok"] == true
+      assert exported["total_pending"] == 1
+      assert exported["total_parked"] == 1
+      assert exported["count"] == 1
+      assert exported["has_more"] == true
+      assert is_integer(exported["next_after_ordinal"])
+
+      [first] = exported["entries"]
+      assert first["intake_id"] == id1
+      assert first["idempotency_key"] == "k-1"
+      assert first["queue_key"] == "agent-a"
+      assert first["status"] == "pending"
+      assert first["reason"] == nil
+      assert first["parked_at"] == nil
+      assert is_binary(first["received_at"])
+      assert is_binary(first["content_digest"])
+      assert first["payload"]["arguments"]["response_text"] == "pending report"
+      assert first["payload"]["arguments"]["max_tokens"] == 512
+      assert first["payload"]["arguments"]["idempotency_key"] == "k-1"
+      assert first["payload"]["arguments"]["nested"]["safe_note"] == "visible"
+      assert first["payload"]["arguments"]["client_session_id"] == "[REDACTED]"
+      assert first["payload"]["arguments"]["continuity_token"] == "[REDACTED]"
+      assert first["payload"]["arguments"]["api_key"] == "[REDACTED]"
+      assert first["payload"]["arguments"]["mcp_session_id"] == "[REDACTED]"
+      assert first["payload"]["arguments"]["delivery_grant"] == "[REDACTED]"
+      assert first["payload"]["arguments"]["nested"]["X-API-Key"] == "[REDACTED]"
+      assert first["payload"]["arguments"]["nested"]["client_secret"] == "[REDACTED]"
+      assert first["payload"]["arguments"]["nested"]["cookie"] == "[REDACTED]"
+      assert "arguments.api_key" in first["redacted_fields"]
+      assert "arguments.client_session_id" in first["redacted_fields"]
+      assert "arguments.continuity_token" in first["redacted_fields"]
+      assert "arguments.mcp_session_id" in first["redacted_fields"]
+      assert "arguments.delivery_grant" in first["redacted_fields"]
+      assert "arguments.nested.X-API-Key" in first["redacted_fields"]
+      assert "arguments.nested.client_secret" in first["redacted_fields"]
+      assert "arguments.nested.cookie" in first["redacted_fields"]
+
+      # Secrets never appear anywhere in the serialized export body.
+      raw = Jason.encode!(exported)
+      refute raw =~ "secret-"
+
+      # Second page via cursor.
+      cursor = exported["next_after_ordinal"]
+      assert {200, page2} = call(:get, "/v1/checkin-intake/export?limit=10&after_ordinal=#{cursor}")
+      assert page2["has_more"] == false
+      assert [second] = page2["entries"]
+      assert second["intake_id"] == id2
+      assert second["status"] == "parked"
+      assert second["reason"] == "AGENT_PAUSED"
+      assert is_binary(second["parked_at"])
+      assert second["payload"]["arguments"]["response_text"] == "parked report"
+      assert second["payload"]["arguments"]["client_session_id"] == "[REDACTED]"
+
+      # Status filtering & query validation.
+      assert {200, %{"count" => 1, "entries" => [%{"intake_id" => ^id2}]}} =
+               call(:get, "/v1/checkin-intake/export?status=parked")
+
+      assert {422, %{"error" => "schema_invalid"}} =
+               call(:get, "/v1/checkin-intake/export?limit=0")
+
+      assert {422, %{"error" => "schema_invalid"}} =
+               call(:get, "/v1/checkin-intake/export?limit=501")
+
+      assert {422, %{"error" => "schema_invalid"}} =
+               call(:get, "/v1/checkin-intake/export?after_ordinal=-1")
+
+      assert {422, %{"error" => "schema_invalid"}} =
+               call(:get, "/v1/checkin-intake/export?status=settled")
+
+      # Non-mutating: stored pending item still carries its real credentials for delivery!
+      :atomics.put(gate, 1, 1)
+      assert_receive {:delivered_args, ^id1, delivered_args}, 2_000
+      assert delivered_args["client_session_id"] == "secret-session-1"
+      assert delivered_args["continuity_token"] == "secret-token-1"
+      assert_receive {:checkin_intake_settled, ^id1, {:delivered, _}}, 2_000
+      assert health()["checkin_intake"]["journal"]["parked"] == 1
+    end
+
+    test "POST /v1/checkin-intake/clear-fence clears fence safely, keeps damaged copy and held items, and persists across restart",
+         %{parent: parent, dir: dir} do
+      on(dir)
+      start(parent, deliver: fn _ -> {:error, :failed_connect} end)
+
+      ids =
+        for n <- 1..20 do
+          assert {202, %{"intake_id" => id}} =
+                   submit("agent-#{n}", %{"response_text" => "held-#{n}"})
+
+          id
+        end
+
+      CheckinIntake.stop_under(parent)
+
+      # Corrupt the middle of the journal so reopen creates a genuine gap +
+      # fence + .damaged-* forensic copy while keeping surviving held items.
+      journal_file = Path.join(dir, "checkin-intake.journal")
+      size = File.stat!(journal_file).size
+      {:ok, io} = :file.open(journal_file, [:read, :write, :binary])
+      {:ok, _} = :file.position(io, div(size, 2))
+      :ok = :file.write(io, :binary.copy(<<0>>, 700))
+      :ok = :file.close(io)
+
+      capture_log(fn -> start(parent, deliver: fn _ -> {:error, :failed_connect} end) end)
+      assert health()["checkin_intake"]["state"] == "fenced"
+      assert health()["checkin_intake"]["journal"]["damaged_copy_kept"] == true
+      surviving_count = health()["checkin_intake"]["journal"]["pending"]
+      assert surviving_count > 0 and surviving_count < length(ids)
+      [damaged_copy] = Path.wildcard(Path.join(dir, "checkin-intake.journal.damaged-*"))
+
+      # Even after a restart while fenced, damaged_copy_kept stays true.
+      CheckinIntake.stop_under(parent)
+      capture_log(fn -> start(parent, deliver: fn _ -> {:error, :failed_connect} end) end)
+      assert health()["checkin_intake"]["state"] == "fenced"
+      assert health()["checkin_intake"]["journal"]["damaged_copy_kept"] == true
+
+      assert {503, %{"error" => "intake_fenced"}} = submit("agent-z", %{"response_text" => "blocked"})
+
+      # Export still works while fenced and reports damaged_copy_kept: true.
+      assert {200, %{"state" => "fenced", "integrity" => "gap", "damaged_copy_kept" => true}} =
+               call(:get, "/v1/checkin-intake/export")
+
+      # Bad reason (blank, control-char-only, non-object) rejected with 422.
+      assert {422, %{"error" => "schema_invalid"}} =
+               call(:post, "/v1/checkin-intake/clear-fence", %{"reason" => "   "})
+
+      assert {422, %{"error" => "schema_invalid"}} =
+               call(:post, "/v1/checkin-intake/clear-fence", %{"reason" => "\x00\n"})
+
+      assert {422, %{"error" => "schema_invalid"}} =
+               call(:post, "/v1/checkin-intake/clear-fence", [1, 2])
+
+      # Authenticated clear-fence clears the fence and logs an audit entry.
+      log =
+        capture_log(fn ->
+          assert {200, cleared} =
+                   call(:post, "/v1/checkin-intake/clear-fence", %{
+                     "reason" => "operator verified damaged file"
+                   })
+
+          assert cleared["ok"] == true
+          assert cleared["cleared"] == true
+          assert cleared["was_fenced"] == true
+          assert cleared["state"] == "running"
+          assert cleared["integrity"] == "ok"
+          assert cleared["damaged_copy_kept"] == true
+          assert cleared["pending"] == surviving_count
+        end)
+
+      assert log =~ "operator cleared fence"
+      assert log =~ "operator verified damaged file"
+      refute File.exists?(Path.join(dir, "checkin-intake.fenced"))
+      assert File.exists?(damaged_copy)
+      assert health()["checkin_intake"]["state"] == "running"
+      assert health()["checkin_intake"]["journal"]["damaged_copy_kept"] == true
+
+      # New submissions succeed again and survive restart cleanly.
+      assert {202, _} = submit("agent-z", %{"response_text" => "after-clear"})
+
+      # Calling clear-fence without a body when already clear succeeds idempotently
+      # and still reports damaged_copy_kept: true while the forensic copy is on disk.
+      assert {200,
+              %{
+                "ok" => true,
+                "cleared" => false,
+                "was_fenced" => false,
+                "damaged_copy_kept" => true
+              }} = call(:post, "/v1/checkin-intake/clear-fence")
+
+      CheckinIntake.stop_under(parent)
+      start(parent, deliver: fn _ -> {:error, :failed_connect} end)
+      assert health()["checkin_intake"]["state"] == "running"
+      assert health()["checkin_intake"]["journal"]["pending"] == surviving_count + 1
+      assert health()["checkin_intake"]["journal"]["damaged_copy_kept"] == true
+      assert File.exists?(damaged_copy)
+      refute File.exists?(Path.join(dir, "checkin-intake.fenced"))
+    end
+
+    test "fenced + draining keeps state fenced, refuses submits as draining, and transitions to draining on clear-fence",
+         %{parent: parent, dir: dir} do
+      File.mkdir_p!(dir)
+      File.write!(Path.join(dir, "checkin-intake.fenced"), "gap")
+
+      CheckinIntake.configure_from_env(%{
+        "UNITARES_CHECKIN_INTAKE" => "drain",
+        "UNITARES_CHECKIN_INTAKE_DIR" => dir
+      })
+
+      capture_log(fn -> start(parent) end)
+
+      status = health()["checkin_intake"]
+      assert status["state"] == "fenced"
+      assert status["draining"] == true
+      assert {503, %{"error" => "intake_draining"}} = submit("a", %{"response_text" => "x"})
+
+      capture_log(fn ->
+        assert {200, %{"cleared" => true, "state" => "draining"}} =
+                 call(:post, "/v1/checkin-intake/clear-fence")
+      end)
+
+      assert health()["checkin_intake"]["state"] == "draining"
+      assert health()["checkin_intake"]["draining"] == true
+      assert {503, %{"error" => "intake_draining"}} = submit("a", %{"response_text" => "x"})
+
+      # stop_under + start_under preserves drain mode.
+      CheckinIntake.stop_under(parent)
+      start(parent)
+      assert health()["checkin_intake"]["state"] == "draining"
+      assert {503, %{"error" => "intake_draining"}} = submit("a", %{"response_text" => "x"})
+    end
+
+    test "POST /v1/checkin-intake/drain succeeds when forwarder is degraded and blocks new submits",
+         %{parent: parent, dir: dir} do
+      on(dir)
+      start(parent)
+      :sys.suspend(CheckinIntake.forwarder())
+
+      try do
+        capture_log(fn ->
+          assert {200, %{"ok" => true, "draining" => true, "state" => "degraded"}} =
+                   call(:post, "/v1/checkin-intake/drain")
+        end)
+
+        assert {503, %{"error" => "intake_draining"}} = submit("a", %{"response_text" => "x"})
+      after
+        :sys.resume(CheckinIntake.forwarder())
+      end
+    end
+
+    test "drain, export, and clear-fence require lease-plane bearer auth and return 503 when stopped",
+         %{parent: parent, dir: dir} do
+      on(dir)
+      # Stopped (not started yet): 503 intake_not_running with valid bearer.
+      assert {503, %{"error" => "intake_not_running"}} = call(:post, "/v1/checkin-intake/drain")
+      assert {503, %{"error" => "intake_not_running"}} = call(:get, "/v1/checkin-intake/export")
+      assert {503, %{"error" => "intake_not_running"}} = call(:post, "/v1/checkin-intake/clear-fence")
+
+      start(parent)
+
+      for {method, path} <- [
+            {:post, "/v1/checkin-intake/drain"},
+            {:get, "/v1/checkin-intake/export"},
+            {:post, "/v1/checkin-intake/clear-fence"}
+          ] do
+        unauthed = conn(method, path) |> HTTPRouter.call(@opts)
+        assert unauthed.status == 401
+
+        wrong =
+          conn(method, path)
+          |> put_req_header("authorization", "Bearer wrong-token")
+          |> HTTPRouter.call(@opts)
+
+        assert wrong.status == 401
+      end
+    end
+  end
+
+  describe "§7.5 parked escalation and reserve configuration" do
+    test "/v1/health surfaces oldest_parked_age_seconds and 7-day escalation without deleting parked work",
+         %{parent: parent, dir: dir} do
+      on(dir)
+
+      park_deliver = fn _ ->
+        {:ok, 200,
+         %{"success" => true, "result" => %{"success" => false, "error_code" => "AGENT_PAUSED"}}}
+      end
+
+      start(parent, deliver: park_deliver)
+
+      # Empty journal: no parked items, default 7-day (604_800 s) threshold.
+      j_health = health()["checkin_intake"]["journal"]
+      assert j_health["reserve_bytes"] == 4 * 1024 * 1024
+      assert j_health["oldest_parked_age_seconds"] == nil
+      assert j_health["parked_escalation_threshold_seconds"] == 604_800
+      assert j_health["parked_escalation_exceeded"] == false
+
+      assert {202, %{"intake_id" => id}} = submit("agent-a", %{"response_text" => "aged work"})
+      assert_receive {:checkin_intake_settled, ^id, {:parked, "AGENT_PAUSED"}}, 2_000
+
+      # Freshly parked: below 7-day threshold.
+      j_health = health()["checkin_intake"]["journal"]
+      assert is_integer(j_health["oldest_parked_age_seconds"])
+      assert j_health["parked_escalation_exceeded"] == false
+
+      # Backdate parked timestamp past 7 days (604_800 s) to verify exact default boundary.
+      eight_days_ago = DateTime.add(DateTime.utc_now(), -(604_800 + 300), :second)
+
+      :sys.replace_state(CheckinIntake.journal(), fn st ->
+        parked =
+          Map.new(st.parked, fn {ord, entry} -> {ord, %{entry | at: eight_days_ago}} end)
+
+        %{st | parked: parked}
+      end)
+
+      j_health = health()["checkin_intake"]["journal"]
+      assert j_health["oldest_parked_age_seconds"] >= 604_800
+      assert j_health["parked_escalation_exceeded"] == true
+
+      # Alerting ONLY: compaction and health checks NEVER delete aged parked work.
+      assert :ok = Journal.compact(CheckinIntake.journal())
+      assert health()["checkin_intake"]["journal"]["parked"] == 1
+      assert {200, %{"total_parked" => 1, "entries" => [%{"intake_id" => ^id}]}} =
+               call(:get, "/v1/checkin-intake/export?status=parked")
+
+      # Custom threshold via env var overrides 7-day default.
+      CheckinIntake.configure_from_env(%{
+        "UNITARES_CHECKIN_INTAKE" => "1",
+        "UNITARES_CHECKIN_INTAKE_DIR" => dir,
+        "UNITARES_CHECKIN_INTAKE_PARKED_ESCALATION_SECONDS" => "900000"
+      })
+
+      j_health = health()["checkin_intake"]["journal"]
+      assert j_health["parked_escalation_threshold_seconds"] == 900_000
+      assert j_health["parked_escalation_exceeded"] == false
+    end
+
+    test "UNITARES_CHECKIN_INTAKE_RESERVE_BYTES never silently lowers below 4 MiB and invalid max_bytes fails start cleanly",
+         %{parent: parent, dir: dir} do
+      log =
+        capture_log(fn ->
+          CheckinIntake.configure_from_env(%{
+            "UNITARES_CHECKIN_INTAKE" => "1",
+            "UNITARES_CHECKIN_INTAKE_DIR" => dir,
+            "UNITARES_CHECKIN_INTAKE_RESERVE_BYTES" => "1024",
+            "UNITARES_CHECKIN_INTAKE_PARKED_ESCALATION_SECONDS" => "0"
+          })
+        end)
+
+      assert log =~ "UNITARES_CHECKIN_INTAKE_RESERVE_BYTES"
+      assert log =~ "UNITARES_CHECKIN_INTAKE_PARKED_ESCALATION_SECONDS"
+      assert CheckinIntake.parked_escalation_seconds() == 604_800
+      assert Application.get_env(:lease_plane, :checkin_intake_reserve_bytes) == nil
+
+      # Setting max_bytes below the 4 MiB reserve fails intake start rather
+      # than lowering reserve_bytes, while leaving the lease plane alive.
+      CheckinIntake.configure_from_env(%{
+        "UNITARES_CHECKIN_INTAKE" => "1",
+        "UNITARES_CHECKIN_INTAKE_DIR" => dir,
+        "UNITARES_CHECKIN_INTAKE_MAX_BYTES" => "1048576"
+      })
+
+      assert capture_log(fn -> assert :ok = start(parent) end) =~ "did not start"
+      assert %{"state" => "start_failed"} = health()["checkin_intake"]
+      lease_route_answers()
     end
   end
 end

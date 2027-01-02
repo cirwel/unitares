@@ -41,8 +41,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   A fenced journal still lists and settles what it holds, so that it can
   be drained. It does not compact, because renumbering would hide the gap.
   The fence is written to its own file, `checkin-intake.fenced`, and holds
-  across restarts until that file is removed. There is no call that clears
-  it yet; that belongs with the operator tooling later in stage 0.
+  across restarts until cleared via `clear_fence/2` (exposed to operators
+  through authenticated `POST /v1/checkin-intake/clear-fence`). Clearing
+  the fence rewrites a contiguous journal and mark preserving all held
+  `pending` and `parked` items, removes `checkin-intake.fenced`, syncs
+  the directory, logs an audit entry, and keeps any `.damaged-*` forensic
+  copies untouched on disk.
 
   ## Started by the intake
 
@@ -57,15 +61,29 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   require Logger
 
   @default_max_bytes 64 * 1024 * 1024
-  @default_reserve_bytes 1024 * 1024
+  @default_reserve_bytes 4 * 1024 * 1024
 
   # A settlement's detail is a checkpoint id, a reply code or a short
   # reason. Bounding it bounds the settlement record, which admission
   # reserves room for. The largest settlement this module can write, a
-  # 128-byte id with the longest tag and a 256-byte detail, is 654 bytes
+  # 128-byte id with the longest tag and a 256-byte detail, is 657 bytes
   # by `record_bytes/1`; a test holds the reserve above that.
   @max_outcome_detail_bytes 256
   @settlement_bytes 768
+  # Minimum usable space above `reserve_bytes` so at least one item and
+  # its two worst-case settlement records can fit. Bounds below this are
+  # refused rather than silently lowering `reserve_bytes`.
+  @min_usable_bytes 2 * @settlement_bytes + 512
+
+  @default_export_limit 100
+  @max_export_limit 500
+  @default_max_export_bytes 2 * 1024 * 1024
+  @max_clear_fence_reason_bytes 200
+
+  def default_max_bytes, do: @default_max_bytes
+  def default_reserve_bytes, do: @default_reserve_bytes
+  def settlement_bytes, do: @settlement_bytes
+  def default_max_export_bytes, do: @default_max_export_bytes
 
   # The id is repeated in the settlement record, so its limit is part of
   # that bound. The key's limit is the check-in `idempotency_key` limit.
@@ -198,13 +216,59 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   @doc """
   Counts and state for a health report: `:pending`, `:parked`, `:settled_held`,
   `:replaced_held` (earlier arrivals of items released or resubmitted
-  since; compaction drops them), `:bytes`, `:max_bytes`,
-  `:oldest_pending_at`, `:integrity`
+  since; compaction drops them), `:bytes`, `:max_bytes`, `:reserve_bytes`,
+  `:oldest_pending_at`, `:oldest_parked_at`, `:integrity`
   (`:ok | :gap`), `:repaired` (whether the last open repaired the file) and
   `:damaged_copy` (path of the retained damaged file, or nil).
   """
   @spec stats(GenServer.server(), timeout()) :: map()
   def stats(journal, timeout \\ 5_000), do: GenServer.call(journal, :stats, timeout)
+
+  @doc """
+  Non-mutating, bounded export of held `pending` and `parked` entries in
+  ascending arrival-ordinal order.
+
+  Options: `:limit` (1..#{@max_export_limit}, default #{@default_export_limit}),
+  `:max_bytes` (per-page payload byte cap, default #{@default_max_export_bytes};
+  at least one matching entry is always emitted to guarantee cursor forward
+  progress), `:after_ordinal` (non-negative integer, default 0), `:status`
+  (`:all | :pending | :parked`, default `:all`), `:timeout` (default 15_000).
+  """
+  @spec export(GenServer.server(), keyword()) :: map()
+  def export(journal, opts \\ []) when is_list(opts) do
+    timeout = Keyword.get(opts, :timeout, 15_000)
+    GenServer.call(journal, {:export, opts}, timeout)
+  end
+
+  @doc """
+  Sets whether the journal refuses new appends (`:draining`) while still
+  allowing settlements, reads, exports, and compaction. Flushes pending
+  writes first so any call serialized after this sees a happens-before barrier.
+  """
+  @spec set_draining(GenServer.server(), boolean(), timeout()) :: :ok | {:error, term()}
+  def set_draining(journal, draining?, timeout \\ 5_000) when is_boolean(draining?) do
+    GenServer.call(journal, {:set_draining, draining?}, timeout)
+  end
+
+  @doc """
+  Explicitly clears a journal fence (`checkin-intake.fenced`) after an
+  operator has inspected any damaged copy.
+
+  Rewrites the live journal cleanly with contiguous record numbers while
+  preserving all held `pending` and `parked` entries and the arrival
+  high-water mark, updates both slots of `checkin-intake.mark`, removes
+  `checkin-intake.fenced` and syncs the directory. Any `.damaged-*`
+  forensic copies on disk are never deleted.
+
+  Safe across restarts: a subsequent reopen sees a contiguous journal, a
+  matching mark, and no fence file.
+  """
+  @spec clear_fence(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
+  def clear_fence(journal, opts \\ []) when is_list(opts) do
+    reason = Keyword.get(opts, :reason, "operator_request")
+    timeout = Keyword.get(opts, :timeout, 60_000)
+    GenServer.call(journal, {:clear_fence, reason}, timeout)
+  end
 
   @doc """
   Rewrites the file without settled items. Appends wait while it runs.
@@ -219,12 +283,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     Process.flag(:trap_exit, true)
     dir = Keyword.fetch!(opts, :dir)
 
+    max_bytes = Keyword.get(opts, :max_bytes, @default_max_bytes)
+    reserve_bytes = Keyword.get(opts, :reserve_bytes, @default_reserve_bytes)
+
     state = %{
       dir: dir,
       path: Path.join(dir, "checkin-intake.journal"),
       log: nil,
-      max_bytes: Keyword.get(opts, :max_bytes, @default_max_bytes),
-      reserve_bytes: Keyword.get(opts, :reserve_bytes, @default_reserve_bytes),
+      max_bytes: max_bytes,
+      reserve_bytes: reserve_bytes,
       next_n: 1,
       next_ordinal: 1,
       # id => %{ordinal:, digest:, settled?:}
@@ -238,6 +305,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       # Arrivals in the file that a release or resubmission has replaced.
       replaced: 0,
       integrity: :ok,
+      draining: Keyword.get(opts, :draining, false) == true,
       # False only when a gap was seen and could not be written down.
       fence_recorded: true,
       repaired: false,
@@ -256,7 +324,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       flush_scheduled: false
     }
 
-    with :ok <- prepare_dir(dir),
+    with :ok <- validate_bounds(max_bytes, reserve_bytes),
+         :ok <- prepare_dir(dir),
          {:ok, lock_port} <- acquire_ownership(dir, 20) do
       state = %{state | lock_port: lock_port}
 
@@ -277,11 +346,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   end
 
   @impl true
+  def handle_call({:append, _attrs}, _from, %{draining: true} = state) do
+    {:reply, {:error, :draining}, state}
+  end
+
   def handle_call({:append, attrs}, from, state) do
     with {:ok, attrs} <- validate(attrs),
          :new <- lookup(state, attrs),
-         :ok <- check_integrity(state),
-         :ok <- check_room(state, attrs) do
+         :ok <- check_integrity(state) do
       item = %{
         id: attrs.id,
         key: attrs.key,
@@ -294,23 +366,26 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
       record = {:v1, :accept, state.next_n, item}
 
-      case :disk_log.log(state.log, record) do
-        :ok ->
-          state = %{
-            state
-            | bytes: state.bytes + record_bytes(record),
-              next_n: state.next_n + 1,
-              next_ordinal: state.next_ordinal + 1,
-              index:
-                Map.put(state.index, item.id, %{
-                  ordinal: item.ordinal,
-                  digest: item.digest,
-                  settled?: false
-                }),
-              pending: Map.put(state.pending, item.ordinal, item)
-          }
+      with :ok <- check_room(state, record),
+           :ok <- :disk_log.log(state.log, record) do
+        state = %{
+          state
+          | bytes: state.bytes + record_bytes(record),
+            next_n: state.next_n + 1,
+            next_ordinal: state.next_ordinal + 1,
+            index:
+              Map.put(state.index, item.id, %{
+                ordinal: item.ordinal,
+                digest: item.digest,
+                settled?: false
+              }),
+            pending: Map.put(state.pending, item.ordinal, item)
+        }
 
-          {:noreply, await_flush(state, from, {:ok, item.ordinal}, {:append, item}, item)}
+        {:noreply, await_flush(state, from, {:ok, item.ordinal}, {:append, item}, item)}
+      else
+        {:error, :full} ->
+          {:reply, {:error, :full}, state}
 
         {:error, reason} ->
           {:reply, {:error, {:write_failed, reason}}, state}
@@ -427,6 +502,50 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
+  def handle_call({:export, opts}, _from, state) do
+    case flush(state) do
+      %{broken: nil} = state ->
+        {:reply, build_export(state, opts), state}
+
+      %{broken: reason} = state ->
+        {:stop, {:sync_failed, reason}, state}
+    end
+  end
+
+  def handle_call({:set_draining, draining?}, _from, state) do
+    case flush(state) do
+      %{broken: nil} = state ->
+        {:reply, :ok, %{state | draining: draining?}}
+
+      %{broken: reason} = state ->
+        {:stop, {:sync_failed, reason}, {:error, {:sync_failed, reason}}, state}
+    end
+  end
+
+  def handle_call({:clear_fence, reason}, _from, state) do
+    state = flush(state)
+
+    cond do
+      state.broken != nil ->
+        err = {:sync_failed, state.broken}
+        {:stop, err, {:error, err}, state}
+
+      state.integrity == :ok and not File.exists?(fence_path(state)) ->
+        reply = %{
+          cleared: false,
+          was_fenced: false,
+          pending: map_size(state.pending),
+          parked: map_size(state.parked),
+          damaged_copy_kept: damaged_copy_present?(state)
+        }
+
+        {:reply, {:ok, reply}, state}
+
+      true ->
+        clear_fence_now(state, reason)
+    end
+  end
+
   def handle_call({:subscribe, pid}, _from, state) do
     # Items still waiting for their sync are not in the reply's past: they
     # are announced when that sync succeeds. Flush first, so that the
@@ -471,22 +590,24 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # replay takes as replacing the parked one. It keeps the time the report
   # first arrived.
   defp resubmit(state, from, attrs, entry) do
-    with :ok <- check_integrity(state),
-         :ok <- check_room(state, attrs) do
+    with :ok <- check_integrity(state) do
       %{item: held} = parked = Map.fetch!(state.parked, entry.ordinal)
       item = %{held | ordinal: state.next_ordinal, payload: attrs.payload}
       record = {:v1, :accept, state.next_n, item}
 
-      case :disk_log.log(state.log, record) do
-        :ok ->
-          state =
-            apply_record(
-              %{state | bytes: state.bytes + record_bytes(record), next_n: state.next_n + 1},
-              record
-            )
+      with :ok <- check_room(state, record),
+           :ok <- :disk_log.log(state.log, record) do
+        state =
+          apply_record(
+            %{state | bytes: state.bytes + record_bytes(record), next_n: state.next_n + 1},
+            record
+          )
 
-          undo = {:unrelease, item.id, entry, parked, item.ordinal}
-          {:noreply, await_flush(state, from, {:ok, :resubmitted, item.ordinal}, undo, item)}
+        undo = {:unrelease, item.id, entry, parked, item.ordinal}
+        {:noreply, await_flush(state, from, {:ok, :resubmitted, item.ordinal}, undo, item)}
+      else
+        {:error, :full} ->
+          {:reply, {:error, :full}, state}
 
         {:error, reason} ->
           {:reply, {:error, {:write_failed, reason}}, state}
@@ -513,6 +634,109 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:stop, {:compaction_failed, reason}, {:error, reason}, state}
     end
   end
+
+  defp clear_fence_now(state, reason) do
+    # Order matters for crash safety:
+    # 1. Rewrite the journal cleanly with contiguous record numbers while
+    #    keeping all pending and parked items and preserving .damaged-* copies.
+    # 2. Rewrite and sync both slots of the mark file to the new last record
+    #    number (clearing any corrupted or empty mark).
+    # 3. Only after both journal and mark are durable, remove the fence file
+    #    and sync the directory.
+    # A crash before step 3 leaves checkin-intake.fenced on disk so the
+    # journal stays fenced and clear_fence can be retried cleanly.
+    case rewrite_clean(state) do
+      {:ok, state} ->
+        case reset_mark(state, state.next_n - 1) do
+          {:ok, state} ->
+            case remove_fence(state) do
+              :ok ->
+                state = %{state | integrity: :ok, fence_recorded: true, repaired: false}
+                damaged_kept = damaged_copy_present?(state)
+
+                Logger.warning(
+                  "checkin intake journal: operator cleared fence " <>
+                    "(reason=#{inspect(sanitize_reason(reason))}, " <>
+                    "pending=#{map_size(state.pending)}, " <>
+                    "parked=#{map_size(state.parked)}, " <>
+                    "damaged_copy_kept=#{damaged_kept})"
+                )
+
+                reply = %{
+                  cleared: true,
+                  was_fenced: true,
+                  pending: map_size(state.pending),
+                  parked: map_size(state.parked),
+                  damaged_copy_kept: damaged_kept
+                }
+
+                {:reply, {:ok, reply}, state}
+
+              {:error, rm_reason} ->
+                Logger.error(
+                  "checkin intake journal: could not remove fence file: #{inspect(rm_reason)}"
+                )
+
+                {:reply, {:error, {:fence_remove_failed, rm_reason}}, state}
+            end
+
+          {:error, mark_reason} ->
+            state = fence(state, {:mark_after_clear_fence, mark_reason})
+            {:stop, {:clear_fence_failed, mark_reason}, {:error, mark_reason}, state}
+        end
+
+      {:error, rewrite_reason, state} ->
+        {:stop, {:clear_fence_failed, rewrite_reason}, {:error, rewrite_reason}, state}
+    end
+  end
+
+  defp damaged_copy_present?(state) do
+    not is_nil(state.damaged_copy) or damaged_copy_on_disk?(state)
+  end
+
+  defp damaged_copy_on_disk?(state) do
+    prefix = Path.basename(state.path) <> ".damaged-"
+
+    case File.ls(state.dir) do
+      {:ok, names} -> Enum.any?(names, &String.starts_with?(&1, prefix))
+      {:error, _} -> false
+    end
+  end
+
+  defp remove_fence(state) do
+    with :ok <- rm_if_exists(fence_path(state)),
+         :ok <- sync_dir(state.dir) do
+      :ok
+    end
+  end
+
+  defp rm_if_exists(path) do
+    case File.rm(path) do
+      :ok -> :ok
+      {:error, :enoent} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp sanitize_reason(reason) when is_binary(reason) do
+    reason
+    |> String.replace(~r/[\r\n\x00-\x1f\x7f]+/, " ")
+    |> String.trim()
+    |> case do
+      "" ->
+        "operator_request"
+
+      text when byte_size(text) <= @max_clear_fence_reason_bytes ->
+        text
+
+      text ->
+        text
+        |> binary_part(0, @max_clear_fence_reason_bytes)
+        |> String.replace_invalid("")
+    end
+  end
+
+  defp sanitize_reason(_), do: "operator_request"
 
   @impl true
   def handle_info(:flush, state) do
@@ -569,9 +793,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   defp read(:stats, state) do
     # By arrival time, not ordinal: a released item keeps its time and takes
     # a new ordinal.
-    oldest =
+    oldest_pending =
       state.pending
       |> Enum.map(fn {_ordinal, item} -> item.received_at end)
+      |> Enum.min(DateTime, fn -> nil end)
+
+    oldest_parked =
+      state.parked
+      |> Enum.map(fn {_ordinal, %{at: at}} -> at end)
       |> Enum.min(DateTime, fn -> nil end)
 
     %{
@@ -581,11 +810,114 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       parked: map_size(state.parked),
       bytes: state.bytes,
       max_bytes: state.max_bytes,
-      oldest_pending_at: oldest,
+      reserve_bytes: state.reserve_bytes,
+      oldest_pending_at: oldest_pending,
+      oldest_parked_at: oldest_parked,
       integrity: state.integrity,
       repaired: state.repaired,
-      damaged_copy: state.damaged_copy
+      damaged_copy: state.damaged_copy,
+      damaged_copy_kept: damaged_copy_present?(state)
     }
+  end
+
+  defp build_export(state, opts) do
+    limit =
+      case Keyword.get(opts, :limit, @default_export_limit) do
+        n when is_integer(n) and n > 0 -> min(n, @max_export_limit)
+        _ -> @default_export_limit
+      end
+
+    max_bytes =
+      case Keyword.get(opts, :max_bytes, @default_max_export_bytes) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> @default_max_export_bytes
+      end
+
+    after_ordinal =
+      case Keyword.get(opts, :after_ordinal, 0) do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> 0
+      end
+
+    status_filter =
+      case Keyword.get(opts, :status, :all) do
+        s when s in [:all, :pending, :parked] -> s
+        _ -> :all
+      end
+
+    # Sort lightweight {ordinal, kind} pairs first so skipped entries never
+    # allocate export maps or traverse payloads.
+    pending_keys =
+      if status_filter in [:all, :pending] do
+        for {ordinal, _} <- state.pending, ordinal > after_ordinal, do: {ordinal, :pending}
+      else
+        []
+      end
+
+    parked_keys =
+      if status_filter in [:all, :parked] do
+        for {ordinal, _} <- state.parked, ordinal > after_ordinal, do: {ordinal, :parked}
+      else
+        []
+      end
+
+    ordered = Enum.sort_by(pending_keys ++ parked_keys, &elem(&1, 0))
+    {entries, has_more} = take_export_page(ordered, state, limit, max_bytes)
+
+    next_after_ordinal =
+      if has_more and entries != [],
+        do: List.last(entries).item.ordinal,
+        else: nil
+
+    %{
+      entries: entries,
+      total_pending: map_size(state.pending),
+      total_parked: map_size(state.parked),
+      has_more: has_more,
+      next_after_ordinal: next_after_ordinal,
+      integrity: state.integrity,
+      damaged_copy: state.damaged_copy,
+      damaged_copy_kept: damaged_copy_present?(state)
+    }
+  end
+
+  defp take_export_page(ordered, state, limit, max_bytes) do
+    do_take_export_page(ordered, state, limit, max_bytes, 0, 0, [])
+  end
+
+  defp do_take_export_page([], _state, _limit, _max_bytes, _count, _acc_bytes, acc),
+    do: {Enum.reverse(acc), false}
+
+  defp do_take_export_page(_rest, _state, limit, _max_bytes, count, _acc_bytes, acc)
+       when count >= limit,
+       do: {Enum.reverse(acc), true}
+
+  defp do_take_export_page([{ordinal, kind} | rest], state, limit, max_bytes, count, acc_bytes, acc) do
+    entry = fetch_export_entry(state, ordinal, kind)
+    entry_bytes = :erlang.external_size(entry.item)
+
+    if count > 0 and acc_bytes + entry_bytes > max_bytes do
+      {Enum.reverse(acc), true}
+    else
+      do_take_export_page(
+        rest,
+        state,
+        limit,
+        max_bytes,
+        count + 1,
+        acc_bytes + entry_bytes,
+        [entry | acc]
+      )
+    end
+  end
+
+  defp fetch_export_entry(state, ordinal, :pending) do
+    %{status: :pending, item: Map.fetch!(state.pending, ordinal), reason: nil, parked_at: nil}
+  end
+
+  defp fetch_export_entry(state, ordinal, :parked) do
+    %{item: item, reason: reason, at: at} = Map.fetch!(state.parked, ordinal)
+    %{status: :parked, item: item, reason: reason, parked_at: at}
   end
 
   defp pending_items(state) do
@@ -839,7 +1171,22 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
     with :ok <- :file.pwrite(state.mark_io, state.mark_slot * @mark_slot_bytes, data),
          :ok <- :file.sync(state.mark_io) do
-      {:ok, %{state | mark_slot: 1 - state.mark_slot}}
+      {:ok, %{state | mark_slot: 1 - state.mark_slot, mark: n}}
+    else
+      {:error, reason} -> {:error, {:mark_write_failed, reason}}
+    end
+  end
+
+  # Rewrites both slots with `n` so a previously unreadable or half-corrupted
+  # mark file is completely valid after operator fence clearing.
+  defp reset_mark(state, n) do
+    data = <<n::unsigned-64, :erlang.crc32(<<n::unsigned-64>>)::unsigned-32>>
+
+    with :ok <- :file.pwrite(state.mark_io, 0, data),
+         :ok <- :file.sync(state.mark_io),
+         :ok <- :file.pwrite(state.mark_io, @mark_slot_bytes, data),
+         :ok <- :file.sync(state.mark_io) do
+      {:ok, %{state | mark_slot: 0, mark: n}}
     else
       {:error, reason} -> {:error, {:mark_write_failed, reason}}
     end
@@ -883,13 +1230,31 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
+  defp validate_bounds(max_bytes, reserve_bytes) do
+    cond do
+      not (is_integer(max_bytes) and max_bytes > 0) ->
+        {:error, {:invalid_bounds, :max_bytes}}
+
+      not (is_integer(reserve_bytes) and reserve_bytes >= 0) ->
+        {:error, {:invalid_bounds, :reserve_bytes}}
+
+      max_bytes - reserve_bytes < @min_usable_bytes ->
+        {:error, {:invalid_bounds, :reserve_exceeds_max_bytes}}
+
+      true ->
+        :ok
+    end
+  end
+
   defp check_integrity(%{integrity: :ok}), do: :ok
   defp check_integrity(_), do: {:error, :integrity}
 
-  defp check_room(state, attrs) do
-    # Room for this item, and for the settlement of it and of everything
-    # already held, so that a full journal can always be drained.
-    needed = :erlang.external_size(attrs) + 256
+  defp check_room(state, record) do
+    # Exact serialized bytes of this record (matches `:disk_log` on-disk
+    # framing), plus room for the settlement of it and of everything already
+    # held, so that a full journal can always be drained even under high
+    # entry counts and worst-case 256-byte settlement details.
+    needed = record_bytes(record)
     # Each held item may yet be parked and then given a final outcome:
     # two settlement records. A parked item has one of those behind it,
     # but reserving two for it as well keeps the sum simple and safe.
@@ -1311,6 +1676,20 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # one. Both hold every unsettled item. A settlement lost this way means a
   # redelivery, which the receiver's idempotency key absorbs.
   defp do_compact(state) do
+    case rewrite_clean(state) do
+      {:ok, state} ->
+        case write_mark(state, state.next_n - 1) do
+          {:ok, state} -> {:ok, state}
+          {:error, reason} -> {:error, reason, fence(state, {:mark_after_compaction, reason})}
+        end
+
+      {:error, reason, state} ->
+        Logger.error("checkin intake journal: compaction failed: #{inspect(reason)}")
+        {:error, reason, state}
+    end
+  end
+
+  defp rewrite_clean(state) do
     tmp = state.path <> ".compact"
     _ = File.rm(tmp)
     # Pending items are kept, and so are parked ones, each followed by the
@@ -1358,19 +1737,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
            }}
         end)
 
-      state = %{
-        state
-        | log: log,
-          next_n: base_n + length(records),
-          index: index,
-          replaced: 0,
-          bytes: file_bytes(state.path)
-      }
-
-      case write_mark(state, state.next_n - 1) do
-        {:ok, state} -> {:ok, state}
-        {:error, reason} -> {:error, reason, fence(state, {:mark_after_compaction, reason})}
-      end
+      {:ok,
+       %{
+         state
+         | log: log,
+           next_n: base_n + length(records),
+           index: index,
+           replaced: 0,
+           bytes: file_bytes(state.path)
+       }}
     else
       error ->
         reason =
@@ -1379,7 +1754,6 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
             other -> other
           end
 
-        Logger.error("checkin intake journal: compaction failed: #{inspect(reason)}")
         {:error, reason, state}
     end
   end
