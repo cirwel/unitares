@@ -215,6 +215,18 @@ defmodule UnitaresLeasePlane.CheckinIntake.ClassifierTest do
       assert Classifier.classify(ok(coded)) == {:retry, "unexpected_error:INVALID_PARAM"}
     end
 
+    test "SERVER_MISCONFIGURED wire shape from core.py retries as a server setting fault" do
+      body = %{
+        "success" => false,
+        "error" => "The server is misconfigured: invalid UNITARES_POLICY_ACTUATION",
+        "error_code" => "SERVER_MISCONFIGURED",
+        "error_category" => "system_error",
+        "error_type" => "unexpected_error"
+      }
+
+      assert Classifier.classify(ok(body)) == {:retry, "unexpected_error:SERVER_MISCONFIGURED"}
+    end
+
     test "the decorator's catch-all" do
       body = %{"success" => false, "error" => "Error executing tool 'process_agent_update': boom"}
       assert Classifier.classify(ok(body)) == {:retry, "tool_execution_error"}
@@ -294,11 +306,33 @@ defmodule UnitaresLeasePlane.CheckinIntake.ClassifierTest do
     end
 
     for code <- ~w(AGENT_PAUSED AGENT_ARCHIVED AGENT_DELETED SESSION_ERROR CHECKPOINT_REFUSED
-                   CHECKIN_ASSESSOR_CONFIG_ERROR INVALID_PARAM SOME_FUTURE_CODE) do
+                   CHECKIN_ASSESSOR_CONFIG_ERROR SERVER_MISCONFIGURED AUTHENTICATION_FAILED
+                   STRONG_IDENTITY_REQUIRED INVALID_PARAM SOME_FUTURE_CODE) do
       test "#{code}" do
         body = %{"success" => false, "error_code" => unquote(code), "error" => "…"}
         assert Classifier.classify(ok(body)) == {:park, unquote(code)}
       end
+    end
+
+    test "AUTHENTICATION_FAILED and STRONG_IDENTITY_REQUIRED P2 wire shapes park under their codes" do
+      auth_failed = %{
+        "success" => false,
+        "error" => "Authentication failed: bad session",
+        "error_code" => "AUTHENTICATION_FAILED",
+        "error_category" => "auth_error",
+        "error_type" => "authentication_error"
+      }
+
+      assert Classifier.classify(ok(auth_failed)) == {:park, "AUTHENTICATION_FAILED"}
+
+      strong_identity = %{
+        "success" => false,
+        "error" => "process_agent_update requires strong identity assurance for this call",
+        "error_code" => "STRONG_IDENTITY_REQUIRED",
+        "error_category" => "auth_error"
+      }
+
+      assert Classifier.classify(ok(strong_identity)) == {:park, "STRONG_IDENTITY_REQUIRED"}
     end
 
     test "refusals with no code" do
@@ -318,12 +352,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.ClassifierTest do
 
       assert Classifier.classify(ok(validation)) == {:park, "error_type:validation_error"}
 
-      strong = %{
+      uncoded = %{
         "success" => false,
-        "error" => "process_agent_update requires strong identity assurance for this call"
+        "error" => "an uncoded refusal from an older server"
       }
 
-      assert Classifier.classify(ok(strong)) == {:park, "unrecognised_result"}
+      assert Classifier.classify(ok(uncoded)) == {:park, "unrecognised_result"}
     end
 
     test "success with no receipt is never a delivery" do

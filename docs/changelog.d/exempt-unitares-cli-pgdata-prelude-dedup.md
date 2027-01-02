@@ -1,0 +1,1 @@
+no-user-effect: extracts the duplicated internal PGDATA parser shared by Compose and container mount checks into one prelude without changing CLI behavior, and replaces sed-sliced CLI test blocks with direct sourcing.

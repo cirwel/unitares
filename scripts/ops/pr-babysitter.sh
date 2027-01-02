@@ -534,7 +534,10 @@ gh_read_once_retry() {
   [ -z "$out" ] || printf '%s\n' "$out"
 }
 
-REQUIRED_WAIT_TICKS=6
+REQUIRED_WAIT_TICKS="${PR_QUEUE_REQUIRED_WAIT_TICKS:-6}"
+case "$REQUIRED_WAIT_TICKS" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_REQUIRED_WAIT_TICKS must be a positive whole number; nothing done"; exit 1 ;;
+esac
 UNREADABLE_TICKS="${PR_QUEUE_UNREADABLE_TICKS:-3}"
 UNREADABLE_FILE="$STATE_FILE.unreadable"
 record_unreadable() {  # <slot> <head>
@@ -689,6 +692,7 @@ q() { local expr="${!#}"; jq "${@:1:$#-1}" "$JQ_DEFS $expr"; }
 # each name decides: a re-run still going leaves the last finished answer
 # standing. Unreadable means empty, the old behaviour.
 base_failed_names=""
+base_pending_names=""
 if [ -n "$tick_base_sha" ]; then
   if base_runs=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/check-runs?filter=all&per_page=100" 2>/dev/null) \
      && base_failed_names=$(jq -rs '
@@ -697,27 +701,38 @@ if [ -n "$tick_base_sha" ]; then
           | group_by(.name)[]
           | max_by([(.started_at // .completed_at // ""), (.completed_at // "")])
           | select((.conclusion // "") | test("^(failure|timed_out|startup_failure)$"))
-          | .name' <<<"$base_runs" | sort -u); then
+          | .name' <<<"$base_runs" | sort -u) \
+     && base_pending_names=$(jq -rs '
+          [.[].check_runs[]?]
+          | group_by(.name)[]
+          | select((map(select(.status == "completed" and (.conclusion // "") != "skipped" and (.conclusion // "") != "cancelled")) | length) == 0)
+          | select(any(.[]; ((.status // "completed") | test("^(queued|in_progress|pending|waiting|requested)$"))))
+          | .[0].name' <<<"$base_runs" | sort -u); then
     [ -z "$base_failed_names" ] \
       || log "$BASE at ${tick_base_sha:0:8} is failing $(paste -sd '|' - <<<"$base_failed_names" | sed 's/|/, /g'); PRs failing only those wait for $BASE"
+    [ -z "$base_pending_names" ] \
+      || log "$BASE at ${tick_base_sha:0:8} has pending checks $(paste -sd '|' - <<<"$base_pending_names" | sed 's/|/, /g'); PRs failing only base-red/pending checks wait for $BASE"
   else
     base_failed_names=""
+    base_pending_names=""
     log "checks on $BASE at ${tick_base_sha:0:8} could not be read; failures are not compared with the base this tick"
   fi
 fi
 
-# Commit statuses failing on the base, one context per line. Read at most once
-# a tick, and only when a PR fails a status context: the combined status lists
-# the latest state of each context. Unreadable means empty.
+# Commit statuses failing or pending on the base, one context per line. Read at
+# most once a tick, and only when a PR fails a status context: the combined
+# status lists the latest state of each context. Unreadable means empty.
 base_failed_contexts=""
+base_pending_contexts=""
 base_contexts_read=0
 read_base_failed_contexts() {
+  local raw
   [ "$base_contexts_read" = "1" ] && return 0
   base_contexts_read=1
   [ -n "$tick_base_sha" ] || return 0
-  base_failed_contexts=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/status?per_page=100" 2>/dev/null \
-    | jq -rs '[.[].statuses[]?] | map(select(.state == "failure" or .state == "error")) | .[].context' 2>/dev/null \
-    | sort -u) || base_failed_contexts=""
+  raw=$(gh api --paginate "repos/$REPO/commits/$tick_base_sha/status?per_page=100" 2>/dev/null) || return 0
+  base_failed_contexts=$(jq -rs '[.[].statuses[]?] | map(select(.state == "failure" or .state == "error")) | .[].context' <<<"$raw" 2>/dev/null | sort -u) || base_failed_contexts=""
+  base_pending_contexts=$(jq -rs '[.[].statuses[]?] | map(select(.state == "pending" or .state == "expected")) | .[].context' <<<"$raw" 2>/dev/null | sort -u) || base_pending_contexts=""
 }
 
 # <pr-json> [jq prefix] -> succeeds when the PR has failing checks and every
@@ -741,6 +756,55 @@ base_explains_failures() {
       [ -n "$name" ] && grep -qxF -- "$name" <<<"$base_failed_contexts" || return 1
     done <<<"$contexts"
   fi
+}
+
+# <pr-json> [jq prefix] -> succeeds when the PR has failing checks, every one
+# of them is either failing or still pending on the base commit, and at least
+# one is pending (so base CI has not yet produced a verdict for it, e.g. right
+# after a base-fix PR merges onto a queued runner).
+base_pending_explains_failures() {
+  local runs contexts name saw_pending=0
+  runs=$(q -r "${2:-.} | failed | map(select(.name != null) | .name) | unique | .[]" <<<"$1") || return 1
+  contexts=$(q -r "${2:-.} | failed | map(select(.name == null) | (.context // \"\")) | unique | .[]" <<<"$1") || return 1
+  [ -n "$runs$contexts" ] || return 1
+  if [ -n "$runs" ]; then
+    while IFS= read -r name; do
+      [ -n "$name" ] || return 1
+      if [ -n "$base_pending_names" ] && grep -qxF -- "$name" <<<"$base_pending_names"; then
+        saw_pending=1
+      elif [ -n "$base_failed_names" ] && grep -qxF -- "$name" <<<"$base_failed_names"; then
+        :
+      else
+        return 1
+      fi
+    done <<<"$runs"
+  fi
+  if [ -n "$contexts" ]; then
+    read_base_failed_contexts
+    while IFS= read -r name; do
+      [ -n "$name" ] || return 1
+      if [ -n "$base_pending_contexts" ] && grep -qxF -- "$name" <<<"$base_pending_contexts"; then
+        saw_pending=1
+      elif [ -n "$base_failed_contexts" ] && grep -qxF -- "$name" <<<"$base_failed_contexts"; then
+        :
+      else
+        return 1
+      fi
+    done <<<"$contexts"
+  fi
+  [ "$saw_pending" -eq 1 ]
+}
+
+# Repositories without strict branch protection report UNSTABLE (not BEHIND)
+# when a failing PR head does not contain the current base commit.
+head_behind_base() {  # <head-sha> -> 0 when compare proves head lacks tick_base_sha
+  [ -n "$tick_base_sha" ] || return 1
+  local cmp
+  cmp=$(gh_read_once_retry gh api "repos/$REPO/compare/${tick_base_sha}...$1") || return 1
+  jq -e --arg b "$tick_base_sha" '
+    ((.behind_by // 0) | tonumber? // 0) > 0
+    or ((.merge_base_commit.sha // "") != "" and .merge_base_commit.sha != $b)
+  ' <<<"$cmp" >/dev/null 2>&1
 }
 base_failure_names() {  # <pr-json> [jq prefix] -> its failing check names, comma-joined
   q -r "${2:-.} | failed | map(.name // .context) | unique | join(\", \")" <<<"$1"
@@ -1203,6 +1267,24 @@ unmet_required_checks() {
     [ "$check" = "review" ] && [ -z "$auth" ] && [ -n "$cap_req" ] && unmet+=" (required on a capability PR)"
   done
   echo "${unmet# }"
+}
+
+# Succeeds when every unmet required check is a failing non-review check, so an
+# unretried behind PR can update onto the current base for a fresh CI run
+# instead of skipping without update or retry.
+unmet_only_failing_non_review() {  # <unmet-string>
+  local tok
+  [ -n "$1" ] || return 1
+  case " $1 " in
+    *" could not be read"*|*" could not be checked"*|*" review="*) return 1 ;;
+  esac
+  for tok in $1; do
+    case "$tok" in
+      *=FAILURE|*=TIMED_OUT|*=CANCELLED|*=STARTUP_FAILURE|*=ERROR) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
 }
 
 # <pr-json> -> space-separated "<check>=<state>" for each fast preflight check
@@ -2128,6 +2210,13 @@ while read -r pr; do
       record_observation "$pr" declared automation_broken base-red "waiting: $failed_names also failing on $BASE" "$declared_last_act"
       continue
     fi
+    if base_pending_explains_failures "$pr" "$others"; then
+      [ "$(q "$others | pending | length" <<<"$pr")" -eq 0 ] || continue
+      failed_names=$(base_failure_names "$pr" "$others")
+      log "#$n declared ready; $failed_names still pending on $BASE at ${tick_base_sha:0:8}; waiting for $BASE"
+      record_observation "$pr" declared automation_broken base-pending "waiting: $failed_names still pending on $BASE" "$declared_last_act"
+      continue
+    fi
     if [ "$INFRA_RETRY_MAX" -gt 0 ] \
        && [ "$(q "$others | pending | length" <<<"$pr")" -eq 0 ] \
        && infra_run=$(macos_runner_candidate_run "$(q -c "$others" <<<"$pr")"); then
@@ -2421,6 +2510,42 @@ clear_refused_arms() {  # <pr>
   [ "$DRY_RUN" = "1" ] && return 0
   [ -f "$ARM_REFUSALS_FILE" ] || return 0
   awk -v n="$1" '$1 != n' "$ARM_REFUSALS_FILE" >"$ARM_REFUSALS_FILE.tmp" && mv "$ARM_REFUSALS_FILE.tmp" "$ARM_REFUSALS_FILE"
+}
+# Arms that failed when reaching GitHub (e.g. a ruleset or unresolved-thread
+# block in a repository with auto-merge disabled): "<pr> <head-sha>" per failed
+# tick. Kept separate from ARM_REFUSALS_FILE so an ordinary arm failure still
+# clears wrapper refusals, and still stops the tick while under
+# PR_QUEUE_ARM_FAILURE_TICKS in case a single failure left GitHub armed on a
+# timeout. Once the same head has failed that many ticks (with each tick's
+# Step 1 confirming it remained unarmed), the queue posts one notice naming
+# GitHub's reported block and considers later PRs.
+ARM_FAILURE_TICKS="${PR_QUEUE_ARM_FAILURE_TICKS:-$ARM_REFUSAL_TICKS}"
+case "$ARM_FAILURE_TICKS" in
+  ''|0|1|0?*|*[!0-9]*) log "PR_QUEUE_ARM_FAILURE_TICKS must be a whole number >= 2; nothing done"; exit 1 ;;
+esac
+ARM_FAILURES_FILE="$STATE_FILE.arm-failures"
+record_failed_arm() {  # <pr> <head>
+  [ "$DRY_RUN" = "1" ] && return 0
+  { [ ! -e "$ARM_FAILURES_FILE" ] || [ -r "$ARM_FAILURES_FILE" ]; } || return 1
+  mkdir -p "$(dirname "$ARM_FAILURES_FILE")" && echo "$1 $2" >>"$ARM_FAILURES_FILE"
+}
+failed_arms() {  # <pr> <head> -> count (0 when the record cannot be read)
+  local c
+  [ -f "$ARM_FAILURES_FILE" ] || { echo 0; return 0; }
+  c=$(awk -v n="$1" -v h="$2" '$1 == n && $2 == h { c++ } END { print c + 0 }' "$ARM_FAILURES_FILE" 2>/dev/null) || c=""
+  case "$c" in ''|*[!0-9]*) echo 0 ;; *) echo "$c" ;; esac
+}
+clear_failed_arms() {  # <pr>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -f "$ARM_FAILURES_FILE" ] || return 0
+  tmp="$ARM_FAILURES_FILE.tmp.$$"
+  if awk -v n="$1" '$1 != n' "$ARM_FAILURES_FILE" >"$tmp"; then
+    mv "$tmp" "$ARM_FAILURES_FILE" || { rm -f "$tmp"; return 1; }
+  else
+    rm -f "$tmp"
+    return 1
+  fi
 }
 # A refusal is not always a check that is late or stuck: a required check may
 # never have started on the head at all — for example, `Analyze (...)` when a
@@ -2795,6 +2920,12 @@ if [ -n "$holder" ]; then
         log "#$n armed and BEHIND; $(base_failure_names "$holder") also failing on $BASE; disarming without an update"
         act gh pr merge "$n" -R "$REPO" --disable-auto || log "#$n disarm failed"
         exit 0
+      elif [ "$(q 'failed | length' <<<"$holder")" -gt 0 ] && base_pending_explains_failures "$holder"; then
+        # Base CI for its failing checks has not finished yet. Disarm and wait
+        # rather than updating onto an unverified base.
+        log "#$n armed and BEHIND; $(base_failure_names "$holder") still pending on $BASE; disarming without an update"
+        act gh pr merge "$n" -R "$REPO" --disable-auto || log "#$n disarm failed"
+        exit 0
       fi
       log "#$n armed and BEHIND; disarming to update"
       act gh pr merge "$n" -R "$REPO" --disable-auto || { log "#$n disarm failed; not updating"; exit 0; }
@@ -3046,6 +3177,14 @@ while read -r labelled_at n head last_act; do
     record_observation "$pr" queued automation_broken base-red "waiting: $failed_names also failing on $BASE" "$last_act"
     continue
   fi
+  if [ "$failed" -gt 0 ] && base_pending_explains_failures "$pr"; then
+    mark_evaluated "$n"
+    [ "$(q 'pending | length' <<<"$pr")" -eq 0 ] || continue
+    failed_names=$(base_failure_names "$pr")
+    log "#$n: $failed_names still pending on $BASE at ${tick_base_sha:0:8}; waiting for $BASE (no retry spent)"
+    record_observation "$pr" queued automation_broken base-pending "waiting: $failed_names still pending on $BASE" "$last_act"
+    continue
+  fi
   infra_state_ok=1
   infra_attempts=0
   infra_next_at=0
@@ -3061,7 +3200,16 @@ while read -r labelled_at n head last_act; do
   if [ "$failed" -gt 0 ] && [ "$INFRA_RETRY_MAX" -gt 0 ]; then
     infra_run=$(macos_runner_candidate_run "$pr") || infra_run=""
   fi
-  if [ "$failed" -gt 0 ] && { [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ] || [ "$infra_attempts" -gt 0 ] || [ "$infra_state_ok" -eq 0 ] || [ -n "$infra_run" ]; }; then
+  pr_behind=0
+  if [ "$pr_merge_state" = "BEHIND" ]; then
+    pr_behind=1
+  elif [ "$failed" -gt 0 ] && [ "$has_retried" -eq 0 ] \
+       && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ] \
+       && [ "$infra_attempts" -eq 0 ] && [ "$infra_state_ok" -eq 1 ] \
+       && head_behind_base "$head"; then
+    pr_behind=1
+  fi
+  if [ "$failed" -gt 0 ] && { [ "$pr_behind" -eq 0 ] || [ "$has_retried" -eq 1 ] || [ "$infra_attempts" -gt 0 ] || [ "$infra_state_ok" -eq 0 ] || [ -n "$infra_run" ]; }; then
     # An unretried BEHIND PR is updated onto the fresh base first; once its
     # retry is spent on this head (or an unrecorded pre-existing label), or while
     # an infra-retry lineage is in backoff (including initial cooldown) or
@@ -3131,7 +3279,7 @@ while read -r labelled_at n head last_act; do
           record_observation "$pr" queued automation_broken state-unreadable "could not persist infra retry state" "$last_act"
           continue
         fi
-        if [ "$pr_merge_state" = "BEHIND" ]; then
+        if [ "$pr_behind" -eq 1 ]; then
           log "#$n: macOS runner starvation backoff elapsed while BEHIND; updating onto $BASE (infra retry $next_attempts of $INFRA_RETRY_MAX)"
           act gh pr update-branch "$n" -R "$REPO" || log "#$n: infra backoff update-branch failed (counted as attempt $next_attempts of $INFRA_RETRY_MAX)"
           mark_evaluated "$n"
@@ -3152,7 +3300,7 @@ while read -r labelled_at n head last_act; do
         clear_unreadable "queue-infra-$n"
       fi
     fi
-    if [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; then
+    if [ "$pr_behind" -eq 0 ] || [ "$has_retried" -eq 1 ]; then
       # Reset only when handling the failure here. An unretried BEHIND
       # head can still be waiting for a different required check below.
       clear_unreadable "$wait_slot"
@@ -3259,12 +3407,17 @@ while read -r labelled_at n head last_act; do
         exit 0
       fi
       log "#$n still waiting on $unmet after $waits observations; trying next PR"
+      if [[ "$unmet" == *=MISSING* ]]; then
+        notify "$n" required-missing "$head" "not armed: still waiting on \`$unmet\` after $waits queue checks, so the PRs behind it are no longer held. For a missing \`review\` check, ensure the review-gate workflow ran on this head (update the branch from \`$BASE\` or run \`scripts/dev/review.sh\`); for other missing checks, verify the workflow triggered on this head. The queue tries this PR again on every tick."
+      fi
       mark_evaluated "$n"
       record_observation "$pr" queued automation_broken required-wait "still waiting on $unmet after $waits observations" "$last_act"
       continue ;;
     *) if [ "$waits" -gt 0 ]; then clear_unreadable "$wait_slot"; fi ;;
   esac
-  if [ -n "$unmet" ]; then
+  if [ -n "$unmet" ] \
+     && ! { [ "$pr_behind" -eq 1 ] && [ "$failed" -gt 0 ] && [ "$has_retried" -eq 0 ] \
+            && unmet_only_failing_non_review "$unmet"; }; then
     log "#$n: $unmet (must pass before arming); skipped"
     notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
     mark_evaluated "$n"
@@ -3290,7 +3443,7 @@ while read -r labelled_at n head last_act; do
     continue
   fi
 
-  if [ "$(jq -r .mergeStateStatus <<<"$pr")" = "BEHIND" ]; then
+  if [ "$pr_behind" -eq 1 ]; then
     # Update first, unarmed, and arm the updated head only once it has been
     # re-validated (approval fingerprint, required checks) on a later tick. The
     # PR keeps its place meanwhile: the tick stops here. Arming first and
@@ -3407,15 +3560,18 @@ while read -r labelled_at n head last_act; do
   fi
   merge_args+=(--match-head-commit "$head")
   arm_rc=0
-  act "${merge_args[@]}" || arm_rc=$?
+  arm_out=$(act "${merge_args[@]}" 2>&1) || arm_rc=$?
+  [ -z "$arm_out" ] || printf '%s\n' "$arm_out"
   if [ "$arm_rc" -eq 0 ]; then
     clear_refused_arms "$n"
+    clear_failed_arms "$n"
     # Unrecorded, the arm could not be withdrawn by removing the label later.
     if ! record_arm "$n" "$subject" "$signature"; then
       log "#$n armed, but the arm could not be recorded ($ARMS_FILE); disarming"
       act gh pr merge "$n" -R "$REPO" --disable-auto || log "#$n disarm failed too; disarm it by hand"
     fi
   elif [ -n "$ARM_REFUSAL_EXIT" ] && [ "$arm_rc" -eq "$ARM_REFUSAL_EXIT" ]; then
+    clear_failed_arms "$n"
     # The wrapper refused before calling GitHub, so nothing was armed and the
     # next PR may safely be considered once this head has been refused often
     # enough. The arm is tried again every tick, so a check that recovers
@@ -3452,7 +3608,27 @@ while read -r labelled_at n head last_act; do
     log "#$n arm refused before reaching GitHub ($refusals of $ARM_REFUSAL_TICKS on ${head:0:8}); nothing else armed this tick"
   else
     clear_refused_arms "$n"
-    log "#$n arm failed; nothing else armed this tick"
+    if [ "$arm_rc" -eq 3 ] && grep -qF '[pr-queue] base updated' <<<"$arm_out"; then
+      log "#$n arm failed (base updated); nothing else armed this tick"
+      exit 0
+    fi
+    if [ "$arm_rc" -eq 2 ] && grep -qF '[pr-queue] refused:' <<<"$arm_out"; then
+      log "#$n arm failed (wrapper pre-arm error); nothing else armed this tick"
+      exit 0
+    fi
+    if ! record_failed_arm "$n" "$head"; then
+      log "#$n arm failed, and the failure could not be recorded ($ARM_FAILURES_FILE); nothing else armed this tick"
+      exit 0
+    fi
+    failures=$(failed_arms "$n" "$head")
+    arm_reason=$(tr '\n`' " '" <<<"$arm_out" | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | cut -c1-240)
+    if [ "$failures" -ge "$ARM_FAILURE_TICKS" ]; then
+      log "#$n arm failed ($failures times on ${head:0:8}); no longer holding the queue, trying the next PR${arm_reason:+: $arm_reason}"
+      notify "$n" arm-failed "$head" "not armed: \`gh pr merge\` failed $failures times on this head, so the PRs behind it are no longer held.${arm_reason:+ GitHub reported: \`$arm_reason\`.} Clear the block or merge by hand; the queue tries this PR again on every tick."
+      record_observation "$pr" queued automation_broken arm-failed "not armed: arm failed $failures times on head ${head:0:8}${arm_reason:+ ($arm_reason)}" "$last_act"
+      continue
+    fi
+    log "#$n arm failed ($failures of $ARM_FAILURE_TICKS on ${head:0:8}); nothing else armed this tick${arm_reason:+: $arm_reason}"
   fi
   # Stop either way. After a failed call we cannot tell whether GitHub armed
   # it, and the next tick reads the real state.

@@ -599,49 +599,94 @@ async def validate_update_admission_async(
     return _UpdateAdmission(agent_id=agent_id, posture=posture)
 
 
-async def execute_admitted_update_async(
-    admission: _UpdateAdmission,
-    agent_state: dict,
-    auto_save: bool = True,
-    confidence: Optional[float] = None,
-    task_type: str = "mixed",
-) -> dict:
-    """Execute assessment and existing effects after internal admission.
+def _auto_dialectic_recovery_enabled() -> bool:
+    """Auto-start a dialectic recovery session when a durable pause is applied."""
+    return os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
 
-    Admission is an in-process typed handoff, not JSON supplied by a caller.
-    The captured posture is used for the entire update, including after the
-    optional checkpoint commit await.
+
+def _prepare_atomic_auto_save_tx_effects(
+    agent_id: str,
+    result: dict,
+    policy_actuation_authorized: bool,
+) -> dict[str, Any]:
+    """Build durable pause + update-count payloads without mutating live metadata.
+
+    Passed into ``commit_checkpoint_assessment`` so durable pause actuation
+    (under ``enforce``) and ``total_updates`` commit atomically inside the same
+    PostgreSQL transaction as ``core.agent_state`` and delivery ``'completed'``.
     """
-    if not isinstance(admission, _UpdateAdmission):
-        raise TypeError("assessment requires an internal update admission")
-    from src.eisv.adapter import EisvRequest, assess_eisv
+    decision_action = result.get("decision", {}).get("action", "unknown")
+    now = datetime.now(timezone.utc).isoformat()
+    meta = agent_metadata.get(agent_id)
+    if meta is not None:
+        max_recent = int(getattr(meta, "MAX_RECENT_UPDATES", 50) or 50)
+        recent_ts = (list(getattr(meta, "recent_update_timestamps", []) or []) + [now])[-max_recent:]
+        recent_dec = (list(getattr(meta, "recent_decisions", []) or []) + [decision_action])[-max_recent:]
+    else:
+        recent_ts = [now]
+        recent_dec = [decision_action]
 
-    agent_id = admission.agent_id
-    posture = admission.posture
-    loop = asyncio.get_running_loop()
+    tx_effects: dict[str, Any] = {
+        "now": now,
+        "decision_action": decision_action,
+        "update_count_effect": {
+            "agent_id": agent_id,
+            "extra_metadata": {
+                "recent_update_timestamps": recent_ts,
+                "recent_decisions": recent_dec,
+            },
+        },
+        "pause_effect": None,
+        "actuation_id": None,
+    }
+    if policy_actuation_authorized and decision_action == "pause" and meta is not None:
+        decision_reason = result.get("decision", {}).get("reason", "Circuit breaker triggered")
+        actuation_id = str(uuid4())
+        tx_effects["actuation_id"] = actuation_id
+        tx_effects["pause_effect"] = {
+            "agent_id": agent_id,
+            "pause_token": now,
+            "lifecycle_event": {
+                "event": "paused",
+                "timestamp": now,
+                "reason": decision_reason,
+                "actuation_id": actuation_id,
+            },
+        }
+    return tx_effects
 
-    # Construct this handoff after the optional acceptance callback has added
-    # checkpoint provenance. Preserve the original call-local state mapping.
-    assessment = await assess_eisv(
-        EisvRequest(agent_id=agent_id, agent_state=agent_state, confidence=confidence)
+
+async def _apply_auto_save_effects(
+    *,
+    agent_id: str,
+    monitor: Any,
+    result: dict,
+    policy_actuation_authorized: bool,
+    loop: asyncio.AbstractEventLoop,
+    recovery_reclaim: bool = False,
+    advance_instrument: bool = True,
+    precommitted_effects: Optional[dict[str, Any]] = None,
+    prepared_tx_effects: Optional[dict[str, Any]] = None,
+) -> None:
+    """Persist metadata accounting, circuit-breaker actuation, and monitor snapshot."""
+    decision_action = (
+        (prepared_tx_effects or {}).get("decision_action")
+        or result.get('decision', {}).get('action', 'unknown')
     )
-    result = assessment.result
-    monitor = assessment.monitor
+    now = (prepared_tx_effects or {}).get("now") or datetime.now(timezone.utc).isoformat()
 
-    policy_actuation_authorized = apply_policy_actuation_posture(
-        result, posture=posture
-    )
+    meta = agent_metadata.get(agent_id)
+    if meta is not None:
+        meta.last_update = now
+        meta.add_recent_update(now, decision_action)
 
-    if auto_save:
-        decision_action = result.get('decision', {}).get('action', 'unknown')
-        now = datetime.now(timezone.utc).isoformat()
-
-        meta = agent_metadata.get(agent_id)
+    # Atomically increment total_updates in PostgreSQL (reuse precommitted value
+    # if commit_checkpoint_assessment already committed it in the same tx).
+    pre_total = (precommitted_effects or {}).get("total_updates")
+    if isinstance(pre_total, int) and not isinstance(pre_total, bool):
         if meta is not None:
-            meta.last_update = now
-            meta.add_recent_update(now, decision_action)
-
-        # Atomically increment total_updates in PostgreSQL
+            meta.total_updates = pre_total
+    else:
         _t_persist = time.perf_counter()
         try:
             from src import agent_storage
@@ -663,104 +708,105 @@ async def execute_admitted_update_async(
             if meta is not None:
                 meta.total_updates += 1
 
-        # Enforce pause decisions (circuit breaker)
-        if (
-            policy_actuation_authorized
-            and decision_action == 'pause'
-            and meta is not None
-        ):
-            decision_reason = result.get('decision', {}).get('reason', 'Circuit breaker triggered')
-            actuation_id = str(uuid4())
-            pause_event = {
+    # Enforce pause decisions (circuit breaker)
+    if (
+        policy_actuation_authorized
+        and decision_action == 'pause'
+        and meta is not None
+    ):
+        decision_reason = result.get('decision', {}).get('reason', 'Circuit breaker triggered')
+        actuation_id = (prepared_tx_effects or {}).get("actuation_id") or str(uuid4())
+        pause_event = (
+            ((prepared_tx_effects or {}).get("pause_effect") or {}).get("lifecycle_event")
+            or {
                 "event": "paused",
                 "timestamp": now,
                 "reason": decision_reason,
                 "actuation_id": actuation_id,
             }
-            durable_pause_applied = False
-            reused_pause_generation = False
-            cache_pause_token = now
-            pause_persistence_error = None
-            try:
+        )
+        durable_pause_applied = False
+        reused_pause_generation = False
+        cache_pause_token = now
+        pause_persistence_error = None
+        try:
+            pre_pause = (precommitted_effects or {}).get("pause_result")
+            if isinstance(pre_pause, dict):
+                pause_result = pre_pause
+            else:
                 from src import agent_storage
                 pause_result = await agent_storage.pause_agent_with_token(
                     agent_id,
                     pause_token=now,
                     lifecycle_event=pause_event,
                 )
-                durable_pause_applied = bool(pause_result.get("applied"))
-                if not durable_pause_applied:
-                    pause_persistence_error = (
-                        pause_result.get("reason") or "pause_write_refused"
-                    )
-                    existing_token = pause_result.get("current_pause_token")
-                    if (
-                        pause_persistence_error
-                        == "already_paused_different_generation"
-                        and isinstance(existing_token, str)
-                        and existing_token.strip()
-                    ):
-                        # A stale cache reached the actuator after another
-                        # process already committed the pause. Reuse that
-                        # generation; publishing ``now`` would invent an
-                        # uncommitted token and make recovery fail closed.
-                        durable_pause_applied = True
-                        reused_pause_generation = True
-                        cache_pause_token = existing_token
-                        pause_persistence_error = None
-            except Exception as e:
-                pause_persistence_error = type(e).__name__
-                logger.warning(
-                    "pause_agent_with_token failed for %s...: %s",
-                    agent_id[:8],
-                    e,
+            durable_pause_applied = bool(pause_result.get("applied"))
+            if not durable_pause_applied:
+                pause_persistence_error = (
+                    pause_result.get("reason") or "pause_write_refused"
                 )
-
-            # Preserve the historical fail-safe local circuit breaker if the
-            # database is unavailable, but never auto-resolve that degraded
-            # pause: no session may be bound to a generation that was not
-            # committed durably.  The request handler detects cache/durable
-            # disagreement and refuses rather than minting an active no-op.
-            meta_state = getattr(meta, "__dict__", {})
-            ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")
-            if (
-                not isinstance(ttl_refusal, dict)
-                or ttl_refusal.get("pause_token") != cache_pause_token
-            ):
-                meta_state.pop("_pause_ttl_recovery_refusal", None)
-            meta.status = "paused"
-            meta.paused_at = cache_pause_token
-            actuation_id = mark_circuit_breaker_enforcement_applied(
-                result,
-                actor="agent_loop_detection",
-                effect=(
-                    CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
-                    if reused_pause_generation
-                    else CIRCUIT_BREAKER_DURABLE_EFFECT
-                    if durable_pause_applied
-                    else CIRCUIT_BREAKER_IN_MEMORY_EFFECT
-                ),
-                actuation_id=actuation_id,
-                applied_at=now,
-            )
-            result["enforcement"]["durable"] = durable_pause_applied
-            if reused_pause_generation:
-                result["enforcement"]["reused_pause_generation"] = True
-            if pause_persistence_error:
-                result["enforcement"]["persistence_error"] = (
+                existing_token = pause_result.get("current_pause_token")
+                if (
                     pause_persistence_error
-                )
-            if not reused_pause_generation:
-                meta.add_lifecycle_event(
-                    "paused",
-                    decision_reason,
-                    actuation_id=actuation_id,
-                )
-            logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
+                    == "already_paused_different_generation"
+                    and isinstance(existing_token, str)
+                    and existing_token.strip()
+                ):
+                    durable_pause_applied = True
+                    reused_pause_generation = True
+                    cache_pause_token = existing_token
+                    pause_persistence_error = None
+        except Exception as e:
+            pause_persistence_error = type(e).__name__
+            logger.warning(
+                "pause_agent_with_token failed for %s...: %s",
+                agent_id[:8],
+                e,
+            )
 
-            # Telemetry: record governance pause timestamp
-            _governance_pause_timestamps.append(datetime.now(timezone.utc))
+        meta_state = getattr(meta, "__dict__", {})
+        ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")
+        if (
+            not isinstance(ttl_refusal, dict)
+            or ttl_refusal.get("pause_token") != cache_pause_token
+        ):
+            meta_state.pop("_pause_ttl_recovery_refusal", None)
+        meta.status = "paused"
+        meta.paused_at = cache_pause_token
+        actuation_id = mark_circuit_breaker_enforcement_applied(
+            result,
+            actor="agent_loop_detection",
+            effect=(
+                CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
+                if reused_pause_generation
+                else CIRCUIT_BREAKER_DURABLE_EFFECT
+                if durable_pause_applied
+                else CIRCUIT_BREAKER_IN_MEMORY_EFFECT
+            ),
+            actuation_id=actuation_id,
+            applied_at=now,
+        )
+        result["enforcement"]["durable"] = durable_pause_applied
+        if reused_pause_generation:
+            result["enforcement"]["reused_pause_generation"] = True
+        if pause_persistence_error:
+            result["enforcement"]["persistence_error"] = (
+                pause_persistence_error
+            )
+        if isinstance(result.get("eisv_telemetry"), dict):
+            result["eisv_telemetry"]["enforcement"] = dict(result["enforcement"])
+        if not reused_pause_generation:
+            meta.add_lifecycle_event(
+                "paused",
+                decision_reason,
+                actuation_id=actuation_id,
+            )
+        logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
 
+        # Telemetry: record governance pause timestamp
+        _governance_pause_timestamps.append(datetime.now(timezone.utc))
+
+        if not recovery_reclaim:
             # Broadcast circuit_breaker_trip event
             try:
                 from src.broadcaster import broadcaster_instance
@@ -778,7 +824,7 @@ async def execute_admitted_update_async(
                 logger.debug(f"Could not broadcast circuit_breaker_trip: {e}")
 
             try:
-                auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
+                auto_recovery = _auto_dialectic_recovery_enabled()
                 if auto_recovery and durable_pause_applied:
                     task = loop.create_task(_auto_initiate_dialectic_recovery(agent_id, decision_reason))
                     _background_tasks.add(task)
@@ -794,14 +840,89 @@ async def execute_admitted_update_async(
             except Exception as e:
                 logger.warning(f"Could not auto-initiate dialectic recovery: {e}")
 
-        # Clear cooldown if it has passed
-        if meta is not None and meta.loop_cooldown_until:
-            cooldown_until = to_utc(meta.loop_cooldown_until)
-            if datetime.now(timezone.utc) >= cooldown_until:
-                meta.loop_cooldown_until = None
+    # Clear cooldown if it has passed
+    if meta is not None and meta.loop_cooldown_until:
+        cooldown_until = to_utc(meta.loop_cooldown_until)
+        if datetime.now(timezone.utc) >= cooldown_until:
+            meta.loop_cooldown_until = None
 
+    if advance_instrument:
         eisv_instrument.advance(monitor)
-        await save_monitor_state_async(agent_id, monitor)
+    await save_monitor_state_async(agent_id, monitor)
+
+
+async def execute_admitted_update_async(
+    admission: _UpdateAdmission,
+    agent_state: dict,
+    auto_save: bool = True,
+    confidence: Optional[float] = None,
+    task_type: str = "mixed",
+) -> dict:
+    """Execute assessment and existing effects after internal admission.
+
+    Admission is an in-process typed handoff, not JSON supplied by a caller.
+    The captured posture is used for the entire update, including after the
+    optional checkpoint commit await.
+    """
+    if not isinstance(admission, _UpdateAdmission):
+        raise TypeError("assessment requires an internal update admission")
+    from src.eisv.adapter import EisvRequest, assess_eisv
+
+    agent_id = admission.agent_id
+    posture = admission.posture
+    loop = asyncio.get_running_loop()
+    staged_slot = agent_state.get("_staged_publish_slot") if isinstance(agent_state, dict) else None
+
+    # Construct this handoff after the optional acceptance callback has added
+    # checkpoint provenance. Preserve the original call-local state mapping.
+    assessment = await assess_eisv(
+        EisvRequest(agent_id=agent_id, agent_state=agent_state, confidence=confidence)
+    )
+    result = assessment.result
+    monitor = assessment.monitor
+
+    policy_actuation_authorized = apply_policy_actuation_posture(
+        result, posture=posture
+    )
+
+    if auto_save:
+        if isinstance(staged_slot, dict) and staged_slot.get("staged_monitor") is not None:
+            # Prepare durable pause + update-count payloads so atomic checkpoint
+            # commit persists them inside the SAME transaction as core.agent_state
+            # and delivery completion, while deferring in-memory metadata mutation
+            # and disk snapshot save until commit succeeds.
+            prepared_tx_effects = _prepare_atomic_auto_save_tx_effects(
+                agent_id, result, policy_actuation_authorized,
+            )
+            staged_slot["tx_effects"] = prepared_tx_effects
+
+            async def _commit_auto_save(
+                *,
+                recovery_reclaim: bool = False,
+                advance_instrument: bool = True,
+                precommitted_effects: Optional[dict[str, Any]] = None,
+            ) -> None:
+                await _apply_auto_save_effects(
+                    agent_id=agent_id,
+                    monitor=monitor,
+                    result=result,
+                    policy_actuation_authorized=policy_actuation_authorized,
+                    loop=loop,
+                    recovery_reclaim=recovery_reclaim,
+                    advance_instrument=advance_instrument,
+                    precommitted_effects=precommitted_effects,
+                    prepared_tx_effects=prepared_tx_effects,
+                )
+
+            staged_slot["commit_auto_save"] = _commit_auto_save
+        else:
+            await _apply_auto_save_effects(
+                agent_id=agent_id,
+                monitor=monitor,
+                result=result,
+                policy_actuation_authorized=policy_actuation_authorized,
+                loop=loop,
+            )
 
     return result
 

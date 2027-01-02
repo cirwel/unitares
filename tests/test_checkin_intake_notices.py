@@ -88,6 +88,63 @@ def test_accepted_but_not_assessed_carries_what_the_caller_was_told(sent):
     ]
 
 
+def test_unconfirmed_post_acceptance_healthy_reply_does_not_log_healthy_as_error_code(sent):
+    """Unconfirmed finish_checkpoint_assessment replies carry status='healthy';
+    that EISV label must never fall through into codes_after_acceptance."""
+    reply_with_checkpoint = _reply(
+        success=True,
+        status="healthy",
+        checkpoint={
+            "status": "accepted",
+            "checkpoint_id": "cp-1",
+            "assessment": {"assessor": "eisv-sync-v1", "status": "unconfirmed"},
+        },
+    )
+    _run(
+        _ctx(checkpoint_receipt=_receipt(), checkpoint_assessment_status="unconfirmed"),
+        reply=reply_with_checkpoint,
+    )
+    # Even when the serialized reply omits the nested checkpoint block, ctx
+    # marks the assessment unconfirmed and top-level status='healthy' is ignored.
+    _run(
+        _ctx(checkpoint_receipt=_receipt(), checkpoint_assessment_status="unconfirmed"),
+        reply={"success": True, "status": "healthy"},
+    )
+    # And a reply with an explicit error_code beside status='healthy' keeps its error_code.
+    _run(
+        _ctx(checkpoint_receipt=_receipt(), checkpoint_assessment_status="failed"),
+        reply={"success": False, "status": "healthy", "error_code": "CHECKPOINT_ASSESSMENT_FAILED"},
+    )
+
+    assert [(o["result"], o["assessed"], o["code"]) for o in sent[1::2]] == [
+        ("accepted", False, "unconfirmed"),
+        ("accepted", False, "unconfirmed"),
+        ("accepted", False, "CHECKPOINT_ASSESSMENT_FAILED"),
+    ]
+
+
+@pytest.mark.parametrize("payload, expected", [
+    ({"success": True, "status": "healthy"}, None),
+    ({"success": True, "status": "moderate"}, None),
+    ({"success": True, "status": "critical"}, None),
+    ({"success": True, "status": "identity_required"}, "identity_required"),
+    ({"success": False, "status": "paused"}, "paused"),
+    ({"success": True, "refused": True, "status": "waiting_input"}, "waiting_input"),
+    ({"success": True, "status": "healthy", "checkpoint": {"status": "unconfirmed"}}, "unconfirmed"),
+    (
+        {
+            "success": True,
+            "status": "healthy",
+            "checkpoint": {"status": "accepted", "assessment": {"status": "unconfirmed"}},
+        },
+        "unconfirmed",
+    ),
+])
+def test_error_code_ignores_non_error_health_status(payload, expected):
+    assert notices._error_code(payload) == expected
+    assert notices._error_code(_reply(**payload)) == expected
+
+
 def test_a_notice_holds_no_text_session_or_agent_id(sent):
     _run(_ctx(checkpoint_receipt=_receipt()), reply=_reply())
     written = json.dumps(sent)

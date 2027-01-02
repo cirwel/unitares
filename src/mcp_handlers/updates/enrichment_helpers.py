@@ -1661,7 +1661,9 @@ async def run_grounding_stage(ctx: UpdateContext) -> None:
 
     if shadow:
         try:
-            audit_logger.log_grounding_shadow(
+            from src.governance_monitor import emit_or_stage_audit
+
+            _shadow_kwargs = dict(
                 agent_id=getattr(ctx, "agent_id", None) or "unknown",
                 ungrounded=pre,
                 grounded={d: metrics.get(d) for d in dims},
@@ -1672,6 +1674,10 @@ async def run_grounding_stage(ctx: UpdateContext) -> None:
                     "coherence": metrics.get("coherence_source"),
                 },
                 applied=apply,
+            )
+            emit_or_stage_audit(
+                getattr(ctx, "monitor", None),
+                lambda _kw=_shadow_kwargs: audit_logger.log_grounding_shadow(**_kw),
             )
         except Exception as exc:  # pragma: no cover
             logger.debug(f"grounding_shadow audit failed: {exc}")

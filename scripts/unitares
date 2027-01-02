@@ -1362,54 +1362,16 @@ _wait_for_postgres() {
     return 1
 }
 
-_compose_postgres_meta() {
-    # Resolve the effective Compose project name, effective PostgreSQL data
-    # directory (PGDATA / -D / data_directory, defaulting to /var/lib/postgresql),
-    # every named Docker volume and bind mount covering or inside that data path,
-    # and whether Compose command/entrypoint passes an Apache AGE preload flag
-    # for services.postgres-age from `_compose config --format json`.
-    # Fails closed (exit 2) if Compose config cannot be resolved/parsed, if
-    # PGDATA is invalid, or if a data-path mount cannot be safely identified.
-    local cfg_json root
-    cfg_json=$(_compose config --format json 2>/dev/null) || return 2
-    [ -n "$cfg_json" ] || return 2
-    root="$(_repo_root)"
-    printf '%s' "$cfg_json" | UNITARES_REPO_ROOT="$root" python3 -c '
+_pgdata_python_prelude() {
+    # Shared Python helpers for resolving effective PostgreSQL cluster paths
+    # (PGDATA / -D / data_directory) and matching data-covering mount targets
+    # across Compose config and live container inspection. Uses a single-quoted
+    # literal (no heredoc temp files under Bash 3.2 when TMPDIR is unavailable).
+    printf '%s\n' '
 import json, os, shlex, sys
-try:
-    cfg = json.load(sys.stdin)
-except Exception:
-    sys.exit(2)
-if not isinstance(cfg, dict):
-    sys.exit(2)
-project = str(cfg.get("name") or "").strip()
-if not project:
-    sys.exit(2)
-services = cfg.get("services") or {}
-if not isinstance(services, dict):
-    sys.exit(2)
-pg = services.get("postgres-age") or {}
-if not isinstance(pg, dict):
-    sys.exit(2)
-top_vols = cfg.get("volumes") or {}
-if not isinstance(top_vols, dict):
-    top_vols = {}
-repo_root = os.environ.get("UNITARES_REPO_ROOT") or os.getcwd()
-resolved_vols = set()
-resolved_binds = set()
 
-PRELOAD_KEYS = (
-    "shared_preload_libraries",
-    "session_preload_libraries",
-    "shared-preload-libraries",
-    "session-preload-libraries",
-)
-
-DATA_DIR_KEYS = (
-    "data_directory",
-    "data-directory",
-)
-
+DEFAULT_PGDATA = "/var/lib/postgresql/18/docker"
+DATA_DIR_KEYS = ("data_directory", "data-directory")
 SHELL_NAMES = ("sh", "bash", "dash", "ash", "zsh")
 
 def tokenize_cmd(raw_cmd):
@@ -1424,21 +1386,6 @@ def tokenize_cmd(raw_cmd):
         return [str(x) for x in raw_cmd]
     return []
 
-def list_has_age_token(raw: str) -> bool:
-    strip_chars = " \t\r\n\"\x27"
-    val = raw.strip(strip_chars)
-    for part in val.split(","):
-        tok = part.strip(strip_chars).lower()
-        if tok in ("age", "age.so", "age.dylib") or tok.endswith(("/age", "/age.so", "/age.dylib")):
-            return True
-    return False
-
-def kv_has_age_preload(expr: str) -> bool:
-    if "=" not in expr:
-        return False
-    key, val = expr.split("=", 1)
-    return key.strip().lower() in PRELOAD_KEYS and list_has_age_token(val)
-
 def kv_data_dir(expr: str):
     if "=" not in expr:
         return None
@@ -1447,44 +1394,6 @@ def kv_data_dir(expr: str):
         cleaned = val.strip(" \t\r\n\"\x27")
         return cleaned if cleaned else None
     return None
-
-def args_have_age_preload(raw_cmd) -> bool:
-    tokens = tokenize_cmd(raw_cmd)
-    if not tokens:
-        return False
-    saw_shell = False
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if os.path.basename(tok) in SHELL_NAMES:
-            saw_shell = True
-        if tok == "-c":
-            if i + 1 < len(tokens):
-                nxt = tokens[i + 1]
-                if kv_has_age_preload(nxt) or (saw_shell and args_have_age_preload(nxt)):
-                    return True
-            i += 2
-            continue
-        if saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
-            if i + 1 < len(tokens) and args_have_age_preload(tokens[i + 1]):
-                return True
-            i += 2
-            continue
-        if tok.startswith("-c") and len(tok) > 2:
-            if kv_has_age_preload(tok[2:]):
-                return True
-        elif tok.startswith("--"):
-            body = tok[2:]
-            if "=" in body:
-                if kv_has_age_preload(body):
-                    return True
-            elif body.strip().lower() in PRELOAD_KEYS:
-                if i + 1 < len(tokens) and list_has_age_token(tokens[i + 1]):
-                    return True
-                i += 2
-                continue
-        i += 1
-    return False
 
 def args_data_dir(raw_cmd):
     tokens = tokenize_cmd(raw_cmd)
@@ -1552,27 +1461,128 @@ def extract_env_pgdata(raw_env):
                 return s.split("=", 1)[1].strip()
     return ""
 
-raw_pgdata = args_data_dir(pg.get("command")) or args_data_dir(pg.get("entrypoint")) or extract_env_pgdata(pg.get("environment"))
-DEFAULT_PGDATA = "/var/lib/postgresql/18/docker"
-if raw_pgdata:
-    if not raw_pgdata.startswith("/"):
-        sys.exit(2)
-    pgdata_effective = os.path.normpath(raw_pgdata)
-    if pgdata_effective == "/":
-        sys.exit(2)
-    pgdata_match_root = pgdata_effective
-else:
-    pgdata_effective = DEFAULT_PGDATA
-    pgdata_match_root = "/var/lib/postgresql"
+def resolve_pgdata(cmd, entrypoint, env):
+    raw_pgdata = args_data_dir(cmd) or args_data_dir(entrypoint) or extract_env_pgdata(env)
+    if raw_pgdata:
+        if not raw_pgdata.startswith("/"):
+            sys.exit(2)
+        effective = os.path.normpath(raw_pgdata)
+        if effective == "/":
+            sys.exit(2)
+        return effective, effective
+    return DEFAULT_PGDATA, "/var/lib/postgresql"
 
-def is_pg_data_target(target: str) -> bool:
-    t = target.strip()
-    if not t or not t.startswith("/"):
+def is_pg_data_mount_path(path: str, match_root: str) -> bool:
+    p = path.strip()
+    if not p or not p.startswith("/"):
         return False
-    t = os.path.normpath(t)
-    if t == "/":
+    p = os.path.normpath(p)
+    if p == "/":
         return False
-    return t == pgdata_match_root or pgdata_match_root.startswith(t + "/") or t.startswith(pgdata_match_root + "/")
+    return p == match_root or match_root.startswith(p + "/") or p.startswith(match_root + "/")
+'
+}
+
+_compose_postgres_meta() {
+    # Resolve the effective Compose project name, effective PostgreSQL data
+    # directory (PGDATA / -D / data_directory, defaulting to /var/lib/postgresql),
+    # every named Docker volume and bind mount covering or inside that data path,
+    # and whether Compose command/entrypoint passes an Apache AGE preload flag
+    # for services.postgres-age from `_compose config --format json`.
+    # Fails closed (exit 2) if Compose config cannot be resolved/parsed, if
+    # PGDATA is invalid, or if a data-path mount cannot be safely identified.
+    local cfg_json root prelude py_code
+    cfg_json=$(_compose config --format json 2>/dev/null) || return 2
+    [ -n "$cfg_json" ] || return 2
+    root="$(_repo_root)" || return 2
+    prelude="$(_pgdata_python_prelude)" || return 2
+    [ -n "$prelude" ] || return 2
+    py_code="${prelude}"'
+try:
+    cfg = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(cfg, dict):
+    sys.exit(2)
+project = str(cfg.get("name") or "").strip()
+if not project:
+    sys.exit(2)
+services = cfg.get("services") or {}
+if not isinstance(services, dict):
+    sys.exit(2)
+pg = services.get("postgres-age") or {}
+if not isinstance(pg, dict):
+    sys.exit(2)
+top_vols = cfg.get("volumes") or {}
+if not isinstance(top_vols, dict):
+    top_vols = {}
+repo_root = os.environ.get("UNITARES_REPO_ROOT") or os.getcwd()
+resolved_vols = set()
+resolved_binds = set()
+
+PRELOAD_KEYS = (
+    "shared_preload_libraries",
+    "session_preload_libraries",
+    "shared-preload-libraries",
+    "session-preload-libraries",
+)
+
+def list_has_age_token(raw: str) -> bool:
+    strip_chars = " \t\r\n\"\x27"
+    val = raw.strip(strip_chars)
+    for part in val.split(","):
+        tok = part.strip(strip_chars).lower()
+        if tok in ("age", "age.so", "age.dylib") or tok.endswith(("/age", "/age.so", "/age.dylib")):
+            return True
+    return False
+
+def kv_has_age_preload(expr: str) -> bool:
+    if "=" not in expr:
+        return False
+    key, val = expr.split("=", 1)
+    return key.strip().lower() in PRELOAD_KEYS and list_has_age_token(val)
+
+def args_have_age_preload(raw_cmd) -> bool:
+    tokens = tokenize_cmd(raw_cmd)
+    if not tokens:
+        return False
+    saw_shell = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if os.path.basename(tok) in SHELL_NAMES:
+            saw_shell = True
+        if tok == "-c":
+            if i + 1 < len(tokens):
+                nxt = tokens[i + 1]
+                if kv_has_age_preload(nxt) or (saw_shell and args_have_age_preload(nxt)):
+                    return True
+            i += 2
+            continue
+        if saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
+            if i + 1 < len(tokens) and args_have_age_preload(tokens[i + 1]):
+                return True
+            i += 2
+            continue
+        if tok.startswith("-c") and len(tok) > 2:
+            if kv_has_age_preload(tok[2:]):
+                return True
+        elif tok.startswith("--"):
+            body = tok[2:]
+            if "=" in body:
+                if kv_has_age_preload(body):
+                    return True
+            elif body.strip().lower() in PRELOAD_KEYS:
+                if i + 1 < len(tokens) and list_has_age_token(tokens[i + 1]):
+                    return True
+                i += 2
+                continue
+        i += 1
+    return False
+
+pgdata_effective, pgdata_match_root = resolve_pgdata(
+    pg.get("command"), pg.get("entrypoint"), pg.get("environment")
+)
 
 for mount in pg.get("volumes") or []:
     mtype = None
@@ -1599,7 +1609,7 @@ for mount in pg.get("volumes") or []:
             target = mount.strip()
     else:
         sys.exit(2)
-    if not is_pg_data_target(target):
+    if not is_pg_data_mount_path(target, pgdata_match_root):
         continue
     if mtype not in ("volume", "bind") or not source:
         sys.exit(2)
@@ -1636,7 +1646,9 @@ for v, t in sorted(resolved_vols):
     print(f"volume={v}|{t}")
 for b, t in sorted(resolved_binds):
     print(f"bind={b}|{t}")
-' || return 2
+'
+    [ -n "$py_code" ] || return 2
+    printf '%s' "$cfg_json" | UNITARES_REPO_ROOT="$root" python3 -c "$py_code" || return 2
 }
 
 _compose_has_age_preload() {
@@ -1873,14 +1885,15 @@ _container_postgres_mounts_match_config() {
     #   0 — actual container cluster path and data mounts match Compose config
     #   1 — configured cluster path or mounts differ from the existing container
     #   2 — container, mount, or Compose config inspection failed (fail closed)
-    local meta cid inspect_json rc=0
+    local meta cid inspect_json prelude py_code rc=0
     meta=$(_compose_postgres_meta) || return 2
     cid=$(_compose ps -a -q postgres-age 2>/dev/null | head -n 1 | tr -d '[:space:]') || return 2
     [ -n "$cid" ] || return 2
     inspect_json=$(docker inspect --format '{"Mounts":{{json .Mounts}},"Config":{{json .Config}}}' "$cid" 2>/dev/null) || return 2
     [ -n "$inspect_json" ] || return 2
-    printf '%s' "$inspect_json" | UNITARES_COMPOSE_META="$meta" python3 -c '
-import json, os, shlex, sys
+    prelude="$(_pgdata_python_prelude)" || return 2
+    [ -n "$prelude" ] || return 2
+    py_code="${prelude}"'
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -1892,106 +1905,9 @@ config = data.get("Config")
 if not isinstance(mounts, list) or not isinstance(config, dict):
     sys.exit(2)
 
-DEFAULT_PGDATA = "/var/lib/postgresql/18/docker"
-DATA_DIR_KEYS = ("data_directory", "data-directory")
-SHELL_NAMES = ("sh", "bash", "dash", "ash", "zsh")
-
-def tokenize_cmd(raw_cmd):
-    if not raw_cmd:
-        return []
-    if isinstance(raw_cmd, str):
-        try:
-            return shlex.split(raw_cmd)
-        except ValueError:
-            return raw_cmd.split()
-    if isinstance(raw_cmd, list):
-        return [str(x) for x in raw_cmd]
-    return []
-
-def kv_data_dir(expr: str):
-    if "=" not in expr:
-        return None
-    key, val = expr.split("=", 1)
-    if key.strip().lower() in DATA_DIR_KEYS:
-        cleaned = val.strip(" \t\r\n\"\x27")
-        return cleaned if cleaned else None
-    return None
-
-def args_data_dir(raw_cmd):
-    tokens = tokenize_cmd(raw_cmd)
-    if not tokens:
-        return None
-    found = None
-    saw_shell = False
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if os.path.basename(tok) in SHELL_NAMES:
-            saw_shell = True
-        if tok == "-D":
-            if i + 1 < len(tokens) and tokens[i + 1].strip():
-                found = tokens[i + 1].strip()
-            i += 2
-            continue
-        if tok.startswith("-D") and len(tok) > 2:
-            found = tok[2:].strip()
-        elif tok == "-c":
-            if i + 1 < len(tokens):
-                nxt = tokens[i + 1]
-                dd = kv_data_dir(nxt)
-                if dd:
-                    found = dd
-                elif saw_shell:
-                    nested = args_data_dir(nxt)
-                    if nested:
-                        found = nested
-            i += 2
-            continue
-        elif saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
-            if i + 1 < len(tokens):
-                nested = args_data_dir(tokens[i + 1])
-                if nested:
-                    found = nested
-            i += 2
-            continue
-        elif tok.startswith("-c") and len(tok) > 2:
-            dd = kv_data_dir(tok[2:])
-            if dd:
-                found = dd
-        elif tok.startswith("--"):
-            body = tok[2:]
-            if "=" in body:
-                dd = kv_data_dir(body)
-                if dd:
-                    found = dd
-            elif body.strip().lower() in DATA_DIR_KEYS:
-                if i + 1 < len(tokens) and tokens[i + 1].strip():
-                    found = tokens[i + 1].strip(" \t\r\n\"\x27")
-                i += 2
-                continue
-        i += 1
-    return found
-
-def extract_env_pgdata(raw_env):
-    if isinstance(raw_env, list):
-        for item in raw_env:
-            s = str(item)
-            if s.startswith("PGDATA="):
-                return s.split("=", 1)[1].strip()
-    elif isinstance(raw_env, dict):
-        val = raw_env.get("PGDATA")
-        return str(val).strip() if val is not None else ""
-    return ""
-
-raw_c_pgdata = args_data_dir(config.get("Cmd")) or args_data_dir(config.get("Entrypoint")) or extract_env_pgdata(config.get("Env"))
-if raw_c_pgdata:
-    if not raw_c_pgdata.startswith("/"):
-        sys.exit(2)
-    container_pgdata = os.path.normpath(raw_c_pgdata)
-    if container_pgdata == "/":
-        sys.exit(2)
-else:
-    container_pgdata = DEFAULT_PGDATA
+container_pgdata, _ = resolve_pgdata(
+    config.get("Cmd"), config.get("Entrypoint"), config.get("Env")
+)
 
 cfg_set = set()
 cfg_pgdata = ""
@@ -2026,21 +1942,12 @@ if not cfg_pgdata or not cfg_pgdata_match:
 if container_pgdata != cfg_pgdata:
     sys.exit(1)
 
-def is_pg_data_dest(dest: str) -> bool:
-    d = dest.strip()
-    if not d or not d.startswith("/"):
-        return False
-    d = os.path.normpath(d)
-    if d == "/":
-        return False
-    return d == cfg_pgdata_match or cfg_pgdata_match.startswith(d + "/") or d.startswith(cfg_pgdata_match + "/")
-
 actual_set = set()
 for m in mounts:
     if not isinstance(m, dict):
         continue
     dest = str(m.get("Destination") or m.get("Target") or "").strip()
-    if not is_pg_data_dest(dest):
+    if not is_pg_data_mount_path(dest, cfg_pgdata_match):
         continue
     norm_dest = os.path.normpath(dest)
     mtype = str(m.get("Type") or "").strip().lower()
@@ -2058,7 +1965,9 @@ for m in mounts:
         sys.exit(2)
 
 sys.exit(0 if actual_set == cfg_set else 1)
-' || rc=$?
+'
+    [ -n "$py_code" ] || return 2
+    printf '%s' "$inspect_json" | UNITARES_COMPOSE_META="$meta" python3 -c "$py_code" || rc=$?
     return "$rc"
 }
 

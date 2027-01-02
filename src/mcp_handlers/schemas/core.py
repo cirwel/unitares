@@ -766,8 +766,24 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "Ask whether this check-in was already accepted, and accept nothing. "
             "Send the same content and idempotency_key as the original call. "
             "Returns its checkpoint with the recorded assessment status, or "
-            "CHECKPOINT_NOT_FOUND. No verdict is returned and no assessment runs."
+            "CHECKPOINT_NOT_FOUND. No verdict is returned and no assessment runs "
+            "(unless include_assessment_result=true is also set)."
         ),
+        json_schema_extra={
+            "brief": "Check receipt without accepting."
+        },
+    )
+    include_assessment_result: bool = Field(
+        default=False,
+        description=(
+            "With receipt_only=true, attach a read-only assessment_result "
+            "(verdict, action, risk_score, coherence, EISV, prediction_id) when "
+            "assessment completed, or pending status when still running. "
+            "Ignored when receipt_only is false."
+        ),
+        json_schema_extra={
+            "brief": "With receipt_only=true, attach assessment_result."
+        },
     )
     parameters: List[float] = Field(
         default_factory=list,
@@ -780,6 +796,9 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "coherence_loss, complexity_contribution]. declared coherence_loss "
             "is caller context, not the server's legacy C(V) field."
         ),
+        json_schema_extra={
+            "brief": "3-element drift signals (optional)."
+        },
     )
     response_text: Optional[str] = Field(
         default=None,
@@ -819,9 +838,8 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
         ),
         json_schema_extra={
             "brief": (
-                "Storage label for this row: agent_report (default), "
-                "substrate_observation (measured), substrate_interpretation "
-                "(derived), prediction (forward claim)."
+                "Row storage label: agent_report (default), "
+                "substrate_observation, substrate_interpretation, prediction."
             )
         },
     )
