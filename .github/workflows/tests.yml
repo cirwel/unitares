@@ -212,8 +212,8 @@ jobs:
 
     - name: Validate documentation tool count against the live registry
       # The binding tool-inventory gate. The documentation-validation workflow
-      # installs no dependencies, so its own --check can only SKIP: it compares
-      # nothing and enforces nothing. This job has the full runtime tree, so
+      # installs no dependencies and does not take the count at all. This job
+      # has the full runtime tree, so
       # the count here is real, and --require-registry turns an unimportable
       # registry into a failure rather than a silent skip — the check must fail
       # toward "unknown", never toward "healthy".
@@ -862,7 +862,7 @@ jobs:
       run: |
         trap 'cd /tmp && unitares stop || true' EXIT
         python -m venv /tmp/clients
-        /tmp/clients/bin/pip install -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@0907e1f7172f872c952ffe35092c92ffba3df9d5"
+        /tmp/clients/bin/pip install -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@ba16db5bb58bbc7c90e0b54b6f8311f90f8c485d"
         check() {
           sed -i "s/^check_in_scores = .*/check_in_scores = $1/" "$UNITARES_LOCAL_HOME/settings.toml"
           grep -qx "check_in_scores = $1" "$UNITARES_LOCAL_HOME/settings.toml"

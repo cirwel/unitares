@@ -62,6 +62,50 @@ DEPRECATION_REGISTRY: Dict[str, Dict[str, str]] = {
     # like request_dialectic_review above — it has no registry entry here:
     # there is nothing callable left to describe as deprecated. The handler
     # function stays importable for internal callers.
+    #
+    # delegate_inference (2027-01-01, operator direction): deprecated because
+    # it is a second public name for the thorough CLI lane consult already owns,
+    # now that consult accepts per-call model/models and optional timeout_s.
+    # Stays registered and callable for existing SDK callers and 100k prompts.
+    "delegate_inference": {
+        "deprecated_since": "2027-01-01",
+        "superseded_by": "consult",
+        "migration": (
+            "Use consult(brief=..., host_id=..., privacy='cloud_allowed') for a CLI "
+            "host, with model=... for one host, host_ids=[...] + models={...} for "
+            "parallel calls, and optional timeout_s (5-420s). delegate_inference "
+            "stays callable for legacy SDK callers."
+        ),
+    },
+    # Verified-equivalent standalone wrappers over consolidated routers
+    # (2027-01-02 tool-surface hygiene Wave 1; earliest removal 2027-03-01).
+    "get_workspace_health": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "admin",
+        "migration": (
+            "Use admin(action='workspace_health'), which calls the exact same "
+            "handler with identical authorization and payload. get_workspace_health "
+            "is scheduled for removal no earlier than 2027-03-01."
+        ),
+    },
+    "get_thresholds": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "config",
+        "migration": (
+            "Use config(action='get'), which calls the same handler and also "
+            "serves unbound callers. get_thresholds is scheduled for removal "
+            "no earlier than 2027-03-01."
+        ),
+    },
+    "set_thresholds": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "config",
+        "migration": (
+            "Use config(action='set', thresholds={...}), which calls the exact "
+            "same admin-gated handler. set_thresholds is scheduled for removal "
+            "no earlier than 2027-03-01."
+        ),
+    },
 }
 
 

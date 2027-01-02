@@ -15,7 +15,11 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 import src.mcp_handlers  # noqa: F401  registers every @mcp_tool handler
-from src.mcp_handlers.decorators import get_tool_registry
+from src.mcp_handlers.decorators import (
+    get_tool_metadata,
+    get_tool_registry,
+    is_tool_deprecated,
+)
 from src.mcp_handlers.introspection.tool_catalog import (
     DEPRECATION_REGISTRY,
     describe_tool_deprecation_block,
@@ -65,3 +69,16 @@ def test_consult_local_examples_are_opt_in_and_only_documentation(monkeypatch):
     assert model("full") == {"description": "Full Local examples: a:1, b-2, c.3."}
     assert model("off") == {}
     assert "local model" in TOOL_SUMMARIES["consult"]
+
+
+def test_delegate_inference_is_deprecated_in_favour_of_consult():
+    assert "delegate_inference" in get_tool_registry()
+    assert is_tool_deprecated("delegate_inference")
+    assert get_tool_metadata("delegate_inference")["superseded_by"] == "consult"
+    block = describe_tool_deprecation_block("delegate_inference")
+    assert block is not None
+    assert block["superseded_by"] == "consult"
+    assert "consult(" in block["migration"]
+    assert "deprecated" in TOOL_SUMMARIES["delegate_inference"].lower()
+    assert "consult(" in TOOL_SUMMARIES["delegate_inference"]
+    assert "Use delegate_inference for model" not in TOOL_DESCRIPTIONS["consult"]

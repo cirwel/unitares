@@ -1,0 +1,1 @@
+- Interface contract 3.18.0: Fix /mcp/full/ server/discover instructions and alias timeouts, add dialectic record_external_verdict and search_shared_memory discovery_id details lookup, separate progressive membership from tier, and deprecate verified-equivalent admin/config wrappers.

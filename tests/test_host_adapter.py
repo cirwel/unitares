@@ -688,10 +688,10 @@ def test_every_host_adapter_is_agent_callable(monkeypatch):
             assert hosts[host_id]["accepts_host_id_from"] == ["delegate_inference", "consult"]
             assert hosts[host_id]["implementation_status"] == "active"
 
-    # The synchronous hosts are the ones call_model can actually serve.
+    # The synchronous hosts are served by consult (call_model was pruned in 4.0.0).
     hosts = {h["host_id"]: h for h in reg.list_inference_hosts(include_unconfigured=True)}
-    assert hosts["ollama:local"]["accepts_host_id_from"] == ["call_model", "consult"]
-    assert hosts["hf:router"]["accepts_host_id_from"] == ["call_model", "consult"]
+    assert hosts["ollama:local"]["accepts_host_id_from"] == ["consult"]
+    assert hosts["hf:router"]["accepts_host_id_from"] == ["consult"]
 
 
 def test_codex_model_request_is_passed_to_the_cli(monkeypatch):
@@ -785,6 +785,8 @@ def test_spawn_spec_neutralises_console_api_credentials(monkeypatch):
     assert env["ANTHROPIC_API_KEY"] == ""
     assert env["ANTHROPIC_AUTH_TOKEN"] == ""
     assert env["OPENAI_API_KEY"] == ""
+    assert env["XAI_API_KEY"] == ""
+    assert env["CURSOR_API_KEY"] == ""
 
 
 def test_codex_spawn_spec_enables_instrumented_client_and_records_selection(monkeypatch):
@@ -1239,7 +1241,9 @@ def test_host_profiles_match_the_generator():
     document = generator.build_profiles(
         repo_root="/opt/unitares", python="/usr/bin/python3", user="op",
         claude_cli="/usr/bin/claude", codex_cli="/usr/bin/codex",
-        antigravity_cli="/usr/bin/agy", hermes_cli="/usr/bin/hermes")
+        antigravity_cli="/usr/bin/agy", hermes_cli="/usr/bin/hermes",
+        muse_cli="/usr/bin/muse", grok_cli="/usr/bin/python3",
+        opencode_cli="/usr/bin/opencode")
 
     for host_id, name in ha._HOST_PROFILES.items():
         declared = document["profiles"][name]["vars"]

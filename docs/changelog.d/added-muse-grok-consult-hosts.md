@@ -1,0 +1,1 @@
+- **consult:** `muse:host-adapter` and `grok:host-adapter` join the thorough consult lane. Muse runs the signed-in `muse` CLI read-only. Grok runs through the optional Grok Build SDK with no tools. Both answer from the brief and do not read a `project_dir`.

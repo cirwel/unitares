@@ -31,7 +31,7 @@ no asyncio/anyio/DB. Two reasons:
 As of this commit the table is INERT: no gate consults it. It ships as the
 durable, port-survivable artifact while the gate mechanism is parked pending
 the BEAM-port sequencing (or real demand). See
-docs/proposals/archive/stakes-keyed-gating-775.md.
+https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/stakes-keyed-gating-775.md.
 
 Resolution contract (`get_action_stakes`):
   - exact (tool, action) entry wins, else
@@ -205,8 +205,10 @@ _BASELINE: frozenset[tuple[str, Optional[str]]] = frozenset({
     ("dialectic", "request"),
     ("dialectic", "thesis"),
     ("dialectic", "antithesis"),
-    # consult files an outside verdict with no authority: no phase move, no
-    # verdict, no liveness refresh. Participation, not resolution.
+    # record_external_verdict (deprecated alias: consult) files an outside
+    # verdict with no authority: no phase move, no verdict, no liveness
+    # refresh. Participation, not resolution.
+    ("dialectic", "record_external_verdict"),
     ("dialectic", "consult"),
     # single-purpose: identity lifecycle + self-governance + reads
     ("bind_session", None),

@@ -150,6 +150,8 @@ class TestConsultSchema:
             "host_id",
             "host_ids",
             "model",
+            "models",
+            "timeout_s",
             "project_dir",
         }
         with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
@@ -165,7 +167,7 @@ class TestConsultSchema:
         host_schema = schema["properties"]["host_id"]["anyOf"][0]
         assert host_schema["type"] == "string" and host_schema["maxLength"] == 128
         assert "enum" not in host_schema
-        for hidden_control in ("provider", "temperature", "max_tokens", "timeout_s"):
+        for hidden_control in ("provider", "temperature", "max_tokens"):
             assert hidden_control not in schema["properties"]
         model_schema = schema["properties"]["model"]["anyOf"][0]
         assert model_schema["type"] == "string" and model_schema["maxLength"] == 200
@@ -2401,6 +2403,43 @@ def test_disabled_and_declared_hosts_are_skipped_with_reasons(hosts_file):
 
 
 @pytest.mark.asyncio
+async def test_explicit_only_skips_initial_selection_and_failover(monkeypatch, hosts_file):
+    claude, codex, agy = "claude:host-adapter", "codex:host-adapter", "antigravity:host-adapter"
+    calls = _thorough_as(monkeypatch, caller=SessionSignals(), available=_ALL_HOSTS,
+                         results={codex: _quota_failure(), agy: _served_by(agy)})
+    for order in ([claude, codex, agy], [codex, claude, agy]):
+        hosts_file(json.dumps({"version": 1, "jobs": {"consult.thorough": {
+            "prefer": order, "explicit_only": [claude]}}}))
+        parsed = _payload(await co.handle_consult(
+            {"brief": "q", "effort": "thorough", "privacy": "cloud_allowed"}))
+        assert parsed["success"] is True
+        assert calls == [codex, agy]
+        assert [(s["host_id"], s["reason"]) for s in parsed["skipped"]] == [(claude, "explicit_only")]
+        assert claude not in co._thorough_plan(None).peers
+        assert co._thorough_plan("openai", reads_project=True).peers == ()
+        calls.clear()
+
+
+@pytest.mark.asyncio
+async def test_explicit_only_permits_pins_and_council_but_no_automatic_choice(monkeypatch, hosts_file):
+    hosts = ["claude:host-adapter", "codex:host-adapter"]
+    hosts_file(json.dumps({"version": 1, "jobs": {"consult.thorough": {
+        "prefer": hosts, "explicit_only": hosts}}}))
+    calls = _thorough_as(monkeypatch, caller=SessionSignals(), available=_ALL_HOSTS,
+                         results={h: _served_by(h) for h in hosts})
+    args = {"brief": "q", "effort": "thorough", "privacy": "cloud_allowed"}
+    blocked = _payload(await co.handle_consult(args))
+    assert "CONSULT_NO_ELIGIBLE_HOST" in json.dumps(blocked)
+    assert "explicit_only" in json.dumps(blocked) and "Pass host_id" in json.dumps(blocked)
+    assert calls == []
+    assert _payload(await co.handle_consult(dict(args, host_id=hosts[0])))["success"]
+    assert calls == [hosts[0]]
+    calls.clear()
+    assert _payload(await co.handle_consult(_council_args(host_ids=hosts)))["answered"] == 2
+    assert sorted(calls) == hosts
+
+
+@pytest.mark.asyncio
 async def test_broken_hosts_file_refuses_thorough_but_not_standard(monkeypatch, hosts_file):
     hosts_file("version: 1\njobs:\n  summarize: { prefer: [ollama:local] }\n")
     thorough = AsyncMock(side_effect=AssertionError("must not delegate"))
@@ -3130,3 +3169,326 @@ def test_request_review_says_it_is_not_a_diff_review_where_agents_read_it():
     _, alias = resolve_tool_alias("request_review")
     assert "nor a PR diff review" in alias.migration_note
     assert "nor a PR diff review" in TOOL_DESCRIPTIONS["request_review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("host_id", "model"), [
+    ("claude:host-adapter", "claude-opus-5-6"),
+    ("claude:host-adapter", "opus"),
+    ("claude:host-adapter", "sonnet[1m]"),
+    ("codex:host-adapter", "gpt-6.3-astra"),
+    ("codex:host-adapter", "o3"),
+    ("codex:host-adapter", "o4-mini"),
+    ("antigravity:host-adapter", "gemini-4-carbon"),
+    ("hermes:host-adapter", "z-ai/glm-5.3"),
+    ("muse:host-adapter", "muse-wonder-1.0"),
+    ("grok:host-adapter", "grok-4.6"),
+    ("opencode:host-adapter", "opencode/deepseek-v4.1-flash-free"),
+])
+async def test_pinned_thorough_host_accepts_same_family_model(monkeypatch, hosts_file, host_id, model):
+    hosts_file("version: 1\n")
+    thorough = AsyncMock(return_value=_served_by(host_id))
+    monkeypatch.setattr(co, "run_delegated_inference", thorough)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "Compare options",
+        "host_id": host_id,
+        "model": model,
+        "privacy": "cloud_allowed",
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert parsed["request"]["model"] == model
+    assert thorough.await_args.args[0].model == model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("host_id", "model", "expected_reason"), [
+    ("grok:host-adapter", "claude-opus-5-6", "model_family_mismatch"),
+    ("antigravity:host-adapter", "claude-opus-5-5", "model_family_mismatch"),
+    ("claude:host-adapter", "gpt-6.3-astra", "model_family_mismatch"),
+    ("codex:host-adapter", "gemini-4-neon-high", "model_family_mismatch"),
+    ("hermes:host-adapter", "gpt-6.3-astra", "model_family_mismatch"),
+    ("muse:host-adapter", "grok-4.7", "model_family_mismatch"),
+    ("claude:host-adapter", "unrecognized-model-x", "model_family_mismatch"),
+    ("claude:host-adapter", "--dangerously-skip-permissions", "invalid_model_identifier"),
+    ("opencode:host-adapter", "deepseek/deepseek-r1", "opencode_model_fixed"),
+])
+async def test_pinned_thorough_host_refuses_wrong_family_or_invalid_model(
+    monkeypatch, hosts_file, host_id, model, expected_reason,
+):
+    hosts_file("version: 1\n")
+    thorough = AsyncMock(return_value=_served_by(host_id))
+    monkeypatch.setattr(co, "run_delegated_inference", thorough)
+
+    parsed = _payload(await co.handle_consult({
+        "brief": "Compare options",
+        "host_id": host_id,
+        "model": model,
+        "privacy": "cloud_allowed",
+    }))
+
+    assert parsed["success"] is False
+    assert parsed["error_code"] == "INVALID_CONSULT_MODEL"
+    assert parsed["failure"]["reason"] == expected_reason
+    thorough.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_host_ids_models_map_routes_per_host_models_and_defaults(monkeypatch, hosts_file):
+    hosts_file("version: 1\n")
+    seen = {}
+
+    async def fake(request):
+        seen[request.host_id] = request.model
+        return _served_by(request.host_id)
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake)
+    parsed = _payload(await co.handle_consult({
+        "brief": "Compare options",
+        "host_ids": ["claude:host-adapter", "codex:host-adapter", "grok:host-adapter"],
+        "models": {"claude:host-adapter": "opus", "grok:host-adapter": "grok-4.6"},
+        "privacy": "cloud_allowed",
+    }))
+
+    assert parsed["success"] is True, parsed
+    assert seen == {
+        "claude:host-adapter": "opus",
+        "codex:host-adapter": None,
+        "grok:host-adapter": "grok-4.6",
+    }
+    assert parsed["request"]["models"] == {
+        "claude:host-adapter": "opus",
+        "grok:host-adapter": "grok-4.6",
+    }
+
+
+@pytest.mark.asyncio
+async def test_host_ids_models_accepts_json_text_and_rejects_invalid_combinations(monkeypatch, hosts_file):
+    hosts_file("version: 1\n")
+    seen = {}
+
+    async def fake(request):
+        seen[request.host_id] = request.model
+        return _served_by(request.host_id)
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake)
+    parsed = _payload(await co.handle_consult({
+        "brief": "Compare options",
+        "host_ids": ["claude:host-adapter", "codex:host-adapter"],
+        "models": '{"codex:host-adapter": "gpt-6.3-astra"}',
+        "privacy": "cloud_allowed",
+    }))
+    assert parsed["success"] is True, parsed
+    assert seen == {"claude:host-adapter": None, "codex:host-adapter": "gpt-6.3-astra"}
+
+    # models without host_ids
+    bad_single = _payload(await co.handle_consult({
+        "brief": "Compare options",
+        "host_id": "claude:host-adapter",
+        "models": {"claude:host-adapter": "opus"},
+        "privacy": "cloud_allowed",
+    }))
+    assert bad_single["success"] is False
+    assert bad_single["error_code"] == "INVALID_CONSULT_MODEL"
+
+    # model with host_ids
+    bad_multi_scalar = _payload(await co.handle_consult({
+        "brief": "Compare options",
+        "host_ids": ["claude:host-adapter", "codex:host-adapter"],
+        "model": "opus",
+        "privacy": "cloud_allowed",
+    }))
+    assert bad_multi_scalar["success"] is False
+    assert bad_multi_scalar["error_code"] == "INVALID_CONSULT_MODEL"
+
+    # models key outside host_ids
+    bad_key = _payload(await co.handle_consult({
+        "brief": "Compare options",
+        "host_ids": ["claude:host-adapter", "codex:host-adapter"],
+        "models": {"grok:host-adapter": "grok-4.7"},
+        "privacy": "cloud_allowed",
+    }))
+    assert bad_key["success"] is False
+    assert bad_key["error_code"] == "INVALID_CONSULT_MODEL"
+
+    # cross-family model inside models map
+    bad_family = _payload(await co.handle_consult({
+        "brief": "Compare options",
+        "host_ids": ["claude:host-adapter", "grok:host-adapter"],
+        "models": {"grok:host-adapter": "claude-opus-5-6"},
+        "privacy": "cloud_allowed",
+    }))
+    assert bad_family["success"] is False
+    assert bad_family["error_code"] == "INVALID_CONSULT_MODEL"
+
+
+@pytest.mark.asyncio
+async def test_thorough_model_fails_closed_for_unknown_host_family_and_ambiguous_or_blank(
+    monkeypatch, hosts_file
+):
+    hosts_file(
+        "version: 1\n"
+        "hosts:\n"
+        "  grok:host-adapter:\n"
+        "    family: unknown\n"
+    )
+    # Unknown configured host family must refuse per-call model overrides.
+    unknown_host = _payload(await co.handle_consult({
+        "brief": "Check edge",
+        "host_id": "grok:host-adapter",
+        "model": "claude-opus-5-6",
+        "privacy": "cloud_allowed",
+    }))
+    assert unknown_host["success"] is False
+    assert unknown_host["error_code"] == "INVALID_CONSULT_MODEL"
+    assert unknown_host["failure"]["reason"] == "host_family_unknown"
+
+    # Ambiguous multi-family model identifier must fail closed.
+    hosts_file("version: 1\n")
+    ambiguous = _payload(await co.handle_consult({
+        "brief": "Check edge",
+        "host_id": "claude:host-adapter",
+        "model": "claude-gpt-5",
+        "privacy": "cloud_allowed",
+    }))
+    assert ambiguous["success"] is False
+    assert ambiguous["error_code"] == "INVALID_CONSULT_MODEL"
+    assert ambiguous["failure"]["reason"] == "model_family_mismatch"
+
+    # Whitespace-only scalar model must be refused consistently with models map.
+    blank = _payload(await co.handle_consult({
+        "brief": "Check edge",
+        "host_id": "claude:host-adapter",
+        "model": "   ",
+        "privacy": "cloud_allowed",
+    }))
+    assert blank["success"] is False
+    assert blank["error_code"] == "INVALID_CONSULT_MODEL"
+    assert blank["failure"]["reason"] == "empty_model_value"
+
+
+@pytest.mark.asyncio
+async def test_consult_timeout_s_forwarded_validated_and_recorded(monkeypatch, hosts_file, audit_sinks):
+    from pydantic import ValidationError
+    from src.mcp_handlers.schemas.core import ConsultParams
+
+    # Wire-level Pydantic validation for timeout_s, models, and blank model.
+    ok_params = ConsultParams(
+        brief="Check timeout",
+        host_id="claude:host-adapter",
+        model="opus",
+        timeout_s=45,
+        privacy="cloud_allowed",
+    )
+    assert ok_params.timeout_s == 45
+    assert ok_params.model == "opus"
+    with pytest.raises(ValidationError):
+        ConsultParams(brief="Check", timeout_s=4)
+    with pytest.raises(ValidationError):
+        ConsultParams(brief="Check", timeout_s=421)
+    with pytest.raises(ValidationError):
+        ConsultParams(brief="Check", model="   ")
+
+    hosts_file("version: 1\n")
+    seen_thorough = []
+
+    async def fake_thorough(request):
+        seen_thorough.append((request.host_id, request.model, request.timeout_s))
+        return _served_by(request.host_id)
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake_thorough)
+
+    # Single-host thorough with timeout_s + model.
+    single = _payload(await co.handle_consult({
+        "brief": "Check timeout",
+        "host_id": "claude:host-adapter",
+        "model": "opus",
+        "timeout_s": 45,
+        "privacy": "cloud_allowed",
+    }))
+    assert single["success"] is True, single
+    assert seen_thorough == [("claude:host-adapter", "opus", 45)]
+    assert single["request"]["timeout_s"] == 45
+    _, pg = await audit_sinks()
+    assert pg[-1]["details"]["request"]["model"] == "opus"
+    assert pg[-1]["details"]["request"]["timeout_s"] == 45
+
+    # Parallel host_ids with timeout_s + models.
+    seen_thorough.clear()
+    multi = _payload(await co.handle_consult({
+        "brief": "Compare fast",
+        "host_ids": ["claude:host-adapter", "codex:host-adapter"],
+        "models": {"codex:host-adapter": "gpt-6.3-astra"},
+        "timeout_s": 60,
+        "privacy": "cloud_allowed",
+    }))
+    assert multi["success"] is True, multi
+    assert multi["request"]["timeout_s"] == 60
+    assert sorted(seen_thorough) == [
+        ("claude:host-adapter", None, 60),
+        ("codex:host-adapter", "gpt-6.3-astra", 60),
+    ]
+
+    # Standard local lane with timeout_s.
+    seen_std = []
+
+    async def fake_standard(req):
+        seen_std.append(req.timeout_s)
+        return _completed()
+
+    monkeypatch.setattr(co, "run_model_inference", fake_standard)
+    std = _payload(await co.handle_consult({
+        "brief": "Quick local check",
+        "effort": "standard",
+        "timeout_s": 30,
+    }))
+    assert std["success"] is True, std
+    assert seen_std == [30.0]
+
+    # Out-of-bounds and bool timeout_s rejected on direct handler calls.
+    for bad in (4, 421, True, "abc"):
+        res = _payload(await co.handle_consult({
+            "brief": "Bad timeout",
+            "host_id": "claude:host-adapter",
+            "timeout_s": bad,
+            "privacy": "cloud_allowed",
+        }))
+        assert res["success"] is False
+        assert res["error_code"] == "INVALID_CONSULT_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_consult_timeout_s_preserves_automatic_peer_failover(monkeypatch, hosts_file):
+    hosts_file(
+        "version: 1\n"
+        "jobs:\n"
+        "  consult.thorough:\n"
+        "    mode: first_answer\n"
+        "    prefer: [claude:host-adapter, codex:host-adapter]\n"
+    )
+    monkeypatch.setattr(co, "host_adapter_available", lambda _h: True)
+    monkeypatch.setattr(co, "_caller_family", lambda: "google")
+    now = [100.0]
+    monkeypatch.setattr(co, "_clock", lambda: now[0])
+    attempts = []
+
+    async def fake_thorough(request):
+        attempts.append((request.host_id, request.timeout_s))
+        now[0] += 1.5
+        if request.host_id == "claude:host-adapter":
+            return _quota_failure()
+        return _served_by(request.host_id)
+
+    monkeypatch.setattr(co, "run_delegated_inference", fake_thorough)
+    parsed = _payload(await co.handle_consult({
+        "brief": "Need advice with short per-attempt timeout",
+        "effort": "thorough",
+        "privacy": "cloud_allowed",
+        "timeout_s": 45,
+    }))
+    assert parsed["success"] is True, parsed
+    assert attempts == [
+        ("claude:host-adapter", 45),
+        ("codex:host-adapter", 45),
+    ]

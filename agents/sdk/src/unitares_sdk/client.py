@@ -143,6 +143,8 @@ class GovernanceClient:
             await client.checkin("did some work")
     """
 
+    ONBOARD_TOOL = "start_session"
+
     def __init__(
         self,
         mcp_url: str = "http://127.0.0.1:8767/mcp/",
@@ -627,8 +629,8 @@ class GovernanceClient:
         # A timed-out force_new may already have minted an identity. Hosts
         # without an idempotent recovery contract can disable retransmission.
         args.setdefault("response_mode", "full")
-        raw = await self.call_tool("start_session", args, retry=retry)
-        _raise_if_guidance("start_session", raw)
+        raw = await self.call_tool(self.ONBOARD_TOOL, args, retry=retry)
+        _raise_if_guidance(self.ONBOARD_TOOL, raw)
         raw = _unwrap_start_session_envelope(raw)
         self._capture_identity(raw)
         # Kept off the model so callers that never look still get it verbatim;

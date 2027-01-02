@@ -66,7 +66,7 @@ async def test_verified_execution_threads_binding_without_lineage_or_idle_report
     calls = client._session.call_tool.call_args_list
     assert result == "execution-a"
     assert [call.args[0] for call in calls] == [
-        "onboard", "check_working_state", "sync_state", "sync_state",
+        "start_session", "check_working_state", "sync_state", "sync_state",
     ]
     assert calls[0].args[1]["force_new"] is True
     for key in ("retry", "parent_agent_id", "spawn_reason", "client_session_id", "tags"):
@@ -113,7 +113,7 @@ async def test_unconfirmed_binding_never_writes_or_remints(monkeypatch, bound_uu
             mcp_url="http://unused.invalid", host_start_verified=True,
         )
     assert [call.args[0] for call in client._session.call_tool.call_args_list] == [
-        "onboard", "check_working_state",
+        "start_session", "check_working_state",
     ]
 
 

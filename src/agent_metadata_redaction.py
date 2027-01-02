@@ -11,6 +11,8 @@ decides it belongs here.
 Left out on purpose:
   api_key            the agent's ownership secret, compared in
                      agent_identity_auth.verify_agent_ownership.
+  api_key_hash       its durable digest (core.identities.api_key_hash), the
+                     same comparison's fallback after a registry reload.
   active_session_key the bound session id. A keyed id is kept only as its
                      audit reference (``active_session_ref``).
   preferences        an arbitrary caller-supplied dict; only its "verbosity"
@@ -115,7 +117,7 @@ def redacted_metadata(meta: Any) -> dict:
         return {}
     raw = meta.to_dict() if hasattr(meta, "to_dict") else dict(meta)
     own = tuple(
-        s for s in (raw.get("api_key"), raw.get("active_session_key"))
+        s for s in (raw.get("api_key"), raw.get("api_key_hash"), raw.get("active_session_key"))
         if isinstance(s, str) and len(s) >= _MIN_OWN_SECRET_LEN
     )
     out = {k: _clean(raw[k], own) for k in PLAIN_FIELDS if k in raw}

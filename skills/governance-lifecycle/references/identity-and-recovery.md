@@ -11,8 +11,8 @@ applied lifecycle hold, pause expiry, or `self_recovery` blockers.
 selfhood), `rebind.continuity_token` (short-lived possession proof for PATH 0
 anti-hijack rebinds: it expires one hour after issue and does not establish
 process-instance continuity by itself), and diagnostics (`session_resolution_source`,
-`identity_assurance`, `deprecations`). Use raw `onboard(...)` (via `use_tool` on
-the progressive surface) only for older servers or unwrapped handler payloads.
+`identity_assurance`, `deprecations`). Pass `response_mode="full"` when you
+need the full `raw_governance` payload.
 
 ### Lineage rules
 
@@ -34,7 +34,7 @@ the progressive surface) only for older servers or unwrapped handler payloads.
 - **Bare `identity(agent_uuid=X, resume=true)`**: unsigned UUID claim. Refused
   under the default `UNITARES_IDENTITY_STRICT=strict`; a server set to `log`
   accepts it and emits hijack-suspected telemetry.
-- **`onboard(continuity_token=...)` as cross-process resume**: S1-c refuses it
+- **`start_session(continuity_token=...)` as cross-process resume**: S1-c refuses it
   (`status: continuity_token_resume_rejected`; the S1-a deprecation window has
   closed). Declare lineage with `parent_agent_id` for a new process, or rebind
   the same live process with `identity(agent_uuid, continuity_token, resume=true)`.
@@ -48,7 +48,7 @@ the progressive surface) only for older servers or unwrapped handler payloads.
   gap longer than the hour, resume with the saved `client_session_id`
   (`identity(resume=true, client_session_id=...)`, no `agent_uuid` or token)
   and keep the fresh token it returns.
-- **Bare `onboard()`**: older servers may pin-resume on weak session/IP:UA
+- **Bare `start_session()`**: older servers may pin-resume on weak session/IP:UA
   signals; current servers refuse weak-signal resumes (`resume_proof_required`).
   Use `start_session(force_new=true)` for a new process identity.
 - **Stateless/OAuth transport nuances**: bearer-token `/mcp/` with no session

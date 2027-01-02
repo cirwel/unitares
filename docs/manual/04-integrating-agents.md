@@ -51,7 +51,7 @@ see the [agent session walkthrough](../guides/AGENT_SESSION_WALKTHROUGH.md).
 Reads may run unbound; writes require accountable identity. Never use a bare
 UUID as resume proof, treat a display name as identity, pass a continuity token
 on routine calls, or claim a parent solely because another process shares the
-workspace. Never call bare `identity()` or `onboard()` to ask who you are: with
+workspace. Never call bare `identity()` or `start_session()` to ask who you are: with
 no arguments they resolve whatever the transport suggests, which proves no
 ownership. Full rules: [`identity.md`](../ontology/identity.md).
 

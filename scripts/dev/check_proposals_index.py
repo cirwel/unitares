@@ -88,13 +88,9 @@ INDEX_EXEMPT = {
     "eisv-individuality-v2-preregistration.md",
 }
 
-# These three dated records already lacked status fields before the #2347
-# relocation. Preserve their text; recursive coverage must not invent a status.
-HISTORICAL_STATUS_EXEMPT = {
-    "archive/ode-profile-decomposition-2026-05-20.md",
-    "archive/wave-0-step-2-call-site-scoping.md",
-    "archive/wave-1-window-evaluation-T0-2026-05-19.md",
-}
+# Dated records that lacked status fields before the #2347 relocation. Empty
+# since their bodies left the tree; recursive coverage must not invent a status.
+HISTORICAL_STATUS_EXEMPT: set[str] = set()
 
 # Bodies with no parseable status line. EMPTY as of 2026-09-13, and the check
 # below fails if an entry here no longer needs one, so it cannot quietly rot

@@ -76,6 +76,10 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    - For every uncited PR listed by `changelog_coverage.py`, either fold a bullet
      into `## [X.Y.Z]` or add a reviewed one-line exemption comment
      (`<!-- changelog-coverage-exempt: #NNNN <reason> -->`).
+   - `changelog_coverage.py` lists each exemption on a shipped path, with its
+     sentence. Read each against its pull request's diff, write an entry for any
+     change a release user can observe, and paste the list into the release PR
+     body with a ruling on each line: kept, or overturned with the entry added.
    - Add the `- vX.Y.Z` prose bullet to [`docs/COMPATIBILITY.md`](../COMPATIBILITY.md)
      (`tests/test_compat_component_rows.py` requires it).
    - If `release_series_drift.py` reports `skills/` changes, mirror them with
@@ -89,7 +93,8 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    `NEEDS-QUICKSTART`, ensure the Docker quickstart runs on a Docker-capable host
    (or passes in the required CI workflow) and record the result in the PR body.
    Open the release PR, obtain independent cross-family review on the release
-   notes, version choice, and compatibility claims, and merge via the merge queue.
+   notes, version choice, compatibility claims and the exemption rulings from
+   step 3, and merge via the merge queue.
 5. **[Releasing agent] Tag the merged release commit immediately.**
    Run `unitares-github -- git fetch origin master`, then
    `python3 scripts/ops/prepare_release.py --after-merge --sha <merged-sha>`
@@ -179,10 +184,14 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
 - **Changelog fragments and coverage (`docs/changelog.d/`):** Ordinary PRs add a
   fragment under `docs/changelog.d/<section>-<slug>.md` and are blocked from
   editing `## [Unreleased]` directly (`scripts/ci/changelog_direct_edit.py`).
+  A PR that changes a shipped path must add an entry, cite its number in an
+  existing one, or add an `exempt-<slug>.md` claim (`scripts/ci/changelog_entry.py`;
+  format in the fragment README), which the fold turns into an exemption line.
   `changelog_coverage.py` checks the first-parent walk since the previous tag,
-  excluding only `chore(release)` commits and dependabot bumps whose diff proves
+  excluding only `chore(release)` commits, dependabot bumps whose diff proves
   inert (manifest/lockfile/digest/workflow-pin only, same-major for runtime
-  manifests). Every other PR must be cited or carry a one-line exemption from
+  manifests) and changes to internal paths only (tests, CI, contributor
+  tooling, design and study documents). Every other PR must be cited or carry a one-line exemption from
   the closed set (`release-chore`, `superseded`, `no-user-effect`,
   `covered-elsewhere`):
   ```markdown

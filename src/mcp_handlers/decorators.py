@@ -373,8 +373,14 @@ def get_tool_registry() -> Dict[str, Callable]:
 
 
 def get_tool_timeout(tool_name: str) -> Optional[float]:
-    """Get timeout for a tool."""
+    """Get timeout for a tool, resolving workflow/legacy aliases to their canonical target."""
     td = _TOOL_DEFINITIONS.get(tool_name)
+    if td is None:
+        from .tool_stability import resolve_tool_alias
+
+        canonical, _ = resolve_tool_alias(tool_name)
+        if canonical != tool_name:
+            td = _TOOL_DEFINITIONS.get(canonical)
     return td.timeout if td else 30.0
 
 

@@ -240,14 +240,14 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "search_shared_memory": ToolAlias(
         old_name="search_shared_memory", new_name="knowledge", reason="intuitive_alias",
         migration_note=(
-            "Search shared memory (the knowledge graph) before you write; to "
-            "add a finding use store_finding.\n"
-            "Serves unbound callers; set status or include_archived/"
-            "include_cold to include archived or cold rows."
+            "Search shared memory or open one finding's full details (discovery_id); to add one use store_finding.\n"
+            "Serves unbound callers; pass discovery_id to read full details, or status/include_archived/include_cold to widen searches."
         ),
         detail=(
-            "Searches the cross-agent knowledge graph. Archived and cold rows "
-            "appear only when you set status or include_archived / include_cold, "
+            "Searches the cross-agent knowledge graph, or opens one finding's "
+            "full details directly when you pass discovery_id (omit query). "
+            "Archived and cold rows appear only when you set status or "
+            "include_archived / include_cold, "
             "or when a query finds under 3 other rows; resolved and closed ones "
             "always do. Each successful search appends a "
             "knowledge_read audit row (the reader and a redacted copy of the "

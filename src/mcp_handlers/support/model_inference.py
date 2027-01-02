@@ -185,12 +185,14 @@ _ROUTING_PRECEDENCE_NOTE = (
 
 
 def _recommended_tool(host: Dict[str, Any] | None) -> str | None:
-    """The tool that will actually accept THIS host's ``host_id``.
+    """The non-deprecated tool that will actually accept THIS host's ``host_id``.
 
     Derived from the host's own ``accepts_host_id_from`` rather than maintained
     beside it, so the recommendation cannot drift from the reachability rule it
-    claims to summarize. The host's declared order decides, which keeps the
-    answer deterministic without a second precedence table to keep in sync.
+    claims to summarize. Prefers the first non-deprecated tool (``consult``) so
+    discovery does not steer callers at deprecated raw lanes (``call_model`` or
+    ``delegate_inference``), falling back to the first accepted tool if all are
+    deprecated.
 
     Returns None when the caller named no host (the list read) or when nothing
     the host accepts is a tool that takes a host_id — never a guess.
@@ -200,10 +202,15 @@ def _recommended_tool(host: Dict[str, Any] | None) -> str | None:
     accepted = host.get("accepts_host_id_from")
     if not isinstance(accepted, (list, tuple)):
         return None
-    for tool in accepted:
-        if str(tool) in _HOST_ID_ACCEPTING_TOOLS:
-            return str(tool)
-    return None
+    from ..decorators import is_tool_deprecated
+
+    valid = [str(tool) for tool in accepted if str(tool) in _HOST_ID_ACCEPTING_TOOLS]
+    if not valid:
+        return None
+    for tool in valid:
+        if not is_tool_deprecated(tool):
+            return tool
+    return valid[0]
 
 
 def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -222,7 +229,7 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     ``host`` names the single host being described, and is None for the list
     read. The scalar ``tool`` stayed "call_model" for every host long after the
     adapters moved to ``delegate_inference``, so a caller that followed it was
-    sent to the one tool guaranteed to reject a Claude, Codex or Antigravity host — exactly
+    sent to the one tool guaranteed to reject a Claude, Codex, Antigravity, Hermes, Muse, Grok or OpenCode host — exactly
     the shape the paragraph above says this block exists to prevent, reproduced
     inside it. The scalar cannot be made host-correct and kept compatible with
     a client that requires it to equal "call_model"; those are contradictory.
@@ -234,9 +241,10 @@ def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:
     delegate_requirement = get_call_identity_requirement("delegate_inference", {})
     consult_requirement = get_call_identity_requirement("consult", {})
     gate: Dict[str, Any] = {
-        # Preserve the original scalar fields for older clients while exposing
-        # the complete per-tool map for hosts routed outside call_model.
-        "tool": "call_model",
+        # Point the scalar at consult now that call_model is pruned (4.0.0),
+        # while keeping tool_authoritative=False and recommended_tool for
+        # per-host routing clarity.
+        "tool": "consult",
         # Says out loud what the scalar above is: a frozen default, not a
         # routing answer. Without this a caller cannot tell the two apart.
         "tool_authoritative": False,
@@ -469,7 +477,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                 "workflow": [
                     "1. Install: pip install openai",
                     "2. Restart MCP server",
-                    "3. Retry consult (effort='standard')"
+                    "3. Retry consult tool"
                 ]
             }
         )
@@ -493,7 +501,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
             return _endpoint_not_local_outcome(requested_endpoint, "local")
 
     if host_id:
-        host = get_inference_host(str(host_id))
+        host = await asyncio.to_thread(get_inference_host, str(host_id))
         if host is None:
             return InferenceOutcome.failed(
                 f"Inference host '{host_id}' is not registered",
@@ -508,18 +516,17 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # nothing routes to stays unreachable no matter how configured it is, so
         # reporting it as "not available" would send the caller off to enable a
         # flag that cannot help. Say the true thing first.
-        _adapter_host = str(host.get("provider_kind") or "").endswith("_host_adapter")
-        if _adapter_host or "consult" not in (host.get("accepts_host_id_from") or []):
+        if str(host.get("provider_kind") or "").endswith("_host_adapter"):
             return InferenceOutcome.failed(
-                f"Inference host '{host_id}' is registered but not reachable from the standard inference lane",
+                f"Inference host '{host_id}' is registered but not reachable from consult",
                 code="INFERENCE_HOST_UNREACHABLE",
                 category="validation_error",
                 details={"host": host, "accepts_host_id_from": host.get("accepts_host_id_from") or []},
                 recovery={
                     "action": (
-                        "Pick an ollama or hf host for consult(effort='standard'). "
-                        "The Claude, Codex, Antigravity and Hermes strong-model hosts "
-                        "run through consult(effort='thorough') or delegate_inference."
+                        "Pick a host whose accepts_host_id_from includes consult. "
+                        "The Claude, Codex, Antigravity, Hermes, Muse, Grok and OpenCode strong-model hosts run through "
+                        "consult(effort='thorough') or delegate_inference."
                     ),
                     "related_tools": ["list_inference_hosts", "delegate_inference"],
                 },
@@ -647,7 +654,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                         "1. Get free token: https://huggingface.co/settings/tokens",
                         "2. Set: export HF_TOKEN=your_token",
                         "3. Restart MCP server",
-                        "4. Retry consult (effort='standard')"
+                        "4. Retry consult tool"
                     ]
                 }
             )
@@ -735,7 +742,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                         "workflow": [
                             "1. Install & run Ollama: ollama serve (recommended - free, local)",
                             "2. Or get HF token: https://huggingface.co/settings/tokens",
-                            "3. Retry consult (effort='standard')"
+                            "3. Retry consult tool"
                         ]
                     }
                 )
@@ -865,7 +872,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         else:
             routed_via = "direct"
 
-        host = host_for_routed_provider(provider)
+        host = await asyncio.to_thread(host_for_routed_provider, provider)
         finish_reason = getattr(response.choices[0], "finish_reason", None)
         if not isinstance(finish_reason, str):
             finish_reason = None
@@ -1006,7 +1013,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # provider: an unresolved one names no route.
         route_details: dict[str, Any] = {}
         if provider in ("ollama", "hf"):
-            routed_host = host_for_routed_provider(provider)
+            routed_host = await asyncio.to_thread(host_for_routed_provider, provider)
             route_details = {
                 "host_id": routed_host.get("host_id"),
                 "provider_kind": routed_host.get("provider_kind"),

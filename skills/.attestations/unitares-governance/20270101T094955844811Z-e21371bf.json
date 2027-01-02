@@ -1,0 +1,37 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2027-01-01T09:49:55Z",
+  "verified_date": "2027-01-01",
+  "verifier": "Codex (rechecked server-only 14 and 53 tool inventories and restored startup guidance, plus opt-in direct workspace calls in the local relay tests)",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "3eb1181e38ae3d10",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "f6a16738845e8265",
+    "unitares/skills/governance-fundamentals/SKILL.md": "c6c801daec7b3817",
+    "unitares/skills/governance-lifecycle/SKILL.md": "e2db88d12dbdc81c",
+    "unitares/skills/knowledge-graph/SKILL.md": "c7addeb875978529",
+    "unitares/skills/unitares-dashboard/SKILL.md": "70e1890f000043df",
+    "unitares/src/agent_loop_detection.py": "62e5dac787ce1608",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "6d62387342ec8cae",
+    "unitares/src/mcp_handlers/identity/handlers.py": "0374b13241ac6228",
+    "unitares/src/mcp_handlers/identity/session.py": "7d5ae692c03e1e2c",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "fe297179dc69c641",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "3279452208a1cbd0",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "e260613e35982163",
+    "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
+    "unitares/src/mcp_handlers/tool_stability.py": "67f7bbdb4e118b14",
+    "unitares/src/monitor_metrics.py": "917751788c5e3ff1",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "95954e1e27f2193a"
+  },
+  "skill_digest": "2ea150c113cd2b3b",
+  "superseded_digests": {
+    "unitares/src/tool_modes.py": [
+      "32b3b47b6c8936c8"
+    ]
+  }
+}

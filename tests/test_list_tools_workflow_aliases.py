@@ -122,3 +122,50 @@ def test_handler_descriptions_point_to_their_workflow_names():
         assert primary in re.findall(r"\w+", descriptions[handler]), handler
         if handler == "knowledge":
             assert primary in re.findall(r"\w+", guidance[handler]), primary
+
+
+def test_workflow_alias_timeouts_resolve_to_canonical_handlers():
+    from src.mcp_handlers.decorators import get_tool_timeout
+
+    catalog = _catalog({"lite": False})
+    by_name = {t["name"]: t for t in catalog["tools"]}
+    for primary, handler in experience_alias_map().items():
+        expected = get_tool_timeout(handler)
+        assert get_tool_timeout(primary) == expected, (primary, handler)
+        assert by_name[primary]["timeout"] == expected, (primary, handler)
+    # Spot-check non-30s canonical timeouts so a 30s fallback cannot pass silently.
+    assert by_name["request_review"]["timeout"] == by_name["dialectic"]["timeout"] > 30.0
+    assert by_name["sync_state"]["timeout"] == by_name["process_agent_update"]["timeout"] == 60.0
+    assert by_name["check_working_state"]["timeout"] == by_name["get_governance_metrics"]["timeout"] == 10.0
+    assert by_name["search_shared_memory"]["timeout"] == by_name["knowledge"]["timeout"] == 120.0
+
+
+def test_list_tools_separates_progressive_membership_and_surfaces_deprecations():
+    from src.tool_modes import PROGRESSIVE_MODE_TOOLS
+
+    catalog = _catalog({"lite": False})
+    by_name = {t["name"]: t for t in catalog["tools"]}
+
+    for name, entry in by_name.items():
+        assert entry["advertised_in_progressive"] is (name in PROGRESSIVE_MODE_TOOLS), name
+
+    # Tier and progressive membership are distinct concepts.
+    assert by_name["health_check"]["tier"] == "essential"
+    assert by_name["health_check"]["advertised_in_progressive"] is False
+    assert by_name["self_recovery"]["tier"] == "common"
+    assert by_name["self_recovery"]["advertised_in_progressive"] is True
+
+    # Verified-equivalent wrappers and legacy inference tools advertise deprecation metadata.
+    expected_deprecated = {
+        "delegate_inference": "consult",
+        "get_workspace_health": "admin",
+        "get_thresholds": "config",
+        "set_thresholds": "config",
+    }
+    for name, target in expected_deprecated.items():
+        assert by_name[name].get("deprecated") is True, name
+        assert by_name[name].get("superseded_by") == target, name
+
+    # Explicitly kept undeprecated (different contract / operator decision #2006).
+    assert not by_name["leave_note"].get("deprecated")
+    assert not by_name["operator_resume_agent"].get("deprecated")

@@ -380,10 +380,33 @@ def test_reduce_with_never_names_the_mode_in_effect(
     if reduce_with:
         assert not _names_mode(reduce_with, current), (current, reduce_with)
     if friendly_name == "search_shared_memory":
-        assert "knowledge(action='details'" in reduce_with
+        assert "search_shared_memory(discovery_id='...')" in reduce_with
         # Named exactly when details are inline in this response.
         inline = any(d.get("details") for d in payload.get("discoveries", []))
         assert ("include_details=false" in reduce_with) is inline, reduce_with
+
+
+def test_search_shared_memory_details_size_hint_avoids_search_list_advice():
+    """Single-discovery details lookups never tell the caller to lower limit
+    or re-open one discovery; only full mode duplicates under raw_governance."""
+    lean_env = {"success": True, "tool": "search_shared_memory", **_PAD}
+    _attach_response_size(
+        lean_env,
+        "search_shared_memory",
+        {"discovery_id": "disc-1"},
+        {"discovery": {"id": "disc-1", "details": "x" * 5_000}},
+    )
+    assert "reduce_with" not in lean_env["_response_size"]
+
+    full_env = {"success": True, "tool": "search_shared_memory", **_PAD}
+    _attach_response_size(
+        full_env,
+        "search_shared_memory",
+        {"discovery_id": "disc-1", "response_mode": "full"},
+        {"discovery": {"id": "disc-1", "details": "x" * 5_000}},
+    )
+    assert "raw_governance" in full_env["_response_size"]["reduce_with"]
+    assert "limit" not in full_env["_response_size"]["reduce_with"]
 
 
 @pytest.mark.parametrize(
