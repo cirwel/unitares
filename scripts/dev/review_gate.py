@@ -6274,7 +6274,13 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
             extra = (just_recorded,) if just_recorded is not None else ()
             anchors_by_fam, _ = _distinct_major_passing_state(comments, key, authors, extra_records=extra)
             existing_majors = sorted(anchors_by_fam.get(only_fam, ()))
-            if existing_majors:
+            if len(existing_majors) >= 2:
+                existing_str = ",".join(str(m) for m in existing_majors)
+                next_step += (f". If all remaining non-author families ({', '.join(needed)}) are unavailable, "
+                              f"re-record one of the passing {only_fam} reviews (existing: gen {existing_str}) "
+                              f"via ./scripts/dev/review.sh record FILE --independent --reviewer-name "
+                              f"<verified-model-id> {flags} (re-dispose if it had findings)")
+            elif existing_majors:
                 existing_str = ",".join(str(m) for m in existing_majors)
                 next_step += (f". If all remaining non-author families ({', '.join(needed)}) are unavailable, "
                               f"record a second full review on this diff from a distinct major {only_fam} "

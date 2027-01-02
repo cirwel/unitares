@@ -11252,7 +11252,7 @@ def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatc
         extra_records=(g5_att_same_id,),
     ) is None
 
-    # Without attestation, second_family_pass returns NEEDS_SECOND_FAMILY (exit 3) with anchored hint.
+    # Without attestation when TWO distinct majors already passed, hint says to re-record with flags.
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [g4])
     monkeypatch.setattr(rg, "pr_view", lambda *a: {
         "headRefOid": head, "baseRefName": "master", "state": "OPEN",
@@ -11266,9 +11266,16 @@ def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatc
         passed_family="xai", just_recorded=g5_no_att,
     ) == rg.NEEDS_SECOND_FAMILY
     out = capsys.readouterr().out
-    assert "existing: gen 4,5" in out
+    assert "re-record one of the passing xai reviews (existing: gen 4,5)" in out
     assert "./scripts/dev/review.sh record FILE --independent --reviewer-name <verified-model-id>" in out
     assert "--unavailable-family deepseek:<quota|outage|auth|absent>" in out
+
+    # With ONE concrete major passing, hint says to record a second distinct major generation.
+    assert rg.second_family_pass(
+        args, "cirwel/unitares", 3529, key, head, 0, passed_family="xai",
+    ) == rg.NEEDS_SECOND_FAMILY
+    out_one = capsys.readouterr().out
+    assert "record a second full review on this diff from a distinct major xai generation (existing: gen 4)" in out_one
 
     # Unanchored pass (bare codex label without concrete model ID) asks for TWO concrete-model reviews.
     codex_only = _comment(full_record(key, "CLEAN", 0, False, "codex", head=head, base=base))
