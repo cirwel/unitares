@@ -24,12 +24,12 @@
 #    ff is empty and a pre-ff comparison would skip the restart from then on.
 #    --force overrides.
 #
-# 2. bootout + bootstrap, NOT `kickstart -k`. The plist carries the worktree
-#    path in ProgramArguments/WorkingDirectory and env in EnvironmentVariables;
-#    kickstart reuses the loaded service definition, so a plist edit silently
-#    does not take. Documented footgun: the FIRST bootstrap often fails with an
-#    I/O error leaving the service DOWN — retrying returns 0. This script
-#    retries rather than leaving a dead orchestrator behind.
+# 2. Plist-aware restart via deploy_lib_restart_service. When the plist hash
+#    sidecar is unchanged, kickstart -k restarts the process cleanly without
+#    unloading the job. When the plist changed (or --force is passed, or the
+#    service is unloaded), it performs a waited bootout -> label-gone poll ->
+#    retried bootstrap with stderr diagnostics so plist edits actually load
+#    without tripping launchd's unwaited-bootout I/O race.
 #
 # 3. /health is bearer-gated, so an unauthenticated 401 IS the success signal.
 #    Verifying with `curl -f` would report a healthy service as broken. The
@@ -115,6 +115,16 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 . "$(cd "$(dirname "$0")" && pwd)/deploy-lib.sh"
 
 deploy_lib_acquire_lock "$TAG" "$DEPLOY"
+ORCH_TEST_LOG=""
+_orch_cleanup() {
+  if [ -n "${ORCH_TEST_LOG:-}" ]; then
+    rm -f "$ORCH_TEST_LOG"
+  fi
+  if declare -F deploy_lib_release_lock >/dev/null 2>&1; then
+    deploy_lib_release_lock
+  fi
+}
+trap _orch_cleanup EXIT
 
 # The plist must already point at the dedicated worktree. Refuse loudly rather
 # than deploy a tree the running service does not load from — restarting the
@@ -193,33 +203,72 @@ if [[ -f "$MIGRATE" ]]; then
   fi
 fi
 
+# Mix's Elixir compiler can touch tracked source files during cyclic builds,
+# which fails under OS-locked deploy worktrees (deploy-tree-lock). Run mix
+# inside the unlock lease when deploy-lib provides the wrapper.
+_orchestrator_mix() {
+  local mix_env="$1" deploy_abs
+  shift
+  deploy_abs="$(cd "$DEPLOY" && pwd -P)" || return 1
+  (
+    cd "$deploy_abs/$APP_SUBDIR" || exit 1
+    if [ -n "$mix_env" ]; then
+      export MIX_ENV="$mix_env"
+    fi
+    if declare -F _deploy_lib_with_tree_lock >/dev/null 2>&1; then
+      _deploy_lib_with_tree_lock "$deploy_abs" mix "$@"
+    else
+      mix "$@"
+    fi
+  )
+}
+
 echo "[$TAG] compiling (surfaces a build error while the OLD node is still serving)"
-( cd "$DEPLOY/$APP_SUBDIR" && export MIX_ENV=prod && mix deps.get && mix compile )
+_orchestrator_mix prod deps.get
+_orchestrator_mix prod compile
 if [ "$SKIP_TESTS" = 0 ]; then
   echo "[$TAG] running the orchestrator test suite before touching the live node"
-  ( cd "$DEPLOY/$APP_SUBDIR" && mix test )
+  ORCH_TEST_LOG="$(mktemp "${TMPDIR:-/tmp}/deploy-orch-test.XXXXXX" 2>/dev/null || true)"
+  if [ -n "$ORCH_TEST_LOG" ]; then
+    test_rc=0
+    _orchestrator_mix "" test >"$ORCH_TEST_LOG" 2>&1 || test_rc=$?
+    if [ "$test_rc" -ne 0 ]; then
+      cat "$ORCH_TEST_LOG" >&2
+      rm -f "$ORCH_TEST_LOG"
+      ORCH_TEST_LOG=""
+      echo "[$TAG] FAILED — orchestrator test suite failed (exit $test_rc); NOT restarting." >&2
+      exit "$test_rc"
+    fi
+    test_matches="$(grep -E '(^[[:space:]]*Result:|^[0-9]+ tests?,)' "$ORCH_TEST_LOG" || true)"
+    rm -f "$ORCH_TEST_LOG"
+    ORCH_TEST_LOG=""
+    test_summary="$(printf '%s\n' "$test_matches" | tail -n 1 | sed 's/^[[:space:]]*//')"
+    if [ -n "$test_summary" ]; then
+      echo "[$TAG] tests OK ($test_summary)"
+    else
+      echo "[$TAG] tests OK"
+    fi
+  else
+    _orchestrator_mix "" test
+  fi
 fi
 
-# bootout+bootstrap, with the documented retry. A first-attempt I/O error leaves
-# the service DOWN, so a single unguarded bootstrap can end a "successful"
-# deploy with no orchestrator running at all.
-echo "[$TAG] restarting $LABEL (bootout + bootstrap — kickstart would reuse the old service definition)"
+# Plist-aware restart: kickstart when the plist is unchanged, or waited
+# bootout + label-gone poll + retried bootstrap when it changed or is unloaded.
+echo "[$TAG] restarting $LABEL"
 LOG_OFFSET="$(deploy_lib_log_size "$LOG")"
 # From here the old revision is no longer what is running. Without this, a failed
 # restart followed by a revert to that revision's code would diff empty and skip.
 rm -f "$RUNNING_REV_FILE"
-launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
-if ! launchctl bootstrap "gui/$UID_NUM" "$PLIST" 2>/dev/null; then
-  echo "[$TAG] first bootstrap failed (the documented I/O footgun) — retrying"
-  sleep 2
-  launchctl bootstrap "gui/$UID_NUM" "$PLIST" 2>/dev/null \
-    || launchctl load -w "$PLIST" 2>/dev/null \
-    || { echo "[$TAG] FAILED — orchestrator did not bootstrap; it is DOWN. Recover with:" >&2
-         echo "[$TAG]     launchctl bootstrap gui/$UID_NUM $PLIST" >&2
-         exit 1; }
+if [ "$FORCE" = 1 ]; then
+  # --force is the documented recipe after editing env/config (see idempotency
+  # warning below), so force a full plist reload rather than a kickstart.
+  DEPLOY_LIB_FORCE_RELOAD=1
 fi
-
-deploy_lib_require_loaded_secrets_env "$TAG" "$PLIST" "gui/$UID_NUM/$LABEL"
+if ! deploy_lib_restart_service "$TAG" "gui/$UID_NUM" "$LABEL" "$PLIST"; then
+  echo "[$TAG] FAILED — orchestrator restart did not complete (see above)." >&2
+  exit 1
+fi
 
 # Verify: registered with launchd AND answering on the port. 401 is the healthy
 # answer for this bearer-gated endpoint (see header note 3).
