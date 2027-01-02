@@ -83,6 +83,35 @@ DEPRECATION_REGISTRY: Dict[str, Dict[str, str]] = {
             "stays callable for legacy SDK callers."
         ),
     },
+    # Verified-equivalent standalone wrappers over consolidated routers
+    # (2027-01-02 tool-surface hygiene Wave 1; earliest removal 2027-03-01).
+    "get_workspace_health": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "admin",
+        "migration": (
+            "Use admin(action='workspace_health'), which calls the exact same "
+            "handler with identical authorization and payload. get_workspace_health "
+            "is scheduled for removal no earlier than 2027-03-01."
+        ),
+    },
+    "get_thresholds": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "config",
+        "migration": (
+            "Use config(action='get'), which calls the same handler and also "
+            "serves unbound callers. get_thresholds is scheduled for removal "
+            "no earlier than 2027-03-01."
+        ),
+    },
+    "set_thresholds": {
+        "deprecated_since": "2027-01-02",
+        "superseded_by": "config",
+        "migration": (
+            "Use config(action='set', thresholds={...}), which calls the exact "
+            "same admin-gated handler. set_thresholds is scheduled for removal "
+            "no earlier than 2027-03-01."
+        ),
+    },
 }
 
 

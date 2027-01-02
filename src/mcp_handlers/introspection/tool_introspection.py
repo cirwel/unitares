@@ -427,6 +427,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     #     removed (2026-08-29).
     from ..tool_stability import list_all_aliases
     from ..decorators import get_registered_tool_definitions
+    from src.tool_modes import PROGRESSIVE_MODE_TOOLS
     tool_definitions = get_registered_tool_definitions()
     deprecated_aliases = (
         set(list_all_aliases().keys()) - set(AGENT_WORKFLOW_ALIASES)
@@ -434,7 +435,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     deprecated_handlers = {
         name for name, definition in tool_definitions.items()
         if definition.deprecated
-    }
+    } | set(tool_catalog.DEPRECATION_REGISTRY.keys())
     _deprecated = deprecated_aliases | deprecated_handlers
     # ...but never hide a name this deployment exposes in its complete public
     # catalog. list_tools is the negotiation index even when tools/list starts
@@ -511,11 +512,16 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             "advertised": (
                 True if advertised_names is None else tool_name in advertised_names
             ),
+            # Explicit progressive allowlist membership, separate from task
+            # importance (`tier`).
+            "advertised_in_progressive": tool_name in PROGRESSIVE_MODE_TOOLS,
         }
         if tool_name in _deprecated:
             tool_info["deprecated"] = True
             superseded_by = getattr(
                 tool_definitions.get(tool_name), "superseded_by", None
+            ) or (tool_catalog.DEPRECATION_REGISTRY.get(tool_name) or {}).get(
+                "superseded_by"
             )
             if superseded_by:
                 tool_info["superseded_by"] = superseded_by

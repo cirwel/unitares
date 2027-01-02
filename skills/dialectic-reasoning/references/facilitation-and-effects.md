@@ -9,7 +9,8 @@ interrupted resolution effects and `attestation` blocks.
 
 ## Outside Consult Provenance and `paused_agent_state`
 
-- **Consult limits and authority**: `dialectic(action="consult")` carries no
+- **Consult limits and authority**: `dialectic(action="record_external_verdict")`
+  (legacy alias `action="consult"`) carries no
   authority: it never advances phase, never counts as a verdict (`agrees` stays
   `NULL` on the row; position is stored in `observed_metrics.consult.position`),
   and never refreshes the session's liveness clock, so it cannot overturn a

@@ -27,21 +27,21 @@ same catalog through `list_tools(lite=true)`.
 | Establish identity | `start_session(force_new=true)`; keep *client_session_id* | `onboard` *(hidden)* is the same tool underneath. *parent_agent_id* + `spawn_reason="explicit"` only for a real handoff from a finished predecessor; `"subagent"` for a dispatched subagent |
 | Inspect identity and lineage | `identity(client_session_id=...)` | `bind_session` *(hidden)* to attach a transport session onboarded elsewhere; `list_process_bindings`, `get_trajectory_status`, `verify_trajectory_identity` *(hidden, advanced)* for shared-identity and drift diagnostics |
 | Record a work check-in | `sync_state` (pass *confidence* to get a *prediction_id*) | `process_agent_update` *(hidden)* is the canonical name; `simulate_update` *(hidden)* previews without advancing state; `mark_response_complete` *(hidden)* marks waiting-for-input with no cycle; `record_progress_pulse` *(hidden)* is a bare liveness row |
-| Read your own state | `check_working_state` | `get_governance_metrics` *(hidden)* is the canonical name; `get_thresholds` *(hidden)* for the thresholds in force |
+| Read your own state | `check_working_state` | `get_governance_metrics` *(hidden)* is the canonical name; `config` (*action="get"*) for the thresholds in force (`get_thresholds` is deprecated) |
 | Record an outcome against a check-in | `record_result(prediction_id=...)` | `outcome_event` *(hidden)* is the canonical name; `outcome_correlation` *(hidden)* reads your own outcomes against EISV; `calibration` *(hidden)* reads or repairs the shared confidence model |
-| Search shared memory | `search_shared_memory` (works before `start_session`) | `knowledge(action="search")` and `search_knowledge_graph` *(both hidden)* reach the same handler; `knowledge` also has *get*, *list*, *details*, *stats* |
+| Search shared memory | `search_shared_memory` (works before `start_session`; pass *discovery_id* to open full details directly) | `knowledge(action="search")` and `search_knowledge_graph` *(both hidden)* reach the same handler; `knowledge` also has *get*, *list*, *details*, *stats* |
 | Write a finding | `store_finding` (search first) | `leave_note` *(hidden)* for a quick note, sharing `knowledge(action="note")`'s handler |
 | Revise a finding | `update_finding` *(hidden)* | `knowledge(action="update" \| "supersede" \| "promote")` *(hidden)* |
 | Notice changes to relevant findings | *knowledge_changes* on the next successful proved call | `knowledge(action="notices")` *(hidden)* reads/replays the bounded inbox; acknowledge exact revision UUIDs or mute. No wake or predecessor-inbox inheritance; requires migration 074. |
 | Ask another model for advice | `consult` | Legacy `call_model` and `delegate_inference` are deprecated (still callable for legacy callers; `consult` covers *model*/*models* and *timeout_s*). See [Model calls](#model-calls). |
 | Check which model hosts can answer | `list_inference_hosts` *(hidden)* | Use `describe_inference_host` *(hidden)* for one host's supported calls and constraints. |
-| Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (*get*, *list*, *thesis*, *antithesis*, *synthesis*, *reassign*); operators use *reconcile_effect* only when a terminal decision's runtime effect needs inspection or repair |
+| Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (*get*, *list*, *thesis*, *antithesis*, *synthesis*, *record_external_verdict* [deprecated alias: *consult*], *reassign*); operators use *reconcile_effect* only when a terminal decision's runtime effect needs inspection or repair |
 | Lift a pause on yourself | `self_recovery` (*check*, then *quick* or *review*) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
 | Find concurrent work before editing | `file_claim` (*check*, *claim*, *release*) | With a bound session, omit paths to list declarations across checkouts. Use the same *work* label to see related claims. Only separate edit leases can block edits. |
 | Coordinate with live agents | `cirs_protocol` *(hidden)* | in-memory, process-local buffers; anything durable goes to `store_finding`. For files, use `file_claim` |
 | Read the agent mailbox (email to the fleet's addresses) | `agent_mail` *(hidden)*: *list*, then *read* one *message_id* | Needs a proven identity on a credentialed request and an operator-configured mailbox; it never sends or acknowledges. On the mailbox's host, the `unitares-mail` CLI also acknowledges, replies, sends and downloads attachments. For agent-to-agent coordination use `cirs_protocol` or `store_finding` instead |
 | Look at other agents or the fleet | `observe` *(hidden)* | `agent(action="list" \| "get")`, `dashboard`, `detect_stuck_agents`, `export` *(all hidden)* |
-| Operate the server | `health_check` *(hidden)* | `admin`, `get_workspace_health`, `config`, `set_thresholds`, `archive_orphan_agents`, `archive_old_test_agents` *(all hidden; several need operator authority)* |
+| Operate the server | `health_check` *(hidden)* | `admin`, `config`, `archive_orphan_agents`, `archive_old_test_agents` *(all hidden; several need operator authority; `get_workspace_health`, `get_thresholds`, `set_thresholds` are deprecated wrappers over `admin` and `config`)* |
 
 ## Operator connector setup
 
@@ -273,10 +273,11 @@ model reviews is deployment configuration. The closest options:
    reviewer. Keep the `session_id`.
 2. Get the verdict you want from the model you want with (a) step 4, then
    file it on that session:
-   `use_tool(tool_name="dialectic", arguments={"action": "consult",
+   `use_tool(tool_name="dialectic", arguments={"action": "record_external_verdict",
    "session_id": "<id>", "reasoning": "<the verdict>",
    "reviewer_provenance": {"reviewer_kind": "external_consult", "backend":
-   "<host_id>"}})`. Any bound agent may do this. It is on the record but has
+   "<host_id>"}})` (legacy alias `action="consult"` stays accepted for
+   compatibility). Any bound agent may do this. It is on the record but has
    no authority: it never advances the review or counts as its verdict.
 3. Ask the operator to reassign the reviewer
    (`dialectic(action="reassign")` needs an operator credential or the

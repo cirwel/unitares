@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.17.0",
+  "version": "3.18.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "ab49737d10fcd36108f08742238d4526fe5305f961c0240733176c7d5a3a5b83",
+  "surface_sha256": "70e375756b6f659fa8942a8ba5ccbca8da61477c22cb5e62eb2b1e2e250fa7bb",
   "capabilities": [
     {
       "name": "start_session",
@@ -59,7 +59,7 @@
       "name": "search_shared_memory",
       "implementation": "knowledge",
       "kind": "workflow_alias",
-      "input_schema_sha256": "97994532ebc0a56ae74b4477331cffb440350afb28c0ade181ed45441303162c",
+      "input_schema_sha256": "17c6805b9aa6db66604adb4492b000d142e7c6654e2533b7958235c0363bee8f",
       "transport_names": {
         "mcp_streamable_http": "search_shared_memory",
         "rest_v1_tools": "search_shared_memory",
@@ -510,7 +510,7 @@
       "name": "dialectic",
       "implementation": "dialectic",
       "kind": "canonical_tool",
-      "input_schema_sha256": "62ad6c454e6efbe7eaed05b6049712fd2de21a8a4cd93fa09e8e7feb61fc6b9e",
+      "input_schema_sha256": "1648515eeaa2491a340ba818892769d70702dbbbe1f223d23d28ac31947b1699",
       "transport_names": {
         "mcp_streamable_http": "dialectic",
         "rest_v1_tools": "dialectic",
