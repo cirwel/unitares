@@ -191,12 +191,17 @@ def superseded_by_force_push(
     - requires timezone-aware `pushed_at` and `merged_at`,
     - reads the complete PR timeline (hitting TIMELINE_PAGES fails closed),
     - aborts if any `head_ref_force_pushed` event has an unparseable timestamp,
-    - picks the newest pre-merge `head_ref_force_pushed` by `(fp_ts, index)`
-      BEFORE checking `commit_id` (so a newer unmerged or null-commit force-push
-      cannot be skipped in favor of an earlier contained one),
-    - requires `fp_ts > pushed_ts`, a 40-hex `commit_id` distinct from
-      `last_push` (guards against ±1–2s PushEvent/timeline clock skew on the
-      same push), and containment of `commit_id` in `head_sha`.
+    - picks the newest `head_ref_force_pushed` across the full timeline by
+      `(fp_ts, index)` BEFORE rejecting `fp_ts > merged_ts` or checking
+      `commit_id` (so a newer merge-adjacent/post-merge, unmerged, or
+      null-commit force-push cannot be skipped in favor of an earlier contained
+      one),
+    - reads until an empty page (`not events`, since redacted timeline items
+      can shorten a non-final page below 100; hitting TIMELINE_PAGES fails
+      closed),
+    - requires `pushed_ts < fp_ts <= merged_ts`, a 40-hex `commit_id` distinct
+      from `last_push` (guards against ±1–2s PushEvent/timeline clock skew on
+      the same push), and containment of `commit_id` in `head_sha`.
     """
     pushed_ts = _parse_ts(pushed_at)
     merged_ts = _parse_ts(merged_at)
@@ -217,26 +222,26 @@ def superseded_by_force_push(
             )
             if not isinstance(events, list):
                 return None
+            if not events:
+                break
             for event in events:
                 idx += 1
-                if not isinstance(event, dict) or event.get("event") != "head_ref_force_pushed":
+                if not isinstance(event, dict):
+                    return None
+                if event.get("event") != "head_ref_force_pushed":
                     continue
                 created_at = event.get("created_at")
                 fp_ts = _parse_ts(created_at if isinstance(created_at, str) else None)
                 if fp_ts is None or fp_ts.tzinfo is None:
                     return None
-                if fp_ts > merged_ts:
-                    continue
                 commit_id = event.get("commit_id")
                 fp_sha = (
-                    commit_id
+                    commit_id.lower()
                     if isinstance(commit_id, str) and _SHA40.fullmatch(commit_id)
                     else None
                 )
                 if best is None or (fp_ts, idx) > (best[0], best[1]):
                     best = (fp_ts, idx, created_at, fp_sha)
-            if len(events) < 100:
-                break
         else:
             return None
     except GhError:
@@ -245,10 +250,15 @@ def superseded_by_force_push(
     if best is None:
         return None
     fp_ts, _, fp_at, fp_sha = best
-    if fp_ts <= pushed_ts or fp_sha is None or fp_sha == last_push:
+    if (
+        fp_ts <= pushed_ts
+        or fp_ts > merged_ts
+        or fp_sha is None
+        or fp_sha == last_push.lower()
+    ):
         return None
 
-    if fp_sha == head_sha:
+    if fp_sha == head_sha.lower():
         return fp_sha, fp_at
 
     try:

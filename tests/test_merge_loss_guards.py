@@ -747,10 +747,12 @@ def test_content_check_degrades_when_diverged_push_superseded_by_merged_force_pu
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     log = calls(data)
+    assert "issues/3587/timeline" in log
     assert "issue create" not in log
     assert f"compare/{head}...{head}" not in log  # exact head match skips 2nd compare
     text = summary.read_text()
     assert "DEGRADED" in text
+    assert "force-push" in text
     assert "content-unverified" in text
     assert "::warning::" in proc.stdout
 
@@ -758,7 +760,9 @@ def test_content_check_degrades_when_diverged_push_superseded_by_merged_force_pu
 def test_content_check_degrades_when_diverged_push_superseded_by_ancestor_force_push(guard_env):
     # The #3876 / #3800 / #3672 shape: multiple force-pushes occurred after the
     # stale pre-rebase PushEvent, followed by normal commits to `head`. The
-    # newest pre-merge force-push is an ancestor (`behind`) of `head`.
+    # newest pre-merge force-push is an ancestor (`behind`) of `head`. Also
+    # exercises reading past a short page 1 (redacted timeline items) onto
+    # page 2 and selecting by timestamp rather than array order.
     env, data, summary = guard_env
     head = "c" * 40
     pre_rebase = "a" * 40
@@ -776,11 +780,11 @@ def test_content_check_degrades_when_diverged_push_superseded_by_ancestor_force_
         "status": "behind",
         "commits": [],
     }))
-    # Put older force-push AFTER newer in array to verify timestamp ordering.
-    (data / "timeline_3869_page1.json").write_text(json.dumps(
-        [{"event": "commented", "created_at": "2027-01-01T06:57:00Z"}] * 99
-        + [_force_push_event(fp_newest, "2027-01-01T07:45:13Z")]
-    ))
+    # Short page 1 (<100 items) with older force-push on page 2 after newer on page 1.
+    (data / "timeline_3869_page1.json").write_text(json.dumps([
+        {"event": "commented", "created_at": "2027-01-01T06:57:00Z"},
+        _force_push_event(fp_newest.upper(), "2027-01-01T07:45:13Z"),
+    ]))
     (data / "timeline_3869_page2.json").write_text(json.dumps([
         _force_push_event(fp_older, "2027-01-01T06:58:15Z"),
     ]))
@@ -792,17 +796,20 @@ def test_content_check_degrades_when_diverged_push_superseded_by_ancestor_force_
     assert proc.returncode == 0, proc.stdout + proc.stderr
     log = calls(data)
     assert "issue create" not in log
+    assert "timeline?per_page=100&page=2" in log
     assert f"compare/{head}...{fp_newest}" in log
     assert f"compare/{head}...{fp_older}" not in log
     text = summary.read_text()
     assert "DEGRADED" in text
+    assert "force-push" in text
     assert "content-unverified" in text
 
 
 def test_content_check_still_fires_when_diverged_push_is_dropped_force_push_with_skew(guard_env):
     # Live GitHub skew: timeline `head_ref_force_pushed.created_at` can be 1-2s
     # AFTER `PushEvent.created_at` for the same push. When that force-push was
-    # itself dropped (not merged), `fp_sha == last_push` must still fire.
+    # itself dropped (not merged), `fp_sha == last_push` must still fire without
+    # issuing a redundant second compare.
     env, data, summary = guard_env
     head = "c" * 40
     dropped_fp = "d" * 40
@@ -815,7 +822,7 @@ def test_content_check_still_fires_when_diverged_push_is_dropped_force_push_with
         "commits": [{"sha": dropped_fp, "commit": {"message": "dropped force-push"}}],
     }))
     (data / "timeline_70.json").write_text(json.dumps([
-        _force_push_event(dropped_fp, "2027-01-01T07:04:47Z"),  # +1s skew
+        _force_push_event(dropped_fp.upper(), "2027-01-01T07:04:47Z"),  # +1s skew
     ]))
     proc = run_guard(
         "merge_content_check.py", env,
@@ -823,14 +830,17 @@ def test_content_check_still_fires_when_diverged_push_is_dropped_force_push_with
         PR_CREATED_AT="2027-01-01T06:00:00Z", MERGED_AT="2027-01-01T08:00:00Z",
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "issue create" in calls(data)
+    log = calls(data)
+    assert "issues/70/timeline" in log
+    assert log.count(f"compare/{head}...{dropped_fp}") == 1
+    assert "issue create" in log
     assert "CONTENT MISSING" in summary.read_text()
 
 
 def test_content_check_still_fires_when_newest_force_push_is_not_contained(guard_env):
-    # Two force-pushes F1 (contained in head) and F2 (dropped, diverged). The
-    # check must evaluate ONLY the newest pre-merge force-push F2 and NOT fall
-    # back to F1 to silence the alarm.
+    # Two force-pushes F1 (contained in head, on short page 1) and F2 (dropped,
+    # diverged, on page 2). The check must scan past the short page 1, evaluate
+    # ONLY the newest force-push F2, and NOT fall back to F1.
     env, data, summary = guard_env
     head = "c" * 40
     stale_pre = "a" * 40
@@ -850,8 +860,10 @@ def test_content_check_still_fires_when_newest_force_push_is_not_contained(guard
     (data / f"compare_{head}...{fp_dropped}.json").write_text(json.dumps({
         "status": "diverged", "commits": [{"sha": fp_dropped}],
     }))
-    (data / "timeline_71.json").write_text(json.dumps([
+    (data / "timeline_71_page1.json").write_text(json.dumps([
         _force_push_event(fp_contained, "2027-01-01T06:30:00Z"),
+    ]))
+    (data / "timeline_71_page2.json").write_text(json.dumps([
         _force_push_event(fp_dropped, "2027-01-01T07:30:00Z"),
     ]))
     proc = run_guard(
@@ -860,7 +872,11 @@ def test_content_check_still_fires_when_newest_force_push_is_not_contained(guard
         PR_CREATED_AT="2027-01-01T05:00:00Z", MERGED_AT="2027-01-01T08:00:00Z",
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "issue create" in calls(data)
+    log = calls(data)
+    assert "timeline?per_page=100&page=2" in log
+    assert f"compare/{head}...{fp_dropped}" in log
+    assert f"compare/{head}...{fp_contained}" not in log
+    assert "issue create" in log
     assert "CONTENT MISSING" in summary.read_text()
 
 
@@ -895,12 +911,26 @@ def test_content_check_still_fires_when_newest_force_push_has_null_commit_id(gua
 
 @pytest.mark.parametrize(
     "case",
-    ["timeline_fail", "timeline_truncated", "unparseable_fp_ts", "post_merge_fp_only", "missing_merged_at"],
+    [
+        "timeline_fail",
+        "timeline_truncated",
+        "non_list_timeline",
+        "non_dict_timeline_item",
+        "unparseable_fp_ts",
+        "naive_fp_ts",
+        "fp_before_push",
+        "fp_equal_push",
+        "post_merge_fp_only",
+        "pre_merge_then_post_merge_fp",
+        "missing_merged_at",
+        "second_compare_fail",
+    ],
 )
 def test_content_check_force_push_suppression_fails_closed(guard_env, case):
     env, data, summary = guard_env
     head = "c" * 40
     stale_pre = "a" * 40
+    fp_ancestor = "2" * 40
     (data / "events_page1.json").write_text(json.dumps(
         [_push_event("claude/fail-closed", stale_pre, "2027-01-01T06:00:00Z")]
     ))
@@ -917,20 +947,51 @@ def test_content_check_force_push_suppression_fails_closed(guard_env, case):
         full_page.append(_force_push_event(head, "2027-01-01T07:00:00Z"))
         (data / "timeline_73.json").write_text(json.dumps(full_page))
         (data / "timeline_repeat_73").touch()
+    elif case == "non_list_timeline":
+        (data / "timeline_73.json").write_text(json.dumps({"message": "unexpected"}))
+    elif case == "non_dict_timeline_item":
+        (data / "timeline_73.json").write_text(json.dumps([
+            "corrupted",
+            _force_push_event(head, "2027-01-01T07:00:00Z"),
+        ]))
     elif case == "unparseable_fp_ts":
         (data / "timeline_73.json").write_text(json.dumps([
             _force_push_event(head, "2027-01-01T07:00:00Z"),
             _force_push_event("9" * 40, "not-a-timestamp"),
         ]))
+    elif case == "naive_fp_ts":
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(head, "2027-01-01T07:00:00"),
+        ]))
+    elif case == "fp_before_push":
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(head, "2027-01-01T05:59:59Z"),
+        ]))
+    elif case == "fp_equal_push":
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(head, "2027-01-01T06:00:00Z"),
+        ]))
     elif case == "post_merge_fp_only":
         (data / "timeline_73.json").write_text(json.dumps([
             _force_push_event(head, "2027-01-01T08:05:00Z"),  # after merge
+        ]))
+    elif case == "pre_merge_then_post_merge_fp":
+        # An earlier contained force-push must NOT win when a newer force-push
+        # stamped after merged_at (e.g. merge-adjacent skew or post-merge) exists.
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(head, "2027-01-01T07:00:00Z"),
+            _force_push_event("9" * 40, "2027-01-01T08:00:01Z"),
         ]))
     elif case == "missing_merged_at":
         merged_at = ""
         (data / "timeline_73.json").write_text(json.dumps([
             _force_push_event(head, "2027-01-01T07:00:00Z"),
         ]))
+    elif case == "second_compare_fail":
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(fp_ancestor, "2027-01-01T07:00:00Z"),
+        ]))
+        (data / f"compare_{head}...{fp_ancestor}.fail").touch()
 
     proc = run_guard(
         "merge_content_check.py", env,
