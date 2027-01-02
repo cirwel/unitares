@@ -24,7 +24,7 @@ MATERIAL = "FILE F.py\n@@\nO1 N1 |  a = 1\nN2 | +b = a"
 
 @pytest.fixture
 def recovery(tmp_path):
-    return {"store": CallStore(tmp_path / "private" / "score"), "clock": FakeClock(utc("2026-12-11T12:00Z"))}
+    return {"store": CallStore(tmp_path / "private" / "score"), "clock": FakeClock(utc("2027-01-10T12:00Z"))}
 
 
 @pytest.fixture
@@ -244,6 +244,7 @@ def test_pin_mismatch_and_successful_tool_are_integrity_breaches(env):
     paths["effective_model"] = {"match": [[["type"], "system"]], "path": ["subtype"]}
     receipt = call(env, "anthropic", call_id="p", field_paths=paths).receipt
     assert (receipt["status"], receipt["class"]) == ("pin_mismatch", "integrity_breach")
+    assert receipt["recognized"] is None and receipt["finding_count"] is None
     paths = dict(env["configs"]["anthropic"]["field_paths"])
     paths["tool_events"] = {"match": [[["type"], "system"]], "success": {"path": ["subtype"], "equals": "init"}}
     receipt = call(env, "anthropic", call_id="t", field_paths=paths).receipt
@@ -440,7 +441,7 @@ def _started(env, call_id, family="anthropic"):
 
     exclusive_write_json(env["store"].start_path(call_id), {
         "call_id": call_id, "role": "review", "family": family, "artifact_id": "a" * 16, "repeat": 1,
-        "start_utc": "2026-12-11T12:00:00.000000Z", "input_sha256": "0" * 64, "executable": "x"})
+        "start_utc": "2027-01-10T12:00:00.000000Z", "input_sha256": "0" * 64, "executable": "x"})
     return CallSpec(call_id, "review", family, "a" * 16, 1, True, "", validate_reviewer)
 
 
@@ -478,14 +479,122 @@ def test_recovery_requires_leader_identity_before_signalling(recovery, monkeypat
 
     spec = _started(recovery, "unknown")
     store = recovery["store"]
-    monkeypatch.setattr(lanes, "group_members", lambda pgid: [pgid])
-    monkeypatch.setattr(lanes, "terminate_group", lambda pgid: pytest.fail("unconfirmed group"))
+    monkeypatch.setattr(lanes, "_ps", lambda *args: "123 123 S later")
+    monkeypatch.setattr(os, "killpg", lambda *args: pytest.fail("unconfirmed group"))
     write_json_file(store.call_dir("unknown") / "process.json", {"pgid": 123, "leader_start": None})
     with pytest.raises(StudyError, match="leader"):
         recover_interrupted(store, {"unknown": spec}, recovery["clock"])
     assert store.terminal("unknown") is None
-    monkeypatch.setattr(lanes, "process_start_time", lambda pid: "later")
     assert not lanes.owned_group_alive({"pgid": 123, "leader_start": "then"})
+
+
+def test_recovery_checks_leader_and_members_in_one_snapshot(monkeypatch):
+    calls = []
+
+    def snapshot(*args):
+        calls.append(args)
+        return "123 123 S Sat Jan  2 10:38:28 2027\n124 123 S Sat Jan  2 10:38:29 2027"
+
+    monkeypatch.setattr(lanes, "_ps", snapshot)
+    assert lanes.owned_group_alive({"pgid": 123, "leader_start": "Sat Jan  2 10:38:28 2027"})
+    assert calls == [("-A", "-o", "pid=,pgid=,stat=,lstart=")]
+
+
+@pytest.mark.parametrize("children", [{}, {"124": "earlier"}])
+def test_recovery_refuses_ambiguous_leaderless_group(monkeypatch, children):
+    monkeypatch.setattr(lanes, "_ps", lambda *args: "124 123 S later")
+    monkeypatch.setattr(os, "killpg", lambda *args: pytest.fail("unconfirmed group"))
+    with pytest.raises(StudyError, match="leaderless"):
+        lanes.terminate_group({"pgid": 123, "leader_start": "then", "child_starts": children})
+
+
+def test_recovery_does_not_escalate_after_group_reuse(monkeypatch):
+    snapshots = iter(["123 123 S then", "123 123 S later"])
+    signals = []
+    monkeypatch.setattr(lanes, "_ps", lambda *args: next(snapshots))
+    monkeypatch.setattr(lanes, "CLEANUP_SECONDS", 0)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    assert lanes.terminate_group({"pgid": 123, "leader_start": "then"})
+    assert signals == [(123, lanes.signal.SIGTERM)]
+
+
+def test_terminate_group_tracks_post_spawn_children_through_sigkill(recovery, monkeypatch):
+    import time
+
+    from scripts.eval.cross_review_study.core import write_json_file
+    from scripts.eval.cross_review_study.ledger import recover_interrupted
+
+    # Leader is alive with a post-spawn child before SIGTERM; leader exits on SIGTERM
+    # while child spawns a grandchild and exits before SIGKILL; SIGKILL clears the group.
+    snapshots = iter([
+        "123 123 S t0\n124 123 S t1",
+        "124 123 S t1\n125 123 S t2",
+        "125 123 S t2",
+        "1 1 S init",
+    ])
+    times = iter([0.0, 0.0, 1.0])
+    signals = []
+    monkeypatch.setattr(lanes, "_ps", lambda *args: next(snapshots))
+    monkeypatch.setattr(lanes, "CLEANUP_SECONDS", 0.5)
+    monkeypatch.setattr(time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    assert lanes.terminate_group({"pgid": 123, "leader_start": "t0", "child_starts": {}})
+    assert signals == [(123, lanes.signal.SIGTERM), (123, lanes.signal.SIGKILL)]
+
+    # PermissionError leaves the owned group alive; recover_interrupted fails closed.
+    spec = _started(recovery, "eperm")
+    store = recovery["store"]
+    write_json_file(store.call_dir("eperm") / "process.json",
+                    {"pgid": 123, "leader_start": "t0", "child_starts": {}})
+    monkeypatch.setattr(lanes, "_ps", lambda *args: "123 123 S t0\n124 123 S t1")
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: (_ for _ in ()).throw(PermissionError("denied")))
+    with pytest.raises(StudyError, match="still running"):
+        recover_interrupted(store, {"eperm": spec}, recovery["clock"])
+    assert store.terminal("eperm") is None
+
+
+def test_recovery_kills_post_spawn_sigterm_ignoring_child(recovery, monkeypatch):
+    from scripts.eval.cross_review_study.core import write_json_file
+    from scripts.eval.cross_review_study.ledger import recover_interrupted
+
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c",
+         'read go; /bin/sh -c "trap \'\' TERM; echo \\$\\$; exec sleep 30" & wait'],
+        start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+    child = None
+    try:
+        # Record before the leader spawns its child, matching real post-Popen timing.
+        _observe_test_group(monkeypatch, proc)
+        record = lanes.spawn_record(proc.pid, "/bin/sh")
+        assert record["child_starts"] == {}
+        proc.stdin.write(b"go\n")
+        proc.stdin.flush()
+        child = int(proc.stdout.readline())
+        _observe_test_group(monkeypatch, proc, child)
+        signals = []
+        real_killpg = os.killpg
+
+        def spy_killpg(pgid, sig):
+            signals.append((pgid, sig))
+            real_killpg(pgid, sig)
+
+        monkeypatch.setattr(os, "killpg", spy_killpg)
+        monkeypatch.setattr(lanes, "CLEANUP_SECONDS", 2.0)
+        spec = _started(recovery, "stubborn")
+        write_json_file(recovery["store"].call_dir("stubborn") / "process.json", record)
+        [receipt] = recover_interrupted(recovery["store"], {"stubborn": spec}, recovery["clock"])
+        assert signals == [(proc.pid, lanes.signal.SIGTERM), (proc.pid, lanes.signal.SIGKILL)]
+        assert receipt["status"] == "interrupted" and lanes.group_members(proc.pid) == []
+    finally:
+        for pid in (proc.pid, child):
+            if pid is not None:
+                try:
+                    os.kill(pid, lanes.signal.SIGKILL)
+                except OSError:
+                    pass
+        proc.wait(timeout=10)
 
 
 def _observe_test_group(monkeypatch, proc, child=None):
@@ -494,14 +603,12 @@ def _observe_test_group(monkeypatch, proc, child=None):
         subprocess.run(["ps", "-p", str(os.getpid())], capture_output=True, check=True)
     except PermissionError:
         def snapshot(*args):
-            if args[0] != "-A":
-                return "test-start"
-            rows = ["1 1 S"]
+            rows = ["1 1 S init-start"]
             if proc.poll() is None:
-                rows.append(f"{proc.pid} {proc.pid} S")
+                rows.append(f"{proc.pid} {proc.pid} S test-start")
             if child is not None:
                 try:
-                    rows.append(f"{child} {os.getpgid(child)} S")
+                    rows.append(f"{child} {os.getpgid(child)} S child-start")
                 except ProcessLookupError:
                     pass
             return "\n".join(rows)

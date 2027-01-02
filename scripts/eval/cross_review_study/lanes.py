@@ -853,46 +853,68 @@ def _ps(*args: str) -> str:
     return proc.stdout
 
 
-def process_start_time(pid: int) -> str:
-    """Require a start time for a newly spawned or observed live leader."""
-    return _ps("-o", "lstart=", "-p", str(pid)).strip()
+def _group_snapshot(pgid: int) -> tuple[str | None, dict[int, str]]:
+    """Read leader identity and live members together, including a zombie leader as evidence."""
+    leader = None
+    live = {}
+    for line in _ps("-A", "-o", "pid=,pgid=,stat=,lstart=").splitlines():
+        parts = line.split(maxsplit=3)
+        if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise StudyError("cannot confirm process state from malformed ps output")
+        if int(parts[1]) != pgid:
+            continue
+        pid, start = int(parts[0]), parts[3].strip()
+        if pid == pgid:
+            leader = start
+        if not parts[2].startswith("Z"):
+            live[pid] = start
+    return leader, live
 
 
 def group_members(pgid: int) -> list[int]:
     """Live (non-zombie) processes whose process group is ``pgid``."""
-    members = []
-    for line in _ps("-A", "-o", "pid=,pgid=,stat=").splitlines():
-        parts = line.split()
-        if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
-            raise StudyError("cannot confirm process state from malformed ps output")
-        if parts[1] == str(pgid) and not parts[2].startswith("Z"):
-            members.append(int(parts[0]))
-    return members
+    return list(_group_snapshot(pgid)[1])
 
 
 def spawn_record(pid: int, executable: str) -> dict[str, Any]:
-    """What ``recover_interrupted`` needs to confirm an owned group: its ID and the
-    leader's start time (a reused ID has a different leader start time)."""
-    return {"pid": pid, "pgid": pid, "executable": executable, "leader_start": process_start_time(pid)}
+    """Record any children already visible alongside the new session leader."""
+    leader, live = _group_snapshot(pid)
+    if not leader:
+        raise StudyError(f"cannot confirm leader start time for group {pid}")
+    return {"pid": pid, "pgid": pid, "executable": executable, "leader_start": leader,
+            "child_starts": {str(child): start for child, start in live.items() if child != pid}}
+
+
+def _observe_owned_group(pgid: int, leader_start: Any, known_children: dict[str, str]) -> bool:
+    """Confirm ownership from one ps snapshot and record live group members observed with it."""
+    leader, live = _group_snapshot(pgid)
+    if not live:
+        return False
+    if not leader_start:
+        raise StudyError(f"cannot confirm ownership of group {pgid} without leader start time")
+    if leader is not None:
+        if leader != leader_start:
+            return False
+        for pid, start in live.items():
+            if pid != pgid:
+                known_children[str(pid)] = start
+        return True
+    if not any(known_children.get(str(pid)) == start for pid, start in live.items()):
+        raise StudyError(f"cannot confirm ownership of leaderless group {pgid}")
+    for pid, start in live.items():
+        if pid != pgid:
+            known_children[str(pid)] = start
+    return True
 
 
 def owned_group_alive(info: Mapping[str, Any]) -> bool:
-    """Whether the owned process group recorded in ``info`` still has a live member.
+    """Confirm ownership before recovery signals a group (Section 12).
 
-    The group was created by ``start_new_session``; its ID cannot be reused while
-    any member lives. If the leader is present, its start time must match the
-    recorded one (otherwise the ID now names another group and ours has exited).
-    A leader that exited while children remain leaves the group alive.
+    A missing leader could also mean a reused PGID whose new leader has exited.
+    Require a surviving child observed with our leader, or leave recovery pending.
     """
     pgid = int(info["pgid"])
-    members = group_members(pgid)
-    if not members:
-        return False
-    if not info.get("leader_start"):
-        raise StudyError(f"cannot confirm ownership of group {pgid} without leader start time")
-    if pgid in members and process_start_time(pgid) != info["leader_start"]:
-        return False
-    return True
+    return _observe_owned_group(pgid, info.get("leader_start"), dict(info.get("child_starts") or {}))
 
 
 def process_alive(pgid: int, executable: str | None = None) -> bool:
@@ -900,22 +922,40 @@ def process_alive(pgid: int, executable: str | None = None) -> bool:
     return bool(group_members(pgid))
 
 
-def terminate_group(pgid: int) -> None:
-    """SIGTERM the owned group, allow the cleanup period, then SIGKILL what remains."""
+def terminate_group(info: Mapping[str, Any]) -> bool:
+    """SIGTERM the owned group, allow the cleanup period, then SIGKILL what remains.
+
+    Returns True once the owned group is confirmed gone (or its PGID was reused),
+    and False if an owned member still remains after escalation.
+    """
     import time
 
+    pgid = int(info["pgid"])
+    leader_start = info.get("leader_start")
+    known_children = dict(info.get("child_starts") or {})
+    if not _observe_owned_group(pgid, leader_start, known_children):
+        return True
     try:
         os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
     except OSError:
-        return
+        return not _observe_owned_group(pgid, leader_start, known_children)
     end = time.monotonic() + CLEANUP_SECONDS
-    while time.monotonic() < end and group_members(pgid):
+    while time.monotonic() < end:
+        if not _observe_owned_group(pgid, leader_start, known_children):
+            return True
         time.sleep(0.05)
+    if not _observe_owned_group(pgid, leader_start, known_children):
+        return True
     try:
         os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
     except OSError:
-        return
+        return not _observe_owned_group(pgid, leader_start, known_children)
     for _ in range(100):
-        if not group_members(pgid):
-            return
+        if not _observe_owned_group(pgid, leader_start, known_children):
+            return True
         time.sleep(0.05)
+    return not _observe_owned_group(pgid, leader_start, known_children)

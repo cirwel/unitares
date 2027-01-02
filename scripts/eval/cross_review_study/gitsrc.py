@@ -360,7 +360,7 @@ class BlameLine:
 
 
 def blame(repo: str, commit: str, path: str) -> list[BlameLine]:
-    out = git(repo, "blame", "--line-porcelain", commit, "--", path)
+    out = git(repo, "-c", "core.quotepath=false", "blame", "--line-porcelain", commit, "--", path)
     result: list[BlameLine] = []
     lines = out.split(b"\n")
     i = 0

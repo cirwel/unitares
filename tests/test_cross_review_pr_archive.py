@@ -32,8 +32,9 @@ def test_row_for_matches_the_section_12_field_set():
     assert row["commit_trailers"] == ["Model: m"] and row["author_emails"] == ["e@example.com"]
 
 
-def test_trailer_spacing_crlf_and_empty_values():
+def test_trailer_spacing_crlf_bare_cr_and_empty_values():
     fields = ["Model:gpt-x", "UNITARES agent: abc", "Co-authored-by:\tA", "Empty:"]
+    assert archive.trailer_lines("s\r\r" + "\r".join(fields) + "\r") == fields
     assert archive.trailer_lines("s\r\n\r\n\r\n" + "\r\n".join(fields) + "\r\n \t\n") == fields
 
 

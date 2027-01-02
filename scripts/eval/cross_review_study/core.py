@@ -52,10 +52,23 @@ AMENDMENTS = (
         "protocol_sha256": "22cafefa9a3f913c71f4ff54257cca91d77c35f55573805bbbecb1f657b7c44f",
         "author": "OpenAI (Codex)",
         "reason": "resolve the independent review findings and remaining implementation ambiguities before use",
-        "approval": "independent Google check and renewed operator approval pending.",
+        "approval": "Google completed its independent check on 2026-12-27 (`gemini-4-carbon-high`, PR #3522). "
+                    "Renewed operator approval remained pending.",
         "changed": "Changed: registration verification, approval scope, capacity and pin rules, "
                    "archive and attribution parsing, test and dossier filters, empty base witness, "
                    "key integrity, closure timing, routing evidence, canaries, Unicode handling and boundary fixtures.",
+    },
+    {
+        "amendment": 3,
+        "commit": "7696ce4d50a73dcfb6a43f3658093075c3a17be1",
+        "utc": "2027-01-02T10:38:28.000000Z",
+        "protocol_sha256": "8984154e747b7967e09f7c966da32ec4eb77d8638cff2c887b962cb6110a833e",
+        "author": "OpenAI (Codex, gpt-6.3-astra)",
+        "reason": "The December 2026 window expired before any cohort enrolled or started.",
+        "approval": "Independent Google checking remains pending, as does renewed dated operator approval "
+                    "bound to the Amendment 3 SHA-256 for the full Section 1 reserved block.",
+        "changed": "This amendment sets a new window for Cohort v0, preserves Amendment 2 across squash, "
+                   "and specifies how to export native single-host `consult` requests.",
     },
 )
 #: The SHA-256 of the protocol text in force: the registration as amended by every entry
@@ -106,10 +119,10 @@ def _utc(text: str) -> datetime:
 
 
 WINDOW_START = _utc("2026-10-01T00:00Z")
-KEY_STOP = _utc("2026-12-10T17:30Z")
-FREEZE_TARGET = _utc("2026-12-10T18:00Z")
-SCORING_START_LATEST = _utc("2026-12-12T15:00Z")
-SCORED_DEADLINE = _utc("2026-12-12T20:00Z")
+KEY_STOP = _utc("2027-01-09T17:30Z")
+FREEZE_TARGET = _utc("2027-01-09T18:00Z")
+SCORING_START_LATEST = _utc("2027-01-11T15:00Z")
+SCORED_DEADLINE = _utc("2027-01-11T20:00Z")
 RESERVATION = timedelta(hours=5)
 ROUTING_WINDOW = (_utc("2026-11-19T00:00Z"), _utc("2026-12-08T00:00Z"))
 GOOGLE_UNKNOWN_CAPACITY_CAP = 6

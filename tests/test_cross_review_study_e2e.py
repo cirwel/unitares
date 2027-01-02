@@ -35,14 +35,12 @@ class Study:
         self.checkout = SyntheticRepo(tmp_path / "checkout")
         rel = Path(PROTOCOL_RELPATH)
         files = [rel, *(rel.parent / "cross-review-history" / name for name in
-                       ("registration.txt", "amendment-1.txt"))]
+                       ("registration.txt", "amendment-1.txt", "amendment-2.txt"))]
         self.checkout.commit({str(p): (REPO / p).read_text() for p in files}, "chore: implementation",
-                             when="2026-12-09T22:00:00+00:00")
+                             when="2027-01-08T22:00:00+00:00")
         self.implementation = self.checkout.head()
         self.out = self.checkout.path / commands.FREEZE_DIR
-        self.clock = FakeClock(utc("2026-12-10T08:00Z"))
-        # Replay the historical calendar with a synthetic amendment date for stub calls only.
-        monkeypatch.setattr(commands, "APPROVAL_FLOOR", utc("2026-12-09T22:00Z"))
+        self.clock = FakeClock(utc("2027-01-09T08:00Z"))
         monkeypatch.setenv("HOME", str(tmp_path / "runnerhome"))
         monkeypatch.setattr(screening, "SNAPSHOT", self.info["tip"])
         monkeypatch.setattr(commands, "_git_head", lambda repo: (self.implementation, True))
@@ -58,18 +56,18 @@ class Study:
         assert self.main("screen", "--repo", str(self.repo.path), "--pr-archive", str(self.archive),
                          "--config", str(self.config), "--private", str(self.private)) == 0
         assert self.main("preflight", "--config", str(self.config), "--private", str(self.private)) == 0
-        self.clock.current = utc("2026-12-10T09:00Z")
+        self.clock.current = utc("2027-01-09T09:00Z")
         assert self.main("key", "--private", str(self.private), "--config", str(self.config)) == 0
-        self.clock.current = utc("2026-12-10T18:00Z")
+        self.clock.current = utc("2027-01-09T18:00Z")
         assert self.main("enroll", "--private", str(self.private), "--config", str(self.config),
                          "--out", str(self.out)) == 0
         assert self.main("verify", "--enrollment", str(self.enrollment), "--private", str(self.private)) == 0
         self.commit_freeze()
-        self.clock.current = utc("2026-12-11T10:00Z")
+        self.clock.current = utc("2027-01-10T10:00Z")
 
     def commit_freeze(self) -> None:
         self.checkout.commit({}, "docs(evaluation): commit the cross-review freeze",
-                             when="2026-12-10T18:30:00+00:00")
+                             when="2027-01-09T18:30:00+00:00")
 
     @property
     def enrollment(self) -> Path:
@@ -140,7 +138,7 @@ def test_failed_capture_canary_closes_lane_before_enrollment(study):
     assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
     record = load_json_file(study.private / "preflight" / "capability-anthropic.json")
     assert record["lane"] == "closed" and record["reason"] == "capture:schema_invalid"
-    study.clock.current = utc("2026-12-10T18:00Z")
+    study.clock.current = utc("2027-01-09T18:00Z")
     assert study.main("enroll", "--private", str(study.private), "--config", str(study.config),
                       "--out", str(study.out)) == 1
 
@@ -156,8 +154,10 @@ def test_full_study_happy_path(study, capsys):
     assert (enrollment["registration_commit"], enrollment["registration_utc"]) == (
         "663a1c5a553ccd9f0da1f667b934d052b918e816", "2026-12-09T09:02:03.000000Z")
     assert enrollment["protocol_sha256"].startswith("0d3e65af")
-    assert enrollment["protocol_in_force_sha256"].startswith("22cafefa")
-    amendment, latest = enrollment["amendments"]
+    assert enrollment["protocol_in_force_sha256"].startswith("8984154e")
+    amendment, previous, latest = enrollment["amendments"]
+    assert previous["protocol_sha256"].startswith("22cafefa")
+    assert latest["amendment"] == 3
     assert (amendment["amendment"], amendment["commit"], amendment["utc"]) == (
         1, "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1", "2026-12-09T21:41:13.000000Z")
     assert latest["protocol_sha256"] == enrollment["protocol_in_force_sha256"]
@@ -254,7 +254,7 @@ def test_interruption_then_continuation(study, monkeypatch):
             exclusive_write_json(self.store.start_path(entry["call_id"]), {
                 "call_id": entry["call_id"], "role": "review", "family": entry["family"],
                 "artifact_id": entry["artifact_id"], "repeat": entry["repeat"],
-                "start_utc": "2026-12-11T10:00:00.000000Z", "input_sha256": "0" * 64,
+                "start_utc": "2027-01-10T10:00:00.000000Z", "input_sha256": "0" * 64,
                 "executable": str(study.stub)})
             write_json_file(self.store.call_dir(entry["call_id"]) / "process.json",
                             {"pid": 999999, "pgid": 999999, "executable": str(study.stub)})
@@ -411,11 +411,11 @@ def test_run_requires_the_freeze_committed_under_the_study_directory(study, caps
 
 def test_reserved_time_window_closes_the_cohort_before_scoring(study, capsys):
     study.prepare()
-    study.clock.current = utc("2026-12-12T15:01Z")
+    study.clock.current = utc("2027-01-11T15:01Z")
     assert study.run() == 1
     closure = load_json_file(study.private / "score" / "closure.json")
     assert closure["status"] == "closed_before_scoring" and "time window" in closure["reason"]
-    study.clock.current = utc("2026-12-12T14:00Z")
+    study.clock.current = utc("2027-01-11T14:00Z")
     assert study.run() == 1  # a closed cohort never starts
     assert "closed before scoring" in capsys.readouterr().err
 
@@ -471,18 +471,18 @@ def test_enrollment_records_capacity_frame_ledger_limitations_and_configuration(
     assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
                       "--config", str(study.config), "--private", str(study.private)) == 0
     meters = Meters(study.private / "inputs" / "capacity-readings.jsonl")
-    meters.record("2026-12-10T07:00:00Z")
+    meters.record("2027-01-09T07:00:00Z")
     assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
     minute = 0
     rc = cli.EXIT_AWAITING_READINGS
     while rc == cli.EXIT_AWAITING_READINGS:
         minute += 5
-        study.clock.current = utc(f"2026-12-10T09:{minute:02d}Z")
-        meters.record(f"2026-12-10T09:{minute - 1:02d}:00Z")
+        study.clock.current = utc(f"2027-01-09T09:{minute:02d}Z")
+        meters.record(f"2027-01-09T09:{minute - 1:02d}:00Z")
         rc = study.main("key", "--private", str(study.private), "--config", str(study.config))
     assert rc == 0
-    meters.record("2026-12-10T17:59:00Z")
-    study.clock.current = utc("2026-12-10T18:00Z")
+    meters.record("2027-01-09T17:59:00Z")
+    study.clock.current = utc("2027-01-09T18:00Z")
     assert study.main("enroll", "--private", str(study.private), "--config", str(study.config),
                       "--out", str(study.out)) == 0
     enrollment = load_json_file(study.enrollment)
@@ -533,6 +533,7 @@ def test_integrity_breach_terminates_active_calls_and_aborts_unstarted_slots(stu
     first_wave = schedule["review"][0]
     first = store.terminal(first_wave[0]["call_id"])
     assert (first["status"], first["class"]) == ("tool_succeeded", "integrity_breach")
+    assert first["recognized"] is None and first["finding_count"] is None
     others = [store.terminal(e["call_id"]) for e in first_wave[1:]]
     # A call offered after the breach is not started; one already running is terminated.
     assert {r["status"] for r in others} == {"aborted_after_invalid"}
@@ -595,7 +596,7 @@ def _breach(study, call_id):
     (study.private / "score").mkdir(exist_ok=True)
     (study.private / "score" / commands.BREACH_FILE).write_text(json.dumps({
         "call_id": call_id, "code": "leakage", "evidence": "the key text appears in the reviewer message",
-        "analyst": "fixture-analyst", "utc": "2026-12-11T10:00:00Z"}) + "\n")
+        "analyst": "fixture-analyst", "utc": "2027-01-10T10:00:00Z"}) + "\n")
 
 
 def test_demonstrated_leakage_before_dispatch_stops_every_start(study):
@@ -635,7 +636,7 @@ def test_predispatch_breach_resume_survives_missing_freeze_and_late_restart(stud
         patch.setattr(commands, "lanes_open", unavailable)
         assert study.run("--resume") == 1
     assert not (score / "closure.json").exists()
-    study.clock.current = utc("2026-12-12T15:01Z")
+    study.clock.current = utc("2027-01-11T15:01Z")
     assert study.run("--resume") == 0
     assert study.run("--resume") == 0
     assert not (score / "closure.json").exists()
@@ -695,6 +696,10 @@ def test_demonstrated_leakage_after_scoring_invalidates_and_reclassifies(study, 
     assert commands.released_primary(study.out) == result["contrasts"][0]["estimate"]
     losses = result["retention"][0]["loss_reasons"]
     if role == "review":
+        original = CallStore(study.private / "score").terminal(target)
+        assert (original["recognized"], original["finding_count"]) == ("no", 1)
+        assert released[target]["recognized"] is None and released[target]["finding_count"] is None
+        assert sensitivity["recall"][0]["recognition_absent"] == 1
         assert losses == {"review_leakage": 1}
         assert sum(r["valid"] for r in sensitivity["opportunity"]) == 17
         assert sum(r["submitted_slots"] for r in result["false_claims"]) == 17
@@ -774,7 +779,7 @@ def test_absolute_deadline_ends_inference_during_a_wave(study, monkeypatch):
     rest = [store.terminal(c) for c in scoring.schedule_ids(schedule)[3:]]
     assert all(not r["started"] for r in rest)
     assert {r["status"] for r in rest} <= {"deadline", "aborted_after_invalid"}
-    study.clock.current = utc("2026-12-12T21:00Z")
+    study.clock.current = utc("2027-01-11T21:00Z")
     assert study.report() in (2, 3)
     assert study.result()["invalid"]
     stops = next(s["stopping"] for s in study.result()["sensitivity"] if "stopping" in s)
@@ -902,7 +907,7 @@ def test_capture_canary_with_a_served_model_variant_invalidates_the_cohort(study
     assert study.main("key", "--private", str(study.private), "--config", str(study.config)) == 1
     assert "invalidated in preflight by pin_mismatch" in capsys.readouterr().err
     assert not (study.private / "keys" / "cursor.json").exists()
-    study.clock.current = utc("2026-12-10T18:00Z")
+    study.clock.current = utc("2027-01-09T18:00Z")
     assert study.main("enroll", "--private", str(study.private), "--config", str(study.config),
                       "--out", str(study.out)) == 1
     assert "invalidated the cohort" in capsys.readouterr().err

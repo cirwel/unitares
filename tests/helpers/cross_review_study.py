@@ -342,11 +342,13 @@ def write_stub(directory: Path, plan: dict[str, Any] | None = None, *, monkeypat
 
     # Stub CLIs have no surviving children. Keep their receipts independent of
     # host process-table permissions. Live recovery tests supply their own groups.
-    def stub_ps(*args):
-        return "1 1 S\n" if args[0] == "-A" else f"stub-start-{args[-1]}\n"
+    def stub_spawn(pid, executable):
+        return {"pid": pid, "pgid": pid, "executable": executable,
+                "leader_start": f"stub-start-{pid}", "child_starts": {}}
 
     if monkeypatch is not None:
-        monkeypatch.setattr(lanes, "_ps", stub_ps)
+        monkeypatch.setattr(lanes, "spawn_record", stub_spawn)
+        monkeypatch.setattr(lanes, "_group_snapshot", lambda pgid: (None, {}))
     directory.mkdir(parents=True, exist_ok=True)
     plan_path = directory / "plan.json"
     plan_path.write_text(json.dumps(plan or {}), encoding="utf-8")
@@ -448,7 +450,7 @@ def lane_configs(stub: Path, sandbox: Path, real_home: Path) -> dict[str, Any]:
     return {"anthropic": claude, "openai": codex, "google": gemini}
 
 
-def study_config(lanes: dict[str, Any], *, approval_utc: str = "2026-12-09T22:30:00Z") -> dict[str, Any]:
+def study_config(lanes: dict[str, Any], *, approval_utc: str = "2027-01-08T22:30:00Z") -> dict[str, Any]:
     return {
         "pins": dict(PINS), "host_ids": [],
         "approval": {"ref": "fixture approval", "utc": approval_utc, "protocol_sha256": PROTOCOL_IN_FORCE_SHA256},
@@ -460,7 +462,7 @@ def study_config(lanes: dict[str, Any], *, approval_utc: str = "2026-12-09T22:30
                                                 "call a connector and start a subagent.",
                           "capture_material": "FILE F.py\n@@\nO1 N1 |  a = 1\nN2 | +b = a"},
         "off_runner_usage": [{"family": "anthropic", "role": "implementation", "period_end_utc":
-                              "2026-12-09T23:00:00Z", "sessions": 1, "individual_turns": None,
+                              "2027-01-08T23:00:00Z", "sessions": 1, "individual_turns": None,
                               "coverage": "partial", "source": "fixture",
                               "unobserved_continuations": None}],
         "routing_inventory": None,

@@ -6,6 +6,7 @@ contract. Offline: local Git objects and the frozen archive only.
 
 from __future__ import annotations
 
+import codecs
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -239,10 +240,20 @@ def _patch_sections(data: bytes, selected: str) -> dict[str, list[gitsrc.Hunk]]:
         old = re.search(rb"(?m)^--- (?:a/(.*)|/dev/null)$", chunk)
         new = re.search(rb"(?m)^\+\+\+ (?:b/(.*)|/dev/null)$", chunk)
         if not old or not new:
-            header = re.match(rb"diff --git a/(.*) b/(.*)$", chunk.split(b"\n", 1)[0])
+            # Binary, empty and mode-only changes can lack ---/+++ lines. Git
+            # quotes each path independently and escapes non-ASCII bytes in octal.
+            header = re.fullmatch(
+                rb'diff --git (?:a/[^"]*|"a/(?:[^"\\]|\\.)*") (?:b/([^"]*)|"b/((?:[^"\\]|\\.)*)")',
+                chunk.split(b"\n", 1)[0],
+            )
             if not header:
                 raise StudyError("unparseable patch section header")
-            path = header.group(2).decode("utf-8")
+            raw, quoted = header.groups()
+            try:
+                path_bytes = raw if quoted is None else codecs.escape_decode(quoted)[0]
+            except ValueError as exc:
+                raise StudyError("unparseable quoted patch path") from exc
+            path = path_bytes.decode("utf-8", "surrogateescape")
         else:
             path_bytes = new.group(1) if new.group(1) is not None else old.group(1)
             if path_bytes is None:
