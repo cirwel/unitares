@@ -20,7 +20,7 @@ wired). See
 [`dormant-capability-registry.md`](../operations/dormant-capability-registry.md)
 for the false-positive history this avoids.
 
-**45 registered tools · 10 consolidated (62 actions) · 9 aliases.**
+**45 registered tools · 10 consolidated (63 actions) · 9 aliases.**
 
 ## Content-addressed snapshots
 
@@ -68,7 +68,7 @@ note for why the raw rendering is not.
 | `check_working_state` | `get_governance_metrics` | 5 | — | `sha256:c4a96a4f21b2d1fa00dce07345031c3fc7387fc92a3afb92df87cda046d3091b` |
 | `record_result` | `outcome_event` | 14 | — | `sha256:7108ac4595033c02611b3eb1d61f0cec108d7ba58ce99eb681615cd6baadd59d` |
 | `request_review` | `dialectic` | 10 | — | `sha256:2185ccef6571c592baa0b22ed643a6bb43458a22ce5b7562f7ed3c289ce2e6ac` |
-| `search_shared_memory` | `knowledge` | 25 | — | `sha256:dc157ccf4a395b292fe2a22c53edc8b1e13d0aca350023c2b71d1f9309a09e68` |
+| `search_shared_memory` | `knowledge` | 26 | — | `sha256:7c9308cdb3c0484bfedc8a8c9a7f55c7af7315db083bf508bafa701488cb51a2` |
 | `start_session` | `onboard` | 20 | — | `sha256:55f70a088a2b6f0e6589d0dd8b6a79d953563f1619d82b13037b6f0126603f59` |
 | `store_finding` | `knowledge` | 15 | — | `sha256:2fce6949062ccb4fbe3cfc3cd142aba442f200968957ed930a90d3b13d07b001` |
 | `sync_state` | `process_agent_update` | 25 | — | `sha256:1b391082734114f11215669a886cd9d7a71aa135f32d81940424fe50a44961ae` |
@@ -113,9 +113,9 @@ edits that changed no edge.
 | `export` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/export.py ExportParams` | 45s | — |
 | `file_claim` | `src/mcp_handlers/support/file_claim.py action_router` | `src/mcp_handlers/schemas/file_claim.py FileClaimParams` | 15s | — |
 | `get_governance_metrics` | `src/mcp_handlers/core.py handle_get_governance_metrics` | `src/mcp_handlers/schemas/core.py GetGovernanceMetricsParams` | 10s | identity=pre_onboard |
-| `get_thresholds` | `src/mcp_handlers/admin/config.py handle_get_thresholds` | `src/mcp_handlers/schemas/admin.py GetThresholdsParams` | 10s | — |
+| `get_thresholds` | `src/mcp_handlers/admin/config.py handle_get_thresholds` | `src/mcp_handlers/schemas/admin.py GetThresholdsParams` | 10s | deprecated→`config` |
 | `get_trajectory_status` | `src/mcp_handlers/identity/handlers.py handle_get_trajectory_status` | `src/mcp_handlers/schemas/identity.py GetTrajectoryStatusParams` | 10s | — |
-| `get_workspace_health` | `src/mcp_handlers/admin/handlers.py handle_get_workspace_health` | `src/mcp_handlers/schemas/core.py GetWorkspaceHealthParams` | 20s | — |
+| `get_workspace_health` | `src/mcp_handlers/admin/handlers.py handle_get_workspace_health` | `src/mcp_handlers/schemas/core.py GetWorkspaceHealthParams` | 20s | deprecated→`admin` |
 | `health_check` | `src/mcp_handlers/admin/handlers.py handle_health_check` | `src/mcp_handlers/schemas/admin.py HealthCheckParams` | 5s | identity=pre_onboard |
 | `identity` | `src/mcp_handlers/identity/handlers.py handle_identity_adapter` | `src/mcp_handlers/schemas/identity.py IdentityParams` | 10s | identity=pre_onboard |
 | `knowledge` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/knowledge.py KnowledgeParams` | 120s | — |
@@ -133,7 +133,7 @@ edits that changed no edge.
 | `record_progress_pulse` | `src/mcp_handlers/resident_progress.py handle_record_progress_pulse` | `src/mcp_handlers/schemas/progress_flat.py RecordProgressPulseParams` | 5s | — |
 | `search_knowledge_graph` | `src/mcp_handlers/knowledge/handlers.py handle_search_knowledge_graph` | `src/mcp_handlers/schemas/knowledge.py SearchKnowledgeGraphParams` | 15s | identity=pre_onboard |
 | `self_recovery` | `src/mcp_handlers/lifecycle/self_recovery.py handle_self_recovery` | `src/mcp_handlers/schemas/lifecycle.py SelfRecoveryParams` | 15s | — |
-| `set_thresholds` | `src/mcp_handlers/admin/config.py handle_set_thresholds` | `src/mcp_handlers/schemas/admin.py SetThresholdsParams` | 15s | — |
+| `set_thresholds` | `src/mcp_handlers/admin/config.py handle_set_thresholds` | `src/mcp_handlers/schemas/admin.py SetThresholdsParams` | 15s | deprecated→`config` |
 | `simulate_update` | `src/mcp_handlers/core.py handle_simulate_update` | `src/mcp_handlers/schemas/core.py SimulateUpdateParams` | 30s | — |
 | `skills` | `src/mcp_handlers/introspection/skills.py handle_skills` | `src/mcp_handlers/schemas/skills.py SkillsParams` | 10s | identity=pre_onboard |
 | `use_tool` | `src/mcp_handlers/introspection/tool_introspection.py handle_use_tool` | `src/mcp_handlers/schemas/admin.py UseToolParams` | target-defined | identity=pre_onboard |
@@ -206,6 +206,7 @@ runs (`from→to`, filled only when the destination is absent).
 | `quick` | `src/mcp_handlers/dialectic/handlers.py handle_quick_dialectic` | — |
 | `reassign` | `src/mcp_handlers/dialectic/handlers.py handle_reassign_reviewer` | — |
 | `reconcile_effect` | `src/mcp_handlers/dialectic/handlers.py handle_reconcile_resolution_effect` | — |
+| `record_external_verdict` | `src/mcp_handlers/dialectic/handlers.py handle_submit_consult` | — |
 | `request` | `src/mcp_handlers/dialectic/handlers.py handle_request_dialectic_review` | — |
 | `synthesis` | `src/mcp_handlers/dialectic/handlers.py handle_submit_synthesis` | — |
 | `thesis` | `src/mcp_handlers/dialectic/handlers.py handle_submit_thesis` | — |
