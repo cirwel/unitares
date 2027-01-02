@@ -67,19 +67,23 @@ manual auto-merge arming.
     adding a tool, alias, action, instrument, or model channel against
     `docs/integration/INTENT_MAP.md`) are parked as drafts for the operator
     (the operator does not review, merge, or author PRs). Both gate on **two
-    non-author model families**; the owner marks ready and adds
-    `approved-to-merge` after both reviews and CI pass.
+    non-author model families** (or, for non-auth/identity `capability` PRs
+    outside `second_family_paths` when every other non-author family is
+    unavailable, the attested distinct-major fallback below); the owner marks
+    ready and adds `approved-to-merge` after required reviews and CI pass.
   - The `review` check enforces two families on `scripts/dev/review_policy.json`
     `second_family_paths` and on every non-proposal `Classification: capability`
     PR ([Second-family review](#second-family-review)).
-  - **Unlisted auth/identity-enforcement `fix` diffs:** `review_policy.json`'s
+  - **Unlisted auth/identity-enforcement diffs:** `review_policy.json`'s
     `_boundary` intentionally leaves some access-decision files (e.g.
     `src/mcp_handlers/decorators.py`) off `second_family_paths`, so `review`
-    passes on one family. For any auth or identity-enforcement change in such a
-    file, explicitly get a second non-author family's review, name both
-    families in the PR body, then mark ready and add `approved-to-merge` after
-    both reviews and CI pass.
-  - Without a second family available, wait for one or an operator
+    passes on one family (or on a distinct-major fallback for `capability`).
+    For any auth or identity-enforcement change in such a file, explicitly get
+    a second non-author family's review (do not use the distinct-major
+    fallback), name both families in the PR body, then mark ready and add
+    `approved-to-merge` after both reviews and CI pass.
+  - Without a second family available, wait for one, use the non-sensitive
+    capability distinct-major fallback where permitted, or ask for an operator
     [waiver](#second-family-review). Scientific and governance-sensitive gates
     still apply.
 - **Unreviewed PRs & `review` check authority:** `review` is not a GitHub
@@ -293,11 +297,12 @@ manual auto-merge arming.
   - Body must state one classification (`Classification: fix` or
     `Classification: capability`). The queue (section 4) promotes `capability`
     drafts only when touching `second_family_paths` with `review=SUCCESS` and
-    no waiver; unlisted `capability` PRs still require two-family
-    `review=SUCCESS` (CI + queue) and manual ready + `approved-to-merge` by the
+    no waiver; unlisted `capability` PRs still require `review=SUCCESS` (two
+    non-author families, or attested distinct-major fallback when unavailable
+    on non-auth/identity diffs) and manual ready + `approved-to-merge` by the
     owner. Markdown-only `docs/proposals/*.md` stay `proposal_advisory`;
-    unlisted auth/identity `fix` diffs pass `review` on one family and need the
-    owner to get the second family before marking ready.
+    unlisted auth/identity diffs need the owner to get two non-author families
+    before marking ready.
 
 ### Review workflow
 
@@ -329,10 +334,10 @@ nor authorizes merge. `no-auto-review` suppresses automatic review even with
 
 | `review` check / `review.sh` exit | Meaning & next step |
 | --- | --- |
-| `success` / exit `0` | `CLEAN` or all `FINDINGS(n)` disposed for current diff (and 2 families if sensitive/capability). |
+| `success` / exit `0` | `CLEAN` or all `FINDINGS(n)` disposed for current diff (and 2 families if sensitive/capability, or attested distinct-major fallback on non-sensitive capability). |
 | `action_required` / exit `1` | Open findings: fix & push, or rebut via `./scripts/dev/review.sh dispose <file>` (never drop silently). |
 | `UNREVIEWED` (neutral) / exit `2` | Missing review or provider/infra failure (outage is never clean or failing test). Ordinary PRs may mark ready with blocker + resume command in body. |
-| `action_required` / exit `3` | Sensitive/capability diff with 1/2 families passing; stays parked until a 2nd family passes or operator waives. |
+| `action_required` / exit `3` | Sensitive/capability diff with 1/2 families passing; stays parked until a 2nd family passes, attested distinct-major fallback satisfies a non-sensitive capability diff, or operator waives. |
 
 <a id="operator-login-agent-prs"></a>**Agent PRs through the operator login.**
 Hosted/cloud sessions (Claude Code, Codex, Cursor, etc.) attach the operator's
@@ -701,6 +706,31 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     Local Meta credit requires a full pass on the current head and diff using the
     digest pinned by the target branch. Manual records, follow-ups and
     waivers cannot supply that credit.
+  - **Distinct non-author major-model fallback (capability-only):** When
+    `capability_distinct_major_fallback: true` is set in the target branch's
+    `review_policy.json`, a non-proposal `Classification: capability` PR whose
+    changed paths stay completely outside `second_family_paths`, `WAIVER_NEVER`,
+    and `waiver.never_waive` (with known authorship) may satisfy its second
+    review when **both** reviews are independent full reviews on the same diff
+    key (not carried from an earlier diff and not `scope=fix` follow-ups) from
+    two **distinct major model generations** of the same non-author family with
+    verified concrete model IDs (for example `grok-4.7` + `grok-5-beta`,
+    `gpt-5.6-sol` + `gpt-6.1-sol`, or `claude-opus-4-8` + `claude-opus-5-5`) —
+    **only** when every remaining non-author family is unavailable and attested
+    on at least one full record via
+    `review.sh record FILE --independent --reviewer-name <verified-model-id> --unavailable-family FAMILY:REASON`
+    (`quota`, `outage`, `auth`, or `absent`; pass the bare concrete model ID or
+    a recognized provider prefix in `--reviewer-name`, not `subagent:...`). Bare
+    lane labels without a concrete model ID (such as `codex`),
+    same-generation variants/tiers (`grok-4.7` + `grok-4-fast-reasoning`,
+    `claude-opus-5-5` + `claude-sonnet-5-5`, `gpt-6.1-sol` + `gpt-6.3-astra`),
+    non-mainline/placeholder IDs (`grok-code-*`, `gpt-oss-*`, `deepseek-r1`,
+    `default`), carried records, and `scope=fix` follow-ups never anchor or
+    earn fallback credit. Clean base merges that leave `diff_key` unchanged
+    preserve the pair (matching the non-head-binding rule for second-family
+    evidence); any diff-changing edit requires fresh reviews.
+    `second_family_paths` and gate files still require two distinct non-author
+    families unconditionally.
   - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
     non-core hosted-lab families when recorded with a concrete eligible model
     ID (e.g. `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`).
@@ -1218,7 +1248,7 @@ Three server-side workflows detect silent loss and file/update a deduped
 | Operator wants auto-merge | `./scripts/dev/ship.sh --auto-merge "msg"` (opt-in only) |
 | Operator lands PR outside queue | Operator adds `operator-armed`, then `gh pr merge --auto <n>` (holds slot; unlabelled arms are disarmed) |
 | Session ends before CI/review on qualifying draft | Add `ready-when-validated` ([conditional readiness](#declared-readiness)) |
-| Unlisted capability, auth, or identity PR outside `second_family_paths` | Name both non-author review families in PR body; mark ready + `approved-to-merge` after both pass + CI green |
+| Unlisted capability, auth, or identity PR outside `second_family_paths` | Name both non-author review families (or attested distinct-major pair on non-auth/identity capability PRs when other non-author families are unavailable) in PR body; mark ready + `approved-to-merge` after required reviews pass + CI green |
 | Ready PR with queue-entry authority | `gh pr ready <n>`, then `gh pr edit <n> --add-label approved-to-merge` (section 4) |
 | Ready, labelled governance-sensitive PR | Pass 2-family `review` on current head; queue arms it (manifest/checker/workflow diffs landed directly by agent after CI + 2 non-author families) |
 | Readiness-only authority | Mark unlabeled draft ready, leave unlabeled; await separate verified queue-entry grant + revalidation |
