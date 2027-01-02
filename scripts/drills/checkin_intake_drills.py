@@ -395,11 +395,62 @@ async def stage2_baseline(base: Path) -> dict:
             problems.append(f"expected BEAM delivered >= {len(load.sent)}, got {delivered_count}")
         if status["journal"]["parked"]:
             problems.append(f"{status['journal']['parked']} parked")
+
+        # Verify caller transport provenance headers survive the BEAM hop into core.agent_state.
+        prov_agent = next(iter(load.sessions))
+        prov_key = f"s2-prov-{load.run}"
+        prov_reply = await asyncio.to_thread(
+            rig.tool,
+            "process_agent_update",
+            {
+                "client_session_id": load.sessions[prov_agent][0],
+                "idempotency_key": prov_key,
+                "response_text": f"drill {load.run} provenance probe",
+                "complexity": 0.3,
+            },
+            headers={
+                "X-Unitares-Model": "drill-caller-model-v1",
+                "X-Unitares-Model-Provider": "drill-provider",
+                "X-Unitares-Harness-Type": "drill-harness",
+            },
+        )
+        prov_ckpt_id = (
+            prov_reply.get("checkpoint", {}).get("checkpoint_id")
+            if isinstance(prov_reply, dict) and isinstance(prov_reply.get("checkpoint"), dict)
+            else None
+        )
+        provenance_verified = False
+        if not prov_ckpt_id:
+            problems.append(f"provenance probe did not yield checkpoint_id: {prov_reply!r:.200}")
+        else:
+            conn = await asyncpg.connect(TEST_DB_URL)
+            try:
+                raw_sj = await conn.fetchval(
+                    "SELECT state_json FROM core.agent_state WHERE checkpoint_id = $1::uuid",
+                    prov_ckpt_id,
+                )
+            finally:
+                await conn.close()
+            sj = json.loads(raw_sj) if isinstance(raw_sj, str) else (raw_sj or {})
+            s22 = sj.get("provenance_context") if isinstance(sj, dict) else None
+            rp = s22.get("runtime_provenance") if isinstance(s22, dict) else None
+            if (
+                isinstance(s22, dict)
+                and s22.get("model") == "drill-caller-model-v1"
+                and s22.get("model_provider") == "drill-provider"
+                and s22.get("harness_type") == "drill-harness"
+                and isinstance(rp, dict)
+                and rp.get("model", {}).get("exact") is True
+            ):
+                provenance_verified = True
+            else:
+                problems.append(f"caller transport provenance lost across BEAM hop: {s22!r:.250}")
         return {
             "sent": len(load.sent),
             "checkpoints": len(rows),
             "beam_delivered": delivered_count,
             "pending_receipts": sum(i.accepted_pending for i in load.sent),
+            "provenance_verified": provenance_verified,
             "problems": problems,
         }
     finally:
@@ -585,7 +636,9 @@ async def stage2_paused_mid_outage(base: Path) -> dict:
         # 1. Warm the agent's in-memory metadata cache as active via a baseline check-in.
         warm = await load.send(agent, keyed=True)
         problems = []
-        if not warm.direct_accepted:
+        if warm.accepted_pending:
+            await settled(rig, timeout=30.0)
+        elif not warm.direct_accepted:
             problems.append(f"warm baseline check-in failed: {warm.reply!r:.200}")
 
         # 2. Cut DB, queue a check-in with a valid delivery grant -> accepted_pending.
@@ -745,8 +798,15 @@ async def stage2_drain_export_shutdown(base: Path) -> dict:
             agents[0],
             {"client_session_id": load.sessions[agents[0]][0], "response_text": "rejected during drain"},
         )
-        if sub_status != 503 or not isinstance(sub_body, dict) or sub_body.get("error") != "intake_draining":
-            problems.append(f"expected 503 intake_draining during drain, got {sub_status} {sub_body!r:.200}")
+        if (
+            sub_status != 503
+            or not isinstance(sub_body, dict)
+            or sub_body.get("error") != "intake_draining"
+            or sub_body.get("queue_has_pending") is not True
+        ):
+            problems.append(
+                f"expected 503 intake_draining (queue_has_pending=True) during drain, got {sub_status} {sub_body!r:.200}"
+            )
 
         # Export held items non-mutating and verify delivery_grant is redacted.
         exp_status, exp_body = await asyncio.to_thread(rig.export, "status=pending")

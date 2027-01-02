@@ -63,6 +63,7 @@ from src.services.checkin_delivery_grant import (
     DeliveryGrantClaims,
     DeliveryGrantConfigError,
     contains_delivery_grant,
+    extract_transport_provenance,
     mint_delivery_grant,
     strip_delivery_grant,
     verify_delivery_grant,
@@ -873,23 +874,119 @@ def enrich_receipt_only_reply(
 # ---------------------------------------------------------------------------
 
 
+_SESSION_UNBOUND_TOMBSTONE_UUID = "00000000-0000-0000-0000-000000000000"
+
+
+def _extract_cached_agent_uuid(entry: Any) -> str | None:
+    """Extract a non-tombstone agent UUID from an in-process or Redis session entry."""
+    if not isinstance(entry, Mapping):
+        return None
+    if entry.get("tombstone") is True:
+        return None
+    for key in ("agent_uuid", "bound_agent_id", "agent_id"):
+        val = entry.get(key)
+        if isinstance(val, str):
+            text = val.strip()
+            if text and text != _SESSION_UNBOUND_TOMBSTONE_UUID:
+                return text
+    return None
+
+
 async def _lookup_session_cache_without_pg(session_key: str) -> str | None:
-    """Resolve ``session_key`` from Redis or in-memory SessionCache with no PG wait."""
+    """Resolve ``session_key`` strictly WITHOUT querying PostgreSQL.
+
+    Safe both before and after PR #3760 (where ``SessionCache.get()`` queries
+    PostgreSQL first and fails closed on PG stalls):
+    1. L1 in-process identity cache (``get_session_identities()``) — zero I/O,
+       works even when Redis is disabled.
+    2. Process-local ``session_cache`` L1 caches when present (PR #3760's
+       ``get_in_memory_fallback`` with TTL enforcement and
+       ``get_observed_pg_binding``) — zero PG / zero Redis I/O.
+    3. Optional Redis-only peek (``SessionCache.get_redis_only`` when present,
+       else bounded direct ``get_redis()`` read of ``session:<key>``) — zero PG I/O.
+
+    Delivery always re-validates the binding against live PostgreSQL before
+    assessment; this non-PG cache peek is used strictly for pre-DB-wait
+    queue partitioning and delivery-grant arrival evidence.
+    """
     if not session_key or not isinstance(session_key, str):
         return None
+
+    # 1. L1 in-process identity cache (zero I/O, works when Redis is disabled).
+    try:
+        from src.mcp_handlers.identity.shared import get_session_identities
+
+        identities = get_session_identities()
+        if isinstance(identities, Mapping):
+            aid = _extract_cached_agent_uuid(identities.get(session_key))
+            if aid:
+                return aid
+    except Exception as exc:
+        logger.debug("Pre-DB L1 session identity lookup skipped: %s", type(exc).__name__)
+
+    # 2. Process-local SessionCache L1 caches (PR #3760: TTL-checked fallback
+    #    and observed PG row coordinates; zero PG / zero Redis I/O).
+    try:
+        from src.cache import session_cache as session_cache_mod
+
+        get_fallback = getattr(session_cache_mod, "get_in_memory_fallback", None)
+        if callable(get_fallback):
+            aid = _extract_cached_agent_uuid(get_fallback(session_key))
+            if aid:
+                return aid
+
+        get_observed = getattr(session_cache_mod, "get_observed_pg_binding", None)
+        if callable(get_observed):
+            obs = get_observed(session_key)
+            if (
+                isinstance(obs, tuple)
+                and len(obs) >= 1
+                and isinstance(obs[0], str)
+                and obs[0].strip()
+                and obs[0].strip() != _SESSION_UNBOUND_TOMBSTONE_UUID
+            ):
+                return obs[0].strip()
+    except Exception as exc:
+        logger.debug("Pre-DB SessionCache L1 lookup skipped: %s", type(exc).__name__)
+
+    # 3. Optional Redis-only peek (never calls SessionCache.get(), which #3760
+    #    routes to PostgreSQL first).
     try:
         from src.cache import get_session_cache
+        from src.cache.session_cache import SESSION_PREFIX
 
         cache = get_session_cache()
-        binding = await asyncio.wait_for(
-            cache.get(session_key), timeout=_REDIS_LOOKUP_TIMEOUT_S
-        )
-        if isinstance(binding, dict):
-            aid = binding.get("agent_id")
-            if isinstance(aid, str) and aid.strip():
-                return aid.strip()
+        get_redis_only = getattr(cache, "get_redis_only", None)
+        if callable(get_redis_only):
+            binding = await asyncio.wait_for(
+                get_redis_only(session_key, timeout=_REDIS_LOOKUP_TIMEOUT_S),
+                timeout=_REDIS_LOOKUP_TIMEOUT_S,
+            )
+            aid = _extract_cached_agent_uuid(binding)
+            if aid:
+                return aid
+            return None
+
+        from src.cache.redis_client import get_redis
+
+        redis = await asyncio.wait_for(get_redis(), timeout=_REDIS_LOOKUP_TIMEOUT_S)
+        if redis is not None:
+            raw = await asyncio.wait_for(
+                redis.get(f"{SESSION_PREFIX}{session_key}"),
+                timeout=_REDIS_LOOKUP_TIMEOUT_S,
+            )
+            if raw:
+                parsed = (
+                    json.loads(raw)
+                    if isinstance(raw, (str, bytes, bytearray))
+                    else raw
+                )
+                aid = _extract_cached_agent_uuid(parsed)
+                if aid:
+                    return aid
     except Exception as exc:
-        logger.debug("Pre-DB session cache lookup skipped: %s", type(exc).__name__)
+        logger.debug("Pre-DB Redis-only session lookup skipped: %s", type(exc).__name__)
+
     return None
 
 
@@ -948,6 +1045,7 @@ async def resolve_caller_without_pg(
     from src.mcp_handlers.identity.credential_issuance import is_inferred_session_key
     from src.mcp_handlers.identity.session import (
         normalize_client_session_id,
+        normalize_pin_model_type,
         oauth_bare_key_disallowed,
     )
 
@@ -963,20 +1061,19 @@ async def resolve_caller_without_pg(
             if not token_uuid:
                 return None
         else:
-            # Match derive_session_key model-type scoping for non-agent- CSIDs.
-            model_type = arguments.get("model_type")
-            if (
-                not explicit_csid.startswith("agent-")
-                and isinstance(model_type, str)
-                and model_type.strip()
-                and not explicit_csid.endswith(f":{model_type.strip()}")
-            ):
-                # Non-agent CSIDs scoped by model_type can disagree if BEAM replay
-                # omits transport UA/headers; fall back honestly unless token-proven.
-                if not token_uuid:
+            # Match derive_session_key model-family scoping (including User-Agent
+            # inference when model_type is omitted) for non-agent- CSIDs.
+            if not explicit_csid.startswith("agent-"):
+                explicit_model = normalize_pin_model_type(
+                    arguments.get("model_type"),
+                    getattr(signals, "user_agent", None) if signals is not None else None,
+                )
+                if explicit_model and not explicit_csid.endswith(f":{explicit_model}"):
+                    # Non-agent CSIDs scoped by model_type or User-Agent would resolve
+                    # differently on BEAM HTTP replay (which does not forward caller UA);
+                    # fall back honestly to direct execution to avoid cross-model bleed.
                     return None
-            else:
-                canonical_csid = explicit_csid
+            canonical_csid = explicit_csid
     elif signals is not None:
         # Match derive_session_key precedence: mcp_session_id (`mcp:<id>`) BEFORE x_session_id.
         mcp_sid = getattr(signals, "mcp_session_id", None)
@@ -1203,10 +1300,15 @@ def _normalize_handoff_arguments(
 
         model = ProcessAgentUpdateParams.model_validate(normalized)
         dumped = model.model_dump()
-        # Preserve top-level caller-set keys (model_fields_set) while using full
+        # Preserve only caller-present keys (k in normalized) while using full
         # model_dump() values so nested submodels (e.g., recent_tool_results items)
-        # carry the exact defaults that validate_params inserts on receipt_only polls.
-        coerced = {k: dumped[k] for k in model.model_fields_set if k in dumped}
+        # carry the exact defaults that validate_params inserts on receipt_only polls,
+        # without injecting synthetic defaults like response_mode="auto".
+        coerced = {
+            k: dumped[k]
+            for k in model.model_fields_set
+            if k in dumped and k in normalized
+        }
         merged = dict(normalized)
         merged.update(coerced)
         normalized = merged
@@ -1217,7 +1319,11 @@ def _normalize_handoff_arguments(
 
 
 async def _maybe_wrap_sync_state_reply(
-    tool_name: str, handoff_args: dict[str, Any], result: Any
+    tool_name: str,
+    handoff_args: dict[str, Any],
+    result: Any,
+    *,
+    alias_response_mode: str | None = None,
 ) -> Any:
     """Preserve sync_state's experience envelope while keeping §7.1 timing fields."""
     if tool_name != "sync_state":
@@ -1231,10 +1337,20 @@ async def _maybe_wrap_sync_state_reply(
     try:
         from src.mcp_handlers.middleware import DispatchContext
         from src.mcp_handlers.middleware.envelope_step import apply_experience_envelope
+        from src.mcp_handlers.support.param_normalization import (
+            ALIAS_RESPONSE_MODE_KEY,
+            SYNC_STATE_ALIAS_KEY,
+        )
+
+        env_args = dict(handoff_args)
+        if alias_response_mode:
+            env_args.setdefault(ALIAS_RESPONSE_MODE_KEY, alias_response_mode)
+            if alias_response_mode == "receipt":
+                env_args.setdefault(SYNC_STATE_ALIAS_KEY, True)
 
         ctx = DispatchContext(original_name="sync_state")
         wrapped = await apply_experience_envelope(
-            "process_agent_update", handoff_args, ctx, _normalize_waiter_result(result)
+            "process_agent_update", env_args, ctx, _normalize_waiter_result(result)
         )
         if timing_fields:
             env_payload, env_kind = _extract_reply_dict(wrapped)
@@ -1257,6 +1373,7 @@ async def maybe_handoff_checkin(
     csid_injected_source: str | None = None,
     agent_scope: str | None = None,
     uses_pydantic_validation: bool = True,
+    enforce_rate_limit: bool = False,
     submit_fn: Callable[..., tuple[int | None, dict[str, Any] | None, str | None]] = _submit_to_beam,
     environ: Mapping[str, str] | None = None,
 ) -> Any:
@@ -1314,6 +1431,17 @@ async def maybe_handoff_checkin(
             return await direct_execute()
         agent_uuid, proof_origin, canonical_csid = resolved
 
+        # If the caller supplied an explicit agent_id that differs from the
+        # resolved UUID (label alias or cross-agent attempt), fall back so
+        # inject_identity / handler validation enforces alias & impersonation rules.
+        explicit_agent_id = arguments.get("agent_id")
+        if (
+            explicit_agent_id is not None
+            and str(explicit_agent_id).strip()
+            and str(explicit_agent_id).strip() != agent_uuid
+        ):
+            return await direct_execute()
+
         handoff_args = dict(arguments)
         # BEAM rejects any arguments containing the `receipt_only` key even when False;
         # only None or literal False reach here (True and non-bool values routed direct above).
@@ -1324,12 +1452,19 @@ async def maybe_handoff_checkin(
             else:
                 return await direct_execute()
 
-        if (
-            tool_name == "sync_state"
-            and not handoff_args.get("response_mode")
-            and not handoff_args.get("lite")
-        ):
-            handoff_args["response_mode"] = "receipt"
+        # Carry sync_state's alias default ("receipt") inside the Python-signed
+        # delivery grant rather than writing arguments["response_mode"], so
+        # formatter precedence (caller > agent verbosity pref > env var > alias
+        # default > auto) matches direct execution identically.
+        alias_response_mode = (
+            "receipt"
+            if (
+                tool_name == "sync_state"
+                and not handoff_args.get("response_mode")
+                and not handoff_args.get("lite")
+            )
+            else None
+        )
 
         norm_ok, handoff_args = _normalize_handoff_arguments(
             tool_name,
@@ -1343,6 +1478,24 @@ async def maybe_handoff_checkin(
         handoff_args["idempotency_key"] = effective_key
         received_at = datetime.now(timezone.utc).isoformat()
 
+        fallback_client_hint = None
+        local_stdio = False
+        try:
+            from src.mcp_handlers.context import (
+                get_context_client_hint,
+                is_local_stdio_call,
+            )
+
+            fallback_client_hint = get_context_client_hint()
+            local_stdio = bool(is_local_stdio_call())
+        except Exception:
+            pass
+        transport_provenance = extract_transport_provenance(
+            signals,
+            fallback_client_hint=fallback_client_hint,
+            local_stdio=local_stdio,
+        )
+
         try:
             delivery_grant, claims = mint_delivery_grant(
                 agent_uuid=agent_uuid,
@@ -1355,6 +1508,8 @@ async def maybe_handoff_checkin(
                 client_fingerprint=(
                     getattr(signals, "ip_ua_fingerprint", None) if signals is not None else None
                 ),
+                alias_response_mode=alias_response_mode,
+                transport_provenance=transport_provenance,
                 environ=environ,
             )
         except DeliveryGrantConfigError as exc:
@@ -1366,6 +1521,37 @@ async def maybe_handoff_checkin(
         except Exception as exc:
             logger.debug("checkin intake handoff grant mint failed (%s); using direct path", exc)
             return await direct_execute()
+
+        # Preserve MCP / dispatch_tool per-identity rate limiting before handing
+        # off to BEAM (which delivers via direct REST). Released on direct
+        # fallback so _run_pipeline never double-charges the same call.
+        charged_rate_ts: float | None = None
+        if enforce_rate_limit:
+            from src.mcp_handlers.error_helpers import rate_limit_error
+            from src.rate_limiter import get_rate_limiter
+
+            rate_limiter = get_rate_limiter()
+            allowed, _rl_msg = rate_limiter.check_rate_limit(agent_uuid)
+            if not allowed:
+                return rate_limit_error(agent_uuid, rate_limiter.get_stats(agent_uuid))
+            history = rate_limiter.request_history.get(agent_uuid)
+            if history:
+                charged_rate_ts = history[-1]
+
+        def _release_rate_charge() -> None:
+            nonlocal charged_rate_ts
+            if charged_rate_ts is None:
+                return
+            try:
+                from src.rate_limiter import get_rate_limiter
+
+                history = get_rate_limiter().request_history.get(agent_uuid)
+                if history:
+                    history.remove(charged_rate_ts)
+            except ValueError:
+                pass
+            finally:
+                charged_rate_ts = None
 
         content_digest = claims.content_digest
         deadline_ms = handoff_deadline_ms(environ)
@@ -1398,7 +1584,36 @@ async def maybe_handoff_checkin(
             # (even if the submit response read timed out), return the completed result directly!
             if waiter.done() and not waiter.cancelled():
                 return await _maybe_wrap_sync_state_reply(
-                    tool_name, handoff_args, waiter.result()
+                    tool_name,
+                    handoff_args,
+                    waiter.result(),
+                    alias_response_mode=alias_response_mode,
+                )
+
+            # §4.4 FIFO ordering invariant: when BEAM is draining or full and this
+            # identity still has pending items in the journal (or queue_has_pending
+            # is not explicitly False), never jump ahead via direct execution.
+            if (
+                status == 503
+                and isinstance(body, dict)
+                and body.get("error") in ("intake_draining", "intake_full")
+                and body.get("queue_has_pending") is not False
+            ):
+                _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
+                _rate_limited_warning(
+                    "checkin intake backpressured (%s) while queue has pending items; "
+                    "refusing out-of-order direct bypass",
+                    body.get("error"),
+                )
+                return make_grant_error_reply(
+                    (
+                        "Check-in intake is backpressured while an earlier check-in for this "
+                        "identity is still pending; retry after the pending check-in settles "
+                        "to preserve check-in order."
+                    ),
+                    error_code="CHECKIN_INTAKE_BACKPRESSURE",
+                    error_category="dependency_error",
+                    reason=str(body.get("error")),
                 )
 
             # Require BEAM's durable 202 sync ack BEFORE returning any pending receipt.
@@ -1410,6 +1625,7 @@ async def maybe_handoff_checkin(
                 or not body["intake_id"]
             ):
                 _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
+                _release_rate_charge()
                 # On any ambiguous failure (transport error, 5xx including
                 # 503 intake_unavailable, or malformed 202), keep the fixed key so
                 # PG deduplicates if BEAM actually wrote the record to disk_log.
@@ -1434,10 +1650,14 @@ async def maybe_handoff_checkin(
                 if recent is not None:
                     _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
                     return await _maybe_wrap_sync_state_reply(
-                        tool_name, handoff_args, recent
+                        tool_name,
+                        handoff_args,
+                        recent,
+                        alias_response_mode=alias_response_mode,
                     )
                 if body.get("already_settled") is True:
                     _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
+                    _release_rate_charge()
                     arguments["idempotency_key"] = effective_key
                     return await direct_execute()
 
@@ -1450,19 +1670,28 @@ async def maybe_handoff_checkin(
 
             if waiter.done() and not waiter.cancelled():
                 return await _maybe_wrap_sync_state_reply(
-                    tool_name, handoff_args, waiter.result()
+                    tool_name,
+                    handoff_args,
+                    waiter.result(),
+                    alias_response_mode=alias_response_mode,
                 )
 
             remaining = max(0.0, deadline_s - (time.monotonic() - started))
             try:
                 completed = await asyncio.wait_for(asyncio.shield(waiter), timeout=remaining)
                 return await _maybe_wrap_sync_state_reply(
-                    tool_name, handoff_args, completed
+                    tool_name,
+                    handoff_args,
+                    completed,
+                    alias_response_mode=alias_response_mode,
                 )
             except asyncio.TimeoutError:
                 if waiter.done() and not waiter.cancelled():
                     return await _maybe_wrap_sync_state_reply(
-                        tool_name, handoff_args, waiter.result()
+                        tool_name,
+                        handoff_args,
+                        waiter.result(),
+                        alias_response_mode=alias_response_mode,
                     )
                 return build_accepted_pending_receipt(
                     intake_id=intake_id,

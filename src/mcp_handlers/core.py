@@ -780,6 +780,28 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
     # MAGNET PATTERN: Accept fuzzy inputs (text, message, work -> response_text)
     arguments = dict(apply_param_aliases("process_agent_update", arguments))
 
+    # Restore Python-signed sync_state alias default on authenticated intake
+    # deliveries without overriding caller response_mode, agent verbosity
+    # preference, or UNITARES_PROCESS_UPDATE_RESPONSE_MODE.
+    from src.services.checkin_intake_handoff import get_active_intake_delivery
+
+    active_delivery = get_active_intake_delivery()
+    if (
+        active_delivery is not None
+        and active_delivery.claims is not None
+        and active_delivery.claims.alias_response_mode
+    ):
+        from src.mcp_handlers.support.param_normalization import (
+            ALIAS_RESPONSE_MODE_KEY,
+            SYNC_STATE_ALIAS_KEY,
+        )
+
+        arguments.setdefault(
+            ALIAS_RESPONSE_MODE_KEY, active_delivery.claims.alias_response_mode
+        )
+        if active_delivery.claims.alias_response_mode == "receipt":
+            arguments.setdefault(SYNC_STATE_ALIAS_KEY, True)
+
     # Repair LLM-facing MCP payloads that placed S22 provenance metadata inside
     # recent_tool_results. The middleware path performs the same recovery before
     # validation; this direct handler call covers REST/direct HTTP callers.

@@ -424,7 +424,24 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   `:fenced`, `:not_running` and `:unavailable`.
   """
   @spec submit(map()) :: {:ok, map()} | {:error, term()}
-  def submit(params) when is_map(params) do
+  def submit(params) do
+    case submit_with_queue_status(params) do
+      {:error, {reason, _queue_has_pending}} when reason in [:draining, :full] ->
+        {:error, reason}
+
+      other ->
+        other
+    end
+  end
+
+  @doc """
+  Same as `submit/1`, except `:draining` and `:full` refusals return
+  `{:error, {:draining | :full, queue_has_pending}}` so Stage 2 callers know
+  whether the queue partition still holds pending items before deciding
+  whether direct fallback would violate §4.4 per-identity FIFO order.
+  """
+  @spec submit_with_queue_status(map()) :: {:ok, map()} | {:error, term()}
+  def submit_with_queue_status(params) when is_map(params) do
     if is_nil(Process.whereis(@journal)) do
       {:error, :not_running}
     else
@@ -434,7 +451,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
            {:ok, received_at} <- optional_received_at(params),
            :ok <- check_proof(arguments),
            {:ok, key, origin} <- effective_key(arguments),
-           :ok <- check_draining_for_origin(origin),
+           :ok <- check_draining_for_origin(origin, queue_key),
            {:ok, canonical} <- canonical(arguments),
            :ok <- check_size(canonical),
            {:ok, content} <- canonical(Map.drop(arguments, @not_content)) do
@@ -468,17 +485,28 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     end
   end
 
-  def submit(_params), do: {:error, {:invalid, "body must be an object"}}
+  def submit_with_queue_status(_params), do: {:error, {:invalid, "body must be an object"}}
 
   # During drain, unkeyed submissions can never match an already-stored report,
   # so refuse them immediately. Caller-keyed submissions proceed to the journal
   # lookup so an idempotent retry of an already-stored report still receives its
   # duplicate receipt while any new write or parked resubmission is refused.
-  defp check_draining_for_origin(:generated) do
-    if draining?(), do: {:error, :draining}, else: :ok
+  defp check_draining_for_origin(:generated, queue_key) do
+    if draining?() do
+      has_pending =
+        try do
+          Journal.queue_has_pending?(@journal, queue_key)
+        catch
+          :exit, _ -> true
+        end
+
+      {:error, {:draining, has_pending}}
+    else
+      :ok
+    end
   end
 
-  defp check_draining_for_origin(:caller), do: :ok
+  defp check_draining_for_origin(:caller, _queue_key), do: :ok
 
   defp append(attrs, origin, retry? \\ true) do
     case Journal.submit_append(@journal, attrs) do
@@ -499,13 +527,16 @@ defmodule UnitaresLeasePlane.CheckinIntake do
       {:ok, :resubmitted, ordinal} ->
         {:ok, receipt(attrs, origin, ordinal, :resubmitted, false, attrs.received_at)}
 
+      {:error, {:draining, has_pending}} ->
+        {:error, {:draining, has_pending}}
+
       {:error, :draining} ->
-        {:error, :draining}
+        {:error, {:draining, true}}
 
       {:error, :id_conflict} ->
         {:error, :key_conflict}
 
-      {:error, :full} ->
+      {:error, {:full, has_pending}} ->
         # Full may mean full of history. Take that out and try once more
         # before refusing a report there is room for. With no history a
         # rewrite frees nothing and only holds the journal up, so none is
@@ -513,7 +544,12 @@ defmodule UnitaresLeasePlane.CheckinIntake do
         # that another caller's rewrite has just made the room.
         if retry? and make_room() == :ok,
           do: append(attrs, origin, false),
-          else: {:error, :full}
+          else: {:error, {:full, has_pending}}
+
+      {:error, :full} ->
+        if retry? and make_room() == :ok,
+          do: append(attrs, origin, false),
+          else: {:error, {:full, true}}
 
       {:error, :integrity} ->
         {:error, :fenced}

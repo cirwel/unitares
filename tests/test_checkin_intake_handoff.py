@@ -372,8 +372,8 @@ async def test_deadline_elapsed_returns_section_4_5_receipt_and_late_delivery_en
     "beam_response",
     [
         (None, None, "ConnectionRefusedError"),
-        (503, {"ok": False, "error": "intake_draining"}, None),
-        (503, {"ok": False, "error": "intake_full"}, None),
+        (503, {"ok": False, "error": "intake_draining", "queue_has_pending": False}, None),
+        (503, {"ok": False, "error": "intake_full", "queue_has_pending": False}, None),
         (503, {"ok": False, "error": "intake_fenced"}, None),
         (404, {"ok": False, "error": "not_found"}, None),
         # Astra invariant: 202 without stored=true is NOT durable ack!
@@ -825,8 +825,19 @@ async def test_sync_state_normalizes_named_complexity_before_grant_and_wraps_env
     # Named complexity "high" was normalized to float before minting grant & submitting!
     assert isinstance(captured["arguments"]["complexity"], float)
     assert captured["arguments"]["complexity"] > 0.5
-    # Default sync_state response_mode="receipt" is preserved for canonical formatter.
-    assert captured["arguments"]["response_mode"] == "receipt"
+    # Default sync_state alias mode ("receipt") is carried in the signed delivery grant,
+    # NOT written as caller arguments["response_mode"] (so agent verbosity prefs & env win).
+    from src.mcp_handlers.support.param_normalization import caller_response_mode
+
+    assert captured["arguments"].get("response_mode") in (None, "auto")
+    assert caller_response_mode(captured["arguments"]) is None
+    from src.services.checkin_delivery_grant import verify_delivery_grant
+
+    verified_sync = verify_delivery_grant(
+        captured["delivery_grant"], arguments=captured["arguments"], environ=env
+    )
+    assert verified_sync.ok and verified_sync.claims is not None
+    assert verified_sync.claims.alias_response_mode == "receipt"
     assert isinstance(res, list) and isinstance(res[0], TextContent)
     body = json.loads(res[0].text)
     assert body["late"] is False
@@ -1521,5 +1532,467 @@ def test_http_call_tool_wires_uses_pydantic_validation_per_tool(monkeypatch):
     )
     assert r1.status_code == 200 and r2.status_code == 200
     assert seen_flags == [("process_agent_update", False), ("sync_state", True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backpressure_body",
+    [
+        {"ok": False, "error": "intake_draining", "queue_has_pending": True},
+        {"ok": False, "error": "intake_full", "queue_has_pending": True},
+        # Missing queue_has_pending fails closed to protect §4.4 FIFO order.
+        {"ok": False, "error": "intake_draining"},
+        {"ok": False, "error": "intake_full"},
+    ],
+)
+async def test_draining_or_full_with_pending_items_refuses_out_of_order_direct_bypass(
+    monkeypatch, backpressure_body
+):
+    """Regression for Codex P1 (§4.4): never bypass directly to PG ahead of queued items."""
+    async def _hit(_csid: str):
+        return "uuid-order-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+    direct_called = False
+
+    async def _direct():
+        nonlocal direct_called
+        direct_called = True
+        return _ok_reply("should-not-bypass")
+
+    res = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={"response_text": "report B", "client_session_id": "agent-order-1"},
+        direct_execute=_direct,
+        submit_fn=lambda **_kw: (503, backpressure_body, None),
+        environ=_base_env(deadline_ms=100),
+    )
+    assert direct_called is False
+    body = json.loads(res[0].text)
+    assert body["error_code"] == "CHECKIN_INTAKE_BACKPRESSURE"
+    assert body["error_category"] == "dependency_error"
+
+
+@pytest.mark.asyncio
+async def test_mcp_handoff_enforces_rate_limit_and_releases_on_direct_fallback(monkeypatch):
+    """Regression for Codex P1: MCP/dispatch_tool hand-off enforces per-identity rate limits
+    before BEAM submit and refunds the charge on fallback so _run_pipeline does not double-charge."""
+    from src.rate_limiter import RateLimiter
+
+    limiter = RateLimiter(max_requests_per_minute=2, max_requests_per_hour=100)
+    monkeypatch.setattr("src.rate_limiter.get_rate_limiter", lambda: limiter)
+
+    async def _hit(_csid: str):
+        return "uuid-rl-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+    env = _base_env(deadline_ms=100)
+    loop = asyncio.get_running_loop()
+    submit_count = 0
+
+    def _submit_ok(**kwargs):
+        nonlocal submit_count
+        submit_count += 1
+        args = dict(kwargs["arguments"])
+        args["delivery_grant"] = kwargs["delivery_grant"]
+
+        def _deliver():
+            delivery_ctx, err = prepare_authenticated_intake_delivery(
+                tool_name="process_agent_update", arguments=args, environ=env
+            )
+            assert err is None and delivery_ctx is not None
+            finalize_intake_delivery_reply(
+                _ok_reply(f"cp-rl-{submit_count}"),
+                delivery_ctx=delivery_ctx,
+                resolved_agent_id="uuid-rl-1",
+                idempotency_key=args["idempotency_key"],
+                environ=env,
+            )
+
+        loop.call_soon_threadsafe(_deliver)
+        return (
+            202,
+            {
+                "ok": True,
+                "stored": True,
+                "intake_id": f"k-rl-{submit_count}",
+                "idempotency_key": args["idempotency_key"],
+                "received_at": kwargs["received_at"],
+                "duplicate": False,
+                "already_settled": False,
+            },
+            None,
+        )
+
+    # First 2 calls succeed (consuming the 2/min budget); 3rd is rate-limited before BEAM submit!
+    for i in range(2):
+        r = await maybe_handoff_checkin(
+            tool_name="process_agent_update",
+            arguments={"response_text": f"rl {i}", "client_session_id": "agent-rl-1"},
+            direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("direct")),
+            enforce_rate_limit=True,
+            submit_fn=_submit_ok,
+            environ=env,
+        )
+        assert json.loads(r[0].text)["checkpoint"]["checkpoint_id"].startswith("cp-rl-")
+
+    r3 = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={"response_text": "rl 3", "client_session_id": "agent-rl-1"},
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("direct")),
+        enforce_rate_limit=True,
+        submit_fn=_submit_ok,
+        environ=env,
+    )
+    assert submit_count == 2
+    assert json.loads(r3[0].text)["error_code"] == "RATE_LIMIT_EXCEEDED"
+
+    # Fallback on BEAM connection error refunds the pre-charge so direct_execute isn't double-charged.
+    limiter.reset("uuid-rl-1")
+    r_fb = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={"response_text": "rl fb", "client_session_id": "agent-rl-1"},
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("direct-fb")),
+        enforce_rate_limit=True,
+        submit_fn=lambda **_kw: (None, None, "ConnectionRefusedError"),
+        environ=env,
+    )
+    assert json.loads(r_fb[0].text)["checkpoint"]["checkpoint_id"] == "direct-fb"
+    assert limiter.get_stats("uuid-rl-1")["requests_last_minute"] == 0
+
+
+@pytest.mark.asyncio
+async def test_non_agent_explicit_csid_with_model_user_agent_falls_back_to_prevent_bleed(
+    monkeypatch,
+):
+    """Regression for Grok 4.7 P1: non-agent- explicit CSID with a model-family User-Agent
+    or model_type must NOT bind to the unscoped Redis key (prevents cross-model bleed)."""
+    from src.mcp_handlers.context import SessionSignals
+
+    looked_up: list[str] = []
+
+    async def _hit(csid: str):
+        looked_up.append(csid)
+        return "uuid-unscoped-agent-A"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+
+    # 1. Non-agent CSID + Claude User-Agent (no model_type arg) -> must return None!
+    res_ua = await resolve_caller_without_pg(
+        {"client_session_id": "team-bot-1"},
+        signals=SessionSignals(transport="mcp", user_agent="Claude-Desktop/1.0"),
+    )
+    assert res_ua is None
+    assert looked_up == []
+
+    # 2. Non-agent CSID + model_type="claude-sonnet-4" (normalizes to "claude") -> must return None!
+    res_mt = await resolve_caller_without_pg(
+        {"client_session_id": "team-bot-1", "model_type": "claude-sonnet-4"},
+        signals=SessionSignals(transport="mcp"),
+    )
+    assert res_mt is None
+    assert looked_up == []
+
+    # 3. Already-scoped non-agent CSID ("team-bot-1:claude") + Claude UA -> safe!
+    res_scoped = await resolve_caller_without_pg(
+        {"client_session_id": "team-bot-1:claude"},
+        signals=SessionSignals(transport="mcp", user_agent="Claude-Desktop/1.0"),
+    )
+    assert res_scoped == ("uuid-unscoped-agent-A", "session_cache", "team-bot-1:claude")
+
+    # 4. Standard agent-* CSID + Claude UA -> never scoped, always eligible!
+    looked_up.clear()
+    res_agent = await resolve_caller_without_pg(
+        {"client_session_id": "agent-12345-xyz"},
+        signals=SessionSignals(transport="mcp", user_agent="Claude-Desktop/1.0"),
+    )
+    assert res_agent == ("uuid-unscoped-agent-A", "session_cache", "agent-12345-xyz")
+
+
+def test_sync_state_alias_response_mode_preserves_agent_pref_and_env_precedence(monkeypatch):
+    """Regression for Codex P2: signed alias_response_mode='receipt' populates
+    ALIAS_RESPONSE_MODE_KEY rather than response_mode so agent verbosity prefs and
+    UNITARES_PROCESS_UPDATE_RESPONSE_MODE still take precedence."""
+    from types import SimpleNamespace
+    from src.mcp_handlers.response_formatter import resolve_checkin_response_mode
+    from src.mcp_handlers.support.param_normalization import ALIAS_RESPONSE_MODE_KEY
+
+    env = _base_env()
+    args = {
+        "response_text": "sync state check",
+        "client_session_id": "agent-pref-1",
+        "idempotency_key": "k-pref-1",
+    }
+    grant, _ = mint_delivery_grant(
+        agent_uuid="uuid-pref-1",
+        queue_key="uuid-pref-1",
+        idempotency_key="k-pref-1",
+        arguments=args,
+        proof_origin="session_cache",
+        csid_transport_injected=False,
+        alias_response_mode="receipt",
+        environ=env,
+    )
+    ctx, err = prepare_authenticated_intake_delivery(
+        tool_name="process_agent_update",
+        arguments={**args, "delivery_grant": grant},
+        environ=env,
+    )
+    assert err is None and ctx is not None and ctx.claims is not None
+    assert ctx.claims.alias_response_mode == "receipt"
+
+    delivered_args = dict(args)
+    delivered_args["response_mode"] = "auto"
+    delivered_args[ALIAS_RESPONSE_MODE_KEY] = ctx.claims.alias_response_mode
+    sample_payload = {"status": "healthy", "decision": {"action": "proceed"}}
+
+    # Default (no agent pref, no env var) -> falls back to sync_state alias default "receipt".
+    monkeypatch.delenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", raising=False)
+    assert resolve_checkin_response_mode(delivered_args, sample_payload) == "receipt"
+
+    # Agent verbosity preference ("full") beats alias default!
+    meta_full = SimpleNamespace(preferences={"verbosity": "full"})
+    assert resolve_checkin_response_mode(delivered_args, sample_payload, meta=meta_full) == "full"
+
+    # Server env override ("full") beats alias default!
+    monkeypatch.setenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE", "full")
+    assert resolve_checkin_response_mode(delivered_args, sample_payload) == "full"
+
+
+@pytest.mark.asyncio
+async def test_pre_db_session_lookup_never_calls_pg_primary_session_cache_get(monkeypatch):
+    """Regression for cross-PR #3760 blocker: _lookup_session_cache_without_pg must NEVER
+    call SessionCache.get() (which #3760 routes to PostgreSQL first with 0.75s timeout).
+    Verifies L1 get_session_identities(), #3760 L1 helpers, Redis-only peek, and tombstone filtering."""
+    from src.cache import session_cache as session_cache_mod
+    from src.mcp_handlers.identity import shared as identity_shared
+
+    pg_get_called = False
+
+    class _PgPrimaryCache:
+        async def get(self, _session_id: str, **_kwargs):
+            nonlocal pg_get_called
+            pg_get_called = True
+            raise AssertionError("SessionCache.get() must NEVER be called during pre-DB hand-off")
+
+        async def get_redis_only(self, session_id: str, *, timeout: float = 0.5):
+            if session_id == "agent-redis-only-1":
+                return {"agent_id": "uuid-from-redis-only"}
+            if session_id == "agent-tombstone-1":
+                return {
+                    "agent_id": "00000000-0000-0000-0000-000000000000",
+                    "tombstone": True,
+                }
+            return None
+
+    monkeypatch.setattr("src.cache.get_session_cache", lambda: _PgPrimaryCache())
+
+    l1_identities: dict = {
+        "agent-l1-1": {"agent_uuid": "uuid-from-l1", "bound_agent_id": "uuid-from-l1"},
+    }
+    monkeypatch.setattr(identity_shared, "get_session_identities", lambda: l1_identities)
+    monkeypatch.setattr(
+        session_cache_mod,
+        "get_in_memory_fallback",
+        lambda sid: {"agent_id": "uuid-from-fallback"} if sid == "agent-fb-1" else None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        session_cache_mod,
+        "get_observed_pg_binding",
+        lambda sid: ("uuid-from-observed", None) if sid == "agent-obs-1" else None,
+        raising=False,
+    )
+
+    assert await handoff._lookup_session_cache_without_pg("agent-l1-1") == "uuid-from-l1"
+    assert await handoff._lookup_session_cache_without_pg("agent-fb-1") == "uuid-from-fallback"
+    assert await handoff._lookup_session_cache_without_pg("agent-obs-1") == "uuid-from-observed"
+    assert await handoff._lookup_session_cache_without_pg("agent-redis-only-1") == "uuid-from-redis-only"
+    assert await handoff._lookup_session_cache_without_pg("agent-tombstone-1") is None
+    assert await handoff._lookup_session_cache_without_pg("agent-cold-miss") is None
+    assert pg_get_called is False
+
+
+def test_delivery_restores_original_caller_transport_provenance_for_s22_without_beam_leakage(
+    monkeypatch,
+):
+    """Regression for cross-PR finding (phases.py:1079): delivery restores the Python-signed
+    original caller transport provenance before phases.py builds S22 runtime_provenance,
+    clears BEAM's localhost HTTP transport/UA/headers, and keeps caller UA off identity resolution."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from src.http_routes import access, tools
+    from src.mcp_handlers.context import (
+        SessionSignals,
+        get_session_signals,
+        update_context_agent_id,
+    )
+    from src.provenance_context import build_s22_write_context
+    from src.services.checkin_delivery_grant import (
+        extract_transport_provenance,
+        verify_delivery_grant,
+    )
+
+    monkeypatch.setenv("LEASE_PLANE_BEARER_TOKEN", "beam-internal-secret")
+    monkeypatch.setenv(GRANT_SECRET_ENV, "grant-signing-secret-0123456789")
+    monkeypatch.setenv(HANDOFF_ENABLED_ENV, "0")
+    monkeypatch.setattr(access, "_check_http_auth", lambda *a, **kw: True)
+
+    async def _fake_inject(request, arguments, tool_name=None):
+        return arguments.get("client_session_id") or "mcp:sess-prov-1"
+
+    monkeypatch.setattr(tools, "_inject_http_client_session", _fake_inject)
+
+    identity_seen_signals: list[SessionSignals] = []
+
+    async def _capturing_resolve(tool_name, arguments, signals):
+        identity_seen_signals.append(signals)
+        update_context_agent_id("uuid-prov-1")
+
+    monkeypatch.setattr(access, "_resolve_http_bound_agent", _capturing_resolve)
+
+    async def _fake_live_pg_ok(_uuid: str, **_kwargs):
+        return None
+
+    monkeypatch.setattr(handoff, "verify_live_pg_agent_lifecycle", _fake_live_pg_ok)
+
+    built_s22: list[dict] = []
+
+    async def _capturing_execute(tool_name, arguments):
+        # Simulate phases.py:1079 calling build_s22_write_context with runtime provenance!
+        assert "client_hint" not in arguments  # BEAM's UA must not mutate delivered args!
+        s22 = build_s22_write_context(
+            arguments,
+            context_source="process_agent_update",
+            default_governance_mode="explicit",
+            include_runtime_provenance=True,
+        )
+        built_s22.append(s22)
+        assert get_session_signals().transport == "mcp"
+        return _ok_reply("cp-prov-1")
+
+    monkeypatch.setattr(tools, "execute_http_tool", _capturing_execute)
+
+    async def _endpoint(request):
+        request.state._http_api_mcp_server_name = "governance"
+        return await tools.http_call_tool(request)
+
+    app = Starlette(routes=[Route("/v1/tools/call", _endpoint, methods=["POST"])])
+    client = TestClient(app)
+
+    orig_signals = SessionSignals(
+        transport="mcp",
+        ip_ua_fingerprint="10.0.0.5:abc123",
+        user_agent="claude-code/2.1.0",
+        client_hint="claude_code",
+        reported_model="claude-sonnet-4",
+        model_provider="anthropic",
+        model_provenance_source="harness_reported",
+        reported_harness_type="claude_code",
+        harness_version="2.1.0",
+        harness_provenance_source="harness_reported",
+        adapter_type="mcp",
+        adapter_version="1.4.0",
+        # Privilege/secret fields MUST NEVER enter the delivery grant:
+        unitares_operator_token="super-secret-operator-token",
+        diagnostic_reader=True,
+        same_machine=True,
+    )
+    tp = extract_transport_provenance(orig_signals)
+    assert tp is not None
+    assert "unitares_operator_token" not in tp
+    assert "diagnostic_reader" not in tp
+    assert "same_machine" not in tp
+
+    args = {
+        "response_text": "mcp check-in delivered via beam",
+        "complexity": 0.4,
+        "client_session_id": "mcp:sess-prov-1",
+        "idempotency_key": "k-prov-1",
+    }
+    grant, _ = mint_delivery_grant(
+        agent_uuid="uuid-prov-1",
+        queue_key="uuid-prov-1",
+        idempotency_key="k-prov-1",
+        arguments=args,
+        proof_origin="session_cache",
+        csid_transport_injected=False,
+        client_fingerprint=orig_signals.ip_ua_fingerprint,
+        transport_provenance=tp,
+    )
+    assert "super-secret-operator-token" not in grant
+
+    # BEAM delivers over localhost HTTP with BEAM's own User-Agent and spoofed headers.
+    r = client.post(
+        "/v1/tools/call",
+        headers={
+            INTERNAL_INTAKE_HEADER: "1",
+            INTERNAL_INTAKE_BEARER_HEADER: "beam-internal-secret",
+            "User-Agent": "Elixir-Mint/1.0 cursor/9.9.9",
+            "X-Unitares-Model": "beam-leaked-model",
+            "X-Unitares-Harness-Type": "beam-leaked-harness",
+        },
+        json={"name": "process_agent_update", "arguments": {**args, "delivery_grant": grant}},
+    )
+    assert r.status_code == 200
+    assert r.json()["result"]["checkpoint"]["checkpoint_id"] == "cp-prov-1"
+
+    # Identity resolution saw original fingerprint and scrubbed UA (no double-scoping of mcp:*!).
+    assert len(identity_seen_signals) == 1
+    assert identity_seen_signals[0].ip_ua_fingerprint == "10.0.0.5:abc123"
+    assert identity_seen_signals[0].user_agent is None
+
+    # phases.py:1079 built S22 provenance from the original MCP caller, NOT BEAM's REST transport!
+    assert len(built_s22) == 1
+    s22 = built_s22[0]
+    assert s22["transport"] == "mcp"
+    assert s22["model"] == "claude-sonnet-4"
+    assert s22["model_provider"] == "anthropic"
+    assert s22["harness_type"] == "claude_code"
+    assert s22["harness_version"] == "2.1.0"
+    rp = s22["runtime_provenance"]
+    assert rp["model"]["identifier"] == "claude-sonnet-4"
+    assert rp["model"]["exact"] is True
+    assert rp["harness"]["type"] == "claude_code"
+    assert rp["adapter"]["type"] == "mcp"
+    assert rp["adapter"]["version"] == "1.4.0"
+
+    # Defense-in-depth: grant carrying transport="uds" is refused at delivery.
+    uds_grant, _ = mint_delivery_grant(
+        agent_uuid="uuid-prov-1",
+        queue_key="uuid-prov-1",
+        idempotency_key="k-prov-1",
+        arguments=args,
+        proof_origin="session_cache",
+        csid_transport_injected=False,
+        transport_provenance={"transport": "uds"},
+    )
+    r_uds = client.post(
+        "/v1/tools/call",
+        headers={
+            INTERNAL_INTAKE_HEADER: "1",
+            INTERNAL_INTAKE_BEARER_HEADER: "beam-internal-secret",
+        },
+        json={"name": "process_agent_update", "arguments": {**args, "delivery_grant": uds_grant}},
+    )
+    assert r_uds.status_code == 200
+    assert r_uds.json()["result"]["error_code"] == "DELIVERY_GRANT_SUBSTRATE_EXCLUDED"
+
+    # Grant verification rejects unknown/privileged keys in transport_provenance.
+    with pytest.raises(ValueError):
+        mint_delivery_grant(
+            agent_uuid="uuid-prov-1",
+            queue_key="uuid-prov-1",
+            idempotency_key="k-prov-1",
+            arguments=args,
+            proof_origin="session_cache",
+            csid_transport_injected=False,
+            transport_provenance={"diagnostic_reader": "true"},
+        )
+    assert verify_delivery_grant(grant, arguments=args).ok is True
+
+
 
 

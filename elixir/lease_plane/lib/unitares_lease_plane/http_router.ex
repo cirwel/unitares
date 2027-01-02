@@ -723,7 +723,7 @@ defmodule UnitaresLeasePlane.HTTPRouter do
     alias UnitaresLeasePlane.CheckinIntake
 
     if CheckinIntake.enabled?() do
-      case CheckinIntake.submit(conn.body_params) do
+      case CheckinIntake.submit_with_queue_status(conn.body_params) do
         {:ok, receipt} ->
           json(conn, 202, Map.put(receipt, :ok, true))
 
@@ -735,6 +735,13 @@ defmodule UnitaresLeasePlane.HTTPRouter do
 
         {:error, :key_conflict} ->
           json(conn, 409, %{ok: false, error: "key_conflict"})
+
+        {:error, {reason, queue_has_pending}} when reason in [:draining, :full] ->
+          json(conn, 503, %{
+            ok: false,
+            error: "intake_" <> Atom.to_string(reason),
+            queue_has_pending: queue_has_pending
+          })
 
         {:error, reason} when reason in [:draining, :full, :fenced, :not_running, :unavailable] ->
           json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})

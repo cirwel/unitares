@@ -1529,5 +1529,43 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       assert "delivery_grant" in entry["redacted_fields"]
       refute Jason.encode!(entry) =~ "secret-expired-grant"
     end
+
+    test "503 intake_draining and intake_full report queue_has_pending per queue_key",
+         %{parent: parent, dir: dir} do
+      on(dir)
+      start(parent, deliver: fn _ -> {:error, :failed_connect} end)
+
+      # Queue one pending item for agent-busy; agent-idle has no pending items.
+      assert {202, _} =
+               submit("agent-busy", %{
+                 "client_session_id" => "s-busy",
+                 "idempotency_key" => "k-busy-1",
+                 "response_text" => "held item"
+               })
+
+      assert {200, %{"ok" => true, "draining" => true}} = call(:post, "/v1/checkin-intake/drain")
+
+      # Caller-keyed and unkeyed submits for agent-busy report queue_has_pending: true.
+      assert {503, %{"error" => "intake_draining", "queue_has_pending" => true}} =
+               submit("agent-busy", %{
+                 "client_session_id" => "s-busy",
+                 "idempotency_key" => "k-busy-2",
+                 "response_text" => "second"
+               })
+
+      assert {503, %{"error" => "intake_draining", "queue_has_pending" => true}} =
+               submit("agent-busy", %{
+                 "client_session_id" => "s-busy",
+                 "response_text" => "unkeyed second"
+               })
+
+      # Idle queue reports queue_has_pending: false so Stage 2 can safely fail open.
+      assert {503, %{"error" => "intake_draining", "queue_has_pending" => false}} =
+               submit("agent-idle", %{
+                 "client_session_id" => "s-idle",
+                 "idempotency_key" => "k-idle-1",
+                 "response_text" => "idle report"
+               })
+    end
   end
 end

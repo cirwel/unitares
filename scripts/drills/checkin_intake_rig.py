@@ -145,11 +145,20 @@ def fields(body) -> dict:
     return body if isinstance(body, dict) else {}
 
 
-def call(method: str, url: str, body=None, token: str | None = None, timeout: float = 10.0):
+def call(
+    method: str,
+    url: str,
+    body=None,
+    token: str | None = None,
+    timeout: float = 10.0,
+    headers: dict[str, str] | None = None,
+):
     """Returns (status, decoded body); raises OSError when there is no reply."""
     request = urllib.request.Request(url, method=method)
     if token:
         request.add_header("Authorization", f"Bearer {token}")
+    for hk, hv in (headers or {}).items():
+        request.add_header(hk, hv)
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -321,10 +330,17 @@ class Rig:
             raise ValueError(f"no intake state in {body!r:.200}")
         return body["checkin_intake"]
 
-    def tool(self, name: str, arguments: dict, timeout: float = 70.0):
+    def tool(
+        self,
+        name: str,
+        arguments: dict,
+        timeout: float = 70.0,
+        headers: dict[str, str] | None = None,
+    ):
         _, body = call(
             "POST", f"http://127.0.0.1:{self.python_port}/v1/tools/call",
             {"name": name, "arguments": arguments}, token=self.api_token, timeout=timeout,
+            headers=headers,
         )
         return fields(body).get("result")
 

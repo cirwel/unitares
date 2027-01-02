@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 from typing import Any, Mapping, MutableMapping
@@ -57,6 +58,99 @@ MAX_CLOCK_SKEW_SECONDS = 60
 DELIVERY_GRANT_FIELD = "delivery_grant"
 _KWARGS_MAX_DEPTH = 4
 _JSON_KWARGS_ERRORS = (ValueError, TypeError, RecursionError)
+
+# Allowlisted descriptive transport-provenance fields copied from the original
+# caller's SessionSignals into the Python-signed delivery grant and restored on
+# authenticated delivery before phases.py:1079 builds S22 runtime_provenance.
+# Identity, session, and privilege fields (mcp_session_id, x_session_id,
+# oauth_client_id, peer_pid, unitares_operator_token, diagnostic_reader,
+# same_machine) are strictly excluded.
+TRANSPORT_PROVENANCE_OPTIONAL_FIELDS = (
+    "user_agent",
+    "client_hint",
+    "reported_model",
+    "model_provider",
+    "model_provenance_source",
+    "reported_harness_type",
+    "harness_version",
+    "harness_provenance_source",
+    "adapter_type",
+    "adapter_version",
+)
+TRANSPORT_PROVENANCE_FIELDS = ("transport",) + TRANSPORT_PROVENANCE_OPTIONAL_FIELDS
+_TRANSPORT_PROVENANCE_ALLOWED_KEYS = frozenset(TRANSPORT_PROVENANCE_FIELDS)
+_TRANSPORT_PROVENANCE_VALUE_MAX = 256
+_TRANSPORT_PROVENANCE_SENSITIVE_RE = re.compile(
+    r"(?i)(?:\bbearer\s+|\bapi[_-]?key\b|\bpassword\b|\bpasswd\b|"
+    r"\bsecret\b|\btoken\s*[:=]|\bsk-[A-Za-z0-9_-]{8,})"
+)
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def extract_transport_provenance(
+    signals: Any,
+    *,
+    fallback_client_hint: str | None = None,
+    local_stdio: bool = False,
+) -> dict[str, str] | None:
+    """Extract a bounded, secret-free descriptive provenance snapshot from caller signals."""
+    out: dict[str, str] = {}
+    if signals is not None:
+        for field in TRANSPORT_PROVENANCE_FIELDS:
+            raw = getattr(signals, field, None)
+            if not isinstance(raw, str):
+                continue
+            text = raw.strip()
+            if not text or _has_control_chars(text) or _TRANSPORT_PROVENANCE_SENSITIVE_RE.search(text):
+                continue
+            if field == "user_agent":
+                text = text[:_TRANSPORT_PROVENANCE_VALUE_MAX]
+            elif len(text) > _TRANSPORT_PROVENANCE_VALUE_MAX:
+                continue
+            out[field] = text
+    elif local_stdio:
+        out["transport"] = "stdio"
+
+    if (
+        "client_hint" not in out
+        and isinstance(fallback_client_hint, str)
+        and fallback_client_hint.strip()
+    ):
+        hint = fallback_client_hint.strip()
+        if (
+            len(hint) <= _TRANSPORT_PROVENANCE_VALUE_MAX
+            and not _has_control_chars(hint)
+            and not _TRANSPORT_PROVENANCE_SENSITIVE_RE.search(hint)
+        ):
+            out["client_hint"] = hint
+
+    return out or None
+
+
+def _validate_transport_provenance_claim(raw: Any) -> tuple[bool, dict[str, str] | None]:
+    """Fail-closed validation of ``transport_provenance`` decoded from a grant."""
+    if raw is None:
+        return True, None
+    if not isinstance(raw, dict):
+        return False, None
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        if k not in _TRANSPORT_PROVENANCE_ALLOWED_KEYS:
+            return False, None
+        if not isinstance(v, str):
+            return False, None
+        text = v.strip()
+        if (
+            not text
+            or len(text) > _TRANSPORT_PROVENANCE_VALUE_MAX
+            or _has_control_chars(text)
+        ):
+            return False, None
+        cleaned[k] = text
+    return True, cleaned or None
 
 # Canonical check-in request projection imported read-only from
 # `src.services.checkpoint_service` so grant digests can never drift from
@@ -89,6 +183,8 @@ class DeliveryGrantClaims:
     csid_transport_injected: bool
     received_at: str
     client_fingerprint: str | None = None
+    alias_response_mode: str | None = None
+    transport_provenance: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -246,6 +342,8 @@ def mint_delivery_grant(
     csid_transport_injected: bool,
     received_at: str | None = None,
     client_fingerprint: str | None = None,
+    alias_response_mode: str | None = None,
+    transport_provenance: Mapping[str, Any] | None = None,
     ttl_seconds: int | None = None,
     now: float | None = None,
     environ: Mapping[str, str] | None = None,
@@ -290,6 +388,16 @@ def mint_delivery_grant(
         if isinstance(client_fingerprint, str) and client_fingerprint.strip()
         else None
     )
+    clean_alias_mode = (
+        alias_response_mode.strip()
+        if isinstance(alias_response_mode, str) and alias_response_mode.strip()
+        else None
+    )
+    clean_tp: dict[str, str] | None = None
+    if transport_provenance is not None:
+        tp_ok, clean_tp = _validate_transport_provenance_claim(dict(transport_provenance))
+        if not tp_ok:
+            raise ValueError("transport_provenance contains invalid fields or values")
     claims = DeliveryGrantClaims(
         v=GRANT_VERSION,
         aud=GRANT_AUDIENCE,
@@ -304,6 +412,8 @@ def mint_delivery_grant(
         csid_transport_injected=bool(csid_transport_injected),
         received_at=received_iso,
         client_fingerprint=clean_fingerprint,
+        alias_response_mode=clean_alias_mode,
+        transport_provenance=clean_tp,
     )
     payload_dict: dict[str, Any] = {
         "v": claims.v,
@@ -321,6 +431,10 @@ def mint_delivery_grant(
     }
     if clean_fingerprint is not None:
         payload_dict["client_fingerprint"] = clean_fingerprint
+    if clean_alias_mode is not None:
+        payload_dict["alias_response_mode"] = clean_alias_mode
+    if clean_tp is not None:
+        payload_dict["transport_provenance"] = clean_tp
     payload_bytes = json.dumps(
         payload_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
@@ -408,9 +522,14 @@ def verify_delivery_grant(
     csid_transport_injected = payload.get("csid_transport_injected")
     received_at = payload.get("received_at")
     client_fingerprint = payload.get("client_fingerprint")
+    alias_response_mode = payload.get("alias_response_mode")
+    tp_ok, parsed_tp = _validate_transport_provenance_claim(
+        payload.get("transport_provenance")
+    )
 
     if (
-        not isinstance(jti, str)
+        not tp_ok
+        or not isinstance(jti, str)
         or not jti.strip()
         or isinstance(iat, bool)
         or not isinstance(iat, int)
@@ -438,6 +557,14 @@ def verify_delivery_grant(
                 not isinstance(client_fingerprint, str)
                 or not client_fingerprint.strip()
                 or len(client_fingerprint) > 256
+            )
+        )
+        or (
+            alias_response_mode is not None
+            and (
+                not isinstance(alias_response_mode, str)
+                or not alias_response_mode.strip()
+                or len(alias_response_mode) > 64
             )
         )
     ):
@@ -480,6 +607,10 @@ def verify_delivery_grant(
         csid_transport_injected=csid_transport_injected,
         received_at=received_at,
         client_fingerprint=client_fingerprint.strip() if client_fingerprint is not None else None,
+        alias_response_mode=(
+            alias_response_mode.strip() if alias_response_mode is not None else None
+        ),
+        transport_provenance=parsed_tp,
     )
 
     now_ts = time.time() if now is None else float(now)

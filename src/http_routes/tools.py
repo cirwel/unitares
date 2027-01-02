@@ -314,16 +314,25 @@ async def _execute_http_tool_in_context(
     # Preserve the Python-signed original caller IP:UA fingerprint across BEAM
     # replay so UNITARES_SESSION_FINGERPRINT_CHECK=strict verifies the real
     # caller's fingerprint rather than BEAM's local HTTP client fingerprint.
-    if (
-        active_delivery is not None
-        and active_delivery.claims is not None
-        and active_delivery.claims.client_fingerprint
-    ):
+    # Also scrub BEAM's own HTTP User-Agent/client_hint/provenance headers so
+    # they neither perturb session-key derivation nor leak into runtime_provenance.
+    # The original caller's descriptive transport_provenance is installed right
+    # after live identity resolution succeeds (before phases.py:1079 runs), so a
+    # caller's User-Agent cannot double-scope canonical mcp:*/x_session_id keys.
+    if active_delivery is not None and active_delivery.claims is not None:
         from dataclasses import replace
-
-        signals = replace(
-            signals, ip_ua_fingerprint=active_delivery.claims.client_fingerprint
+        from src.services.checkin_delivery_grant import (
+            TRANSPORT_PROVENANCE_OPTIONAL_FIELDS,
         )
+
+        scrub_kwargs: dict[str, Any] = {
+            field_name: None for field_name in TRANSPORT_PROVENANCE_OPTIONAL_FIELDS
+        }
+        if active_delivery.claims.client_fingerprint:
+            scrub_kwargs["ip_ua_fingerprint"] = (
+                active_delivery.claims.client_fingerprint
+            )
+        signals = replace(signals, **scrub_kwargs)
 
     if agent_scope is None and access._is_http_diagnostic_call(tool_name, arguments):
         from dataclasses import replace
@@ -362,8 +371,18 @@ async def _execute_http_tool_in_context(
         )
 
         if active_delivery is not None and active_delivery.claims is not None:
-            # Defense-in-depth v0 UDS exclusion at delivery boundary.
-            if signals.transport == "uds" or signals.peer_pid is not None:
+            # Defense-in-depth v0 UDS exclusion at delivery boundary (both live
+            # request transport and signed original caller transport provenance).
+            orig_transport = (
+                active_delivery.claims.transport_provenance.get("transport")
+                if isinstance(active_delivery.claims.transport_provenance, dict)
+                else None
+            )
+            if (
+                signals.transport == "uds"
+                or signals.peer_pid is not None
+                or orig_transport == "uds"
+            ):
                 uds_refusal = make_grant_error_reply(
                     "UDS substrate-claimed residents are excluded from check-in intake delivery in v0",
                     error_code="DELIVERY_GRANT_SUBSTRATE_EXCLUDED",
@@ -473,7 +492,36 @@ async def _execute_http_tool_in_context(
                     },
                     status_code=403,
                 )
-        result = await (execute or execute_http_tool)(tool_name, arguments)
+        prov_signals_token = None
+        if active_delivery is not None and active_delivery.claims is not None:
+            from dataclasses import replace
+            from src.services.checkin_delivery_grant import (
+                TRANSPORT_PROVENANCE_OPTIONAL_FIELDS,
+            )
+
+            tp = active_delivery.claims.transport_provenance
+            if isinstance(tp, dict):
+                prov_kwargs: dict[str, Any] = {
+                    "transport": tp.get("transport") or "unknown",
+                    **{
+                        field_name: tp.get(field_name)
+                        for field_name in TRANSPORT_PROVENANCE_OPTIONAL_FIELDS
+                    },
+                }
+            else:
+                prov_kwargs = {
+                    "transport": "unknown",
+                    **{
+                        field_name: None
+                        for field_name in TRANSPORT_PROVENANCE_OPTIONAL_FIELDS
+                    },
+                }
+            prov_signals_token = set_session_signals(replace(signals, **prov_kwargs))
+        try:
+            result = await (execute or execute_http_tool)(tool_name, arguments)
+        finally:
+            if prov_signals_token is not None:
+                reset_session_signals(prov_signals_token)
         if active_delivery is not None:
             result = finalize_intake_delivery_reply(
                 result,
@@ -653,18 +701,19 @@ async def http_call_tool(request):
         if deprecated:
             return JSONResponse(deprecated)
 
-        detected_client, detected_model = enrich_http_client_context(
-            request.headers,
-            parsed.arguments,
-        )
-        if detected_client:
-            logger.debug(
-                "[HTTP] Auto-detected client_hint=%s from UA", detected_client
+        if delivery_ctx is None:
+            detected_client, detected_model = enrich_http_client_context(
+                request.headers,
+                parsed.arguments,
             )
-        if detected_model:
-            logger.debug(
-                "[HTTP] Auto-detected model_type=%s from headers", detected_model
-            )
+            if detected_client:
+                logger.debug(
+                    "[HTTP] Auto-detected client_hint=%s from UA", detected_client
+                )
+            if detected_model:
+                logger.debug(
+                    "[HTTP] Auto-detected model_type=%s from headers", detected_model
+                )
 
         from src.mcp_handlers.context import (
             clear_continuity_token_invalid,
@@ -724,6 +773,9 @@ async def http_call_tool(request):
                     )
 
                 if delivery_ctx is None and handoff_enabled():
+                    uses_dispatch_pipeline = (
+                        get_direct_http_tool_handler(parsed.tool_name) is None
+                    )
                     return await maybe_handoff_checkin(
                         tool_name=parsed.tool_name,
                         arguments=parsed.arguments,
@@ -732,9 +784,8 @@ async def http_call_tool(request):
                         csid_transport_injected=get_csid_transport_injected(),
                         csid_injected_source=get_csid_injected_source(),
                         agent_scope=agent_scope,
-                        uses_pydantic_validation=(
-                            get_direct_http_tool_handler(parsed.tool_name) is None
-                        ),
+                        uses_pydantic_validation=uses_dispatch_pipeline,
+                        enforce_rate_limit=uses_dispatch_pipeline,
                     )
                 return await _direct()
 

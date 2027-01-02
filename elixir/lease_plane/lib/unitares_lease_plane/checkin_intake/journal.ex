@@ -251,6 +251,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   def item_state(journal, id, timeout \\ 5_000) when is_binary(id),
     do: GenServer.call(journal, {:item_state, id}, timeout)
 
+  @doc "Returns true when `queue_key` currently has at least one pending item."
+  @spec queue_has_pending?(GenServer.server(), String.t(), timeout()) :: boolean()
+  def queue_has_pending?(journal, queue_key, timeout \\ 5_000) when is_binary(queue_key),
+    do: GenServer.call(journal, {:queue_has_pending, queue_key}, timeout)
+
   @doc """
   Non-mutating, bounded export of held `pending` and `parked` entries in
   ascending arrival-ordinal order.
@@ -498,6 +503,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     end
   end
 
+  def handle_call({:queue_has_pending, queue_key}, _from, state) do
+    case flush(state) do
+      %{broken: nil} = state ->
+        {:reply, pending_for_queue?(state, queue_key), state}
+
+      %{broken: reason} = state ->
+        {:stop, {:sync_failed, reason}, state}
+    end
+  end
+
   def handle_call({:export, opts}, _from, state) do
     case flush(state) do
       %{broken: nil} = state ->
@@ -621,14 +636,19 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:noreply, await_flush(state, from, {:ok, item.ordinal}, {:append, item}, item)}
       else
         {:error, :full} ->
-          {:reply, {:error, :full}, state}
+          reply =
+            if with_meta?,
+              do: {:error, {:full, pending_for_queue?(state, attrs.queue_key)}},
+              else: {:error, :full}
+
+          {:reply, reply, state}
 
         {:error, reason} ->
           {:reply, {:error, {:write_failed, reason}}, state}
       end
     else
       {:duplicate, %{settled?: :parked} = entry} ->
-        resubmit(state, from, attrs, entry)
+        resubmit(state, from, attrs, entry, with_meta?)
 
       {:duplicate, entry} ->
         reply =
@@ -650,12 +670,20 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       {:error, :id_conflict} = err ->
         reply_after_sync(state, from, err)
 
+      {:error, :draining} ->
+        reply =
+          if with_meta?,
+            do: {:error, {:draining, pending_for_queue?(state, attrs.queue_key)}},
+            else: {:error, :draining}
+
+        {:reply, reply, state}
+
       {:error, _} = err ->
         {:reply, err, state}
     end
   end
 
-  defp resubmit(state, from, attrs, entry) do
+  defp resubmit(state, from, attrs, entry, with_meta?) do
     with :ok <- check_not_draining(state),
          :ok <- check_integrity(state) do
       %{item: held} = parked = Map.fetch!(state.parked, entry.ordinal)
@@ -674,14 +702,32 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         {:noreply, await_flush(state, from, {:ok, :resubmitted, item.ordinal}, undo, item)}
       else
         {:error, :full} ->
-          {:reply, {:error, :full}, state}
+          reply =
+            if with_meta?,
+              do: {:error, {:full, pending_for_queue?(state, attrs.queue_key)}},
+              else: {:error, :full}
+
+          {:reply, reply, state}
 
         {:error, reason} ->
           {:reply, {:error, {:write_failed, reason}}, state}
       end
     else
-      {:error, _} = err -> {:reply, err, state}
+      {:error, :draining} ->
+        reply =
+          if with_meta?,
+            do: {:error, {:draining, pending_for_queue?(state, attrs.queue_key)}},
+            else: {:error, :draining}
+
+        {:reply, reply, state}
+
+      {:error, _} = err ->
+        {:reply, err, state}
     end
+  end
+
+  defp pending_for_queue?(state, queue_key) do
+    Enum.any?(state.pending, fn {_ordinal, item} -> item.queue_key == queue_key end)
   end
 
   defp subscribe_now(state, pid) do
