@@ -247,42 +247,60 @@ def _apply_configured_redis_unavailable(status: Dict[str, Any]) -> None:
 
 
 async def _clear_pg_reconciled_marker_on_rollback() -> None:
-    """Best-effort startup clear of core.runtime_state session_primary_mode when APPLY=0.
+    """Fail-closed startup clear of core.runtime_state session_primary_mode when APPLY=0.
 
     Called ONLY during startup (``probe_identity_continuity_status``), never on
     ``/health/deep``, so rolling back via direct ``docker compose --profile redis up -d``
-    with ``UNITARES_SESSION_MIRROR_APPLY=0`` ensures returning to ``APPLY=1`` later
-    re-reconciles Redis -> PostgreSQL.
+    or native start with ``UNITARES_SESSION_MIRROR_APPLY=0`` ensures returning to
+    ``APPLY=1`` later re-reconciles Redis -> PostgreSQL.
+
+    Raises ``RuntimeError`` if PostgreSQL is unavailable, times out, or rejects
+    the delete so rollback writers never start while a stale ``postgres_reconciled``
+    marker survives.
     """
+    from src.db import get_db
+
+    db = get_db()
+    if db is None:
+        raise RuntimeError(
+            "Cannot clear PostgreSQL core.runtime_state session_primary_mode on "
+            "UNITARES_SESSION_MIRROR_APPLY=0 rollback (database backend is None); "
+            "refusing to start rollback writers with a potentially stale reconciliation marker."
+        )
+    acquire_fn = getattr(db, "acquire", None)
+    if not callable(acquire_fn):
+        raise RuntimeError(
+            "Cannot clear PostgreSQL core.runtime_state session_primary_mode on "
+            "UNITARES_SESSION_MIRROR_APPLY=0 rollback (database backend lacks acquire()); "
+            "refusing to start rollback writers with a potentially stale reconciliation marker."
+        )
+
+    async def _clear() -> None:
+        ctx = acquire_fn()
+        if not hasattr(ctx, "__aenter__"):
+            if inspect.iscoroutine(ctx):
+                ctx.close()
+            raise RuntimeError(
+                "Database acquire() did not return an async context manager."
+            )
+        async with ctx as conn:
+            execute = getattr(conn, "execute", None)
+            if not callable(execute):
+                raise RuntimeError("Database connection lacks execute().")
+            await execute(
+                "DO $$ BEGIN IF to_regclass('core.runtime_state') IS NOT NULL THEN "
+                "DELETE FROM core.runtime_state WHERE key = 'session_primary_mode'; "
+                "END IF; END $$;"
+            )
+
     try:
-        from src.db import get_db
-
-        db = get_db()
-        if db is None:
-            return
-        acquire_fn = getattr(db, "acquire", None)
-        if not callable(acquire_fn):
-            return
-
-        async def _clear() -> None:
-            ctx = acquire_fn()
-            if not hasattr(ctx, "__aenter__"):
-                if inspect.iscoroutine(ctx):
-                    ctx.close()
-                return
-            async with ctx as conn:
-                execute = getattr(conn, "execute", None)
-                if not callable(execute):
-                    return
-                await execute(
-                    "DO $$ BEGIN IF to_regclass('core.runtime_state') IS NOT NULL THEN "
-                    "DELETE FROM core.runtime_state WHERE key = 'session_primary_mode'; "
-                    "END IF; END $$;"
-                )
-
         await asyncio.wait_for(_clear(), timeout=_REDIS_PROBE_TIMEOUT_SECONDS)
-    except Exception:
-        return
+    except Exception as exc:
+        raise RuntimeError(
+            "Failed to clear PostgreSQL core.runtime_state session_primary_mode on "
+            "UNITARES_SESSION_MIRROR_APPLY=0 rollback; refusing to start rollback "
+            f"writers while a stale reconciliation marker may survive ({type(exc).__name__}: {exc})."
+        ) from exc
 
 
 async def probe_identity_continuity_status() -> Dict[str, Any]:

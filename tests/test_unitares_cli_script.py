@@ -7422,3 +7422,47 @@ echo "BUILD_EXT_RC=$?"
     assert "up -d --wait" in ext_lines
     assert "up -d --build --wait" in ext_lines
     assert not any(line.startswith("--profile redis up ") for line in ext_lines)
+
+    # 4. Codex [P1] (1a2e6661c): when _db_clear_pg_primary_reconciled fails under
+    #    APPLY=0 + Redis, BOTH cmd_start and _migrate_legacy_redis_state MUST fail
+    #    closed BEFORE starting governance-mcp writers!
+    log_clear_fail = tmp_path / "clear_fail.log"
+    clear_fail_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS COMPOSE_PROFILES UNITARES_SESSION_MIRROR_APPLY
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_clear_fail}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{local_redis_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "up -d --wait postgres-age") return 0 ;;
+        "exec -T postgres-age psql "*"DELETE FROM core.runtime_state"*) return 1 ;;
+    esac
+    return 0
+}}
+cmd_start 2>"{tmp_path}/clear_fail_start.err"
+echo "CLEAR_FAIL_START_RC=$?"
+_migrate_legacy_redis_state 2>"{tmp_path}/clear_fail_mig.err"
+echo "CLEAR_FAIL_MIG_RC=$?"
+'''
+    cf = subprocess.run(["bash", "-c", clear_fail_script], capture_output=True, text=True, timeout=30)
+    assert cf.returncode == 0, cf.stderr
+    assert "CLEAR_FAIL_START_RC=1" in cf.stdout
+    assert "CLEAR_FAIL_MIG_RC=1" in cf.stdout
+    assert "could not clear PostgreSQL core.runtime_state" in (tmp_path / "clear_fail_start.err").read_text(encoding="utf-8")
+    assert "could not clear PostgreSQL core.runtime_state" in (tmp_path / "clear_fail_mig.err").read_text(encoding="utf-8")
+    cf_lines = log_clear_fail.read_text(encoding="utf-8").splitlines()
+    assert "--profile redis up -d --wait" not in cf_lines
+    assert "up -d --wait" not in cf_lines

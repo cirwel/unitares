@@ -105,6 +105,7 @@ def manager(tmp_path, monkeypatch):
     monkeypatch.setattr(brew, 'wait_port', lambda name, timeout: calls.append(('ready', name)))
     monkeypatch.setattr(brew, 'check_schema', lambda: calls.append(('schema',)))
     monkeypatch.setattr(brew, 'check_redis_reconciled', lambda: None)
+    monkeypatch.setattr(brew, 'clear_redis_reconciled', lambda: None)
     monkeypatch.setattr(native.urllib.request, 'build_opener', lambda *args: SimpleNamespace(open=lambda *a, **k: io.StringIO('{"status":"healthy"}')))
     return brew, records, calls
 
@@ -654,14 +655,20 @@ def test_start_refuses_unreconciled_redis_and_allows_reconciled_or_rollback(mana
 
     def _fake_run(args, **kwargs):
         psql_calls.append(args)
-        return SimpleNamespace(returncode=0, stdout=state["marker"] + "\n", stderr="")
+        rc = state.get("rc", 0)
+        return SimpleNamespace(returncode=rc, stdout=state["marker"] + "\n", stderr="" if rc == 0 else "pg error")
 
-    state = {"marker": "absent"}
+    state = {"marker": "absent", "rc": 0}
     monkeypatch.setattr(native, "run", _fake_run)
     monkeypatch.setattr(
         brew,
         "check_redis_reconciled",
         native.Homebrew.check_redis_reconciled.__get__(brew, native.Homebrew),
+    )
+    monkeypatch.setattr(
+        brew,
+        "clear_redis_reconciled",
+        native.Homebrew.clear_redis_reconciled.__get__(brew, native.Homebrew),
     )
 
     # 1. Unreconciled PG with Redis configured -> refuses BEFORE starting writers!
@@ -679,15 +686,28 @@ def test_start_refuses_unreconciled_redis_and_allows_reconciled_or_rollback(mana
     assert ('services', 'start', 'unitares') in calls
     assert len(psql_calls) == 1
 
-    # 3. APPLY=0 rollback -> skips psql reconciliation check completely!
+    # 3. APPLY=0 rollback -> clears core.runtime_state marker BEFORE starting writers,
+    #    and fails closed (Refusal) if psql clear fails!
     _reset_records()
     calls.clear()
     psql_calls.clear()
-    state["marker"] = "absent"
+    state["marker"] = "postgres_reconciled"
+    state["rc"] = 1
     brew.config.write_text(CONFIG + "UNITARES_SESSION_MIRROR_APPLY=0\n")
+    with pytest.raises(native.Refusal, match="Could not clear PostgreSQL core.runtime_state"):
+        brew.start()
+    assert not any(c[0] == "services" and c[2] in native.WRITERS for c in calls)
+    assert len(psql_calls) == 1
+    assert "DELETE FROM core.runtime_state" in psql_calls[0][-1]
+
+    _reset_records()
+    calls.clear()
+    psql_calls.clear()
+    state["rc"] = 0
     brew.start()
     assert ('services', 'start', 'unitares') in calls
-    assert psql_calls == []
+    assert len(psql_calls) == 1
+    assert "DELETE FROM core.runtime_state" in psql_calls[0][-1]
 
     # 4. No Redis configured -> skips psql reconciliation check completely!
     _reset_records()

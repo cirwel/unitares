@@ -1209,6 +1209,15 @@ cmd_start() {
             echo "error: could not determine effective governance-mcp Redis endpoint settings from 'docker compose config --format json'; refusing to start." >&2
             return 1
         fi
+        # Clear core.runtime_state session_primary_mode BEFORE launching rollback
+        # writers (fail closed on DB error) so returning to PG-primary later
+        # cannot trust a stale postgres_reconciled marker.
+        _compose up -d --wait postgres-age || return $?
+        if ! _db_clear_pg_primary_reconciled; then
+            echo "error: could not clear PostgreSQL core.runtime_state session_primary_mode before UNITARES_SESSION_MIRROR_APPLY=0 rollback; refusing to start rollback writers." >&2
+            return 1
+        fi
+        rm -f "$(_pg_primary_reconciled_stamp_file)"
     fi
     if [ "$pre_apply_dis_rc" -eq 1 ] && [ "$is_fresh_stack" -eq 0 ]; then
         if [ "$has_unretired_legacy_redis" -eq 1 ]; then
@@ -1261,10 +1270,8 @@ cmd_start() {
     _redis_is_opted_in || redis_opt_rc=$?
     _session_mirror_apply_disabled || apply_dis_rc=$?
     if [ "$apply_dis_rc" -eq 0 ]; then
-        # Redis-primary rollback mode (UNITARES_SESSION_MIRROR_APPLY=0):
-        # invalidate both PostgreSQL core.runtime_state marker and host stamp
-        # so returning to PG-primary later re-reconciles Redis -> PG.
-        _db_clear_pg_primary_reconciled || :
+        # Redis-primary rollback marker was already cleared before starting writers;
+        # keep the host stamp removed as well.
         rm -f "$(_pg_primary_reconciled_stamp_file)"
     elif [ "$apply_dis_rc" -eq 1 ]; then
         if [ "$redis_opt_rc" -eq 1 ]; then
@@ -3774,9 +3781,13 @@ _migrate_legacy_redis_state() {
                 return 1
             fi
             # Staying Redis-primary (UNITARES_SESSION_MIRROR_APPLY=0 + Redis configured):
-            # invalidate PostgreSQL reconciliation marker + host stamps so restoring
-            # PostgreSQL-primary later re-reconciles Redis -> PG.
-            _db_clear_pg_primary_reconciled || :
+            # invalidate PostgreSQL reconciliation marker (failing closed on error) +
+            # host stamps so restoring PostgreSQL-primary later re-reconciles Redis -> PG.
+            if ! _db_clear_pg_primary_reconciled; then
+                LEGACY_REDIS_MIGRATION_FAILED=1
+                echo "error: could not clear PostgreSQL core.runtime_state session_primary_mode before UNITARES_SESSION_MIRROR_APPLY=0 rollback; refusing to skip reconciliation." >&2
+                return 1
+            fi
             rm -f "$(_legacy_redis_retired_stamp_file)" "$pg_reconciled_stamp"
             return 0
         elif [ "$apply_dis_rc" -ne 1 ]; then

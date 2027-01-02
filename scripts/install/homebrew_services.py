@@ -425,6 +425,29 @@ class Homebrew:
                 'UNITARES_SESSION_MIRROR_APPLY=0 for Redis-primary rollback before starting writers.'
             )
 
+    def clear_redis_reconciled(self):
+        """Clear core.runtime_state session_primary_mode before starting APPLY=0 rollback writers."""
+        if not self._session_mirror_apply_disabled():
+            return
+        psql = self.prefix / 'opt/postgresql@17/bin/psql'
+        public_url, env = self.database_environment()
+        sql = (
+            "DO $$ BEGIN IF to_regclass('core.runtime_state') IS NOT NULL THEN "
+            "DELETE FROM core.runtime_state WHERE key = 'session_primary_mode'; "
+            "END IF; END $$;"
+        )
+        result = run(
+            [str(psql), '-X', '-Atq', '-v', 'ON_ERROR_STOP=1', public_url, '-c', sql],
+            env=env,
+            timeout=30,
+        )
+        if result.returncode:
+            raise Refusal(
+                'Could not clear PostgreSQL core.runtime_state session_primary_mode '
+                'before UNITARES_SESSION_MIRROR_APPLY=0 rollback; refusing to start '
+                'rollback writers while a stale reconciliation marker may survive.'
+            )
+
     def start(self, check=False, timeout=60, allow_update_stage=False):
         self.check_setup_barrier()
         if not allow_update_stage:
@@ -443,7 +466,9 @@ class Homebrew:
             for name in self.active_services:
                 if name == 'unitares-lease-plane':
                     self.check_schema()
-                    if self.redis_configured and not self._session_mirror_apply_disabled():
+                    if self._session_mirror_apply_disabled():
+                        self.clear_redis_reconciled()
+                    elif self.redis_configured:
                         self.check_redis_reconciled()
                 if not records[name].get('running'):
                     # Include a partially successful start in failure cleanup.

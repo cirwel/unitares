@@ -133,12 +133,23 @@ async def test_probe_identity_continuity_skips_probe_when_redis_disabled(monkeyp
 
 @pytest.mark.asyncio
 async def test_probe_identity_continuity_status_degrades_on_rollback_when_redis_probe_fails(monkeypatch):
+    from contextlib import asynccontextmanager
     from src.services.identity_continuity import probe_identity_continuity_status
+
+    class _Conn:
+        async def execute(self, _sql):
+            return None
+
+    class _DB:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
 
     monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
     with patch("src.cache.is_redis_enabled", return_value=True), \
          patch("src.cache.is_redis_available", return_value=False), \
-         patch("src.cache.get_redis", return_value=None) as mock_get:
+         patch("src.cache.get_redis", return_value=None) as mock_get, \
+         patch("src.db.get_db", return_value=_DB()):
         status = await probe_identity_continuity_status()
 
     mock_get.assert_awaited_once()
@@ -318,6 +329,39 @@ async def test_probe_identity_continuity_status_clears_reconciled_marker_on_appl
          patch("src.db.get_db", return_value=_DB()):
         await probe_identity_continuity_status()
     assert executed == []
+
+    # 3. Codex [P1] (1a2e6661c): APPLY=0 rollback MUST fail closed (raise RuntimeError)
+    #    on DB timeout, DB error, or missing DB so rollback writers never start while a
+    #    stale postgres_reconciled marker survives!
+    import asyncio
+    import src.services.identity_continuity as ic
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    monkeypatch.setattr(ic, "_REDIS_PROBE_TIMEOUT_SECONDS", 0.05)
+
+    class _ErrConn:
+        async def execute(self, _sql):
+            raise ConnectionError("pg down during rollback clear")
+
+    class _ErrDB:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _ErrConn()
+
+    class _SlowConn:
+        async def execute(self, _sql):
+            await asyncio.sleep(5.0)
+
+    class _SlowDB:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _SlowConn()
+
+    for bad_db in (None, _ErrDB(), _SlowDB()):
+        with patch("src.cache.is_redis_enabled", return_value=False), \
+             patch("src.db.get_db", return_value=bad_db):
+            with pytest.raises(RuntimeError, match="session_primary_mode"):
+                await probe_identity_continuity_status()
 
 
 @pytest.mark.asyncio
