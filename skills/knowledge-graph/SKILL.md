@@ -65,9 +65,10 @@ search_shared_memory({"query": "description of what you're looking for", "tags":
 ```
 
 - `search_shared_memory` is the lean workflow alias for `knowledge(action="search")`
-  (3 digests + up to 17 `more_results` summaries). Open any hit with
-  `use_tool(tool_name="knowledge", arguments={"action": "details", "discovery_id": ...})`,
-  or pass `response_mode="full"` for inline details.
+  (3 digests + up to 17 `more_results` summaries). Open any hit directly with
+  `search_shared_memory({"discovery_id": "..."})` (no `use_tool` hop), or use
+  `use_tool(tool_name="knowledge", arguments={"action": "details", "discovery_id": ...})`
+  for offset/length pagination and response chains, or pass `response_mode="full"` for inline details.
 - **Archived/cold visibility**: `archived` and `cold` rows are hidden by
   default unless fewer than 3 active rows match (or fewer than 3 active rows
   match all query terms lexically in hybrid search, replacing lower-ranked

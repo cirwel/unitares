@@ -409,7 +409,7 @@ class KnowledgeParams(AgentIdentityMixin):
                 "memory_context", "status",
         ),
         "search": (
-                "query", "tags", "discovery_type", "status", "response_mode",
+                "query", "discovery_id", "tags", "discovery_type", "status", "response_mode",
                 "severity", "limit", "search_mode", "include_details",
                 "include_archived", "include_cold", "exclude_agent_labels",
                 "min_similarity", "operator", "include_provenance",
