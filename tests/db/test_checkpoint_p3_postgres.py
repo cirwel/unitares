@@ -206,12 +206,12 @@ async def test_postgres_atomic_fenced_commit_concurrent_reclaim_and_predecessor_
     )
     assert not_expired.claimed is False
 
-    # 4) Legacy NULL lease_expires_at with old started_at IS reclaimable;
+    # 4) Expired post-095 lease_expires_at IS reclaimable;
     #    two concurrent reclaimers get strictly ONE winner!
     async with backend.acquire() as conn:
         await conn.execute(
             "UPDATE assessment.checkpoint_deliveries "
-            "SET lease_expires_at = NULL, started_at = clock_timestamp() - interval '120 seconds' "
+            "SET lease_expires_at = clock_timestamp() - interval '5 seconds' "
             "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
             uuid.UUID(cp1.checkpoint_id),
         )
@@ -440,6 +440,8 @@ async def test_postgres_end_to_end_drills_and_receipt_only_assessment_result(pg_
         import json as _json
         sj = _json.loads(state_row["state_json"]) if isinstance(state_row["state_json"], str) else state_row["state_json"]
         assert sj["eisv_instrument"]["updates_since_change"] == 1
+        assert isinstance(sj.get("ode_controller"), dict)
+        assert isinstance(sj["ode_controller"].get("governor"), dict)
         pred_cnt = await conn.fetchval(
             "SELECT count(*) FROM core.tactical_predictions WHERE checkpoint_id = $1 AND prediction_role = 'advertised'",
             uuid.UUID(cp1_id),
@@ -875,3 +877,91 @@ async def test_postgres_p3_keyless_stalled_predecessor_retires_after_lease_expir
     assert kc1_reclaim.claimed is True
     assert kc1_reclaim.reclaimed is True
     assert kc1_reclaim.attempt_generation == 2
+
+
+@pytest.mark.asyncio
+async def test_postgres_pre095_legacy_delivery_never_reclaims_and_retires_after_90s(pg_identities):
+    """Codex Round-4 P1 #1 + Grok Round-4 P1 #1/#2 live Postgres upgrade drill:
+    1. Migration 095 sets core.checkpoints.retry_safe DEFAULT FALSE for pre-095 rows.
+    2. A pre-095 'started' delivery (retry_safe=FALSE, lease_expires_at IS NULL, old started_at)
+       reports lease_expired=False and is NEVER reclaimed on keyed retry (preventing double-step
+       when pre-095 core.agent_state has NULL checkpoint_id).
+    3. A later checkpoint cleanly retires that expired pre-095 delivery to 'failed' so upgrades
+       never permanently brick an identity.
+    """
+    backend = _PGBackend()
+    agent, identity_id = pg_identities[0]
+    prov = CheckpointProvenance(identity_tier="strong", proof_origin="caller_asserted")
+
+    # 1) Verify schema column default for core.checkpoints.retry_safe is FALSE.
+    async with backend.acquire() as conn:
+        col_default = await conn.fetchval(
+            """
+            SELECT column_default
+            FROM information_schema.columns
+            WHERE table_schema = 'core'
+              AND table_name = 'checkpoints'
+              AND column_name = 'retry_safe'
+            """,
+        )
+    assert col_default is not None and "false" in col_default.lower()
+
+    # 2) Simulate a pre-095 in-flight keyed checkpoint: delivery status='started'
+    #    with lease_expires_at=NULL and started_at 120s ago (core.checkpoints rows
+    #    are immutable via trigger; pre-095 rows get retry_safe=FALSE via the
+    #    DEFAULT FALSE verified above and NULL lease_expires_at via no-backfill).
+    legacy_cp = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key="k-pre095-legacy",
+        request_payload=b'{"step":"pre-095-inflight"}',
+        report_excerpt="pre-095 inflight",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    claim1 = await backend.claim_checkpoint_assessment(
+        checkpoint_id=legacy_cp.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert claim1.claimed is True
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE assessment.checkpoint_deliveries "
+            "SET lease_expires_at = NULL, started_at = clock_timestamp() - interval '120 seconds' "
+            "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(legacy_cp.checkpoint_id),
+        )
+
+    # Keyed retry MUST NOT see lease_expired=True or reclaim (protects unlinked pre-095 agent_state):
+    delivery_info = await backend.get_checkpoint_delivery(
+        checkpoint_id=legacy_cp.checkpoint_id, assessor="eisv-sync-v1",
+    )
+    assert delivery_info is not None
+    assert delivery_info["status"] == "started"
+    assert delivery_info["lease_expires_at"] is None
+    assert delivery_info["lease_expired"] is False
+
+    reclaim_attempt = await backend.claim_checkpoint_assessment(
+        checkpoint_id=legacy_cp.checkpoint_id, assessor="eisv-sync-v1", allow_reclaim=True,
+    )
+    assert reclaim_attempt.claimed is False
+    assert reclaim_attempt.status == "started"
+
+    # 3) A later checkpoint claims cleanly and retires the expired pre-095 delivery to 'failed':
+    next_cp = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key="k-post095-after-legacy",
+        request_payload=b'{"step":"post-095-next"}',
+        report_excerpt="post-095 next",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    next_claim = await backend.claim_checkpoint_assessment(
+        checkpoint_id=next_cp.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert next_claim.claimed is True
+    assert next_claim.blocked_by_predecessor_seq is None
+    assert await backend.get_checkpoint_assessment_status(
+        checkpoint_id=legacy_cp.checkpoint_id, assessor="eisv-sync-v1",
+    ) == "failed"
+

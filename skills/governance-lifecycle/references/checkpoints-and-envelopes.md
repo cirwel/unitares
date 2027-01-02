@@ -133,15 +133,17 @@ New servers return `checkpoint` when neutral acceptance is known:
   `failed` is terminal and never auto-retried; `started` carries a fenced
   `attempt_generation` and `lease_expires_at` (90 s default, strictly above
   Python's 60 s handler timeout). An active `started` delivery is never
-  reclaimed; once its lease expires, a keyed retry reclaims it with a bumped
-  `attempt_generation` (reconciling without re-stepping ODE/EMA or repeating
-  post-update side effects if `core.agent_state` already committed, or running
-  once cleanly when no state committed). Later checkpoints cannot overtake
-  active unresolved `pending` or `started` predecessors
-  (`CHECKPOINT_PREDECESSOR_PENDING`); expired keyless (`idempotency_key`
-  omitted) predecessors are retired when a later checkpoint claims so keyless
-  stalls cannot lock out an identity, while keyed predecessors without
-  committed state remain reclaimable by their original `idempotency_key`.
+  reclaimed; once a post-095 lease expires, a keyed retry reclaims it with a
+  bumped `attempt_generation` (reconciling without re-stepping ODE/EMA or
+  repeating post-update side effects if `core.agent_state` already committed,
+  or running once cleanly when no state committed). Pre-095 legacy deliveries
+  (with `NULL` `lease_expires_at` and unlinked state) are never reclaimed on
+  retry. Later checkpoints cannot overtake active unresolved `pending` or
+  `started` predecessors (`CHECKPOINT_PREDECESSOR_PENDING`); expired keyless
+  (`idempotency_key` omitted) and pre-095 legacy predecessors are retired when
+  a later checkpoint claims so stalls cannot lock out an identity, while
+  post-095 keyed predecessors without committed state remain reclaimable by
+  their original `idempotency_key`.
 - On a server with no assessor (`assessor: "none"`, the opt-in core profile)
   the status is `not_requested`, or `not_repeated` on a keyed replay, and no
   `state_persistence` receipt follows: no assessment row is written.

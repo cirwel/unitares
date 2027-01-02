@@ -202,6 +202,16 @@ def claim_confidence_source(confidence_metadata, agent_state, *, simulation: boo
     return "reported"
 
 
+def _emit_or_stage_audit(monitor, callback) -> None:
+    """Execute an audit/shadow side effect immediately, or queue on a staged clone."""
+    if getattr(monitor, "_staged_update", False) is True:
+        pending = getattr(monitor, "_pending_staged_audit_callbacks", None)
+        if isinstance(pending, list):
+            pending.append(callback)
+            return
+    callback()
+
+
 class UNITARESMonitor:
     """
     UNITARES v1.0 Governance Monitor
@@ -1208,12 +1218,7 @@ class UNITARESMonitor:
 
     def _emit_or_stage_audit(self, callback) -> None:
         """Execute an audit/shadow side effect immediately, or queue until staged DB commit."""
-        if getattr(self, "_staged_update", False) is True:
-            pending = getattr(self, "_pending_staged_audit_callbacks", None)
-            if isinstance(pending, list):
-                pending.append(callback)
-                return
-        callback()
+        _emit_or_stage_audit(self, callback)
 
     def publish_staged_update(self, *, suppress_calibration: bool = False) -> None:
         """Promote a staged clone's deferred process-level mutations after DB commit."""
@@ -2410,8 +2415,9 @@ class UNITARESMonitor:
                 original_action='pause',
                 original_sub_action=decision.get('sub_action'),
             )
-            self._emit_or_stage_audit(
-                lambda _kw=_gap_supp_kwargs: audit_logger.log_attest_gap_suppressed(**_kw)
+            _emit_or_stage_audit(
+                self,
+                lambda _kw=_gap_supp_kwargs: audit_logger.log_attest_gap_suppressed(**_kw),
             )
         self._gap_recovery_cycles_remaining -= 1
         return decision
@@ -2509,8 +2515,9 @@ class UNITARESMonitor:
                 coherence=self.state.coherence,
                 void=self.state.V,
             )
-            self._emit_or_stage_audit(
-                lambda _kw=_warmup_supp_kwargs: audit_logger.log_warmup_structural_suppressed(**_kw)
+            _emit_or_stage_audit(
+                self,
+                lambda _kw=_warmup_supp_kwargs: audit_logger.log_warmup_structural_suppressed(**_kw),
             )
         except Exception:
             logger.debug("warmup_structural_suppressed audit log skipped", exc_info=True)

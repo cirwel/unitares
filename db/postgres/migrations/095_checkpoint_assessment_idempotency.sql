@@ -8,10 +8,10 @@
 BEGIN;
 
 ALTER TABLE core.checkpoints
-    ADD COLUMN IF NOT EXISTS retry_safe BOOLEAN NOT NULL DEFAULT TRUE;
+    ADD COLUMN IF NOT EXISTS retry_safe BOOLEAN NOT NULL DEFAULT FALSE;
 
 COMMENT ON COLUMN core.checkpoints.retry_safe IS
-    'TRUE when the caller supplied an explicit idempotency_key (reclaimable by keyed retry); FALSE for keyless check-ins (eligible for abandonment retirement after lease expiry).';
+    'TRUE when a post-095 caller supplied an explicit idempotency_key (reclaimable by keyed retry); FALSE for keyless check-ins and pre-095 rows without recorded key provenance (eligible for abandonment retirement after lease expiry).';
 
 ALTER TABLE core.agent_state
     ADD COLUMN IF NOT EXISTS checkpoint_id UUID;
@@ -98,18 +98,18 @@ END $$;
 ALTER TABLE assessment.checkpoint_deliveries
     ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
 
-UPDATE assessment.checkpoint_deliveries
-SET lease_expires_at = started_at + interval '90 seconds'
-WHERE status = 'started'
-  AND lease_expires_at IS NULL
-  AND started_at IS NOT NULL;
+-- Do NOT backfill lease_expires_at on pre-095 'started' rows: pre-095
+-- assessments did not link core.agent_state.checkpoint_id, so leaving
+-- lease_expires_at NULL marks them as legacy non-reclaimable deliveries (never
+-- double-stepped on keyed retry, and retired to 'failed' after 90 s when a
+-- later checkpoint claims so upgrades never permanently block an identity).
 
 CREATE INDEX IF NOT EXISTS idx_checkpoint_deliveries_started_lease
     ON assessment.checkpoint_deliveries (assessor, lease_expires_at)
     WHERE status = 'started';
 
 COMMENT ON TABLE assessment.checkpoint_deliveries IS
-    'Fenced assessment execution claims: started carries an attempt_generation and lease_expires_at (90s default, strictly above Python''s 60s handler timeout); expired started deliveries may be reclaimed with a bumped attempt_generation and idempotent state reconciliation.';
+    'Fenced assessment execution claims: post-095 started rows carry attempt_generation and non-NULL lease_expires_at (90s default, strictly above Python''s 60s handler timeout) and may be reclaimed with a bumped attempt_generation; pre-095 started rows keep lease_expires_at NULL (non-reclaimable, retired after 90s on later claims).';
 
 INSERT INTO core.schema_migrations (version, name, applied_at)
 VALUES (95, 'checkpoint_assessment_idempotency', now())

@@ -201,23 +201,20 @@ class CheckpointMixin:
                        finished_at,
                        attempt_generation,
                        lease_expires_at,
+                       -- Only post-095 deliveries (non-NULL lease_expires_at, which
+                       -- guarantee core.agent_state.checkpoint_id linkage) are
+                       -- eligible for keyed reclaim; pre-095 NULL-lease deliveries
+                       -- stay non-reclaimable to prevent double-stepping unlinked state.
                        (
                            status = 'started'
-                           AND (
-                               (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
-                               OR (
-                                   lease_expires_at IS NULL
-                                   AND started_at IS NOT NULL
-                                   AND started_at < clock_timestamp() - make_interval(secs => $3)
-                               )
-                           )
+                           AND lease_expires_at IS NOT NULL
+                           AND lease_expires_at < clock_timestamp()
                        ) AS lease_expired
                 FROM assessment.checkpoint_deliveries
                 WHERE checkpoint_id = $1 AND assessor = $2
                 """,
                 checkpoint,
                 assessor,
-                lease_val,
             )
         if row is None:
             return None
@@ -278,22 +275,19 @@ class CheckpointMixin:
                 row = await conn.fetchrow(
                     """
                     SELECT *,
+                           -- Only post-095 deliveries (non-NULL lease_expires_at) may
+                           -- be reclaimed; pre-095 rows (NULL lease_expires_at) lack
+                           -- core.agent_state.checkpoint_id linkage and never reclaim.
                            (
                                status = 'started'
-                               AND (
-                                   (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
-                                   OR (
-                                       lease_expires_at IS NULL
-                                       AND started_at IS NOT NULL
-                                       AND started_at < clock_timestamp() - make_interval(secs => $3)
-                                   )
-                               )
+                               AND lease_expires_at IS NOT NULL
+                               AND lease_expires_at < clock_timestamp()
                            ) AS lease_expired
                     FROM assessment.checkpoint_deliveries
                     WHERE checkpoint_id = $1 AND assessor = $2
                     FOR UPDATE
                     """,
-                    checkpoint, assessor, lease_val,
+                    checkpoint, assessor,
                 )
                 status = str(row["status"])
                 generation = int(row["attempt_generation"])
@@ -311,16 +305,17 @@ class CheckpointMixin:
                     # Handle expired earlier deliveries before overtake blocking:
                     # - Any expired predecessor whose core.agent_state already committed
                     #   is finalized to 'completed' (preserving committed state).
-                    # - Expired KEYLESS predecessors (retry_safe=FALSE) without committed
-                    #   state can never be retried by the caller, so they retire to 'failed'
-                    #   rather than permanently bricking the identity.
-                    # - Expired KEYED predecessors (retry_safe=TRUE) without committed
-                    #   state are NEVER retired to 'failed' by a later checkpoint; they
-                    #   remain reclaimable by their original idempotency_key and continue
-                    #   blocking later checkpoints (CHECKPOINT_PREDECESSOR_PENDING).
+                    # - Expired KEYLESS predecessors (retry_safe=FALSE) OR pre-095 legacy
+                    #   unlinked deliveries (lease_expires_at IS NULL) without committed
+                    #   state cannot be safely reclaimed, so they retire to 'failed' after
+                    #   the 90 s window rather than permanently bricking the identity.
+                    # - Expired post-095 KEYED predecessors (retry_safe=TRUE and non-NULL
+                    #   lease_expires_at) without committed state are NEVER retired to
+                    #   'failed' by a later checkpoint; they remain reclaimable by their
+                    #   original idempotency_key and keep blocking later checkpoints.
                     expired_preds = await conn.fetch(
                         """
-                        SELECT d.checkpoint_id, c.retry_safe
+                        SELECT d.checkpoint_id, c.retry_safe, d.lease_expires_at
                         FROM core.checkpoints c
                         JOIN assessment.checkpoint_deliveries d
                           ON d.checkpoint_id = c.checkpoint_id
@@ -374,7 +369,7 @@ class CheckpointMixin:
                                 retire_token,
                             )
                             reconciled_predecessor_state = True
-                        elif not bool(pred["retry_safe"]):
+                        elif (not bool(pred["retry_safe"])) or (pred["lease_expires_at"] is None):
                             await conn.execute(
                                 """
                                 UPDATE assessment.checkpoint_deliveries

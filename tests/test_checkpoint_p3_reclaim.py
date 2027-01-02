@@ -124,8 +124,7 @@ class _P3InMemoryDB:
             return None
         lease_exp = row["lease_expires_at"]
         expired = row["status"] == "started" and (
-            (lease_exp is not None and lease_exp < self.now)
-            or (lease_exp is None and row["started_at"] is not None and row["started_at"] < self.now - timedelta(seconds=lease_seconds))
+            lease_exp is not None and lease_exp < self.now
         )
         return {
             "checkpoint_id": checkpoint_id,
@@ -796,11 +795,15 @@ async def test_receipt_only_include_assessment_result_contract_and_all_states(
     await _submit(harness, key="k-s74", text="Checking §7.4 lookup.")
     cp_id = db.checkpoints[0].checkpoint_id
 
-    # Default include_assessment_result=False preserves P1 contract verbatim.
+    # Default include_assessment_result=False omits assessment_result and uses the P3 atomic completion_means wording.
     default_lookup = await _submit(harness, key="k-s74", text="Checking §7.4 lookup.", receipt_only=True)
     assert default_lookup["success"] is True
     assert default_lookup["receipt_only"] is True
     assert default_lookup["checkpoint"]["assessment"]["status"] == "started"
+    assert (
+        default_lookup["checkpoint"]["assessment"]["completion_means"]
+        == "state_and_delivery_committed; post_update_effects_best_effort"
+    )
     assert "assessment_result" not in default_lookup
 
     # Opt-in include_assessment_result=True while 'started' returns pending without synthetic verdict!
@@ -1021,7 +1024,19 @@ async def test_codex_p1_failed_reconcile_preserves_flag_and_blocks_stale_assessm
             "verdict": "safe",
             "action": "proceed",
             "risk_score": 0.14,
-            "ode_controller": {"eta1": 0.37, "C1": 1.15, "pi_integral": -0.22},
+            "ode_controller": {
+                "eta1": 0.37,
+                "C1": 1.15,
+                "pi_integral": -0.22,
+                "governor": {
+                    "tau": 0.51,
+                    "beta": 0.83,
+                    "delta": 0.31,
+                    "error_integral_tau": 0.19,
+                    "error_integral_beta": -0.07,
+                    "phase": "consolidation",
+                },
+            },
             "eisv_telemetry": {
                 "measurement": {
                     "ode": {"source": "ode_diagnostic", "values": {"E": 0.63, "I": 0.77, "S": 0.26, "V": -0.05}},
@@ -1121,7 +1136,19 @@ async def test_grok_p1_reconcile_restores_canonical_measurement_ode_values_not_b
             "verdict": "safe",
             "action": "proceed",
             "risk_score": 0.12,
-            "ode_controller": {"eta1": 0.37, "C1": 1.15, "pi_integral": -0.22},
+            "ode_controller": {
+                "eta1": 0.37,
+                "C1": 1.15,
+                "pi_integral": -0.22,
+                "governor": {
+                    "tau": 0.51,
+                    "beta": 0.83,
+                    "delta": 0.31,
+                    "error_integral_tau": 0.19,
+                    "error_integral_beta": -0.07,
+                    "phase": "consolidation",
+                },
+            },
             "eisv_telemetry": {
                 "measurement": {
                     "primary": {"source": "behavioral", "values": {"E": 0.91, "I": 0.92, "S": 0.05, "V": 0.01}},
@@ -1149,10 +1176,22 @@ async def test_grok_p1_reconcile_restores_canonical_measurement_ode_values_not_b
     assert restored.state.I_history[-1] == pytest.approx(0.73)
     assert restored.state.S_history[-1] == pytest.approx(0.29)
     assert restored.state.V_history[-1] == pytest.approx(-0.08)
-    # Codex P1 #3: committed controller parameters (eta1, C1, pi_integral) restored!
+    # Codex P1 #3 + Round-4 P1 #2: committed controller & adaptive governor state restored!
     assert restored.state.unitaires_theta.eta1 == pytest.approx(0.37)
     assert restored.state.unitaires_theta.C1 == pytest.approx(1.15)
     assert restored.state.pi_integral == pytest.approx(-0.22)
+    assert restored.adaptive_governor.state.tau == pytest.approx(0.51)
+    assert restored.adaptive_governor.state.beta == pytest.approx(0.83)
+    assert restored.adaptive_governor.state.delta == pytest.approx(0.31)
+    assert restored.adaptive_governor.state.error_integral_tau == pytest.approx(0.19)
+    assert restored.adaptive_governor.state.phase == "consolidation"
+    # Verify _ode_controller_snapshot round-trips the governor state too:
+    from src.mcp_handlers.updates.post_update_helpers import _ode_controller_snapshot
+    snap = _ode_controller_snapshot(restored)
+    assert isinstance(snap, dict) and isinstance(snap.get("governor"), dict)
+    assert snap["governor"]["tau"] == pytest.approx(0.51)
+    assert snap["governor"]["beta"] == pytest.approx(0.83)
+    assert snap["governor"]["delta"] == pytest.approx(0.31)
     # Codex P1 #3 (clock): monitor.last_update advances to recovered_at (naive local), not stale snapshot clock!
     expected_local = recovered_at.astimezone().replace(tzinfo=None)
     assert restored.last_update.tzinfo is None
@@ -1277,3 +1316,123 @@ async def test_codex_round3_cancelled_commit_and_failed_startup_sync_fail_closed
         assert pre_upgrade_mon._needs_startup_db_sync is True
     finally:
         clear_agent_needs_db_reconcile(agent_id)
+
+
+@pytest.mark.asyncio
+async def test_grok_round4_atomic_pause_syncs_meta_immediately_and_evicts_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Grok Round-4 P2 #4: atomic pause mirrors ctx.meta.status='paused' synchronously on commit, and evicts metadata cache if cancelled during pause commit."""
+    from src.agent_monitor_state import clear_agent_needs_db_reconcile
+    from src.checkpoints import CheckpointAssessmentClaim
+    from src.mcp_handlers.updates.phases import _atomic_commit_checkpoint_assessment
+
+    agent_id = f"agent-pause-cache-{uuid4().hex[:6]}"
+    mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+    meta = make_agent_meta(status="active", total_updates=3)
+    server = make_mock_server(agent_metadata={agent_id: meta}, monitors={agent_id: mon})
+
+    def _make_ctx():
+        cp_id = str(uuid4())
+        ctx = UpdateContext(arguments={"complexity": 0.5}, mcp_server=server)
+        ctx.agent_id = agent_id
+        ctx.meta = meta
+        ctx.monitor = mon
+        ctx.result = {"decision": {"action": "pause", "sub_action": "pause"}}
+        ctx.metrics_dict = {"E": 0.3, "I": 0.4, "S": 0.7, "V": 0.2, "coherence": 0.3, "verdict": "high-risk"}
+        ctx.risk_score = 0.85
+        ctx.epistemic_class = "agent_report"
+        ctx.checkpoint_receipt = CheckpointReceipt(
+            checkpoint_id=cp_id,
+            identity_id=77,
+            seq=1,
+            prev_checkpoint_id=None,
+            recorded_at=datetime.now(timezone.utc),
+            accepted_attempt_id=str(uuid4()),
+            replayed=False,
+            retry_safe=True,
+        )
+        claim = CheckpointAssessmentClaim(
+            checkpoint_id=cp_id,
+            assessor="eisv-sync-v1",
+            status="started",
+            claim_token=str(uuid4()),
+            claimed=True,
+            attempt_generation=1,
+        )
+        staged_slot = {
+            "base_monitor": mon,
+            "tx_effects": {
+                "pause_effect": {
+                    "agent_id": agent_id,
+                    "pause_token": "2027-01-02T12:34:56+00:00",
+                    "lifecycle_event": {"event": "paused", "timestamp": "2027-01-02T12:34:56+00:00"},
+                },
+            },
+        }
+        return ctx, claim, staged_slot
+
+    try:
+        # Case 1: Successful atomic pause updates ctx.meta synchronously BEFORE commit_auto_save!
+        ctx1, claim1, slot1 = _make_ctx()
+        monkeypatch.setattr(
+            "src.agent_storage.commit_checkpoint_assessment",
+            AsyncMock(return_value={
+                "committed": True,
+                "fenced": False,
+                "state_id": 901,
+                "pause_result": {"applied": True, "pause_token": "2027-01-02T12:34:56+00:00"},
+            }),
+        )
+        ok = await _atomic_commit_checkpoint_assessment(
+            ctx1, assessor="eisv-sync-v1", claim=claim1, base_monitor=mon, staged_slot=slot1,
+        )
+        assert ok is True
+        assert meta.status == "paused"
+        assert meta.paused_at == "2027-01-02T12:34:56+00:00"
+
+        # Case 2: CancelledError during atomic pause evicts stale 'active' metadata cache!
+        meta.status = "active"
+        meta.paused_at = None
+        server.agent_metadata[agent_id] = meta
+        ctx2, claim2, slot2 = _make_ctx()
+        monkeypatch.setattr(
+            "src.agent_storage.commit_checkpoint_assessment",
+            AsyncMock(side_effect=asyncio.CancelledError()),
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await _atomic_commit_checkpoint_assessment(
+                ctx2, assessor="eisv-sync-v1", claim=claim2, base_monitor=mon, staged_slot=slot2,
+            )
+        assert agent_id not in server.agent_metadata
+    finally:
+        clear_agent_needs_db_reconcile(agent_id)
+
+
+@pytest.mark.asyncio
+async def test_grok_round4_failed_mark_delivery_warns_truthfully(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Grok Round-4 P2 #5: when finish_checkpoint_assessment(failed=True) returns False, error text truthfully warns delivery may still be started/reclaimable."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-fail-unconfirmed-{uuid4().hex[:6]}"
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id)
+
+    async def _boom_assessment(*_a, **kw):
+        before = kw.get("before_assessment")
+        if callable(before):
+            await before()
+        raise RuntimeError("unexpected assessment failure")
+
+    monkeypatch.setattr(harness.server, "process_update_authenticated_async", _boom_assessment)
+    monkeypatch.setattr(
+        "src.services.update_workflow_service.finish_checkpoint_assessment",
+        AsyncMock(return_value=False),
+    )
+
+    res = await _submit(harness, key="k-fail-unconfirmed", text="Crash with unconfirmed mark-failed.")
+    assert res["success"] is False
+    assert res["error_code"] == "CHECKPOINT_ASSESSMENT_FAILED"
+    assert "could not be confirmed" in res["error"]
+    assert "lease expiry" in res["error"]
+

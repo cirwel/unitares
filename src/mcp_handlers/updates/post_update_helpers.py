@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from typing import Any, Dict, Optional
 
 from src import agent_storage
@@ -624,7 +625,7 @@ def _eisv_instrument_stamp(monitor) -> Optional[dict]:
 
 
 def _ode_controller_snapshot(monitor) -> Optional[dict]:
-    """Snapshot committed ODE controller parameters (eta1, C1, pi_integral) for DB recovery."""
+    """Snapshot committed ODE controller + adaptive governor state for DB recovery."""
     if monitor is None:
         return None
     try:
@@ -637,7 +638,14 @@ def _ode_controller_snapshot(monitor) -> Optional[dict]:
         pi_integral = float(getattr(state, "pi_integral", 0.0))
         if not (math.isfinite(eta1) and math.isfinite(c1) and math.isfinite(pi_integral)):
             return None
-        return {"eta1": eta1, "C1": c1, "pi_integral": pi_integral}
+        snap: dict[str, Any] = {"eta1": eta1, "C1": c1, "pi_integral": pi_integral}
+        gov = getattr(monitor, "adaptive_governor", None)
+        gov_state = getattr(gov, "state", None) if gov is not None else None
+        if gov_state is not None and callable(getattr(gov_state, "to_dict", None)):
+            gov_dict = gov_state.to_dict()
+            if isinstance(gov_dict, dict):
+                snap["governor"] = gov_dict
+        return snap
     except Exception:
         return None
 

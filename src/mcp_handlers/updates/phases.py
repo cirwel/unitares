@@ -1973,6 +1973,19 @@ def _reconcile_canonical_prediction_on_monitor(
     monitor._last_prediction_id = canonical_pid
 
 
+def _evict_stale_pause_metadata_cache(ctx: UpdateContext, agent_id: str) -> None:
+    """Evict cached metadata after an interrupted atomic pause commit so next check-in re-reads PG."""
+    try:
+        cache = getattr(getattr(ctx, "mcp_server", None), "agent_metadata", None)
+        if isinstance(cache, dict):
+            cache.pop(agent_id, None)
+        from src.agent_metadata_model import agent_metadata as _global_meta
+        if isinstance(_global_meta, dict):
+            _global_meta.pop(agent_id, None)
+    except Exception:
+        pass
+
+
 def _supports_atomic_checkpoint_commit(db: Any) -> bool:
     """True when the active DB backend genuinely implements atomic checkpoint commit."""
     if db is None:
@@ -2068,6 +2081,11 @@ async def _atomic_commit_checkpoint_assessment(
         if base_monitor is not None:
             base_monitor._needs_db_reconcile = True
         mark_agent_needs_db_reconcile(agent_id)
+        if pause_effect is not None:
+            # Atomic commit may have paused the identity in PostgreSQL before
+            # cancellation interrupted the acknowledgement; evict the cached
+            # metadata entry so the next check-in re-hydrates durable status.
+            _evict_stale_pause_metadata_cache(ctx, agent_id)
         raise
     except Exception as exc:
         if _is_transient_db_error(exc):
@@ -2076,6 +2094,8 @@ async def _atomic_commit_checkpoint_assessment(
             if base_monitor is not None:
                 base_monitor._needs_db_reconcile = True
             mark_agent_needs_db_reconcile(agent_id)
+            if pause_effect is not None:
+                _evict_stale_pause_metadata_cache(ctx, agent_id)
             logger.warning(
                 "Atomic checkpoint assessment commit interrupted by transient DB error for %s: %s",
                 agent_id,
@@ -2114,6 +2134,25 @@ async def _atomic_commit_checkpoint_assessment(
         monitor._last_committed_checkpoint_id = str(checkpoint_id)
     if isinstance(staged_slot, dict):
         staged_slot["precommitted_effects"] = commit_res
+    # Synchronously mirror any durably committed pause onto in-memory metadata
+    # right here (zero awaits before cache sync) so a subsequent cancel before
+    # commit_auto_save cannot leave cached meta.status='active' after PG paused.
+    pre_pause = commit_res.get("pause_result")
+    if isinstance(pre_pause, dict) and ctx.meta is not None:
+        _pause_tok = None
+        if pre_pause.get("applied"):
+            _pause_tok = pre_pause.get("pause_token") or (
+                pause_effect.get("pause_token") if isinstance(pause_effect, dict) else None
+            )
+        elif (
+            pre_pause.get("reason") == "already_paused_different_generation"
+            and isinstance(pre_pause.get("current_pause_token"), str)
+            and pre_pause["current_pause_token"].strip()
+        ):
+            _pause_tok = pre_pause["current_pause_token"]
+        if _pause_tok:
+            ctx.meta.status = "paused"
+            ctx.meta.paused_at = _pause_tok
     ctx.checkpoint_assessment_status = "completed"
     canonical_pid = commit_res.get("prediction_id")
     if canonical_pid and canonical_pid != minted_pid:

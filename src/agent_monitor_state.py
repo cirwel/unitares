@@ -643,8 +643,8 @@ def _apply_db_state_history(
     except Exception:
         logger.debug("Behavioral baseline restore during hydrate skipped", exc_info=True)
 
-    # Restore committed ODE controller parameters (eta1, C1, pi_integral) so
-    # post-crash reconciliation continues the exact committed parameter trajectory.
+    # Restore committed ODE controller + adaptive governor state so post-crash
+    # reconciliation continues the exact committed parameter trajectory.
     ctrl_blob = latest_sj.get("ode_controller") if isinstance(latest_sj, dict) else None
     if isinstance(ctrl_blob, dict):
         theta = getattr(monitor.state, "unitaires_theta", None)
@@ -658,6 +658,14 @@ def _apply_db_state_history(
         raw_pi = ctrl_blob.get("pi_integral")
         if isinstance(raw_pi, (int, float)) and not isinstance(raw_pi, bool) and math.isfinite(float(raw_pi)):
             monitor.state.pi_integral = float(raw_pi)
+        gov_blob = ctrl_blob.get("governor")
+        gov = getattr(monitor, "adaptive_governor", None)
+        if isinstance(gov_blob, dict) and gov is not None:
+            try:
+                from governance_core.adaptive_governor import GovernorState
+                gov.state = GovernorState.from_dict(gov_blob)
+            except Exception:
+                logger.debug("AdaptiveGovernor state restore during DB reconcile skipped", exc_info=True)
 
     _restore_stated_confidence(monitor, latest_sj)
     return used_exact_ode

@@ -301,15 +301,24 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
         # If durable state + delivery completion already committed before a
         # late response-formatting error, preserve 'completed' rather than
         # attempting to overwrite it with 'failed'.
+        marked_failed = True
         if (
             getattr(ctx, "checkpoint_assessment_status", None) != "completed"
             and not getattr(getattr(ctx, "state_persistence", None), "confirmed", False)
         ):
-            await finish_checkpoint_assessment(ctx, failed=True)
+            marked_failed = await finish_checkpoint_assessment(ctx, failed=True)
         logger.exception("Assessment failed after checkpoint acceptance")
+        failure_msg = (
+            "Checkpoint accepted, but assessment did not complete. Effects may be partial; retrying the same key returns the receipt without repeating assessment."
+            if marked_failed
+            else (
+                "Checkpoint accepted, but assessment failed and marking delivery failed could not be confirmed. "
+                "If the delivery remained started, retrying the same key after lease expiry may reclaim or reconcile it."
+            )
+        )
         boundary_result = checkpoint_boundary_response(
             ctx, code="CHECKPOINT_ASSESSMENT_FAILED",
-            message="Checkpoint accepted, but assessment did not complete. Effects may be partial; retrying the same key returns the receipt without repeating assessment.",
+            message=failure_msg,
         )
         try:
             from src.checkin_experiment import record_workflow_checkin_observation
