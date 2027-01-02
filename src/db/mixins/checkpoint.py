@@ -97,6 +97,7 @@ class CheckpointMixin:
         self, *, agent_id: str, identity_id: int, idempotency_key: str | None,
         request_payload: bytes | str, report_excerpt: str | None,
         provenance: CheckpointProvenance, attempt_id: str,
+        initial_assessor: str | None = None,
     ) -> CheckpointReceipt:
         """Commit one neutral occurrence, its order, and its event atomically.
 
@@ -113,6 +114,7 @@ class CheckpointMixin:
         attempt_uuid = uuid.UUID(attempt_id)
         excerpt = make_report_excerpt(report_excerpt)
         retry_safe = idempotency_key is not None
+        assessor_name = checked_assessor(initial_assessor) if initial_assessor is not None else None
         async with self.acquire() as conn:
             async with conn.transaction():
                 await self.verify_checkpoint_identity_scope(conn, agent_id, identity_id)
@@ -173,6 +175,15 @@ class CheckpointMixin:
                         "UPDATE core.checkpoint_streams SET last_seq = $2, last_checkpoint_id = $3 "
                         "WHERE identity_id = $1", identity_id, row["seq"], row["checkpoint_id"],
                     )
+                    if assessor_name is not None:
+                        await conn.execute(
+                            "INSERT INTO assessment.checkpoint_deliveries "
+                            "(checkpoint_id, assessor, status, attempt_generation) "
+                            "VALUES ($1, $2, 'pending', 1) "
+                            "ON CONFLICT (checkpoint_id, assessor) DO NOTHING",
+                            row["checkpoint_id"],
+                            assessor_name,
+                        )
                     result = checkpoint_receipt(row, replayed=False, retry_safe=retry_safe)
             return result
 
@@ -531,7 +542,9 @@ class CheckpointMixin:
             raise RuntimeError("commit_checkpoint_assessment requires StateMixin.insert_agent_state_in_tx")
 
         async with self.acquire() as conn:
-            async with conn.transaction():
+            tx = conn.transaction()
+            await tx.start()
+            try:
                 delivery = await conn.fetchrow(
                     """
                     SELECT status, claim_token, attempt_generation
@@ -543,6 +556,7 @@ class CheckpointMixin:
                     assessor,
                 )
                 if delivery is None:
+                    await tx.rollback()
                     return {"committed": False, "fenced": True, "state_id": None, "prediction_id": None}
                 token_matches = delivery["claim_token"] is not None and str(delivery["claim_token"]) == str(token)
                 gen_matches = int(delivery["attempt_generation"]) == expected_generation
@@ -563,6 +577,7 @@ class CheckpointMixin:
                             str(prediction["agent_id"]),
                             checkpoint,
                         )
+                    await tx.commit()
                     return {
                         "committed": True,
                         "fenced": False,
@@ -570,6 +585,7 @@ class CheckpointMixin:
                         "prediction_id": str(existing_pid) if existing_pid else None,
                     }
                 if not (token_matches and gen_matches and delivery["status"] == "started"):
+                    await tx.rollback()
                     return {"committed": False, "fenced": True, "state_id": None, "prediction_id": None}
 
                 # Acquire lifecycle locks (core.agents -> core.identities) BEFORE
@@ -721,7 +737,9 @@ class CheckpointMixin:
                     expected_generation,
                 )
                 if updated is None:
+                    await tx.rollback()
                     return {"committed": False, "fenced": True, "state_id": None, "prediction_id": None}
+                await tx.commit()
                 return {
                     "committed": True,
                     "fenced": False,
@@ -730,6 +748,12 @@ class CheckpointMixin:
                     "pause_result": pause_result,
                     "total_updates": total_updates,
                 }
+            except BaseException:
+                try:
+                    await tx.rollback()
+                except Exception:
+                    pass
+                raise
 
     async def finish_checkpoint_assessment(
         self,

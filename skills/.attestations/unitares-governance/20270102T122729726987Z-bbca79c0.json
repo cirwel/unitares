@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2027-01-02T12:14:53Z",
+  "verified_at": "2027-01-02T12:27:29Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-4 Codex+Grok+CI fixes",
+  "verifier": "gemini-4-neon-xhigh: re-verified dialectic-reasoning, governance-fundamentals, governance-lifecycle, and unitares-governance after round-5 Codex+Grok fixes",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "3eb1181e38ae3d10",
     "unitares/skills/dialectic-reasoning/SKILL.md": "08c619fbb54c39f4",
@@ -28,19 +28,5 @@
     "unitares/src/schema_brief.py": "401bbce563c30439",
     "unitares/src/tool_modes.py": "95954e1e27f2193a"
   },
-  "skill_digest": "2ea150c113cd2b3b",
-  "superseded_digests": {
-    "unitares/skills/governance-lifecycle/SKILL.md": [
-      "d94ca0742766e59a"
-    ],
-    "unitares/src/agent_loop_detection.py": [
-      "62e5dac787ce1608"
-    ],
-    "unitares/src/eisv/adapter.py": [
-      "8fb7c3a47b9271fa"
-    ],
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": [
-      "72013d8900b14ebf"
-    ]
-  }
+  "skill_digest": "2ea150c113cd2b3b"
 }

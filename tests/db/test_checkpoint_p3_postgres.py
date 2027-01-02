@@ -114,13 +114,64 @@ async def test_migration_095_is_idempotent_and_enforces_partial_unique_indexes(p
     backend = _PGBackend()
     agent, identity_id = pg_identities[0]
 
-    # Re-apply migration 095 body twice inside a rollback-only transaction.
+    # Verify core.agent_state.checkpoint_id FK enforces ON DELETE SET NULL (confdeltype = 'n').
+    async with backend.acquire() as conn:
+        fk_deltype = await conn.fetchval(
+            """
+            SELECT confdeltype::text
+            FROM pg_constraint
+            WHERE conname = 'agent_state_checkpoint_id_fkey'
+              AND conrelid = 'core.agent_state'::regclass
+            """,
+        )
+    assert fk_deltype == "n"
+
+    # Re-apply migration 095 body twice inside a rollback-only transaction AND
+    # verify pre-095 duplicate tactical_predictions safe-detach (NULL checkpoint_id, 0 deletes)!
+    dup_cp = await _accept(backend, pg_identities[0], key="mig-095-dup-detach-key")
+    dup_cp_uuid = uuid.UUID(dup_cp.checkpoint_id)
     async with backend.acquire() as conn:
         tx = conn.transaction()
         await tx.start()
         try:
+            await conn.execute("DROP INDEX IF EXISTS core.uq_tactical_predictions_checkpoint_advertised")
+            await conn.execute("DROP INDEX IF EXISTS core.uq_tactical_predictions_checkpoint_evidence_row")
+            adv_keep = f"dup-adv-keep-{uuid.uuid4().hex[:8]}"
+            adv_drop = f"dup-adv-drop-{uuid.uuid4().hex[:8]}"
+            ev_keep = f"dup-ev-keep-{uuid.uuid4().hex[:8]}"
+            ev_drop = f"dup-ev-drop-{uuid.uuid4().hex[:8]}"
+            for pid, role, ev_idx, offset_s in (
+                (adv_keep, "advertised", None, 20),
+                (adv_drop, "advertised", None, 10),
+                (ev_keep, "evidence_row", 0, 20),
+                (ev_drop, "evidence_row", 0, 10),
+            ):
+                await conn.execute(
+                    """
+                    INSERT INTO core.tactical_predictions (
+                        prediction_id, agent_id, checkpoint_id, prediction_role,
+                        evidence_row_index, confidence, decision_action, created_at, expires_at
+                    )
+                    VALUES (
+                        $1, $2, $3, $4, $5, 0.8, 'proceed',
+                        now() - make_interval(secs => $6),
+                        now() + interval '1 hour'
+                    )
+                    """,
+                    pid, agent, dup_cp_uuid, role, ev_idx, float(offset_s),
+                )
             await conn.execute(body)
             await conn.execute(body)
+
+            rows = await conn.fetch(
+                "SELECT prediction_id, checkpoint_id FROM core.tactical_predictions "
+                "WHERE prediction_id = ANY($1::text[])",
+                [adv_keep, adv_drop, ev_keep, ev_drop],
+            )
+            by_pid = {r["prediction_id"]: r["checkpoint_id"] for r in rows}
+            assert len(by_pid) == 4  # Zero rows deleted!
+            assert by_pid[adv_keep] == dup_cp_uuid and by_pid[adv_drop] is None
+            assert by_pid[ev_keep] == dup_cp_uuid and by_pid[ev_drop] is None
         finally:
             await tx.rollback()
 
@@ -964,4 +1015,52 @@ async def test_postgres_pre095_legacy_delivery_never_reclaims_and_retires_after_
     assert await backend.get_checkpoint_assessment_status(
         checkpoint_id=legacy_cp.checkpoint_id, assessor="eisv-sync-v1",
     ) == "failed"
+
+    # 4) Codex Round-5 P1: accept_checkpoint(..., initial_assessor="eisv-sync-v1") atomically
+    #    seeds a 'pending' delivery in the same transaction (blocking seq+1 even if process dies
+    #    before claim_checkpoint_assessment), while initial_assessor=None creates zero delivery rows.
+    agent2, identity_id_2 = pg_identities[1]
+    no_assessor_cp = await backend.accept_checkpoint(
+        agent_id=agent2,
+        identity_id=identity_id_2,
+        idempotency_key="k-no-assessor-0",
+        request_payload=b'{"step":"no-assessor"}',
+        report_excerpt="no assessor",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    assert await backend.get_checkpoint_delivery(
+        checkpoint_id=no_assessor_cp.checkpoint_id, assessor="eisv-sync-v1",
+    ) is None
+
+    seeded_cp = await backend.accept_checkpoint(
+        agent_id=agent2,
+        identity_id=identity_id_2,
+        idempotency_key="k-atomic-pending-1",
+        request_payload=b'{"step":"atomic-pending-1"}',
+        report_excerpt="atomic pending 1",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+        initial_assessor="eisv-sync-v1",
+    )
+    seeded_delivery = await backend.get_checkpoint_delivery(
+        checkpoint_id=seeded_cp.checkpoint_id, assessor="eisv-sync-v1",
+    )
+    assert seeded_delivery is not None and seeded_delivery["status"] == "pending"
+
+    later_cp = await backend.accept_checkpoint(
+        agent_id=agent2,
+        identity_id=identity_id_2,
+        idempotency_key="k-atomic-pending-2",
+        request_payload=b'{"step":"atomic-pending-2"}',
+        report_excerpt="atomic pending 2",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+        initial_assessor="eisv-sync-v1",
+    )
+    blocked_later = await backend.claim_checkpoint_assessment(
+        checkpoint_id=later_cp.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert blocked_later.claimed is False
+    assert blocked_later.blocked_by_predecessor_seq == seeded_cp.seq
 

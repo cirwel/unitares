@@ -202,7 +202,7 @@ def claim_confidence_source(confidence_metadata, agent_state, *, simulation: boo
     return "reported"
 
 
-def _emit_or_stage_audit(monitor, callback) -> None:
+def emit_or_stage_audit(monitor, callback) -> None:
     """Execute an audit/shadow side effect immediately, or queue on a staged clone."""
     if getattr(monitor, "_staged_update", False) is True:
         pending = getattr(monitor, "_pending_staged_audit_callbacks", None)
@@ -1218,11 +1218,10 @@ class UNITARESMonitor:
 
     def _emit_or_stage_audit(self, callback) -> None:
         """Execute an audit/shadow side effect immediately, or queue until staged DB commit."""
-        _emit_or_stage_audit(self, callback)
+        emit_or_stage_audit(self, callback)
 
-    def publish_staged_update(self, *, suppress_calibration: bool = False) -> None:
-        """Promote a staged clone's deferred process-level mutations after DB commit."""
-        self._staged_update = False
+    def _reattach_staged_redis_handles(self) -> None:
+        """Restore live Redis handles detached by clone_for_staged_update()."""
         redis_handles = getattr(self, "_staged_redis_handles", None)
         self._staged_redis_handles = None
         if isinstance(redis_handles, tuple) and len(redis_handles) == 2:
@@ -1231,6 +1230,11 @@ class UNITARESMonitor:
                 self.continuity_layer.redis = cont_redis
             if getattr(self, "restorative_monitor", None) is not None and rest_redis is not None:
                 self.restorative_monitor.redis = rest_redis
+
+    def publish_staged_update(self, *, suppress_calibration: bool = False) -> None:
+        """Promote a staged clone's deferred process-level mutations after DB commit."""
+        self._staged_update = False
+        self._reattach_staged_redis_handles()
         staged_baseline = getattr(self, "_staged_baseline", None)
         if staged_baseline is not None:
             try:
@@ -2415,7 +2419,7 @@ class UNITARESMonitor:
                 original_action='pause',
                 original_sub_action=decision.get('sub_action'),
             )
-            _emit_or_stage_audit(
+            emit_or_stage_audit(
                 self,
                 lambda _kw=_gap_supp_kwargs: audit_logger.log_attest_gap_suppressed(**_kw),
             )
@@ -2515,7 +2519,7 @@ class UNITARESMonitor:
                 coherence=self.state.coherence,
                 void=self.state.V,
             )
-            _emit_or_stage_audit(
+            emit_or_stage_audit(
                 self,
                 lambda _kw=_warmup_supp_kwargs: audit_logger.log_warmup_structural_suppressed(**_kw),
             )

@@ -197,7 +197,7 @@ async def accept_before_assessment(ctx) -> None:
     """Called by the authenticated service after its existing admission gates."""
     from src.db import get_db
 
-    await _accept_checkpoint(ctx, allow_reclaim_check=True)
+    await _accept_checkpoint(ctx, allow_reclaim_check=True, initial_assessor=ASSESSOR)
     db = get_db()
     receipt = ctx.checkpoint_receipt
 
@@ -361,7 +361,25 @@ async def accept_checkpoint_only(ctx) -> None:
     await _accept_checkpoint(ctx)
 
 
-async def _accept_checkpoint(ctx, *, allow_reclaim_check: bool = False) -> None:
+def _accepts_initial_assessor(fn: Any) -> bool:
+    """True when db.accept_checkpoint (or a mock side_effect) supports initial_assessor."""
+    import inspect
+
+    side_effect = getattr(fn, "side_effect", None)
+    target = side_effect if callable(side_effect) else fn
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "initial_assessor" or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
+
+
+async def _accept_checkpoint(
+    ctx, *, allow_reclaim_check: bool = False, initial_assessor: str | None = None,
+) -> None:
     """Commit the neutral checkpoint after admission; stop on replay or refusal."""
     from src.db import get_db
     from src.db.mixins.identity import CheckpointIdentityRefused
@@ -371,7 +389,7 @@ async def _accept_checkpoint(ctx, *, allow_reclaim_check: bool = False) -> None:
         identity = await db.get_identity(ctx.agent_id)
         if identity is None:
             raise CheckpointBoundaryStop("CHECKPOINT_REFUSED", "No durable identity exists for this check-in.")
-        ctx.checkpoint_receipt = await db.accept_checkpoint(
+        accept_kwargs: dict[str, Any] = dict(
             agent_id=ctx.agent_id,
             identity_id=identity.identity_id,
             idempotency_key=ctx.checkpoint_key,
@@ -384,6 +402,9 @@ async def _accept_checkpoint(ctx, *, allow_reclaim_check: bool = False) -> None:
             ),
             attempt_id=ctx.checkpoint_attempt_id,
         )
+        if initial_assessor is not None and _accepts_initial_assessor(db.accept_checkpoint):
+            accept_kwargs["initial_assessor"] = initial_assessor
+        ctx.checkpoint_receipt = await db.accept_checkpoint(**accept_kwargs)
     except CheckpointConflict as exc:
         raise CheckpointBoundaryStop(
             "CHECKPOINT_KEY_CONFLICT",

@@ -82,7 +82,10 @@ class _P3InMemoryDB:
         self.outcome_events.append(dict(kwargs))
         return oid
 
-    async def accept_checkpoint(self, *, agent_id, identity_id, idempotency_key, request_payload, attempt_id, **_kw):
+    async def accept_checkpoint(
+        self, *, agent_id, identity_id, idempotency_key, request_payload, attempt_id,
+        initial_assessor=None, **_kw,
+    ):
         key = idempotency_key or str(uuid4())
         key_digest, digest = checkpoint_digests(b"s" * 32, key, request_payload)
         binding = (identity_id, key_digest)
@@ -103,6 +106,18 @@ class _P3InMemoryDB:
         )
         self.bindings[binding] = (digest, receipt)
         self.checkpoints.append(receipt)
+        if initial_assessor is not None:
+            self.deliveries.setdefault(
+                (receipt.checkpoint_id, initial_assessor),
+                {
+                    "status": "pending",
+                    "claim_token": None,
+                    "started_at": None,
+                    "finished_at": None,
+                    "attempt_generation": 1,
+                    "lease_expires_at": None,
+                },
+            )
         return receipt
 
     async def lookup_checkpoint(self, *, agent_id, identity_id, idempotency_key, request_payload):
@@ -1435,4 +1450,117 @@ async def test_grok_round4_failed_mark_delivery_warns_truthfully(
     assert res["error_code"] == "CHECKPOINT_ASSESSMENT_FAILED"
     assert "could not be confirmed" in res["error"]
     assert "lease expiry" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_codex_round5_accept_crash_before_claim_recovers_and_blocks_overtake(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Codex Round-5 P1: acceptance commits atomic 'pending' delivery; crash before claim_checkpoint_assessment recovers on keyed retry and blocks seq=2 overtake."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-accept-crash-{uuid4().hex[:6]}"
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id)
+
+    orig_claim = db.claim_checkpoint_assessment
+    fail_once = {"armed": True}
+
+    async def _crash_first_claim(**kw):
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise ConnectionError("process crashed right after accept_checkpoint committed")
+        return await orig_claim(**kw)
+
+    monkeypatch.setattr(db, "claim_checkpoint_assessment", _crash_first_claim)
+    first = await _submit(harness, key="k-accept-crash-1", text="Crash before claim.")
+    assert first["success"] is False
+    assert first["checkpoint"]["status"] == "accepted"
+    assert first["checkpoint"]["assessment"]["status"] == "unconfirmed"
+    cp1 = db.checkpoints[0].checkpoint_id
+    assert db.deliveries[(cp1, "eisv-sync-v1")]["status"] == "pending"
+
+    # A later seq=2 cannot overtake the pending seq=1!
+    seq2 = await _submit(harness, key="k-accept-crash-2", text="Later seq while seq=1 pending.")
+    assert seq2["success"] is False
+    assert seq2["error_code"] == "CHECKPOINT_PREDECESSOR_PENDING"
+
+    # Keyed retry of seq=1 claims the pending delivery and completes assessment cleanly!
+    recovered = await _submit(harness, key="k-accept-crash-1", text="Crash before claim.")
+    assert recovered["success"] is True
+    assert recovered["checkpoint"]["checkpoint_id"] == cp1
+    assert recovered["checkpoint"]["assessment"]["status"] == "completed"
+    assert db.deliveries[(cp1, "eisv-sync-v1")]["status"] == "completed"
+    assert len(db.all_states) == 1
+    assert harness.monitors[agent_id].state.update_count == 1
+
+
+@pytest.mark.asyncio
+async def test_codex_round5_reconcile_preserves_redis_handles_and_grounding_shadow_is_staged(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Codex Round-5 P2 + Grok Round-5 P2 #1:
+    1. reconcile_monitor_from_db reattaches configured continuity/restorative Redis handles.
+    2. run_grounding_stage stages log_grounding_shadow on a staged clone until publish_staged_update().
+    """
+    from src.agent_monitor_state import reconcile_monitor_from_db
+    from src.audit_log import audit_logger
+    from src.mcp_handlers.updates.enrichment_helpers import run_grounding_stage
+
+    db = _P3InMemoryDB()
+    agent_id = f"agent-redis-shadow-{uuid4().hex[:6]}"
+    db.all_states.append(AgentStateRecord(
+        state_id=301,
+        identity_id=db.identity_id,
+        agent_id=agent_id,
+        recorded_at=datetime.now(timezone.utc),
+        energy=0.68,
+        integrity=0.81,
+        entropy=0.22,
+        void=-0.03,
+        regime="EXPLORATION",
+        coherence=0.51,
+        epistemic_class="agent_report",
+        state_json={"E": 0.68, "verdict": "safe", "action": "proceed"},
+    ))
+
+    mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+    fake_cont_redis = object()
+    fake_rest_redis = object()
+    mon.continuity_layer = SimpleNamespace(redis=fake_cont_redis)
+    mon.restorative_monitor = SimpleNamespace(redis=fake_rest_redis)
+    monitors_dict = {agent_id: mon}
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    monkeypatch.setattr("src.agent_monitor_state.save_monitor_state_async", AsyncMock())
+
+    ok = await reconcile_monitor_from_db(agent_id, monitors_dict=monitors_dict)
+    assert ok is True
+    restored = monitors_dict[agent_id]
+    assert restored.continuity_layer.redis is fake_cont_redis
+    assert restored.restorative_monitor.redis is fake_rest_redis
+
+    # Grok P2 #1: grounding shadow audit stays staged until publish_staged_update().
+    shadow_spy = MagicMock()
+    monkeypatch.setattr(audit_logger, "log_grounding_shadow", shadow_spy)
+    clone = restored.clone_for_staged_update()
+
+    async def _fake_enrich(ctx):
+        ctx.result["metrics"].update({
+            "E": 0.69, "I": 0.80, "S": 0.21, "coherence": 0.52,
+            "e_source": "grounded", "i_source": "grounded",
+            "s_source": "grounded", "coherence_source": "grounded",
+        })
+
+    monkeypatch.setattr("config.governance_config.grounding_shadow_enabled", lambda: True)
+    monkeypatch.setattr("config.governance_config.grounding_apply_enabled", lambda: False)
+    monkeypatch.setattr("src.mcp_handlers.updates.enrichment_helpers.enrich_grounding", _fake_enrich)
+    ctx = UpdateContext(arguments={"complexity": 0.5})
+    ctx.agent_id = agent_id
+    ctx.monitor = clone
+    ctx.result = {"metrics": {"E": 0.68, "I": 0.81, "S": 0.22, "coherence": 0.51}}
+    await run_grounding_stage(ctx)
+    shadow_spy.assert_not_called()
+    assert len(clone._pending_staged_audit_callbacks) == 1
+
+    clone.publish_staged_update()
+    assert shadow_spy.call_count == 1
+
 

@@ -817,7 +817,7 @@ async def reconcile_monitor_from_db(
             reconciled = existing.clone_for_staged_update()
             reconciled._staged_update = False
             reconciled._staged_baseline = None
-            reconciled._staged_redis_handles = None
+            reconciled._reattach_staged_redis_handles()
             reconciled._pending_staged_audit_callbacks = []
         else:
             reconciled = UNITARESMonitor(agent_id, load_state=False)
