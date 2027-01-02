@@ -30,7 +30,8 @@ delivery artifact (draft PR; opt-outs `--direct` for docs/tests-only and
 
 For a new automatic branch, `ship.sh` uses
 `<client>/auto/<timestamp>-<slug>`. It recognizes the client through
-intervening shells. If the launcher is hidden or unknown, name the writing
+intervening shells and the autopilot closeout wrapper. If the launcher is
+hidden or unknown, name the writing
 client explicitly, for example `UNITARES_SHIP_AGENT=muse`. A conflicting
 override stops delivery. Inherited session variables such as `CLAUDECODE`
 cannot select a client. Keep an existing PR's branch intact.
@@ -873,8 +874,9 @@ opens a draft PR for every change:
   all worktree changes, branches if needed, commits, pushes, and opens a draft
   PR (runtime and detached-HEAD mint fresh branches; non-runtime on a named
   branch reuses it).
-- `./scripts/dev/ship.sh --plan "..."` / `--stage-all --plan`: preview route
-  without mutating the index.
+- `./scripts/dev/ship.sh --plan "..."` / `--stage-all --plan`: preview the route
+  and any new branch prefix without mutating the index. If the prefix is
+  unresolved, set `UNITARES_SHIP_AGENT` before shipping.
 - `--direct`: docs/tests-only opt-out knowingly skipping a PR. `--auto-merge`:
   opt-in only when explicitly operator-requested.
 - **Resume pushed docs/tests/tooling fix:**

@@ -112,9 +112,19 @@ def test_inherited_override_cannot_contradict_visible_client():
     with pytest.raises(ValueError, match="conflicts"):
         branch_prefix("muse", "claude")
     assert branch_prefix("muse", None) == "muse"
+    assert branch_prefix("muse", "") == "muse"
     assert branch_prefix(None, "muse") == "muse"
     assert branch_prefix("agy", "gemini") == "gemini"
     assert branch_prefix("cursor", "grok") == "grok"
+
+
+def test_only_the_closeout_caller_is_transparent():
+    from scripts.dev._ship_branch import visible_client
+
+    tree = {7: (6, "bash"), 6: (5, "Python3.14"), 5: (4, "muse"), 4: (1, "claude")}
+    assert visible_client(7, tree, "6") == "muse"
+    assert visible_client(7, tree, "5") is None
+    assert visible_client(7, tree) is None
 
 
 def test_hidden_client_never_inherits_parent_or_defaults_to_codex(ship_repo: Path, tmp_path: Path):
@@ -126,6 +136,10 @@ def test_hidden_client_never_inherits_parent_or_defaults_to_codex(ship_repo: Pat
     env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
            "CLAUDECODE": "1", "UNITARES_SECRETS_ENV": ""}
     env.pop("UNITARES_SHIP_AGENT", None)
+    plan = run([str(ship_repo / "scripts/dev/ship.sh"), "--stage-all", "--plan", "test"],
+               ship_repo, env=env)
+    assert "auto_branch_prefix=(unresolved)" in plan.stdout
+    assert "UNITARES_SHIP_AGENT" in plan.stderr
     for prefix in (None, "", "muse/other", "unlisted"):
         if prefix is not None:
             env["UNITARES_SHIP_AGENT"] = prefix
@@ -146,6 +160,8 @@ def test_explicit_muse_branch_in_nested_session(ship_repo: Path, tmp_path: Path)
     gh.chmod(0o755)
     env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "CLAUDECODE": "1",
            "UNITARES_SHIP_AGENT": "muse", "UNITARES_SECRETS_ENV": "", "SHIP_NO_REVIEW": "1"}
+    plan = run([str(ship_repo / "scripts/dev/ship.sh"), "--plan", "test"], ship_repo, env=env)
+    assert "auto_branch_prefix=muse" in plan.stdout
     run([str(ship_repo / "scripts/dev/ship.sh"), "test: nested session"], ship_repo, env=env)
     branch = run(["git", "branch", "--show-current"], ship_repo).stdout.strip()
     assert branch.startswith("muse/auto/")

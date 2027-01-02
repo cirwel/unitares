@@ -264,6 +264,16 @@ if [[ "$BRANCH" == "main" || "$BRANCH" == "master" ]]; then
     esac
 fi
 
+# Preview and execute use the same client lookup. A plan can still show the
+# route when the launcher is hidden, but must flag the missing prefix.
+if [[ "$FORCE_AUTO_BRANCH" == "1" ]]; then
+    if ! AGENT_PREFIX="$(python3 "$PROJECT_ROOT/scripts/dev/_ship_branch.py")"; then
+        [[ "$PLAN_ONLY" == "1" ]] || exit 2
+        AGENT_PREFIX="(unresolved)"
+    fi
+fi
+unset _UNITARES_SHIP_WRAPPER_PID
+
 if [[ "$PLAN_ONLY" == "1" ]]; then
     branch_label="${BRANCH:-"(detached)"}"
     echo "kind=$KIND"
@@ -272,14 +282,13 @@ if [[ "$PLAN_ONLY" == "1" ]]; then
     echo "mode=$MODE"
     echo "delivery=$DELIVERY"
     echo "force_auto_branch=$FORCE_AUTO_BRANCH"
+    if [[ "$FORCE_AUTO_BRANCH" == "1" ]]; then
+        echo "auto_branch_prefix=$AGENT_PREFIX"
+    fi
     echo "stage_all=$STAGE_ALL"
     exit 0
 fi
 
-# Resolve before changing the index, acquiring a lease or creating a branch.
-if [[ "$FORCE_AUTO_BRANCH" == "1" ]]; then
-    AGENT_PREFIX="$(python3 "$PROJECT_ROOT/scripts/dev/_ship_branch.py")"
-fi
 if [[ "$STAGE_ALL" == "1" ]]; then
     echo "[ship] staging all worktree changes"
     git add -A

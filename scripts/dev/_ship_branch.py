@@ -9,18 +9,21 @@ from pathlib import Path
 PREFIXES = Path(__file__).with_name("agent_branch_prefixes.txt").read_text().splitlines()
 
 
-def visible_client(pid: int, processes: dict[int, tuple[int, str]]) -> str | None:
-    """Walk through shells only. An unknown launcher may itself be the writer."""
+def visible_client(pid: int, processes: dict[int, tuple[int, str]], wrapper_pid: str = "") -> str | None:
+    """Skip shells and the calling closeout wrapper. Other launchers may be the writer."""
     seen = set()
     while pid > 1 and pid in processes and pid not in seen:
         seen.add(pid)
-        pid, name = processes[pid]
+        parent, name = processes[pid]
         if name.startswith("muse-bin-"):
             name = "muse"
         if name in PREFIXES:
             return name
-        if name not in {"bash", "sh", "zsh", "dash", "fish", "env"}:
+        if str(pid) == wrapper_pid and name.lower().startswith("python"):
+            wrapper_pid = ""
+        elif name not in {"bash", "sh", "zsh", "dash", "fish", "env"}:
             break
+        pid = parent
     return None
 
 
@@ -43,7 +46,7 @@ def processes() -> dict[int, tuple[int, str]]:
 
 
 def branch_prefix(client: str | None, override: str | None) -> str:
-    prefix = client if override is None else override
+    prefix = override or client
     if prefix not in PREFIXES:
         raise ValueError("Cannot select a client for the new branch. Set UNITARES_SHIP_AGENT "
                          "to the writing client's prefix (" + ", ".join(PREFIXES) + ").")
@@ -57,7 +60,8 @@ def branch_prefix(client: str | None, override: str | None) -> str:
 
 if __name__ == "__main__":
     try:
-        print(branch_prefix(visible_client(os.getppid(), processes()), os.environ.get("UNITARES_SHIP_AGENT")))
+        client = visible_client(os.getppid(), processes(), os.environ.get("_UNITARES_SHIP_WRAPPER_PID", ""))
+        print(branch_prefix(client, os.environ.get("UNITARES_SHIP_AGENT")))
     except ValueError as exc:
         print(f"[ship] {exc}", file=sys.stderr)
         sys.exit(2)
