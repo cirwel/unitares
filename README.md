@@ -93,7 +93,7 @@ Use one connection per client. [Find your client and setup instructions](docs/in
 | Any local MCP client | Set the [stdio command or local URL](#install). |
 | T3 Code | [Add one connection for the environment or project](docs/integration/T3_CODE.md). |
 | ChatGPT or another hosted client | Connect to a [reachable HTTPS endpoint](docs/integration/REMOTE_CONNECTORS.md). |
-| Your own agent or OpenAI-compatible client | [Python SDK & local workspace briefs](agents/sdk/README.md#pick-up-a-project-with-another-assistant) · [HTTP API or proxy](docs/integration/MCP_CLIENTS.md) |
+| Your own agent or OpenAI-compatible client | [Python SDK](agents/sdk/README.md) · [HTTP API or proxy](docs/integration/MCP_CLIENTS.md) (offline handoffs: [workspace briefs](agents/sdk/README.md#pick-up-a-project-with-another-assistant)) |
 
 **Optional automation.** [Edit hooks](docs/integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle) block a supported edit while another session holds a short lease. The local server offers leases by default, even without a `file_claim` tool. Plain MCP and shell edits skip the check, and edits go ahead if the lease service is unreachable.
 
