@@ -252,6 +252,19 @@ python3 scripts/dev/apply_migrations.py --db-url "$DB_POSTGRES_URL"
 python3 scripts/dev/apply_migrations.py --db-url "$DB_POSTGRES_URL" --apply --dialectic-writers-quiesced
 ```
 
+If upgrading a pre-cutover LaunchAgent or bare-metal install that used Redis for
+sessions, onboard pins, or OAuth state (including owner-local `deploy-mcp.sh`
+restarts), reconcile Redis into PostgreSQL while writers are still stopped
+before loading the plist or restarting (pass `--delete-migrated` only when
+retiring Redis rather than keeping `REDIS_URL` configured; add `--prefer-redis`
+if pre-cutover `SHADOW=1` rows diverge):
+
+```bash
+python3 scripts/migration/migrate_redis_to_postgres.py            # keeping Redis configured
+# or, when retiring Redis:
+python3 scripts/migration/migrate_redis_to_postgres.py --delete-migrated
+```
+
 Merge any `git diff "$PREV" "$TAG" -- scripts/ops/com.unitares.governance-mcp.plist`
 changes into your installed plist by hand — re-rendering from
 [§3.7](03-running-the-server.md#37-run-at-login-macos-launchagent) overwrites

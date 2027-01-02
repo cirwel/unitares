@@ -1070,13 +1070,19 @@ class NativeUpdater:
           ``scripts/migration/migrate_redis_to_postgres.py`` in no-delete
           reconciliation mode (honoring ``UNITARES_PREFER_REDIS_MIGRATION`` /
           ``UNITARES_PREFER_POSTGRES_MIGRATION``).
-        - When Redis is NOT configured and this update crossed migration 091:
-          records ``session_primary_mode = 'postgres_reconciled'`` so a future
-          Redis opt-in knows PostgreSQL was already primary.
+        - When Redis is NOT configured and schema is at or above migration 091:
+          idempotently ensures ``session_primary_mode = 'postgres_reconciled'``
+          is recorded (including when pending migration 091 is applied on a
+          database whose ``MAX(version)`` is already >= 92) so a future Redis
+          opt-in knows PostgreSQL was already primary.
         """
         runtime_env = getattr(self.brew, "runtime_env", None) or {}
-        apply_raw = str(runtime_env.get("UNITARES_SESSION_MIRROR_APPLY", "")).strip().lower()
-        apply_disabled = apply_raw in ("0", "false", "no", "off")
+        apply_disabled_fn = getattr(self.brew, "_session_mirror_apply_disabled", None)
+        if callable(apply_disabled_fn):
+            apply_disabled = bool(apply_disabled_fn())
+        else:
+            apply_raw = str(runtime_env.get("UNITARES_SESSION_MIRROR_APPLY", "")).strip().lower()
+            apply_disabled = apply_raw in ("0", "false", "no", "off")
         redis_configured = bool(getattr(self.brew, "redis_configured", False))
 
         if apply_disabled:
@@ -1157,14 +1163,13 @@ class NativeUpdater:
                 )
             return
 
-        schema_before = int(state.get("schema_before") or 0)
         schema_after = int(state.get("schema_after") or 0)
-        if schema_before < 91 <= schema_after:
+        if schema_after >= 91:
             self._run_runtime_state_sql(
                 "DO $$ BEGIN IF to_regclass('core.runtime_state') IS NOT NULL THEN "
                 "INSERT INTO core.runtime_state (key, value, updated_at) "
                 "VALUES ('session_primary_mode', 'postgres_reconciled', now()) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at; "
+                "ON CONFLICT (key) DO NOTHING; "
                 "END IF; END $$;"
             )
 

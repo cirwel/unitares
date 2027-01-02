@@ -765,11 +765,26 @@ def test_reconcile_redis_if_needed_runs_migration_skips_reconciled_and_handles_r
     updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
     assert any("DELETE FROM core.runtime_state" in s for s in sql_calls)
 
-    # 5. No Redis configured + crossing schema 91 -> seeds postgres_reconciled marker!
+    # 5. No Redis configured + schema >= 91 (both classic 90->91 and out-of-order
+    #    091 applied on a DB already at MAX(version)=95) -> seeds postgres_reconciled!
     sql_calls.clear()
     updater.brew.redis_configured = False
     updater.brew.runtime_env.pop("UNITARES_SESSION_MIRROR_APPLY", None)
     updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert any("INSERT INTO core.runtime_state" in s for s in sql_calls)
+
+    sql_calls.clear()
+    updater.reconcile_redis_if_needed({"schema_before": 95, "schema_after": 95})
+    assert any("INSERT INTO core.runtime_state" in s for s in sql_calls)
+
+    # 6. Round-53 Grok [P3] #5: when brew exposes _session_mirror_apply_disabled()
+    #    (as real Homebrew does), stray shell UNITARES_SESSION_MIRROR_APPLY=0 in
+    #    runtime_env cannot clear the marker or bypass reconciliation!
+    sql_calls.clear()
+    updater.brew.runtime_env["UNITARES_SESSION_MIRROR_APPLY"] = "0"
+    updater.brew._session_mirror_apply_disabled = lambda: False
+    updater.reconcile_redis_if_needed({"schema_before": 95, "schema_after": 95})
+    assert not any("DELETE FROM core.runtime_state" in s for s in sql_calls)
     assert any("INSERT INTO core.runtime_state" in s for s in sql_calls)
 
 

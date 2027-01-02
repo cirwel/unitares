@@ -1166,12 +1166,16 @@ class SessionCache:
                 if pg_delete_status == "deleted":
                     removed = True
 
-        # Best-effort remove from optional Redis cache (bounded by asyncio.wait_for)
+        # Best-effort remove from optional Redis cache (bounded by asyncio.wait_for);
+        # in APPLY=0 rollback mode Redis is authoritative, so track connection/delete
+        # failures and avoid reporting True from local fallback eviction alone.
+        redis_delete_failed = False
         try:
             redis = await asyncio.wait_for(get_redis(), timeout=_REDIS_OP_TIMEOUT)
         except Exception as e:
             logger.warning(f"Redis unbind connection failed ({type(e).__name__})")
             redis = None
+            redis_delete_failed = True
         if redis is not None:
             try:
                 key = f"{SESSION_PREFIX}{session_id}"
@@ -1180,6 +1184,9 @@ class SessionCache:
                     removed = True
             except Exception as e:
                 logger.warning(f"Redis unbind failed ({type(e).__name__})")
+                redis_delete_failed = True
+        elif not pg_primary and is_redis_enabled():
+            redis_delete_failed = True
 
         if pg_delete_task is not None:
             pg_delete_status = await asyncio.shield(pg_delete_task)
@@ -1191,6 +1198,13 @@ class SessionCache:
         # deleted a copy): PG still retains the binding and subsequent resolution
         # can resume it.
         if pg_primary and pg_delete_status == "error":
+            return False
+
+        # In Redis-primary rollback mode (APPLY=0), never report success when
+        # authoritative Redis deletion failed (or Redis is configured but
+        # unreachable), even if local fallback evicted a copy: Redis still
+        # retains the binding and subsequent get() can resume it.
+        if not pg_primary and redis_delete_failed:
             return False
 
         return removed

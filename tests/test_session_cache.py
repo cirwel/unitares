@@ -915,3 +915,22 @@ async def test_unbind_returns_false_in_pg_primary_mode_when_pg_delete_fails(
     with patch("src.db.get_db", return_value=fake_db):
         res_rollback = await cache.unbind(sid_rollback)
     assert res_rollback is True
+
+    # 4. Round-53 Grok [P2] #2: in APPLY=0 rollback mode, authoritative Redis
+    #    delete failure (or configured Redis unreachable) MUST return False even
+    #    when local fallback eviction succeeded.
+    class _FailingRedis:
+        async def delete(self, _key):
+            raise RuntimeError("redis down")
+
+    sid_redis_err = "sess-redis-fail-apply0"
+    bind_in_memory_fallback(sid_redis_err, "agent-A")
+    with patch("src.cache.session_cache.get_redis", AsyncMock(return_value=_FailingRedis())), \
+         patch("src.db.get_db", return_value=fake_db):
+        assert await cache.unbind(sid_redis_err) is False
+
+    sid_redis_none = "sess-redis-none-apply0"
+    bind_in_memory_fallback(sid_redis_none, "agent-A")
+    with patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)), \
+         patch("src.db.get_db", return_value=fake_db):
+        assert await cache.unbind(sid_redis_none) is False
