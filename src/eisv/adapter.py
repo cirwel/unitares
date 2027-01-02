@@ -86,6 +86,23 @@ async def assess_eisv(request: EisvRequest) -> EisvAssessment:
         monitor._needs_db_reconcile = False
     await hydrate_from_db_if_fresh(monitor, request.agent_id)
     if (
+        getattr(monitor, "_cold_start_confirmation_lineage_status", None) == "hydration_uncertain"
+        and isinstance(request.agent_state, dict)
+        and request.agent_state.get("_staged_publish_slot") is not None
+    ):
+        # Fail closed on a zero-count monitor when DB hydration failed transiently
+        # during a checkpoint-backed assessment: an earlier check-in may already
+        # have committed to PostgreSQL before the snapshot file was written.
+        from src.services.checkpoint_service import CheckpointAssessmentCommitError
+
+        monitor._needs_hydration = True
+        monitor._needs_db_reconcile = True
+        mark_agent_needs_db_reconcile(request.agent_id)
+        raise CheckpointAssessmentCommitError(
+            "Fresh monitor hydration could not read PostgreSQL; refusing to "
+            "advance from seed state while prior durable history is unknown."
+        )
+    if (
         getattr(monitor, "_needs_startup_db_sync", False) is True
         and getattr(monitor.state, "update_count", 0) > 0
     ):

@@ -1297,10 +1297,10 @@ async def test_codex_round3_cancelled_commit_and_failed_startup_sync_fail_closed
         assert orig_mon._needs_startup_db_sync is True
         assert orig_mon.state.update_count == 3
 
-        # 3. Pre-upgrade saturated 50-row snapshot (no _last_committed_state_id) where
+        # 3. Pre-upgrade saturated history-window snapshot (no _last_committed_state_id) where
         # count_agent_states fails MUST fail closed instead of treating snapshot as fresh!
         db2 = _P3InMemoryDB()
-        for idx in range(50):
+        for idx in range(100):
             db2.all_states.append(AgentStateRecord(
                 state_id=idx + 1,
                 identity_id=db2.identity_id,
@@ -1317,7 +1317,7 @@ async def test_codex_round3_cancelled_commit_and_failed_startup_sync_fail_closed
             ))
         db2.count_agent_states = AsyncMock(side_effect=TimeoutError("count timed out"))
         pre_upgrade_mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
-        pre_upgrade_mon.state.update_count = 75
+        pre_upgrade_mon.state.update_count = 120
         pre_upgrade_mon._last_committed_state_id = None
         pre_upgrade_mon._needs_startup_db_sync = True
         monkeypatch.setattr("src.db.get_db", lambda: db2)
@@ -1562,5 +1562,115 @@ async def test_codex_round5_reconcile_preserves_redis_handles_and_grounding_shad
 
     clone.publish_staged_update()
     assert shadow_spy.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_codex_round6_history_window_100_instrument_track_and_zero_count_hydration_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Codex Round-6 P1 #1, P1 #2, P2 #3:
+    1. reconcile_monitor_from_db preserves the full 100-sample V_history window used by
+       calculate_void_frequency() (both on cold rebuild AND incremental delta append).
+    2. reconcile_monitor_from_db restores state_json.eisv_instrument track so the next
+       check-in stamps updates_since_change monotonically instead of repeating the prior count.
+    3. A zero-count monitor whose hydrate_from_db_if_fresh fails transiently against PG
+       during a checkpoint-backed assessment fails closed (CHECKPOINT_ASSESSMENT_UNCONFIRMED)
+       instead of stepping from seed state.
+    """
+    from src.agent_monitor_state import (
+        clear_agent_needs_db_reconcile,
+        reconcile_monitor_from_db,
+    )
+    from src.eisv_instrument import TRACK_ATTR, advance as advance_instrument, stamp as stamp_instrument
+    from src.monitor_void import calculate_void_frequency
+
+    db = _P3InMemoryDB()
+    agent_id = f"agent-r6-window-{uuid4().hex[:6]}"
+    base_ts = datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)
+    # 50 older high-void samples (V=0.9) followed by 50 zero-void samples (V=0.0):
+    for i in range(100):
+        v_val = 0.9 if i < 50 else 0.0
+        db.all_states.append(AgentStateRecord(
+            state_id=1000 + i,
+            identity_id=db.identity_id,
+            agent_id=agent_id,
+            recorded_at=base_ts + timedelta(seconds=i),
+            energy=0.7,
+            integrity=0.8,
+            entropy=0.2,
+            void=v_val,
+            regime="EXPLORATION",
+            coherence=0.5,
+            epistemic_class="agent_report",
+            state_json={
+                "E": 0.7,
+                "verdict": "safe",
+                "action": "proceed",
+                "eisv_telemetry": {
+                    "measurement": {
+                        "ode": {"source": "ode_diagnostic", "values": {"E": 0.7, "I": 0.8, "S": 0.2, "V": v_val}},
+                    },
+                },
+                "eisv_instrument": {
+                    "id": "era-test:0123456789abcdef",
+                    "updates_since_change": i + 1,
+                    "carried_from": None,
+                },
+            },
+        ))
+
+    # 1 & 2: Established monitor at state_id=1098 reconciles committed state_id=1099:
+    mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+    mon.state.update_count = 99
+    mon._last_committed_state_id = 1098
+    mon.state.E_history = [0.7] * 99
+    mon.state.I_history = [0.8] * 99
+    mon.state.S_history = [0.2] * 99
+    mon.state.V_history = [0.9] * 50 + [0.0] * 49
+    mon.state.coherence_history = [0.5] * 99
+    mon.state.regime_history = ["EXPLORATION"] * 99
+    setattr(mon, TRACK_ATTR, {"id": "era-test:0123456789abcdef", "updates": 99, "carried_from": None})
+    monitors_dict = {agent_id: mon}
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    monkeypatch.setattr("src.agent_monitor_state.save_monitor_state_async", AsyncMock())
+
+    ok = await reconcile_monitor_from_db(agent_id, monitors_dict=monitors_dict)
+    assert ok is True
+    rec = monitors_dict[agent_id]
+    assert len(rec.state.V_history) == 100
+    assert rec.state.V_history[:50] == [pytest.approx(0.9)] * 50
+    assert rec.state.V_history[50:] == [pytest.approx(0.0)] * 50
+    assert calculate_void_frequency(rec.state) > 0.0
+    # Restored eisv_instrument track is at 100 (NOT stale 99)!
+    assert getattr(rec, TRACK_ATTR)["updates"] == 100
+    assert stamp_instrument(rec)["updates_since_change"] == 100
+
+    # Cold rebuild (no existing monitor) ALSO recovers all 100 samples!
+    cold_monitors: dict[str, UNITARESMonitor] = {}
+    ok_cold = await reconcile_monitor_from_db(agent_id, monitors_dict=cold_monitors)
+    assert ok_cold is True
+    assert len(cold_monitors[agent_id].state.V_history) == 100
+    assert cold_monitors[agent_id].state.V_history[:50] == [pytest.approx(0.9)] * 50
+
+    # 3: Zero-count monitor whose DB hydration fails transiently during checkpoint assessment fails closed!
+    real_hydrate = agent_monitor_state.hydrate_from_db_if_fresh
+    agent_zero = f"agent-zero-hydrate-{uuid4().hex[:6]}"
+    db_zero = _P3InMemoryDB()
+    zero_mon = UNITARESMonitor(agent_id=agent_zero, load_state=False)
+    assert zero_mon.state.update_count == 0
+    harness = _build_real_monitor_harness(monkeypatch, db_zero, agent_id=agent_zero, monitor=zero_mon)
+    monkeypatch.setattr(agent_monitor_state, "hydrate_from_db_if_fresh", real_hydrate)
+    monkeypatch.setattr(
+        db_zero, "get_agent_state_history", AsyncMock(side_effect=ConnectionError("PG read failed")),
+    )
+    try:
+        res = await _submit(harness, key="k-zero-hydrate-fail", text="Must fail closed on hydrate error.")
+        assert res["success"] is False
+        assert res["error_code"] == "CHECKPOINT_ASSESSMENT_UNCONFIRMED"
+        assert zero_mon.state.update_count == 0
+        assert zero_mon._needs_db_reconcile is True
+    finally:
+        clear_agent_needs_db_reconcile(agent_zero)
+
 
 

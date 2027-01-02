@@ -592,13 +592,56 @@ def _apply_db_state_history(
     monitor.state.coherence = float(latest.coherence)
     monitor.state.regime = str(latest.regime)
 
-    # Rolling histories (capped at what we fetched; monitor trims itself on next update)
-    monitor.state.E_history = [ax[0] for ax in ode_rows]
-    monitor.state.I_history = [ax[1] for ax in ode_rows]
-    monitor.state.S_history = [ax[2] for ax in ode_rows]
-    monitor.state.V_history = [ax[3] for ax in ode_rows]
-    monitor.state.coherence_history = [float(r.coherence) for r in chrono]
-    monitor.state.regime_history = [str(r.regime) for r in chrono]
+    # Rolling histories: when an established monitor has intact history up to
+    # prior_last_committed_state_id and the fetched rows bridge that watermark,
+    # append only the new delta rows (trimmed to HISTORY_WINDOW) so older
+    # samples beyond the DB fetch limit are never truncated; otherwise rebuild
+    # from the fetched chronological window (covering VOID_ADAPTIVE_WINDOW=100).
+    from config.governance_config import config as _gov_cfg
+    _hist_cap = max(100, int(getattr(_gov_cfg, "HISTORY_WINDOW", 1000)))
+    from src.agent_storage import extract_actions_verdicts
+    actions, verdicts = extract_actions_verdicts(chrono)
+
+    _anchor_idx: int | None = None
+    if (
+        prior_last_committed_state_id is not None
+        and isinstance(prior_last_committed_state_id, int)
+        and not isinstance(prior_last_committed_state_id, bool)
+        and len(getattr(monitor.state, "V_history", []) or []) > 0
+    ):
+        for _idx, _row in enumerate(chrono):
+            _rid = getattr(_row, "state_id", None)
+            if isinstance(_rid, int) and not isinstance(_rid, bool) and _rid == prior_last_committed_state_id:
+                _anchor_idx = _idx
+                break
+
+    if _anchor_idx is not None:
+        _delta_start = _anchor_idx + 1
+        if _delta_start < len(chrono):
+            _delta_rows = chrono[_delta_start:]
+            _delta_ode = ode_rows[_delta_start:]
+            _delta_act, _delta_verd = extract_actions_verdicts(_delta_rows)
+            monitor.state.E_history = (list(monitor.state.E_history) + [ax[0] for ax in _delta_ode])[-_hist_cap:]
+            monitor.state.I_history = (list(monitor.state.I_history) + [ax[1] for ax in _delta_ode])[-_hist_cap:]
+            monitor.state.S_history = (list(monitor.state.S_history) + [ax[2] for ax in _delta_ode])[-_hist_cap:]
+            monitor.state.V_history = (list(monitor.state.V_history) + [ax[3] for ax in _delta_ode])[-_hist_cap:]
+            monitor.state.coherence_history = (
+                list(monitor.state.coherence_history) + [float(r.coherence) for r in _delta_rows]
+            )[-_hist_cap:]
+            monitor.state.regime_history = (
+                list(monitor.state.regime_history) + [str(r.regime) for r in _delta_rows]
+            )[-_hist_cap:]
+            monitor.state.decision_history = (list(monitor.state.decision_history) + _delta_act)[-_hist_cap:]
+            monitor.state.verdict_history = (list(monitor.state.verdict_history) + _delta_verd)[-_hist_cap:]
+    else:
+        monitor.state.E_history = [ax[0] for ax in ode_rows][-_hist_cap:]
+        monitor.state.I_history = [ax[1] for ax in ode_rows][-_hist_cap:]
+        monitor.state.S_history = [ax[2] for ax in ode_rows][-_hist_cap:]
+        monitor.state.V_history = [ax[3] for ax in ode_rows][-_hist_cap:]
+        monitor.state.coherence_history = [float(r.coherence) for r in chrono][-_hist_cap:]
+        monitor.state.regime_history = [str(r.regime) for r in chrono][-_hist_cap:]
+        monitor.state.decision_history = actions[-_hist_cap:]
+        monitor.state.verdict_history = verdicts[-_hist_cap:]
 
     # Advance monitor.last_update to the recovered row's timestamp in the same
     # naive-local clock domain that GovernanceMonitor.process_update reads via
@@ -609,11 +652,6 @@ def _apply_db_state_history(
         if rec_at.tzinfo is not None:
             rec_at = rec_at.astimezone().replace(tzinfo=None)
         monitor.last_update = rec_at
-
-    from src.agent_storage import extract_actions_verdicts
-    actions, verdicts = extract_actions_verdicts(chrono)
-    monitor.state.decision_history = actions
-    monitor.state.verdict_history = verdicts
 
     # Derive update_count from exact DB truth without ever rewinding past the
     # 50-row history window OR inventing +1 when a rolled-back commit added 0 rows.
@@ -667,8 +705,31 @@ def _apply_db_state_history(
             except Exception:
                 logger.debug("AdaptiveGovernor state restore during DB reconcile skipped", exc_info=True)
 
+    # Restore committed EISV instrument track (era/config_hash + updates_since_change)
+    # so reconciling a committed assessment advances updates_since_change monotonically
+    # rather than re-stamping the previous count on the next check-in.
+    inst_blob = latest_sj.get("eisv_instrument") if isinstance(latest_sj, dict) else None
+    if (
+        isinstance(inst_blob, dict)
+        and isinstance(inst_blob.get("id"), str)
+        and isinstance(inst_blob.get("updates_since_change"), int)
+        and not isinstance(inst_blob.get("updates_since_change"), bool)
+    ):
+        from src.eisv_instrument import restore_track
+        restore_track(
+            monitor,
+            {
+                "id": inst_blob["id"],
+                "updates": inst_blob["updates_since_change"],
+                "carried_from": inst_blob.get("carried_from"),
+            },
+        )
+
     _restore_stated_confidence(monitor, latest_sj)
     return used_exact_ode
+
+
+_DB_RECONCILE_HISTORY_LIMIT = 100
 
 
 async def reconcile_monitor_from_db(
@@ -716,7 +777,7 @@ async def reconcile_monitor_from_db(
             return True
         rows = await db.get_agent_state_history(
             identity_id=identity.identity_id,
-            limit=50,
+            limit=_DB_RECONCILE_HISTORY_LIMIT,
             exclude_synthetic=True,
         )
         if not rows:
@@ -799,10 +860,10 @@ async def reconcile_monitor_from_db(
                             return False
                 if not is_stale:
                     # For a pre-upgrade snapshot (no last_committed_state_id)
-                    # whose 50-row history window is saturated and count_agent_states
+                    # whose history fetch window is saturated and count_agent_states
                     # failed, we CANNOT prove the snapshot is fresh; fail closed
                     # rather than clearing _needs_startup_db_sync.
-                    if prior_sid is None and len(rows) >= 50 and count_failed:
+                    if prior_sid is None and len(rows) >= _DB_RECONCILE_HISTORY_LIMIT and count_failed:
                         if fail_closed_on_error:
                             raise CheckpointAssessmentCommitError(
                                 "Startup monitor freshness check could not verify row count "
@@ -942,6 +1003,8 @@ async def hydrate_from_db_if_fresh(monitor: UNITARESMonitor, agent_id: str) -> b
         db = get_db()
         identity = await db.get_identity(agent_id)
         if identity is None:
+            if getattr(monitor, "_cold_start_confirmation_lineage_status", None) == "hydration_uncertain":
+                monitor._cold_start_confirmation_lineage_status = None
             return False
         # Most-recent-first; we'll reverse for chronological history arrays.
         #
@@ -954,12 +1017,17 @@ async def hydrate_from_db_if_fresh(monitor: UNITARESMonitor, agent_id: str) -> b
         # update_count=0 here so those downstream paths' existing
         # "no measured trajectory yet" guards refuse-with-explanation.
         rows = await db.get_agent_state_history(
-            identity_id=identity.identity_id, limit=50,
+            identity_id=identity.identity_id, limit=_DB_RECONCILE_HISTORY_LIMIT,
             exclude_synthetic=True,
         )
         if not rows:
+            if getattr(monitor, "_cold_start_confirmation_lineage_status", None) == "hydration_uncertain":
+                monitor._cold_start_confirmation_lineage_status = None
             return False
         _apply_db_state_history(monitor, rows)
+        latest_sid = getattr(rows[0], "state_id", None)
+        if isinstance(latest_sid, int) and not isinstance(latest_sid, bool):
+            monitor._last_committed_state_id = latest_sid
 
         logger.info(
             "Hydrated monitor from core.agent_state: "
