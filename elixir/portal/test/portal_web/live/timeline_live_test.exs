@@ -1438,6 +1438,24 @@ defmodule PortalWeb.TimelineLiveTest do
         "failed_jobs" => ["smoke"],
         "head_sha" => "abc1234",
         "producer" => "github_observer"
+      },
+      %{
+        "kind" => "external",
+        "ts" => iso(-450_000),
+        "agent_id" => @a,
+        "event_id" => "ext-2",
+        "event_type" => "github.claim_checked",
+        "fingerprint" => "100#42:claim:11:closed",
+        "repo" => "example/repo",
+        "pr" => 42,
+        "head_sha" => "def5678",
+        "checkin_state_id" => 11,
+        "excerpt" => "Ready to merge; tests green.",
+        "ci_conclusion" => "failure",
+        "workflow" => "Tests",
+        "status" => "closed",
+        "closed_by" => "ci_passed",
+        "producer" => "github_observer"
       }
     ]
 
@@ -1450,8 +1468,15 @@ defmodule PortalWeb.TimelineLiveTest do
     refute has_element?(view, "#agent-#{@a} .tl-mk.external.pause")
     assert has_element?(view, "#needs-attention", "Nothing needs your attention")
 
-    [id] =
-      view |> nodes("#agent-#{@a} .tl-mk[data-kind=external]") |> hd() |> LazyHTML.attribute("id")
+    ext_nodes = nodes(view, "#agent-#{@a} .tl-mk[data-kind=external]")
+    assert length(ext_nodes) == 2
+    [claim_id] = ext_nodes |> Enum.at(0) |> LazyHTML.attribute("id")
+    [id] = ext_nodes |> Enum.at(1) |> LazyHTML.attribute("id")
+
+    view |> element("##{claim_id}") |> render_click()
+    assert has_element?(view, "#mark-detail", "Claim check · PR #42 · closed (ci passed)")
+    assert has_element?(view, "#mark-detail", "Ready to merge; tests green.")
+    assert has_element?(view, "#mark-detail", "100#42:claim:11:closed")
 
     view |> element("##{id}") |> render_click()
     assert has_element?(view, "#mark-detail", "CI · CI · failure")

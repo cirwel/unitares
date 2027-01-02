@@ -304,6 +304,39 @@ class TestResponseShape:
         assert external["conclusion"] == "failure"
         assert external["failed_jobs"] == ["smoke"]
 
+    def test_claim_checked_external_event_served_neutrally_with_null_closed_by(self, client):
+        rows = _rows()
+        rows["github.claim_checked"] = [
+            {
+                "ts": NOW - timedelta(minutes=8),
+                "event_id": "e5",
+                "agent_id": PARENT,
+                "event_type": "github.claim_checked",
+                "payload": {
+                    "fingerprint": "100#42:claim:11:open",
+                    "repo": "example/repo",
+                    "pr": 42,
+                    "head_sha": "abc1234",
+                    "checkin_state_id": 11,
+                    "excerpt": "Ready to merge; tests green.",
+                    "ci_conclusion": "failure",
+                    "workflow": "Tests",
+                    "status": "open",
+                    "closed_by": None,
+                    "producer": "github_observer",
+                },
+            }
+        ]
+        db, _ = _mock_db(rows=rows)
+        body = _get(client, "?kinds=external", db=db).json()
+        claim = next(e for e in body["events"] if e["event_type"] == "github.claim_checked")
+        assert claim["checkin_state_id"] == 11
+        assert claim["excerpt"] == "Ready to merge; tests green."
+        assert claim["ci_conclusion"] == "failure"
+        assert claim["status"] == "open"
+        assert "closed_by" in claim and claim["closed_by"] is None
+        assert not {"is_bad", "verdict_for_agent", "risk_score", "severity"} & set(claim)
+
     def test_agents_lookup_covers_every_named_agent(self, client):
         body = _get(client).json()
         checkins = [e for e in body["events"] if e["kind"] == "checkin"]

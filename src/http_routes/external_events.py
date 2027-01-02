@@ -35,8 +35,14 @@ EXTERNAL_GITHUB_EVENT_TYPES = frozenset(
         "github.pr_reopened",
         "github.ci_result",
         "github.review_record",
+        "github.claim_checked",
     }
 )
+
+CLAIM_CHECKED_STATUSES = frozenset({"open", "closed"})
+CLAIM_CHECKED_CLOSED_BY = frozenset({"agent_checkin", "pr_body_edit", "ci_passed"})
+_MAX_CLAIM_EXCERPT_LEN = 2000
+_MAX_CI_CONCLUSION_LEN = 64
 
 EXTERNAL_EVENT_OPTIONAL_FIELDS = (
     "producer",
@@ -60,6 +66,12 @@ EXTERNAL_EVENT_OPTIONAL_FIELDS = (
     "reviewer",
     "raw",
     "comment_id",
+    "checkin_state_id",
+    "excerpt",
+    "ci_conclusion",
+    "status",
+    "closed_by",
+    "closing_checkin_state_id",
 )
 
 TRUSTED_GITHUB_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -257,6 +269,72 @@ async def http_record_external_event(request):
             {"success": False, "error": "untrusted pr_author"}, status_code=403
         )
 
+    claim_closed_by: str | None = None
+    if event_type == "github.claim_checked":
+        checkin_state_id = body.get("checkin_state_id")
+        if type(checkin_state_id) is not int or checkin_state_id <= 0:
+            return JSONResponse(
+                {"success": False, "error": "checkin_state_id must be a positive integer"},
+                status_code=400,
+            )
+        excerpt = body.get("excerpt")
+        if not isinstance(excerpt, str) or not (1 <= len(excerpt.strip()) <= _MAX_CLAIM_EXCERPT_LEN):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error": f"excerpt must be 1..{_MAX_CLAIM_EXCERPT_LEN} characters",
+                },
+                status_code=400,
+            )
+        ci_conclusion = body.get("ci_conclusion")
+        if not isinstance(ci_conclusion, str) or not (
+            1 <= len(ci_conclusion.strip()) <= _MAX_CI_CONCLUSION_LEN
+        ):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error": f"ci_conclusion must be 1..{_MAX_CI_CONCLUSION_LEN} characters",
+                },
+                status_code=400,
+            )
+        claim_status = body.get("status")
+        if not isinstance(claim_status, str) or claim_status not in CLAIM_CHECKED_STATUSES:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error": f"status must be one of {sorted(CLAIM_CHECKED_STATUSES)}",
+                },
+                status_code=400,
+            )
+        raw_closed_by = body.get("closed_by")
+        if claim_status == "open":
+            if raw_closed_by is not None:
+                return JSONResponse(
+                    {"success": False, "error": "closed_by must be null when status is 'open'"},
+                    status_code=400,
+                )
+            claim_closed_by = None
+        else:
+            if not isinstance(raw_closed_by, str) or raw_closed_by not in CLAIM_CHECKED_CLOSED_BY:
+                return JSONResponse(
+                    {
+                        "success": False,
+                        "error": f"closed_by must be one of {sorted(CLAIM_CHECKED_CLOSED_BY)} when status is 'closed'",
+                    },
+                    status_code=400,
+                )
+            claim_closed_by = raw_closed_by
+        closing_state_id = body.get("closing_checkin_state_id")
+        if closing_state_id is not None:
+            if claim_closed_by != "agent_checkin" or type(closing_state_id) is not int or closing_state_id <= 0:
+                return JSONResponse(
+                    {
+                        "success": False,
+                        "error": "closing_checkin_state_id must be a positive integer and only set when closed_by is 'agent_checkin'",
+                    },
+                    status_code=400,
+                )
+
     try:
         from src.db import get_db
 
@@ -287,6 +365,8 @@ async def http_record_external_event(request):
         for field in EXTERNAL_EVENT_OPTIONAL_FIELDS:
             if field in body and field not in stored_payload and body[field] is not None:
                 stored_payload[field] = body[field]
+        if event_type == "github.claim_checked":
+            stored_payload["closed_by"] = claim_closed_by
 
         from src.audit_db import record_external_event_async
 

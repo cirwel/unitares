@@ -632,7 +632,7 @@ def test_github_observer_keeps_pre_merge_tested_head_distinct_from_post_merge_pu
             ]
 
     reader = _PostMergePushReader()
-    events, _ = gh_observer.collect_pr_events(
+    events, _, _ = gh_observer.collect_pr_events(
         reader, "cirwel/unitares", reader._pr, agent, trusted_apps={}
     )
     merged_ev = next(e for e in events if e["type"] == "github.pr_merged")
@@ -777,7 +777,7 @@ def test_github_observer_keeps_pre_merge_tested_head_distinct_from_post_merge_pu
             return []
 
     ext_fail_reader = _PostMergeExternalCheckFailReader()
-    ext_events, _ = gh_observer.collect_pr_events(
+    ext_events, _, _ = gh_observer.collect_pr_events(
         ext_fail_reader, "cirwel/unitares", ext_fail_reader._pr, agent, trusted_apps={}
     )
     ext_merged = next(e for e in ext_events if e["type"] == "github.pr_merged")
@@ -1203,7 +1203,7 @@ async def test_mixed_active_and_disputed_replacements_and_verification_bounds():
 
     mp_reader = _MultiPollAdminMergeReader()
     already_seen = {gh_events.ci_fingerprint(mp_reader._pr, 500, 1), gh_events.ci_fingerprint(mp_reader._pr, 501, 1)}
-    mp_events, _ = gh_observer.collect_pr_events(
+    mp_events, _, _ = gh_observer.collect_pr_events(
         mp_reader,
         "cirwel/unitares",
         mp_reader._pr,

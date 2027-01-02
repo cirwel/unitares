@@ -120,6 +120,11 @@
     if (t === "github.pr_reopened") return `${pr} reopened`;
     if (t === "github.ci_result") return `CI · ${e.workflow || e.app || "check"} · ${e.conclusion || "completed"}`;
     if (t === "github.review_record") return `Review · ${e.reviewer || e.key || "gate"} · ${e.verdict || "recorded"}`;
+    if (t === "github.claim_checked") {
+      const by = e.closed_by ? ` (${String(e.closed_by).replace(/_/g, " ")})` : "";
+      const st = e.status === "closed" ? `closed${by}` : e.status || "open";
+      return `Claim check · ${pr} · ${st}`;
+    }
     return `GitHub · ${t || "event"}`;
   }
 
@@ -361,6 +366,16 @@
             ["Findings", e.findings != null ? String(e.findings) : "—"],
             ["Disposed", e.disposed === true ? "yes" : e.disposed === false ? "no" : "—"]
           );
+        } else if (e.event_type === "github.claim_checked") {
+          rows.push(
+            ["Status", e.status || "—"],
+            ["Check-in state", e.checkin_state_id != null ? String(e.checkin_state_id) : "—"],
+            ["Claim excerpt", e.excerpt || "—"],
+            ["CI conclusion", e.ci_conclusion || "—"]
+          );
+          if (e.workflow || e.app) rows.push(["Workflow", e.workflow || e.app]);
+          if (e.closed_by) rows.push(["Closed by", String(e.closed_by).replace(/_/g, " ")]);
+          if (e.closing_checkin_state_id != null) rows.push(["Closing check-in", String(e.closing_checkin_state_id)]);
         }
         const head = e.head_sha || e.head_sha_at_observation || e.merge_commit_sha;
         if (head) rows.push(["Head SHA", head]);

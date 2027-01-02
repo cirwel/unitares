@@ -320,6 +320,80 @@ class TestAuthorTrustAndDelivery:
         assert r.json()["deduped"] is True
         bc_mock.assert_not_awaited()
 
+    def test_claim_checked_open_and_closed_validation_and_delivery(self, client):
+        db = _db_with_identity(True)
+        stored_ts = datetime(2026, 11, 19, 12, 16, tzinfo=timezone.utc)
+        write_mock = AsyncMock(
+            side_effect=[
+                (True, "44444444-4444-4444-8444-444444444444", stored_ts),
+                (True, "55555555-5555-4555-8555-555555555555", stored_ts),
+            ]
+        )
+        bc_mock = AsyncMock()
+
+        open_payload = {
+            "type": "github.claim_checked",
+            "agent_uuid": AGENT_UUID,
+            "fingerprint": "100#42:claim:11:open",
+            "repo": "example/repo",
+            "pr": 42,
+            "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "pr_author": {"association": "OWNER", "id": 1, "type": "User"},
+            "head_sha": "abc1234",
+            "checkin_state_id": 11,
+            "excerpt": "Ready to merge; tests green.",
+            "ci_conclusion": "failure",
+            "workflow": "Tests",
+            "status": "open",
+            "closed_by": None,
+        }
+        closed_payload = {
+            **open_payload,
+            "fingerprint": "100#42:claim:11:closed",
+            "status": "closed",
+            "closed_by": "agent_checkin",
+            "closing_checkin_state_id": 14,
+        }
+
+        with (
+            patch("src.db.get_db", return_value=db),
+            patch("src.audit_db.record_external_event_async", write_mock),
+            patch("src.http_routes.external_events.broadcaster_instance.broadcast_event", bc_mock),
+        ):
+            r_open = client.post("/v1/external/events", json=open_payload, headers=_op_headers())
+            r_closed = client.post("/v1/external/events", json=closed_payload, headers=_op_headers())
+
+        assert r_open.status_code == 201, r_open.text
+        assert r_closed.status_code == 201, r_closed.text
+        open_stored = write_mock.await_args_list[0].kwargs["payload"]
+        assert open_stored["status"] == "open"
+        assert "closed_by" in open_stored and open_stored["closed_by"] is None
+        assert bc_mock.await_args_list[0].kwargs["payload"]["closed_by"] is None
+        closed_stored = write_mock.await_args_list[1].kwargs["payload"]
+        assert closed_stored["status"] == "closed"
+        assert closed_stored["closed_by"] == "agent_checkin"
+        assert closed_stored["closing_checkin_state_id"] == 14
+
+        # Invalid claim_checked payloads must be rejected with 400 before DB lookups.
+        invalid_cases = [
+            {**open_payload, "checkin_state_id": 0},
+            {**open_payload, "checkin_state_id": True},
+            {**open_payload, "excerpt": "   "},
+            {**open_payload, "excerpt": "x" * 2001},
+            {**open_payload, "ci_conclusion": ""},
+            {**open_payload, "status": "paused"},
+            {**open_payload, "status": "open", "closed_by": "ci_passed"},
+            {**open_payload, "status": "closed", "closed_by": None},
+            {**open_payload, "status": "closed", "closed_by": "magic"},
+            {**open_payload, "status": "closed", "closed_by": "ci_passed", "closing_checkin_state_id": 14},
+            {**closed_payload, "closing_checkin_state_id": True},
+        ]
+        with patch("src.db.get_db") as get_db:
+            for bad in invalid_cases:
+                resp = client.post("/v1/external/events", json=bad, headers=_op_headers())
+                assert resp.status_code == 400, bad
+            get_db.assert_not_called()
+
 
 class _TxCtx:
     def __init__(self, log, label):
