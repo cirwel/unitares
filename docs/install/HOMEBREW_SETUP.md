@@ -1,5 +1,12 @@
 # Homebrew first-run configuration
 
+> **Looking for the standard desktop Mac install?** Run `uvx unitares`
+> ([installation manual](../manual/02-install.md#on-your-own-machine)) — it
+> runs the full server with an embedded PostgreSQL database, semantic search,
+> and file edit leases in one command, with no source builds or manual database
+> provisioning. Use this Homebrew tap only when you specifically want
+> standalone native `launchd` services.
+
 The [public Homebrew preview](https://github.com/cirwel/homebrew-unitares)
 provides the server and native dependencies for Apple Silicon Macs. Install it
 with the tap's documented `brew update`, `brew tap`, `brew trust` and
