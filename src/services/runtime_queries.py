@@ -442,7 +442,7 @@ async def _no_assessor_metrics_data(agent_id: str, server) -> Dict[str, Any]:
     # The raw payload carries the gate as write_gate; check_working_state's
     # envelope lifts it into action_summary, as on the default server. Both
     # carry writes_held.
-    data["next_action"] = (
+    data["next_action"] = data["write_gate"]["note"] if data.get("status") == "waiting_input" else (
         "Record work with sync_state and outcomes with record_result; "
         "writes_held says whether a lifecycle hold applies."
     )
@@ -533,6 +533,7 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
     from src.mcp_handlers.support.pause_ttl import describe_write_gate
     write_gate = describe_write_gate(meta)
     standardized_metrics["write_gate"] = write_gate
+    waiting = getattr(meta, "status", None) == "waiting_input"
     # `agent_id` carries the public structured handle, never the claimed label.
     # A label is caller-asserted and has no uniqueness constraint, so feeding it
     # back as a target selector resolves through find_agent_by_label(), which
@@ -747,6 +748,8 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
         standard_metrics["_note"] = (
             "Use verbosity='full' for diagnostics; verbosity='minimal' is the default"
         )
+        if waiting:
+            standard_metrics["guidance"] = standard_metrics["next_action"] = write_gate["note"]
         return standard_metrics
 
     standardized_metrics["_debug_lite_received"] = lite
@@ -903,6 +906,10 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
         from src.governance_glossary import EISV_INLINE_SUMMARY
         lite_metrics["eisv_contract"] = EISV_INLINE_SUMMARY
         lite_metrics["_note"] = "Use verbosity='standard' for interpreted state, or verbosity='full' for diagnostics"
+        if waiting:
+            lite_metrics["next_action"] = write_gate["note"]
+            if is_uninitialized:
+                lite_metrics["guidance"] = write_gate["note"]
         return lite_metrics
 
     # The full read keeps the raw verdict string (its contract), so the decision
@@ -926,6 +933,8 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
     except Exception as e:
         logger.debug(f"Could not gather circuit breaker telemetry: {e}")
 
+    if waiting:
+        standardized_metrics["next_action"] = write_gate["note"]
     return standardized_metrics
 
 
@@ -1031,7 +1040,8 @@ NO_DATA_YET = "no_data_yet"
 NEUTRAL_STATUSES = frozenset({NOT_CONFIGURED, NO_DATA_YET})
 
 # Knowledge backends get_knowledge_graph() can build (src/knowledge_graph.py).
-_KNOWN_KG_BACKENDS = frozenset({"age", "postgres"})
+# 'postgres' is canonical; 'age' is accepted during the 1-release deprecation alias.
+_KNOWN_KG_BACKENDS = frozenset({"postgres", "age"})
 
 
 def _audit_log_check(audit_logger) -> Dict[str, Any]:
@@ -1243,9 +1253,9 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
     )
     checks["identity_continuity"] = continuity_status
 
-    # KG check: get_knowledge_graph() initializes the AGE backend which acquires a
-    # PostgreSQL connection — this deadlocks in the anyio context. Skip DB interaction
-    # and report capability flags via class introspection.
+    # KG check: get_knowledge_graph() acquires a PostgreSQL connection — this
+    # can deadlock in the anyio context. Skip DB interaction and report
+    # capability flags via class introspection.
     #
     # Two separate signals — the embedder service can be up while the active
     # backend lacks semantic_search, in which case `knowledge action=search`
@@ -1302,13 +1312,33 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         # The `unitares` command brings its own model (src/local_embedding_model.py).
         from src import local_embedding_model
 
-        own_model = local_embedding_model.local_runtime_selected()
+        own_model = local_embedding_model.local_runtime_active()
         own_model_failed = own_model and local_embedding_model.failed()
-        if local_embedding_model.on_private_database():
-            # Only its own switch counts there, not another model that happens
-            # to be named in the environment or installed.
+        if local_embedding_model.on_private_database() or own_model:
+            # Pure-NumPy local runtime overrides external model configuration.
             embedder_requested = False
             configured_embedder = local_embedding_model.MODEL_NAME if own_model else ""
+
+        pgvector_missing = False
+        if backend_name == "postgres" and not own_model and semantic_backend_ok:
+            primary_db_info = checks.get("primary_db", {}).get("info")
+            if isinstance(primary_db_info, dict):
+                if "embeddings_table_available" in primary_db_info:
+                    if primary_db_info.get("embeddings_table_available") is False:
+                        semantic_backend_ok = False
+                        pgvector_missing = True
+                else:
+                    missing_exts = primary_db_info.get("missing_extensions")
+                    vector_ext_missing = (
+                        isinstance(missing_exts, (list, tuple))
+                        and "vector" in missing_exts
+                    )
+                    table_missing = primary_db_info.get("pgvector_table_available") is False
+                    if vector_ext_missing or table_missing:
+                        semantic_backend_ok = False
+                        pgvector_missing = True
+
+        semantic_search_reachable = embedder_ok and semantic_backend_ok
         if semantic_search_reachable:
             kg_status = "healthy"
         elif own_model_failed:
@@ -1346,20 +1376,26 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
             )
         elif kg_status == NOT_CONFIGURED:
             checks["knowledge_graph"]["note"] = (
-                "No embedder installed, so knowledge search uses Postgres "
-                "full-text search, the Docker quickstart's default. To add "
-                "semantic search, start the stack with docker-compose.full.yml "
-                "(docs/manual/02-install.md section 2.4) or, on a native "
-                "install, install the semantic extra (sentence-transformers)."
+                "No embedder active, so knowledge search uses PostgreSQL "
+                "full-text search (UNITARES_EMBEDDING_RUNTIME=none or unset "
+                "without sentence-transformers). Pure-NumPy local MiniLM "
+                "(UNITARES_EMBEDDING_RUNTIME=numpy) is the default across all "
+                "install surfaces (uvx, Homebrew, Compose, Glama); "
+                "docker-compose.full.yml adds optional pgvector + bge-m3."
             )
         elif not backend_known:
             checks["knowledge_graph"]["warning"] = (
                 f"Unknown knowledge backend '{backend_name}': knowledge search "
-                "will fail. Set UNITARES_KNOWLEDGE_BACKEND to 'age' or 'postgres'."
+                "will fail. Set UNITARES_KNOWLEDGE_BACKEND to 'postgres' (or 'auto')."
             )
         elif not embedder_ok:
             checks["knowledge_graph"]["warning"] = (
                 "Embedder service not loaded — semantic search unavailable."
+            )
+        elif pgvector_missing:
+            checks["knowledge_graph"]["warning"] = (
+                "Embedder is up but pgvector extension or embeddings table is missing; "
+                "set UNITARES_EMBEDDING_RUNTIME=numpy or install pgvector."
             )
         elif not semantic_backend_ok:
             checks["knowledge_graph"]["warning"] = (

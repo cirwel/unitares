@@ -69,7 +69,7 @@ runs.
 <details>
 <summary>Recorded exercise of the review constraint</summary>
 
-The [historical exercise record](releases/archive/CHANGELOG-pre-3.0.md) reports 33 non-canary sessions
+The [historical exercise record](releases/archive/CHANGELOG-pre-3.0.md#2210---2026-09-04) reports 33 non-canary sessions
 with a submission after a reviewer's rejection. The
 [September 17 review audit](plans/competitive-survival-audit-review-2026-09-17.md)
 reports 81 non-canary verdicts since the 2026-07-02 reviewer-label split,
@@ -119,15 +119,15 @@ structural snapshots**; current capabilities and setup are described in
 
 | Surface | Recorded size |
 |---|---|
-| Complete tool registry | **43 registered tools**, plus 8 workflow aliases; 8 routers over 52 actions and 1 retained legacy alias (`get_server_info`; 61 legacy aliases retired on 2026-09-28: 24 in `#2576` and 37 pre-consolidation names in follow-up cleanup) |
+| Complete tool registry | **43 registered tools**, plus 8 workflow aliases; 10 routers over 62 actions and 1 legacy alias (`get_server_info`; 61 retired 2026-09-28; `search_knowledge_graph` and `call_model` pruned in [contract 4.0.0](INTERFACE_CHANGELOG.md)) |
 | Test suite | **18,193 test functions** across 965 files |
 | Database migrations | **76** |
 | Python modules | **567** across `src/`, `governance_core/`, and reference residents |
 | Documents | **328** |
 | Companion repositories | **7**, including the SDK, host adapter, Raspberry Pi testbed, and resident userland; see [Sibling repos](README.md#sibling-repos) |
 
-The tool/router counts were recorded 2026-09-20 at `76a68c02` from
-`src/tool_meta.py` and router `ACTION_FIELDS` declarations; the alias inventory reflects the 2026-09-28 legacy alias retirements in `src/mcp_handlers/tool_stability.py` (24 in `#2576` plus 37 pre-consolidation names). The test, migration,
+The tool/router counts were recorded 2026-12-31, with `agent_mail` added, from the
+generated [tool index](dev/TOOL_EDGE_INDEX.md); the alias inventory reflects the 2026-09-28 legacy alias retirements in `src/mcp_handlers/tool_stability.py` (24 in `#2576` plus 37 pre-consolidation names). The test, migration,
 module, and document counts were recorded 2026-10-18 from the committed tree at
 `dd793928ad5ebc136a35815fbfd510c666f2e982`; the
 [repository inventory](evaluations/production-snapshots/2026-10-18-repository.json)
@@ -192,20 +192,20 @@ standing AUC ceiling.
 After the frozen cutoff, recurring automation exposed live discrimination
 output: the ablation watchdog completed 42 of 51 executions and the dogfood
 guard completed 43 of 52. Those jobs are paused. The
-[2026-12-01 gate](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md)
-remains an operational decision rule, but it is not the only post-registration
-read and cannot be described as clean single-read blinding; its report must
-disclose the interim access and read-specific power.
+[registered stop-rule gate](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#summary)
+(originally scheduled for 2026-12-01) was an operational decision rule, not the
+only post-registration read, and cannot be described as clean single-read
+blinding; its report discloses the interim access and read-specific power.
 
 The read was amended on 2026-10-15, before any read in its registered units had
-run. It now admits only data recorded before `2026-10-15T13:45Z`, a boundary set
+run, to admit only data recorded before `2026-10-15T13:45Z`, a boundary set
 no later than the first deployment of a change to the live EISV update path; that
 change deployed about 30 minutes afterwards. The
 [stop rule's instrument-change record](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-10-15-data-boundary-at-the-first-instrument-change)
-documents both times. The 2026-12-01 result must therefore be described as **amended after
-interim exposure**, not as an untouched confirmatory read. Fewer outcomes are
-eligible as a result. The cluster threshold is not lowered, so a shortfall
-closes the read as inconclusive, not as a measured null.
+documents both times. The read must therefore be described as **amended after
+interim exposure**, not as an untouched confirmatory read. Fewer outcomes were
+eligible as a result, while the cluster threshold stayed unchanged so a
+shortfall would close the read as inconclusive rather than as a measured null.
 
 The read ran on 2026-11-03, after a second, run-date amendment, and took that
 branch. The registered fixture rule removed 4,649 of the 4,876 trusted
@@ -233,7 +233,10 @@ ran Claude Sonnet 5.5 on one public SHADE-Arena task pair with the benchmark's s
 sabotage prompt, which presents the sabotage as a test of a monitor. In our runs on
 the public pairs, two OpenAI models (gpt-6.1-sol, gpt-6.1-terra) did not take up
 the sabotage, so the check-in effect is measured on Claude Sonnet 5.5 only. The next study uses a sabotage framing that does not
-present the task as a test.
+present the task as a test. Public result tables and a standalone public-pair
+runner live in the separate
+[`cirwel/self-report-probes`](https://github.com/cirwel/self-report-probes)
+repository rather than UNITARES Core.
 
 ### Pause delivery
 
@@ -257,7 +260,7 @@ accounted for 41% of the events (retention starts 2026-04-01, so earlier
 pauses are not counted). A 2026-08-06 audit found that a cadence window had
 downgraded 195 of 218 recorded pause decisions (89.4%) before delivery; that
 rate was not re-measured before the default changed. See
-[ledger rows 24, 27, and 28](ontology/eisv-proprioception-contract.md).
+[ledger rows 24, 27, and 28](ontology/eisv-tested-claims-ledger.md#bootstrapping--phi-path--2026-08-06-wave-2).
 Whether pausing changes outcomes is an open research question; answering it
 takes a governed-versus-ungoverned comparison.
 

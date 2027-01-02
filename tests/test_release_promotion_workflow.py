@@ -307,7 +307,7 @@ def test_mutation_jobs_revalidate_before_writing():
         "attestations": "read",
         "packages": "write",
     }
-    assert "actions" not in JOBS["verify"]["permissions"]
+    assert JOBS["verify"]["permissions"] == {'contents': 'read', 'attestations': 'read', 'packages': 'read'}
     promote_names = [step.get("name") for step in JOBS["promote"]["steps"]]
     assert promote_names.index("Revalidate release evidence before moving latest") < (
         promote_names.index("Log in to GHCR")
@@ -678,6 +678,7 @@ def _run_pin_evidence_check(
     tmp_path: Path,
     *,
     draft: str = "false",
+    prerelease: str = "false",
     attestation: str = '[{"verificationResult":{"verified":true}}]',
     attestation_exit_code: int = 0,
 ) -> subprocess.CompletedProcess[str]:
@@ -689,7 +690,7 @@ def _run_pin_evidence_check(
 set -euo pipefail
 case "${1:-} ${2:-}" in
   "release view")
-    printf '%s\n' "$FAKE_RELEASE_DRAFT"
+    printf '{"isDraft":%s,"isPrerelease":%s}\n' "$FAKE_RELEASE_DRAFT" "$FAKE_RELEASE_PRERELEASE"
     ;;
   "attestation verify")
     printf '%s\n' "$FAKE_ATTESTATION"
@@ -718,6 +719,7 @@ esac
         "LEASE_PLANE_DIGEST": DIGEST_L,
         "GITHUB_REPOSITORY": "cirwel/unitares",
         "FAKE_RELEASE_DRAFT": draft,
+        "FAKE_RELEASE_PRERELEASE": prerelease,
         "FAKE_ATTESTATION": attestation,
         "FAKE_ATTESTATION_EXIT_CODE": str(attestation_exit_code),
     }
@@ -739,7 +741,13 @@ def test_pin_evidence_recheck_accepts_a_published_attested_release(tmp_path: Pat
 def test_pin_evidence_recheck_refuses_a_draft_release(tmp_path: Path):
     result = _run_pin_evidence_check(tmp_path, draft="true")
     assert result.returncode != 0
-    assert "no longer has a published release page" in result.stderr
+    assert "no longer has a published non-prerelease GitHub release" in result.stderr
+
+
+def test_pin_evidence_recheck_refuses_a_prerelease(tmp_path: Path):
+    result = _run_pin_evidence_check(tmp_path, prerelease="true")
+    assert result.returncode != 0
+    assert "no longer has a published non-prerelease GitHub release" in result.stderr
 
 
 def test_pin_evidence_recheck_refuses_missing_or_invalid_attestation(tmp_path: Path):
@@ -762,3 +770,111 @@ def test_pin_regenerates_the_published_row_after_the_version_update():
     assert update < row < run.index("git add -u")
     assert "actions/runs/$GITHUB_RUN_ID" in run[row:]
     assert "releases/tag/$RELEASE_TAG" in run[row:]
+
+
+def test_promotion_verifies_master_first_parent_ancestry_version_and_non_prerelease(tmp_path: Path):
+    step = _step("verify", "Require the newest release, ahead of PUBLISHED_VERSION")
+    release_page_step = _step("verify", "Require a published release page")
+    promote_recheck_step = _step("promote", "Revalidate release evidence before moving latest")
+    pin_recheck_step = _step("pin", "Refuse a stale pin re-run")
+    for s in (release_page_step, promote_recheck_step, pin_recheck_step):
+        assert "isPrerelease" in s["run"]
+
+    # Behavioral check on Require a published release page with fake gh
+    gh_bin = tmp_path / "gh-bin"
+    gh_bin.mkdir()
+    fake_gh = gh_bin / "gh"
+    fake_gh.write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_RELEASE_JSON"\n')
+    fake_gh.chmod(0o755)
+    for payload, want_rc in (
+        ('{"isDraft":false,"isPrerelease":false}', 0),
+        ('{"isDraft":false,"isPrerelease":true}', 1),
+        ('{"isDraft":true,"isPrerelease":false}', 1),
+    ):
+        res = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", release_page_step["run"]],
+            env={
+                **os.environ,
+                "PATH": f"{gh_bin}:{os.environ['PATH']}",
+                "GH_TOKEN": "tok",
+                "GITHUB_REPOSITORY": "cirwel/unitares",
+                "RELEASE_TAG": "v2.22.3",
+                "FAKE_RELEASE_JSON": payload,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == want_rc, (payload, res.stderr)
+
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "master", str(repo)], check=True, capture_output=True)
+    _git(repo, "config", "user.name", "Release Test")
+    _git(repo, "config", "user.email", "release-test@example.com")
+    (repo / "VERSION").write_text("2.22.0\n")
+    (repo / "PUBLISHED_VERSION").write_text("2.22.0\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "v2.22.0")
+    _git(repo, "tag", "v2.22.0")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-u", "origin", "master")
+
+    def run_step(tag: str, version: str) -> subprocess.CompletedProcess[str]:
+        out = tmp_path / f"out-{tag}"
+        out.write_text("")
+        env = {
+            **os.environ,
+            "RELEASE_TAG": tag,
+            "VERSION": version,
+            "GITHUB_OUTPUT": str(out),
+        }
+        return subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", step["run"]],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Off-master side branch tag must be rejected
+    _git(repo, "checkout", "-b", "side")
+    (repo / "VERSION").write_text("2.22.1\n")
+    _git(repo, "add", "VERSION")
+    _git(repo, "commit", "-m", "side branch")
+    _git(repo, "tag", "v2.22.1")
+    _git(repo, "checkout", "master")
+    off_master = run_step("v2.22.1", "2.22.1")
+    assert off_master.returncode != 0
+    assert "not on master's first-parent history" in off_master.stderr
+
+    # Mismatched VERSION on master must be rejected
+    (repo / "VERSION").write_text("2.22.0\n")
+    (repo / "note.txt").write_text("master commit\n")
+    _git(repo, "add", "note.txt")
+    _git(repo, "commit", "-m", "forgot VERSION bump")
+    _git(repo, "tag", "v2.22.2")
+    bad_ver = run_step("v2.22.2", "2.22.2")
+    assert bad_ver.returncode != 0
+    assert "declares VERSION=2.22.0, expected 2.22.2" in bad_ver.stderr
+
+    # Proper release commit on master first-parent history with matching VERSION passes
+    (repo / "VERSION").write_text("2.22.3\n")
+    _git(repo, "add", "VERSION")
+    _git(repo, "commit", "-m", "release v2.22.3")
+    _git(repo, "tag", "v2.22.3")
+    good = run_step("v2.22.3", "2.22.3")
+    assert good.returncode == 0, good.stderr
+
+
+def test_pypi_publisher_verifies_master_first_parent_ancestry_and_version():
+    pypi_wf = yaml.safe_load((ROOT / ".github/workflows/publish-server-pypi.yml").read_text())
+    steps = pypi_wf["jobs"]["build"]["steps"]
+    checkout = next(s for s in steps if s.get("name") == "Check out master for the published version")
+    assert checkout["with"]["fetch-depth"] == 0
+    decide = next(s for s in steps if s.get("id") == "release")
+    assert "first_parents=$(git rev-list --first-parent HEAD)" in decide["run"]
+    assert 'grep -qxF -- "$tag_sha" <<< "$first_parents"' in decide["run"]
+    assert 'git show "refs/tags/$tag:VERSION"' in decide["run"]

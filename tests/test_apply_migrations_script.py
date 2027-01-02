@@ -10,6 +10,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -343,6 +345,61 @@ def test_apply_file_resolves_includes_from_its_repository(mod, monkeypatch, tmp_
     monkeypatch.chdir(caller)
     assert mod.apply_file("postgresql://unused/test", migration)
     assert capsys.readouterr().out.strip() == "REVIEWED SQL"
+
+
+def test_apply_file_sets_the_graph_search_path_in_the_migration_session(mod, monkeypatch, tmp_path):
+    """Before the file and on the same connection, so no connection option overrides it."""
+    seen = tmp_path / "argv"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    psql = fake_bin / "psql"
+    psql.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    psql.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    migration = tmp_path / "001_x.sql"
+    migration.write_text("SELECT 1;\n")
+    assert mod.apply_file("postgresql://unused/test?options=-c%20lock_timeout%3D5s", migration)
+
+    argv = json.loads(seen.read_text())
+    assert argv.count("-c") == 1 and argv.count("-f") == 1
+    assert argv[argv.index("-c") + 1] == mod.GRAPH_SEARCH_PATH_SQL
+    assert argv.index("-c") < argv.index("-f")
+    assert argv[argv.index("-f") + 1] == str(migration.resolve())
+
+
+def _psql(database: str, *args: str) -> subprocess.CompletedProcess:
+    if shutil.which("psql") is None:
+        pytest.skip("psql is not installed")
+    return subprocess.run(
+        ["psql", database, "-X", "-v", "ON_ERROR_STOP=1", "-Atq", *args],
+        capture_output=True, text=True, timeout=20,
+    )
+
+
+@pytest.mark.parametrize("before, after", [
+    # Without the graph schema the path is left as it was, whatever it was.
+    ('"$user", public', '"$user", public'),
+    ("", ""),
+])
+def test_graph_search_path_statement_is_a_no_op_without_the_graph(mod, before, after):
+    from tests.test_db_utils import TEST_DB_URL
+
+    database = TEST_DB_URL
+    probe = _psql(database, "-c", "SELECT to_regnamespace('ag_catalog') IS NULL")
+    if probe.returncode != 0:
+        pytest.skip("no test database")
+    if probe.stdout.strip() != "t":
+        pytest.skip("the test database has the graph schema")
+    result = _psql(
+        database, "-c", f"SET search_path = {before or "''"}", "-c", mod.GRAPH_SEARCH_PATH_SQL,
+        "-c", "SHOW search_path",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == (after or '""')
 
 
 def test_migration_lifecycle_ignores_startup_database_redirect(mod, monkeypatch, tmp_path):

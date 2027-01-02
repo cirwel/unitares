@@ -35,6 +35,7 @@ PROGRESSIVE_MODE_TOOLS: Set[str] = {
     "request_review",
     "consult",
     "self_recovery",
+    "file_claim",
     "list_tools",
     "describe_tool",
     "use_tool",
@@ -161,15 +162,22 @@ def _actuation_posture_note() -> str:
     return _ACTUATION_POSTURE_NOTES.get(posture, "")
 
 
+# Names when to check in. Without it, agents reading only these instructions
+# closed a handed-off edit with record_result or a note and no check-in
+# (MCP-only lifecycle runs, 2026-12-30). The examples come from the check-in
+# guidance agents already get: a handoff or a revised belief, not a step
+# merely completing.
 _CHECKIN_SENTENCE = (
-    "sync_state records a check-in, raw recommendation, and effective action; "
-    "a bounded excerpt of its report text is kept."
+    "Call sync_state at milestones (a handoff, a revised belief): it records a "
+    "check-in, raw recommendation, and effective action, and keeps a "
+    "bounded excerpt of its report text."
 )
-# No longer than the default sentence: the default string sits 3 bytes under
+# No longer than the default sentence: the default string sits 6 bytes under
 # the 1,400-byte budget (tests/test_tool_modes.py).
 _CHECKIN_SENTENCE_NO_ASSESSOR = (
-    "sync_state records a check-in and a bounded report excerpt; no assessor "
-    "runs here, so it returns no verdict or risk."
+    "Call sync_state at milestones (a handoff, a revised belief): it records a "
+    "check-in and a bounded report excerpt; no assessor runs here, so no "
+    "verdict or risk."
 )
 
 
@@ -219,7 +227,7 @@ def build_server_instructions(mode: str = None) -> str:
     )
     return f"""UNITARES: a self-hosted, single-operator federation kernel for agent identity, claims and evidence, review, outcomes, and reconstruction. It is one operator-controlled server and authority domain and does not replicate state across independent servers. It keeps your memory and credit across sessions.
 
-search_shared_memory works before start_session. Full replacement-link traversal requires the AGE backend.
+search_shared_memory works before start_session.
 
 To write, bind once with start_session(force_new=true), then pass its client_session_id. Lineage is declared, never inferred from a shared thread. {_checkin_sentence()} Inferred pauses are observational by default and do not block writes; only an operator-enabled actuator applies one.{_actuation_posture_note()} If paused, self_recovery(action='check') lists your options. Identity, archive, coordination, and existing-pause checks still apply. record_result grades a check-in against a real outcome; otherwise it is self-report. check_working_state reads without writing. Advertising a tool does not establish dependency readiness.
 

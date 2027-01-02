@@ -42,7 +42,7 @@ SELECT create_vlabel('governance_graph', 'Concept');
 -- =============================================================================
 
 -- Agent relationships
-SELECT create_elabel('governance_graph', 'SPAWNED');          -- Agent -[:SPAWNED]-> Agent
+SELECT create_elabel('governance_graph', 'SPAWNED');          -- Historical/frozen (writer retired in PR #3750; live lineage is in core.identities)
 SELECT create_elabel('governance_graph', 'COLLABORATED');     -- Agent -[:COLLABORATED]-> Agent
 
 -- Discovery relationships

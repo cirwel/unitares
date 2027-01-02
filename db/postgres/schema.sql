@@ -4,9 +4,8 @@
 -- Architecture:
 --   core.*   - Operational tables (identities, sessions, calibration, agent_state)
 --   audit.*  - Time-series event data (partitioned by month)
---   AGE      - Graph data via Apache AGE extension (separate schema)
 --
--- Run order: 1) This file  2) partitions.sql  3) AGE graph_schema.cypher
+-- Run order: 1) init-extensions.sql  2) This file  3) knowledge_schema.sql  4) partitions.sql
 
 -- =============================================================================
 -- EXTENSIONS
@@ -14,8 +13,9 @@
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;      -- gen_random_uuid(), crypt()
 CREATE EXTENSION IF NOT EXISTS pg_trgm;       -- Trigram similarity for FTS
-CREATE EXTENSION IF NOT EXISTS vector;        -- pgvector: Vector similarity search
--- CREATE EXTENSION IF NOT EXISTS pg_cron;    -- Optional: scheduled partition management
+-- Optional extensions (enabled conditionally by init-extensions.sql / embeddings_schema.sql):
+--   vector  - pgvector for HNSW / bge-m3 similarity search
+--   pg_cron - scheduled partition management
 
 -- =============================================================================
 -- CORE SCHEMA - Operational Data
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS core.agents (
     api_key             TEXT NOT NULL,
     label               TEXT,                               -- Display name; cosmetic only (name-claim identity recovery removed 2026-04-17, identity-invariant #4)
     status              TEXT DEFAULT 'active'
-                        CHECK (status IN ('active', 'paused', 'archived')),
+                        CHECK (status IN ('active', 'paused', 'archived', 'waiting_input')),
     purpose             TEXT,
     notes               TEXT,
     tags                TEXT[],
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS core.identities (
     disabled_at         TIMESTAMPTZ NULL,
     last_activity_at    TIMESTAMPTZ NULL,
 
-    -- Lineage (shortcut; full lineage in AGE graph)
+    -- Lineage (canonical; traversed via recursive CTE in lineage_reachability.py)
     parent_agent_id     TEXT NULL REFERENCES core.agents(id),
     spawn_reason        TEXT NULL,
 
@@ -141,6 +141,34 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON core.sessions(expires_at) 
 CREATE INDEX IF NOT EXISTS idx_sessions_active ON core.sessions(is_active, last_active DESC);
 
 -- -----------------------------------------------------------------------------
+-- Durable runtime state (migration 090): OAuth state and provider cooldowns
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS core.oauth_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_state_expires
+    ON core.oauth_state (expires_at);
+
+CREATE TABLE IF NOT EXISTS core.provider_cooldowns (
+    host_id            TEXT PRIMARY KEY,
+    reason             TEXT,
+    retry_after        DOUBLE PRECISION NOT NULL,
+    retry_after_source TEXT NOT NULL CHECK (retry_after_source IN ('provider', 'backoff')),
+    failures           INTEGER NOT NULL DEFAULT 1,
+    detail             TEXT NOT NULL DEFAULT '',
+    recorded_at        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    expires_at         TIMESTAMPTZ NOT NULL,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_cooldowns_expires
+    ON core.provider_cooldowns (expires_at);
+
+-- -----------------------------------------------------------------------------
 -- Agent State (EISV metrics, regime, coherence)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS core.agent_state (
@@ -190,6 +218,11 @@ CREATE TABLE IF NOT EXISTS core.agent_state (
     -- or calibration logic change in a way that invalidates existing rows.)
     epoch               INTEGER NOT NULL DEFAULT 1,
 
+    -- Optional link to the neutral checkpoint that produced this assessed state
+    -- row (migration 095 adds FK to core.checkpoints(checkpoint_id) ON DELETE
+    -- SET NULL after migration 081 creates core.checkpoints).
+    checkpoint_id       UUID,
+
     -- Unique constraint: one state per identity per timestamp
     UNIQUE (identity_id, recorded_at)
 );
@@ -200,6 +233,9 @@ CREATE INDEX IF NOT EXISTS idx_agent_state_epoch ON core.agent_state(epoch);
 CREATE INDEX IF NOT EXISTS idx_agent_state_epistemic_class
     ON core.agent_state(epistemic_class, recorded_at DESC)
     WHERE epistemic_class IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_state_checkpoint_id
+    ON core.agent_state(checkpoint_id)
+    WHERE checkpoint_id IS NOT NULL;
 
 -- -----------------------------------------------------------------------------
 -- Substrate Observations (identity-free check-in floor; migration 048)
@@ -336,20 +372,50 @@ CREATE INDEX IF NOT EXISTS idx_dialectic_messages_type ON core.dialectic_message
 CREATE INDEX IF NOT EXISTS idx_dialectic_messages_timestamp ON core.dialectic_messages(timestamp DESC);
 
 -- -----------------------------------------------------------------------------
--- Discovery Embeddings (for semantic search via pgvector)
+-- Discovery Embeddings (vector(384) when pgvector is installed, else real[])
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS core.discovery_embeddings (
-    discovery_id        TEXT PRIMARY KEY,
-    embedding           vector(384) NOT NULL,       -- all-MiniLM-L6-v2 outputs 384 dims
-    model_name          TEXT DEFAULT 'all-MiniLM-L6-v2',
-    created_at          TIMESTAMPTZ DEFAULT NOW(),
-    updated_at          TIMESTAMPTZ DEFAULT NOW()
-);
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
+        CREATE TABLE IF NOT EXISTS core.discovery_embeddings (
+            discovery_id        TEXT PRIMARY KEY,
+            embedding           vector(384) NOT NULL,       -- all-MiniLM-L6-v2 outputs 384 dims
+            model_name          TEXT DEFAULT 'all-MiniLM-L6-v2',
+            created_at          TIMESTAMPTZ DEFAULT NOW(),
+            updated_at          TIMESTAMPTZ DEFAULT NOW()
+        );
 
--- HNSW index for fast cosine similarity search
-CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_cosine
-    ON core.discovery_embeddings
-    USING hnsw (embedding vector_cosine_ops);
+        -- HNSW index for fast cosine similarity search (only when the existing
+        -- embedding column is actually pgvector's `vector`, not a pre-pgvector `real[]`).
+        IF EXISTS (
+            SELECT 1
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_type t ON t.oid = a.atttypid
+            WHERE n.nspname = 'core'
+              AND c.relname = 'discovery_embeddings'
+              AND a.attname = 'embedding'
+              AND NOT a.attisdropped
+              AND t.typname = 'vector'
+        ) THEN
+            NULL;
+            CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_cosine
+                ON core.discovery_embeddings
+                USING hnsw (embedding vector_cosine_ops);
+        ELSE
+            RAISE NOTICE 'Skipping vector cosine index on core.discovery_embeddings: existing embedding column is not pgvector (table predates pgvector).';
+        END IF;
+    ELSE
+        CREATE TABLE IF NOT EXISTS core.discovery_embeddings (
+            discovery_id        TEXT PRIMARY KEY,
+            embedding           real[] NOT NULL,            -- all-MiniLM-L6-v2 outputs 384 dims (pure-NumPy runtime)
+            model_name          TEXT DEFAULT 'all-MiniLM-L6-v2',
+            created_at          TIMESTAMPTZ DEFAULT NOW(),
+            updated_at          TIMESTAMPTZ DEFAULT NOW()
+        );
+    END IF;
+END $$;
 
 COMMENT ON TABLE core.discovery_embeddings IS 'Vector embeddings for semantic search over knowledge graph discoveries';
 
@@ -475,14 +541,37 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION core.cleanup_expired_sessions()
 RETURNS INTEGER AS $$
 DECLARE
-    v_count INTEGER;
+    v_count INTEGER := 0;
+    v_sub   INTEGER := 0;
 BEGIN
-    WITH deleted AS (
-        DELETE FROM core.sessions
-        WHERE expires_at < now() OR (is_active = FALSE AND last_active < now() - INTERVAL '1 hour')
-        RETURNING 1
-    )
-    SELECT COUNT(*) INTO v_count FROM deleted;
+    DELETE FROM core.sessions
+    WHERE expires_at < now() OR (is_active = FALSE AND last_active < now() - INTERVAL '1 hour');
+    GET DIAGNOSTICS v_sub = ROW_COUNT;
+    v_count := v_count + v_sub;
+
+    IF to_regclass('core.session_bindings') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.session_bindings WHERE expires_at IS NOT NULL AND expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.onboard_pins') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.onboard_pins WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.oauth_state') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.oauth_state WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.provider_cooldowns') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.provider_cooldowns WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
 
     RETURN v_count;
 END;

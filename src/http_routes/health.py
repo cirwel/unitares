@@ -6,6 +6,7 @@ Split out of src/http_api.py (see that module for route registration).
 from __future__ import annotations
 
 import os
+import re
 import time
 from datetime import datetime
 
@@ -25,6 +26,9 @@ from src.metrics_registry import (
 from src.http_routes import access
 
 logger = get_logger(__name__)
+
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+_MAX_DEBUG_MEMORY_TOP = 500
 
 
 async def http_health(request):
@@ -109,6 +113,7 @@ async def http_health(request):
         "endpoints": {
             "list_tools": "GET /v1/tools",
             "call_tool": "POST /v1/tools/call",
+            "check_file_claims": "POST /v1/file-claims/check",
             "health": "GET /health",
             "metrics": "GET /metrics",
             "dashboard": "GET /dashboard"
@@ -272,6 +277,41 @@ async def http_debug_memory(request):
     if not tracemalloc.is_tracing():
         return JSONResponse({"error": "tracemalloc not enabled"}, status_code=503)
 
+    raw_top = request.query_params.get("top")
+    if raw_top is None:
+        top_n = 25
+    else:
+        text = str(raw_top).strip()
+        if not _STRICT_INT_RE.fullmatch(text):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error": "'top' must be an integer",
+                    "parameter": "top",
+                },
+                status_code=400,
+            )
+        try:
+            top_n = int(text)
+        except ValueError:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error": "'top' must be an integer",
+                    "parameter": "top",
+                },
+                status_code=400,
+            )
+        if top_n < 1 or top_n > _MAX_DEBUG_MEMORY_TOP:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error": f"'top' must be between 1 and {_MAX_DEBUG_MEMORY_TOP}",
+                    "parameter": "top",
+                },
+                status_code=400,
+            )
+
     snapshot = tracemalloc.take_snapshot()
     # Filter out importlib/tracemalloc noise
     snapshot = snapshot.filter_traces([
@@ -280,7 +320,6 @@ async def http_debug_memory(request):
         tracemalloc.Filter(False, tracemalloc.__file__),
     ])
 
-    top_n = int(request.query_params.get("top", "25"))
     stats = snapshot.statistics("lineno")
 
     current, peak = tracemalloc.get_traced_memory()

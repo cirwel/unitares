@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from starlette.responses import JSONResponse
 
@@ -20,6 +21,44 @@ from src.http_routes import access
 from src.http_routes.findings import strip_internal_provenance_fields
 
 logger = get_logger(__name__)
+
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _parse_int_query_param(
+    request,
+    name: str,
+    *,
+    default: int,
+    empty_key: str,
+) -> tuple[int | None, JSONResponse | None]:
+    """Parse an integer query parameter strictly, returning HTTP 400 on malformed input."""
+    raw = request.query_params.get(name)
+    if raw is None:
+        return default, None
+    text = str(raw).strip()
+    if not _STRICT_INT_RE.fullmatch(text):
+        return None, JSONResponse(
+            {
+                "success": False,
+                "error": f"'{name}' must be an integer",
+                "parameter": name,
+                empty_key: [],
+            },
+            status_code=400,
+        )
+    try:
+        return int(text), None
+    except ValueError:
+        return None, JSONResponse(
+            {
+                "success": False,
+                "error": f"'{name}' must be an integer",
+                "parameter": name,
+                empty_key: [],
+            },
+            status_code=400,
+        )
 
 
 async def http_agent_history(request):
@@ -931,10 +970,10 @@ async def http_knowledge_flow(request):
     """GET /v1/knowledge/flow?limit=25 — cross-agent knowledge flow.
 
     Top (builder, source) agent pairs: the builder authored a discovery that
-    links by RELATED_TO to one the source authored (src/knowledge_flow.py).
-    Reads the AGE graph; ``graph_available`` false means no graph backend, not
-    an empty one. A graph probe that failed on a backend that has one is a 503,
-    not a no-graph answer. ``limit`` is clamped to 1..100.
+    links as related to one the source authored (src/knowledge_flow.py).
+    Reads canonical PostgreSQL edges and related_to arrays; a database
+    connection outage maps to HTTP 503 (GraphProbeError), and other query
+    failures return HTTP 500. ``limit`` is clamped to 1..100.
     """
     http_api_token = os.getenv("UNITARES_HTTP_API_TOKEN")
     if not access._check_http_auth(request, http_api_token=http_api_token):
@@ -1071,7 +1110,13 @@ async def http_incidents(request):
         event_type = request.query_params.get("type")  # "anomaly_detected" or "stuck_detected"
         # At least 1: newest_at is read off the first row, so an empty page
         # would report a type with rows as having none.
-        limit = max(1, min(int(request.query_params.get("limit", 200)), 500))
+        raw_limit, err = _parse_int_query_param(
+            request, "limit", default=200, empty_key="incidents"
+        )
+        if err is not None:
+            return err
+        assert raw_limit is not None
+        limit = max(1, min(raw_limit, 500))
 
         # Query both types if none specified
         types_to_query = [event_type] if event_type else ["anomaly_detected", "stuck_detected"]
@@ -1113,11 +1158,20 @@ async def http_activity(request):
         return access._http_unauthorized()
 
     try:
-        window = int(request.query_params.get("window", 60))
-        bucket = int(request.query_params.get("bucket", 5))
+        raw_window, err = _parse_int_query_param(
+            request, "window", default=60, empty_key="buckets"
+        )
+        if err is not None:
+            return err
+        raw_bucket, err = _parse_int_query_param(
+            request, "bucket", default=5, empty_key="buckets"
+        )
+        if err is not None:
+            return err
+        assert raw_window is not None and raw_bucket is not None
         # Clamp to reasonable limits
-        window = max(10, min(window, 360))
-        bucket = max(1, min(bucket, 30))
+        window = max(10, min(raw_window, 360))
+        bucket = max(1, min(raw_bucket, 30))
         buckets = broadcaster_instance.get_activity_buckets(
             window_minutes=window, bucket_minutes=bucket
         )

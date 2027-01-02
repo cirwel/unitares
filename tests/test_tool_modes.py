@@ -460,6 +460,9 @@ _REQUIRED_IN_EVERY_MODE = (
     "Inferred pauses are observational by default and do not block writes; "
     "only an operator-enabled actuator applies one.",
     "sync_state",
+    # When to check in: without it an instructions-only agent closed a handoff
+    # with record_result alone (MCP-only lifecycle runs, 2026-12-30).
+    "Call sync_state at milestones (a handoff, a revised belief)",
     "record_result",
     "check_working_state",
     "list_tools(lite=true)",
@@ -521,6 +524,22 @@ class TestServerInstructionsBudget:
             hits = [term.casefold() for term in alternatives if term.casefold() in folded]
             assert hits, f"{mode}: positioning requirement {label!r} missing"
             assert _byte_end(folded, hits[0]) <= REQUIRED_PHRASES_END_BY, (mode, label)
+
+    @pytest.mark.parametrize("mode", ["progressive", "full"])
+    @pytest.mark.parametrize("assessor", ["eisv", "none"])
+    def test_milestone_cue_precedes_grading_on_every_assessor(self, monkeypatch, mode, assessor):
+        """Both check-in sentences say when to call sync_state, inside the budget.
+
+        The cue comes before record_result, so a reader meets the check-in as
+        its own step before the tool that grades one.
+        """
+        monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", assessor)
+        text = build_server_instructions(mode)
+        cue = "Call sync_state at milestones (a handoff, a revised belief)"
+        assert cue in text
+        assert text.index(cue) < text.index("record_result")
+        assert len(text.encode("utf-8")) <= INSTRUCTIONS_MAX_BYTES
+        assert _byte_end(text, cue) <= REQUIRED_PHRASES_END_BY
 
     def test_progressive_route_is_stated_in_call_order(self):
         text = build_server_instructions("progressive")

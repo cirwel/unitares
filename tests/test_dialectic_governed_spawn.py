@@ -188,6 +188,9 @@ def test_grant_binds_the_canonical_payload(monkeypatch):
         # flag off at the plane / pre-spawn plane errors → direct fallback
         (501, {"error": "execute_not_implemented"}, GovernedOutcome.UNAVAILABLE),
         (503, {"error": "persist_failed"}, GovernedOutcome.UNAVAILABLE),
+        # the plane's operator list does not name the launch profile → REFUSED
+        # (a direct spawn of the same profile would bypass the list)
+        (422, {"error": "spawn_profile_not_allowed"}, GovernedOutcome.REFUSED),
         # producer bug must not take orchestrated review down with it
         (422, {"error": "schema_invalid"}, GovernedOutcome.UNAVAILABLE),
         # bad bearer is operator config
@@ -424,3 +427,76 @@ async def test_profile_mode_routes_the_profile_request_through_the_plane(monkeyp
         "vars": {"DIALECTIC_SESSION_ID": SESSION},
         "context_sha256": od.thesis_context_sha256(thesis, None),
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "plane_status, plane_body, direct_expected",
+    [
+        # Refused by the plane's launch-profile list: no direct spawn.
+        (422, {"ok": False, "error": "spawn_profile_not_allowed"}, False),
+        # The plane is not serving: the direct path still takes over.
+        (503, {"ok": False, "error": "service_unavailable"}, True),
+        (501, {"ok": False, "error": "not_implemented"}, True),
+        # A malformed envelope is a producer bug and keeps its direct fallback.
+        (422, {"ok": False, "error": "schema_invalid"}, True),
+    ],
+)
+async def test_a_profile_the_plane_does_not_list_is_not_spawned_directly(
+    monkeypatch, plane_status, plane_body, direct_expected
+):
+    """End to end through governed_dispatch and its reply classification: the
+    plane's reply decides whether the orchestrator's /v1/agents is reached."""
+    import httpx
+
+    from src.mcp_handlers.dialectic import orchestrator_dispatch as od
+
+    monkeypatch.setenv("AGENT_ORCHESTRATOR_BEARER_TOKEN", "bearer")
+    monkeypatch.setenv("LEASE_PLANE_BEARER_TOKEN", "plane-bearer")
+    monkeypatch.setenv("UNITARES_DIALECTIC_GOVERNED_SPAWN", "1")
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "1")
+    monkeypatch.setenv("UNITARES_DIALECTIC_DISPATCHER_UUID", DISPATCHER)
+    monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "test-secret")
+    monkeypatch.setenv("UNITARES_LEASE_PLANE_URL", "http://plane.invalid")
+    monkeypatch.setenv("AGENT_ORCHESTRATOR_URL", "http://orchestrator.invalid")
+
+    calls = []
+
+    class _Resp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.text = ""
+
+        def json(self):
+            return self._body
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, **kw):
+            calls.append((url, kw.get("json")))
+            if url.endswith("/v1/effects"):
+                return _Resp(plane_status, plane_body)
+            return _Resp(201, {"ok": True, "execution_id": "ex-direct"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+
+    out = await od.dispatch_orchestrated_review(SESSION, {"root_cause": "x"}, None)
+
+    urls = [url for url, _ in calls]
+    assert urls[0] == "http://plane.invalid/v1/effects"
+    assert calls[0][1]["payload"]["profile"] == "dialectic.reviewer"
+    if direct_expected:
+        assert urls[1:] == ["http://orchestrator.invalid/v1/agents"]
+        assert out["execution_id"] == "ex-direct"
+    else:
+        assert urls[1:] == []
+        assert out is None

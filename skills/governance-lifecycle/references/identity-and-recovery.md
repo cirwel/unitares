@@ -8,11 +8,11 @@ applied lifecycle hold, pause expiry, or `self_recovery` blockers.
 
 `start_session` returns `agent_uuid` (server identity anchor for this process),
 `client_session_id` (proof string for this running process — never cross-process
-selfhood), `continuity_token` (short-lived possession proof for PATH 0
+selfhood), `rebind.continuity_token` (short-lived possession proof for PATH 0
 anti-hijack rebinds: it expires one hour after issue and does not establish
 process-instance continuity by itself), and diagnostics (`session_resolution_source`,
-`identity_assurance`, `deprecations`). Use raw `onboard(...)` only for older
-servers or unwrapped handler payloads.
+`identity_assurance`, `deprecations`). Use raw `onboard(...)` (via `use_tool` on
+the progressive surface) only for older servers or unwrapped handler payloads.
 
 ### Lineage rules
 
@@ -62,8 +62,8 @@ servers or unwrapped handler payloads.
 - Session binding uses a client-sent transport session signal (e.g., per-process
   `X-Session-ID`, never a static cross-process value; stateless `/mcp/` issues
   no protocol session of its own), `client_session_id`, or `continuity_token`.
-- Binding a transport session is explicit (`bind_session`, not a side effect of
-  `identity()`) and can be **refused**:
+- Binding a transport session is explicit (`use_tool(tool_name="bind_session", ...)`,
+  not a side effect of `identity()`) and can be **refused**:
   - When the destination key resolves from a store keyed on User-Agent alone, it
     may belong to another caller, so `bind_session` returns `bound: false` with
     `rebind_refused` naming the source.
@@ -89,11 +89,19 @@ servers or unwrapped handler payloads.
 - **While paused (before expiry)**: check-ins and new shared-memory entries are
   refused (not queued); dialectic moves still work. Because a paused agent
   cannot write the check-in that would lower its risk, its risk stays frozen at
-  the reading that paused it: `self_recovery(action="quick")` and
-  `self_recovery(action="review")` succeed only when that reading is already
-  under their gates (`review` refuses at risk `0.65` and above, except for the
-  legacy cold-start trap; `self_recovery(action="check")` reports blockers).
-  Otherwise, the dialectic review opened for the pause or an operator ends it.
+  the reading that paused it:
+  - `self_recovery(action="quick")` requires `risk <= 0.40` and no active void
+    (uninitialized agents with zero check-ins skip the risk gate and check only
+    `no_void`).
+  - `self_recovery(action="review", reflection="...")` requires a reflection of
+    at least 20 characters, no active void, and `risk < 0.65` (so `review`
+    refuses at risk `0.65` and above, except for the persisted legacy cold-start
+    trap; `self_recovery(action="check")` reports blockers).
+  - On a no-assessor server (`assessor: "none"`), neither action reads risk or
+    void: ownership and status decide (`paused`, `waiting_input`, or `active`
+    only — archived or deleted identities cannot self-recover).
+  - Above the review gate, the dialectic review opened for the pause or an
+    operator ends it.
 - **At pause expiry**: the next check-in awaits an exact-token durable resume
   and can then proceed. A synchronous shared-memory write starts that same
   resume, but the current write stays refused and must be resubmitted after the
@@ -106,9 +114,11 @@ servers or unwrapped handler payloads.
   `legacy_unbound_session` predates durable pause-generation binding and
   intentionally changed no current pause. Open a fresh review for the current
   pause instead of treating that result as a resume.
-- **Operator override (`operator_resume_agent`)**: operator-only; refuses an
-  active void or risk above `0.80` ("requires human intervention"), and requires
-  `force=true` above `0.60`. Never resume your own pause via an operator path.
+- **Operator override (`operator_resume_agent`)**: operator-only (invoke via
+  `use_tool(tool_name="operator_resume_agent", arguments={"target_agent_id": "...", "reason": "..."})`
+  under progressive advertisement); refuses an active void or risk above `0.80`
+  ("requires human intervention"), and requires `force=true` above `0.60`. Never
+  resume your own pause via an operator path.
 - **Authoritative checks vs. `C(V)`**: recovery checks risk, active void,
   status, ownership, and (for review recovery) reflection/persistence evidence.
   Legacy `C(V)` stays visible with source/role provenance but cannot authorize

@@ -8,6 +8,7 @@ Descriptions live in tool_descriptions.py to keep this file compact.
 import os
 import importlib
 import inspect
+import re
 from typing import Any
 
 from mcp.types import Tool
@@ -57,6 +58,8 @@ def _load_pydantic_schemas():
         "src.mcp_handlers.schemas.admin",
         "src.mcp_handlers.schemas.dashboard",
         "src.mcp_handlers.schemas.skills",  # S15-a
+        "src.mcp_handlers.schemas.file_claim",
+        "src.mcp_handlers.schemas.agent_mail",
         # progress_flat was missing from this list until 2026-08-29, so
         # record_progress_pulse fell through to the auto-discovery branch below
         # and advertised an empty stub schema even though the handler validates
@@ -269,6 +272,18 @@ def _hide_auto_injected_identity(schema: Any) -> Any:
     return schema
 
 
+def _consult_model_hints() -> str:
+    """Comma-separated local model examples published to all MCP clients (up to three)."""
+    hints = []
+    for item in os.getenv("UNITARES_CONSULT_MODEL_HINTS", "").split(","):
+        name = item.strip()
+        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,47}", name) and name not in hints:
+            hints.append(name)
+            if len(hints) == 3:
+                break
+    return ", ".join(hints)
+
+
 def advertised_input_schema(
     tool_name: str,
     schema: Any,
@@ -308,6 +323,13 @@ def advertised_input_schema(
     if tool_name in _HIDE_IDENTITY_PARAMS_TOOLS:
         schema = _hide_auto_injected_identity(schema)
     schema = apply_field_description_mode(schema, field_descriptions, budget=budget)
+    # Only publish operator-selected examples. Registration must work offline
+    # and tool descriptions can reach clients outside the local machine.
+    if tool_name == "consult" and isinstance(schema, dict):
+        model = schema.get("properties", {}).get("model")
+        if isinstance(model, dict) and "description" in model:
+            if hints := _consult_model_hints():
+                model["description"] += f" Local examples: {hints}."
     schema = apply_property_title_mode(
         schema, resolve_property_title_mode(property_titles)
     )

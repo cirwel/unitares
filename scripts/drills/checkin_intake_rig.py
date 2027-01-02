@@ -172,7 +172,9 @@ def call(method: str, url: str, body=None, token: str | None = None, timeout: fl
 
 
 class Rig:
-    def __init__(self, workdir: Path):
+    def __init__(self, workdir: Path, observe: bool = False):
+        # Python handles every check-in and the intake is only told of them.
+        self.observe = observe
         _assert_safe_test_db_name(TEST_DB_URL)
         self.dir = workdir
         self.api_token = secrets.token_hex(16)
@@ -226,7 +228,11 @@ class Rig:
                 "LEASE_PLANE_BASE_URL": "http://127.0.0.1:9",
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
-            },
+            } | ({
+                "UNITARES_CHECKIN_INTAKE_NOTICES": "1",
+                "LEASE_PLANE_BASE_URL": f"http://127.0.0.1:{self.lease_port}",
+                "LEASE_PLANE_BEARER_TOKEN": self.lease_token,
+            } if self.observe else {}),
         )
 
     def start_lease_plane(self):
@@ -245,7 +251,7 @@ class Rig:
                 "LEASE_PLANE_BEARER_TOKEN": self.lease_token,
                 "UNITARES_GOVERNANCE_URL": f"http://127.0.0.1:{self.api.port}",
                 "UNITARES_HTTP_API_TOKEN": self.api_token,
-                "UNITARES_CHECKIN_INTAKE": "1",
+                "UNITARES_CHECKIN_INTAKE": "observe" if self.observe else "1",
                 "UNITARES_CHECKIN_INTAKE_DIR": str(self.dir / "journal"),
             },
         )
@@ -285,6 +291,9 @@ class Rig:
         status, body = call("GET", f"http://127.0.0.1:{self.python_port}/health", timeout=3)
         return status == 200 and fields(body).get("database", {}).get("status") == "connected"
 
+    def intake_ready(self):
+        return self.intake()["state"] == ("observing" if self.observe else "running")
+
     def intake(self):
         _, body = call("GET", f"http://127.0.0.1:{self.lease_port}/v1/health", token=self.lease_token, timeout=5)
         if "checkin_intake" not in fields(body):
@@ -311,7 +320,7 @@ class Rig:
         self.start_python()
         self.start_lease_plane()
         await self.wait_for("python server", self.python_health)
-        await self.wait_for("intake", lambda: self.intake()["state"] == "running")
+        await self.wait_for("intake", self.intake_ready)
 
     async def stop(self):
         self.db.set("pass")

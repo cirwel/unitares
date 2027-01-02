@@ -1,0 +1,1 @@
+- **docs:** the interface contract's dated version entries (1.34.0 onward, about 14,000 words) move verbatim to `docs/INTERFACE_CHANGELOG.md`, leaving `docs/INTERFACE_CONTRACT.md` at about 4,000 words of current guarantees. `prepare_interface_release.py` appends new entries there, and the version check rejects an entry left in the contract.

@@ -158,7 +158,7 @@ _IDENTITY_MINTING_TOOLS = call_set("tool_usage.identity_minting", tools={"onboar
 # of those four.
 _PRESENCE_REFRESH_TOOLS = call_set(
     "tool_usage.presence_refresh",
-    tools={"knowledge", "search_knowledge_graph", "leave_note", "outcome_event", "observe"},
+    tools={"knowledge", "leave_note", "outcome_event", "observe"},
 )
 
 
@@ -504,6 +504,26 @@ def resolve_audit_agent_id(agent_id: Optional[str]) -> Optional[str]:
     except Exception:  # pragma: no cover - observability must never break tools
         return agent_id
     return bound if _is_uuid_like(bound) else agent_id
+
+
+def is_inferred_identity_refusal(error_type: Optional[str]) -> bool:
+    """True when a call returned a strict ``identity_required`` refusal on a
+    ``server_inferred`` binding so audit attribution must stay neutral.
+
+    Centralized-gate refusals clear context and middleware handoff metadata
+    before returning; handler-owned strict refusals (``process_agent_update``,
+    gated ``knowledge`` writes) leave that metadata intact, so every transport
+    recorder (MCP wrapper, REST direct/fallback, stdio, and local ``use_tool``)
+    calls this single helper before attributing ``audit_agent_id``.
+    """
+    if error_type != "identity_required":
+        return False
+    try:
+        from src.mcp_handlers.context import get_session_proof_origin
+
+        return get_session_proof_origin() == "server_inferred"
+    except Exception:  # pragma: no cover - observability must never break tools
+        return False
 
 
 def resolve_dispatch_bound_agent_id(arguments: Any) -> Optional[str]:

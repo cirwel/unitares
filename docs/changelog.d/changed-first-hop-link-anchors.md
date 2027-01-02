@@ -1,0 +1,1 @@
+- **docs:** links on the README's first-hop pages now open the section they mean instead of a whole reference document: the interface contract's v1 guarantees, the identity operational contract, the outcome-grounding stop rule's summary and the cited changelog release. The citation of ledger rows 24, 27 and 28 now opens the claims ledger, where those rows are.

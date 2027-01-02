@@ -18,6 +18,7 @@ from mcp.shared.auth import OAuthClientInformationFull
 from src.oauth_provider import (
     GovernanceOAuthProvider,
     OAuthStateStore,
+    PostgresOAuthStore,
     RedisOAuthStore,
     _digest,
     build_static_client,
@@ -53,7 +54,7 @@ def _dcr_client(client_id="dcr-1"):
     )
 
 
-async def _sign_in(provider, client):
+async def _sign_in(provider, client, resource=None):
     code_url = await provider.authorize(
         client,
         AuthorizationParams(
@@ -62,6 +63,7 @@ async def _sign_in(provider, client):
             code_challenge="c",
             redirect_uri="https://claude.ai/api/mcp/auth_callback",
             redirect_uri_provided_explicitly=True,
+            resource=resource,
         ),
     )
     code = code_url.split("code=")[1].split("&")[0]
@@ -166,17 +168,54 @@ async def test_refresh_works_after_a_restart_and_is_single_use():
     before = GovernanceOAuthProvider(store=store)
     client = _dcr_client()
     await before.register_client(client)
-    tokens = await _sign_in(before, client)
+    resource = "https://server.example/mcp"
+    tokens = await _sign_in(before, client, resource=resource)
 
     after = GovernanceOAuthProvider(store=store)
     rt = await after.load_refresh_token(client, tokens.refresh_token)
     assert rt is not None
     rotated = await after.exchange_refresh_token(client, rt, [])
-    assert await after.load_access_token(rotated.access_token) is not None
+    assert (await after.load_access_token(rotated.access_token)).resource == resource
 
     again = GovernanceOAuthProvider(store=store)
     assert await again.load_refresh_token(client, tokens.refresh_token) is None
     assert await again.load_refresh_token(client, rotated.refresh_token) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", [None, "https://server.example/mcp"])
+async def test_resource_survives_restart_and_repeated_rotation(requested):
+    store = _DictStore()
+    url = "https://server.example/mcp"
+    client = _dcr_client()
+    provider = GovernanceOAuthProvider(store=store, resource_url=url)
+    await provider.register_client(client)
+    tokens = await _sign_in(provider, client, resource=requested)
+    for _ in range(2):
+        provider = GovernanceOAuthProvider(store=store, resource_url=url)
+        assert (await provider.load_access_token(tokens.access_token)).resource == url
+        refresh = await provider.load_refresh_token(client, tokens.refresh_token)
+        assert refresh.resource == url
+        tokens = await provider.exchange_refresh_token(client, refresh, [])
+        assert (await provider.load_access_token(tokens.access_token)).resource == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old", [None, "https://server.example/mcp/"])
+async def test_configured_resource_rejects_unbound_or_different_stored_grants(old):
+    store = _DictStore()
+    client = _dcr_client()
+    before = GovernanceOAuthProvider(store=store, resource_url=old)
+    await before.register_client(client)
+    tokens = await _sign_in(before, client)
+    if old is None:  # Pre-upgrade refresh records have no resource key.
+        key = "rt:" + _digest(tokens.refresh_token)
+        row = json.loads(store.data[key])
+        row.pop("resource", None)
+        store.data[key] = json.dumps(row)
+    after = GovernanceOAuthProvider(store=store, resource_url="https://server.example/mcp")
+    assert await after.load_access_token(tokens.access_token) is None
+    assert await after.load_refresh_token(client, tokens.refresh_token) is None
 
 
 @pytest.mark.asyncio
@@ -939,3 +978,478 @@ async def test_non_oauth_bearers_never_touch_the_store(token):
     assert await provider.load_access_token(token) is None
     assert await provider.load_refresh_token(_dcr_client(), token) is None
     assert store.gets == 0
+
+
+# --------------------------------------------------------------------------- #
+# PostgresOAuthStore: durable core.oauth_state backing + fail-soft contract
+# --------------------------------------------------------------------------- #
+
+
+class _FakeOAuthPG:
+    def __init__(self, fail_exc: Exception | None = None):
+        self.fail_exc = fail_exc
+        self.rows: dict[str, tuple[str, float]] = {}  # key -> (value, expires_mono)
+        self.ttls: dict[str, int] = {}
+        self.acquire_timeouts: list[float | None] = []
+        self.query_timeouts: list[float | None] = []
+        self.gets = 0
+
+    def acquire(self, *, timeout=None):
+        self.acquire_timeouts.append(timeout)
+        outer = self
+
+        class _Ctx:
+            async def __aenter__(self):
+                if outer.fail_exc is not None:
+                    raise outer.fail_exc
+                return outer
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return _Ctx()
+
+    async def fetchval(self, sql: str, key: str, *, timeout=None):
+        assert "core.oauth_state" in sql
+        assert "expires_at > now()" in sql
+        self.query_timeouts.append(timeout)
+        self.gets += 1
+        entry = self.rows.get(key)
+        if entry is None:
+            return None
+        val, expires_mono = entry
+        if expires_mono <= time.monotonic():
+            return None
+        return val
+
+    async def fetch(self, sql: str, *args, timeout=None):
+        assert "core.oauth_state" in sql
+        assert "RETURNING key" in sql
+        self.query_timeouts.append(timeout)
+        deleted = []
+        for k in args[0]:
+            if k in self.rows:
+                self.rows.pop(k, None)
+                deleted.append({"key": k})
+        return deleted
+
+    async def execute(self, sql: str, *args, timeout=None):
+        assert "core.oauth_state" in sql
+        self.query_timeouts.append(timeout)
+        key, value, ttl = args
+        self.rows[key] = (value, time.monotonic() + ttl)
+        self.ttls[key] = ttl
+        return "INSERT 0 1"
+
+
+@pytest.mark.asyncio
+async def test_postgres_store_get_set_delete_and_expiry(monkeypatch):
+    fake = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake)
+    store = PostgresOAuthStore(timeout=1.5)
+
+    assert await store.set("at:abc", "v1", 60) is True
+    assert fake.ttls == {"at:abc": 60}
+    assert await store.get("at:abc") == "v1"
+    # Upsert replaces value and TTL.
+    assert await store.set("at:abc", "v2", 120) is True
+    assert await store.get("at:abc") == "v2"
+    assert fake.ttls["at:abc"] == 120
+
+    # Expired row is filtered out by expires_at > now().
+    fake.rows["at:abc"] = ("v2", time.monotonic() - 1.0)
+    assert await store.get("at:abc") is None
+
+    # Non-positive TTL skips writing and returns True; empty delete returns True.
+    assert await store.set("at:zero", "v", 0) is True
+    assert "at:zero" not in fake.rows
+    assert await store.delete() is True
+
+    # Delete removes multiple keys.
+    assert await store.set("at:k1", "1", 60) is True
+    assert await store.set("at:k2", "2", 60) is True
+    assert await store.delete("at:k1", "at:k2") is True
+    assert await store.get("at:k1") is None
+    assert await store.get("at:k2") is None
+
+    assert all(t == 1.5 for t in fake.acquire_timeouts)
+    assert all(t == 1.5 for t in fake.query_timeouts)
+
+
+@pytest.mark.asyncio
+async def test_postgres_store_has_no_negative_lookup_or_l1_cache(monkeypatch):
+    fake = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake)
+    store = PostgresOAuthStore()
+
+    assert await store.get("at:missing") is None
+    assert await store.get("at:missing") is None
+    assert fake.gets == 2
+
+    # Out-of-band insert is immediately visible (no negative cache).
+    fake.rows["at:missing"] = ("fresh", time.monotonic() + 60)
+    assert await store.get("at:missing") == "fresh"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "db",
+    [None, _FakeOAuthPG(ConnectionError("pg down")), _FakeOAuthPG(TimeoutError("deadline"))],
+    ids=["none", "connection-error", "timeout"],
+)
+async def test_postgres_store_fails_soft(monkeypatch, caplog, db):
+    import logging
+
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    store = PostgresOAuthStore(timeout=0.05)
+
+    with caplog.at_level(logging.WARNING, logger="src.oauth_provider"):
+        assert await store.get("at:secret_digest_key") is None
+        assert await store.set("at:secret_digest_key", "secret-payload", 60) is False
+        assert await store.delete("at:secret_digest_key") is False
+
+    # Logs must never leak keys or payloads.
+    assert "secret_digest_key" not in caplog.text
+    assert "secret-payload" not in caplog.text
+
+    # Provider degrades cleanly to memory-only.
+    provider = GovernanceOAuthProvider(store=store)
+    client = _dcr_client()
+    await provider.register_client(client)
+    tokens = await _sign_in(provider, client)
+    assert await provider.load_access_token(tokens.access_token) is not None
+
+
+@pytest.mark.asyncio
+async def test_provider_survives_restart_with_postgres_store(monkeypatch):
+    fake = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake)
+    store = PostgresOAuthStore()
+
+    before = GovernanceOAuthProvider(store=store)
+    client = _dcr_client("pg-dcr-1")
+    await before.register_client(client)
+    tokens = await _sign_in(before, client)
+
+    # Raw tokens are never written; only SHA-256 digest keys exist.
+    stored_blob = json.dumps({k: v[0] for k, v in fake.rows.items()})
+    assert tokens.access_token not in stored_blob
+    assert tokens.refresh_token not in stored_blob
+    assert f"at:{_digest(tokens.access_token)}" in fake.rows
+    assert f"rt:{_digest(tokens.refresh_token)}" in fake.rows
+    assert "client:pg-dcr-1" in fake.rows
+
+    after = GovernanceOAuthProvider(store=store)
+    assert await after.get_client("pg-dcr-1") is not None
+    access = await after.load_access_token(tokens.access_token)
+    assert access is not None and access.client_id == "pg-dcr-1"
+    rt = await after.load_refresh_token(client, tokens.refresh_token)
+    assert rt is not None
+    rotated = await after.exchange_refresh_token(client, rt, [])
+    assert f"rt:{_digest(tokens.refresh_token)}" not in fake.rows
+    assert f"rt:{_digest(rotated.refresh_token)}" in fake.rows
+
+
+@pytest.mark.asyncio
+async def test_postgres_store_reads_through_legacy_redis_without_backfill(monkeypatch):
+    """Pure read-through: PG miss reads from legacy Redis without writing back to PG."""
+    fake_pg = _FakeOAuthPG()
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+    _patch_redis(monkeypatch, fake_redis)
+
+    legacy = RedisOAuthStore()
+    await legacy.set("at:tok1", "legacy-token", 1200)
+    await legacy.set("client:c1", "legacy-client", 5000)
+
+    store = PostgresOAuthStore(fallback_redis=legacy)
+    assert await store.get("at:tok1") == "legacy-token"
+    assert await store.get("client:c1") == "legacy-client"
+    # No write-on-read backfill into PostgreSQL.
+    assert "at:tok1" not in fake_pg.rows
+    assert "client:c1" not in fake_pg.rows
+
+    # Writing through set() persists in PG and clears the legacy Redis copy.
+    assert await store.set("at:tok1", "fresh-pg", 1200) is True
+    assert fake_pg.rows["at:tok1"][0] == "fresh-pg"
+    assert "unitares:oauth:at:tok1" not in fake_redis.data
+    assert await store.get("at:tok1") == "fresh-pg"
+
+
+@pytest.mark.asyncio
+async def test_postgres_store_concurrent_get_and_delete_cannot_recreate_row(monkeypatch):
+    """Codex #2 / Claude #3: an in-flight get() reading legacy Redis while
+    delete() runs must never recreate the deleted key in PostgreSQL."""
+    import asyncio
+
+    fake_pg = _FakeOAuthPG()
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+    _patch_redis(monkeypatch, fake_redis)
+
+    legacy = RedisOAuthStore()
+    await legacy.set("rt:raced", "legacy-rt", 3600)
+
+    read_entered = asyncio.Event()
+    release_read = asyncio.Event()
+
+    class _GatedFallback(OAuthStateStore):
+        async def get(self, key):
+            val = await legacy.get(key)
+            read_entered.set()
+            await release_read.wait()
+            return val
+
+        async def set(self, key, value, ttl):
+            return await legacy.set(key, value, ttl)
+
+        async def delete(self, *keys):
+            return await legacy.delete(*keys)
+
+    store = PostgresOAuthStore(fallback_redis=_GatedFallback())
+    get_task = asyncio.create_task(store.get("rt:raced"))
+    await read_entered.wait()
+
+    # Delete lands while get() is suspended after reading legacy Redis.
+    assert await store.delete("rt:raced") is True
+    release_read.set()
+    await get_task
+
+    # PG must remain empty and subsequent get() must return None.
+    assert "rt:raced" not in fake_pg.rows
+    assert "unitares:oauth:rt:raced" not in fake_redis.data
+    assert await store.get("rt:raced") is None
+
+
+@pytest.mark.asyncio
+async def test_postgres_store_delete_removes_both_pg_and_legacy_redis(monkeypatch):
+    """Revoked tokens and consumed refresh tokens must not resurrect from legacy Redis."""
+    fake_pg = _FakeOAuthPG()
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+    _patch_redis(monkeypatch, fake_redis)
+
+    legacy = RedisOAuthStore()
+    await legacy.set("rt:revoked", "old-refresh", 3600)
+
+    store = PostgresOAuthStore(fallback_redis=legacy)
+    assert await store.get("rt:revoked") == "old-refresh"
+    assert "unitares:oauth:rt:revoked" in fake_redis.data
+
+    # Delete removes from both PG and legacy Redis so a subsequent read cannot resurrect it.
+    assert await store.delete("rt:revoked") is True
+    assert "rt:revoked" not in fake_pg.rows
+    assert "unitares:oauth:rt:revoked" not in fake_redis.data
+    assert await store.get("rt:revoked") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redis_client", [None, _FakeRedis(fail=True)], ids=["absent", "failing"])
+async def test_postgres_store_degrades_cleanly_when_fallback_redis_unavailable(
+    monkeypatch, redis_client
+):
+    """Post-cutover keys owned by PostgreSQL delete cleanly (True) even during a
+    Redis outage; keys missing from PostgreSQL (possible pre-cutover Redis-only
+    keys) return False when fallback_redis fails so replay guards stay armed."""
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+    _patch_redis(monkeypatch, redis_client)
+
+    store = PostgresOAuthStore(fallback_redis=RedisOAuthStore())
+    assert await store.set("at:pgonly", "v1", 60) is True
+    assert await store.get("at:pgonly") == "v1"
+    assert await store.get("at:miss") is None
+    # PG-owned key deleted via RETURNING key -> returns True despite Redis outage.
+    assert await store.delete("at:pgonly") is True
+    assert "at:pgonly" not in fake_pg.rows
+    assert await store.get("at:pgonly") is None
+    # Key NOT in PG (may live in legacy Redis) -> returns False when Redis fails.
+    assert await store.delete("rt:legacy-only") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["returns_false", "raises"])
+async def test_postgres_store_post_cutover_refresh_rotation_succeeds_during_redis_outage(
+    monkeypatch, caplog, mode
+):
+    """Post-cutover tokens exist in PG (RETURNING key matches), so repeated
+    refresh rotations succeed without false errors or stalling on caps during a
+    Redis outage."""
+    import logging
+
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+
+    class _FailingFallback(OAuthStateStore):
+        async def get(self, key):
+            return None
+
+        async def set(self, key, value, ttl):
+            return False
+
+        async def delete(self, *keys):
+            if mode == "raises":
+                raise ConnectionError("redis unreachable")
+            return False
+
+    store = PostgresOAuthStore(fallback_redis=_FailingFallback())
+    provider = GovernanceOAuthProvider(store=store, max_consumed_refresh_per_client=2)
+    client = _dcr_client("pg-post-cutover")
+    await provider.register_client(client)
+    tokens = await _sign_in(provider, client)
+
+    with caplog.at_level(logging.ERROR, logger="src.oauth_provider"):
+        latest = await _rotate(provider, client, tokens.refresh_token, 5)
+
+    assert latest.startswith("rt_")
+    assert not any("could NOT be deleted" in r.getMessage() for r in caplog.records)
+    assert all(deleted for _, _, deleted in provider._consumed_refresh.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["returns_false", "raises"])
+async def test_postgres_store_legacy_redis_delete_failure_keeps_refresh_guard(
+    monkeypatch, caplog, mode
+):
+    """Pre-cutover legacy Redis-only tokens are NOT in PG (RETURNING key is
+    empty): if fallback_redis.delete() returns False or raises, delete() returns
+    False so exchange_refresh_token keeps store_deleted=False and logs ERROR."""
+    import logging
+
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+
+    class _LegacyRedisFailsDelete(OAuthStateStore):
+        def __init__(self):
+            self.data: dict[str, str] = {}
+
+        async def get(self, key):
+            return self.data.get(key)
+
+        async def set(self, key, value, ttl):
+            self.data[key] = value
+            return True
+
+        async def delete(self, *keys):
+            if mode == "raises":
+                raise ConnectionError("redis unreachable")
+            return False
+
+    legacy = _LegacyRedisFailsDelete()
+    client = _dcr_client("pg-legacy-guard")
+    raw_rt = "rt_legacy_pre_cutover_token"
+    digest = _digest(raw_rt)
+    legacy.data[f"rt:{digest}"] = json.dumps({
+        "client_id": client.client_id,
+        "scopes": ["mcp:tools"],
+        "created_at": time.time(),
+    })
+
+    store = PostgresOAuthStore(fallback_redis=legacy)
+    provider = GovernanceOAuthProvider(store=store)
+    await provider.register_client(client)
+
+    entry = await provider.load_refresh_token(client, raw_rt)
+    assert entry is not None
+    assert f"rt:{digest}" not in fake_pg.rows  # pre-cutover: absent from PG
+    with caplog.at_level(logging.ERROR, logger="src.oauth_provider"):
+        await provider.exchange_refresh_token(client, entry, [])
+
+    assert digest in provider._consumed_refresh
+    assert provider._consumed_refresh[digest][2] is False  # store_deleted=False retained
+    assert any("could NOT be deleted" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pg_db",
+    [None, _FakeOAuthPG(ConnectionError("pg down")), _FakeOAuthPG(TimeoutError("pg timeout"))],
+    ids=["none", "connection-error", "timeout"],
+)
+async def test_postgres_store_get_fails_closed_on_pg_error_without_touching_redis(
+    monkeypatch, pg_db
+):
+    """Codex #1 / Claude #2: on PG error or unavailability, get() must NOT fall
+    through to legacy Redis (so revoked legacy tokens cannot bypass an
+    unreachable PG revocation marker). On a clean PG miss, it DOES fall through."""
+    called = []
+
+    class _SpyFallback(OAuthStateStore):
+        async def get(self, key):
+            called.append(key)
+            return "legacy-value"
+
+        async def set(self, key, value, ttl):
+            return True
+
+        async def delete(self, *keys):
+            return True
+
+    monkeypatch.setattr("src.db.get_db", lambda: pg_db)
+    store = PostgresOAuthStore(fallback_redis=_SpyFallback())
+    assert await store.get("rt:secret") is None
+    assert called == []
+
+    # Clean PG miss DOES fall through to fallback_redis.
+    monkeypatch.setattr("src.db.get_db", lambda: _FakeOAuthPG())
+    assert await store.get("rt:secret") == "legacy-value"
+    assert called == ["rt:secret"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["returns_false", "raises"])
+async def test_postgres_store_set_warns_when_fallback_redis_cleanup_fails(
+    monkeypatch, caplog, mode
+):
+    import logging
+
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+
+    class _FailingCleanup(OAuthStateStore):
+        async def get(self, key):
+            return None
+
+        async def set(self, key, value, ttl):
+            return True
+
+        async def delete(self, *keys):
+            if mode == "raises":
+                raise ConnectionError("redis down")
+            return False
+
+    store = PostgresOAuthStore(fallback_redis=_FailingCleanup())
+    with caplog.at_level(logging.WARNING, logger="src.oauth_provider"):
+        assert await store.set("at:fresh", "val", 60) is True
+    assert "fallback Redis cleanup" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_postgres_store_bounds_slow_acquire_across_all_ops(monkeypatch):
+    """Codex #2 / Claude #1: slow/hanging db.acquire() is bounded by self._timeout
+    on get(), set(), and delete() via outer asyncio.wait_for."""
+    import asyncio
+
+    class _HangingAcquireDB:
+        def acquire(self, *, timeout=None):
+            class _Ctx:
+                async def __aenter__(self):
+                    await asyncio.sleep(5.0)
+                    return self
+
+                async def __aexit__(self, *exc):
+                    return False
+
+            return _Ctx()
+
+    monkeypatch.setattr("src.db.get_db", lambda: _HangingAcquireDB())
+    store = PostgresOAuthStore(timeout=0.05)
+
+    for coro, expected in (
+        (store.get("at:slow"), None),
+        (store.set("at:slow", "v", 60), False),
+        (store.delete("at:slow"), False),
+    ):
+        started = time.monotonic()
+        assert await coro is expected
+        assert time.monotonic() - started < 1.0

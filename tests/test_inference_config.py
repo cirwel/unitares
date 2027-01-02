@@ -87,14 +87,111 @@ def test_defaults_without_a_file_name():
     ("version: 1\njobs:\n  pr_review: { mode: first_answer, prefer: [codex:host-adapter] }\n", "jobs.pr_review.mode", "collect_families"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, codex:host-adapter] }\n", "jobs.consult.thorough.prefer", "twice"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [external:acme/nope] }\n", "jobs.consult.thorough.prefer", "declared nowhere"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: codex:host-adapter }\n",
+     "jobs.consult.thorough.explicit_only", "list"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: [claude:host-adapter] }\n",
+     "jobs.consult.thorough.explicit_only", "prefer"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: [codex:host-adapter, codex:host-adapter] }\n",
+     "jobs.consult.thorough.explicit_only", "twice"),
+    ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter], explicit_only: [] }\n",
+     "jobs.dialectic_reviewer", "unknown field"),
     ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
      " hf:router] }\n", "jobs.dialectic_reviewer.prefer", "at most 3"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
+     " hermes:host-adapter, muse:host-adapter, grok:host-adapter, opencode:host-adapter, hf:router] }\n", "jobs.consult.thorough.prefer", "at most 7"),
 ])
 def test_each_error_names_where_it_failed(text, where, needle):
     with pytest.raises(ic.InferenceConfigError) as exc:
         ic.parse_text(text)
     assert exc.value.where == where, str(exc.value)
     assert needle in exc.value.problem
+
+
+def test_consult_thorough_accepts_four_builtin_hosts():
+    cfg = ic.parse_text(
+        "version: 1\njobs:\n  consult.thorough:\n"
+        "    prefer: [claude:host-adapter, codex:host-adapter, antigravity:host-adapter, hermes:host-adapter]\n"
+    )
+    assert len(cfg.jobs["consult.thorough"].prefer) == 4
+
+
+def test_xai_is_a_known_family_for_the_grok_builtin():
+    assert "xai" in ic.FAMILIES
+    cfg = ic.parse_text(
+        "version: 1\nhosts:\n  grok:host-adapter: { family: xai }\n"
+        "jobs:\n  consult.thorough:\n"
+        "    prefer: [grok:host-adapter]\n"
+    )
+    assert cfg.hosts["grok:host-adapter"].family == "xai"
+    assert ic.host_family("grok:host-adapter", {}) == "xai"
+
+
+def test_family_inference_uses_token_boundaries_for_xai_and_muse():
+    assert ic._infer_family_from_model("grok-4.7") == "xai"
+    assert ic._infer_family_from_model("xai/grok-4") == "xai"
+    assert ic._infer_family_from_model("vertexai/deepseek-r1") == "deepseek"
+    assert ic._infer_family_from_model("vertex-ai/deepseek-r1") == "deepseek"
+    assert ic._infer_family_from_model("opencode/deepseek-v4.1-flash-free") == "deepseek"
+    assert ic._infer_family_from_model("x-ai/grok-4") == "xai"
+    assert ic._infer_family_from_model("muse-wonder-1.0") == "meta"
+    assert ic._infer_family_from_model("amuse") == "unknown"
+    assert ic._infer_family_from_model("museum") == "unknown"
+    assert ic._infer_family_from_model("amuse-wonder") == "unknown"
+    assert ic._infer_family_from_model("grok4") == "xai"
+    assert ic._infer_family_from_model("x_ai/beta") == "xai"
+    assert ic.infer_family_from_model("opus") == "anthropic"
+    assert ic.infer_family_from_model("sonnet[1m]") == "anthropic"
+    assert ic.infer_family_from_model("haiku") == "anthropic"
+    assert ic.infer_family_from_model("fable") == "anthropic"
+    assert ic.infer_family_from_model("o3") == "openai"
+    assert ic.infer_family_from_model("o4-mini") == "openai"
+    assert ic.infer_family_from_model("metal") == "unknown"
+
+
+def test_grok_and_muse_default_family_follow_env_override_unless_declared(tmp_path):
+    assert ic.host_family("grok:host-adapter", {}) == "xai"
+    assert ic.host_family("muse:host-adapter", {}) == "meta"
+    assert ic.host_family(
+        "grok:host-adapter", {"UNITARES_GROK_MODEL": "anthropic/claude-opus-4-6"}
+    ) == "anthropic"
+    assert ic.host_family(
+        "muse:host-adapter", {"UNITARES_MUSE_MODEL": "openai/gpt-5.4"}
+    ) == "openai"
+    assert ic.host_family(
+        "hermes:host-adapter", {"UNITARES_HERMES_MODEL": "vertexai/deepseek-r1"}
+    ) == "deepseek"
+    assert ic.host_family("opencode:host-adapter", {}) == "deepseek"
+
+    cfg_path = _write(tmp_path, "version: 1\nhosts:\n  grok:host-adapter: { family: other:acme }\n")
+    assert ic.host_family(
+        "grok:host-adapter",
+        {ic.HOSTS_FILE_ENV: str(cfg_path), "UNITARES_GROK_MODEL": "anthropic/claude-opus-4-6"},
+    ) == "other:acme"
+
+
+def test_hermes_default_family_follows_env_override_unless_declared(tmp_path):
+    assert ic.host_family("hermes:host-adapter", {}) == "zhipu"
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "openai/gpt-5.4"}) == "openai"
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "anthropic/claude-opus-4-6"}) == "anthropic"
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "custom/acme-model"}) == "unknown"
+    # Overriding only provider still sends the default z-ai/glm-5.3 model.
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_PROVIDER": "openrouter"}) == "zhipu"
+
+    cfg_path = _write(tmp_path, "version: 1\nhosts:\n  hermes:host-adapter: { family: other:acme }\n")
+    assert ic.host_family(
+        "hermes:host-adapter",
+        {ic.HOSTS_FILE_ENV: str(cfg_path), "UNITARES_HERMES_MODEL": "openai/gpt-5.4"},
+    ) == "other:acme"
+
+    plain_path = _write(tmp_path, "version: 1\n")
+    assert ic.host_family(
+        "hermes:host-adapter",
+        {ic.HOSTS_FILE_ENV: str(plain_path), "UNITARES_HERMES_MODEL": "openai/gpt-5.4"},
+    ) == "openai"
+    assert ic.host_family(
+        "hermes:host-adapter",
+        {ic.HOSTS_FILE_ENV: str(plain_path), "UNITARES_HERMES_MODEL": "z-ai/glm-5.3"},
+    ) == "zhipu"
 
 
 def test_collect_families_job_may_list_four():
@@ -256,3 +353,42 @@ def test_valid_base_urls_load(url):
     text = ("version: 1\nhosts:\n  external:acme/x: { kind: openai_http, model: m, family: openai,"
             f" egress_class: agent_work, base_url: '{url}' }}\n")
     assert "external:acme/x" in ic.parse_text(text).hosts
+
+
+def _described(text: str) -> str:
+    return "\n".join(ic.describe(ic.LoadResult("loaded", ic.parse_text(text), path="hosts.yaml")))
+
+
+def test_describe_does_not_say_routing_ignores_the_file():
+    out = _described("version: 1\njobs:\n  consult.thorough: { prefer: ['codex:host-adapter'] }\n")
+    assert "job consult.thorough" in out
+    assert "note:" not in out
+
+
+def test_describe_distinguishes_explicit_only_hosts_from_automatic_order():
+    out = _described("version: 1\njobs:\n  consult.thorough:\n"
+                     "    prefer: [claude:host-adapter, codex:host-adapter]\n"
+                     "    explicit_only: [claude:host-adapter]\n")
+    assert "job consult.thorough (first_answer): codex:host-adapter" in out
+    assert "explicit only: claude:host-adapter" in out
+
+
+def test_describe_names_settings_that_have_no_effect():
+    out = _described(
+        "version: 1\nhosts:\n"
+        "  external:acme/x: { kind: openai_http, model: m, family: openai, egress_class: agent_work,"
+        " base_url: 'https://acme.example/v1' }\n"
+        "jobs:\n  pr_review: { prefer: ['claude:host-adapter'] }\n")
+    assert "nothing reads the pr_review job yet" in out
+    assert "declared (external:) hosts cannot be called yet" in out
+
+
+@pytest.mark.parametrize("ambiguous", [
+    "claude-gpt-5",
+    "gemini-opus",
+    "antigravity/claude-opus-5-6",
+    "grok-deepseek-r1",
+    "meta-glm-5",
+])
+def test_infer_family_from_model_fails_closed_on_ambiguous_multi_family_names(ambiguous):
+    assert ic.infer_family_from_model(ambiguous) == "unknown"

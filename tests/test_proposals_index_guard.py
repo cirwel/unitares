@@ -123,6 +123,7 @@ def tree(tmp_path: Path) -> Path:
         "docs/INTERFACE_CONTRACT.md", "docs/EVIDENCE_AND_LIMITS.md",
         "docs/operations/lease-plane-reference.md",
         "docs/dev/proposals-layout-2347.md", "docs/dev/proposals-layout-2347.json",
+        "docs/operations/inference-hosts-reference.md",
     ):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)

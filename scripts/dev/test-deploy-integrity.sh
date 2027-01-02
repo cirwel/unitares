@@ -9,6 +9,7 @@ export UNITARES_PLIST_BUDDY="$ROOT/scripts/dev/plistbuddy-fixture.py"
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 export UNITARES_DEPLOY_LOCK="$SB/deploy.lock"
+export UNITARES_DEPLOY_TREE_LOCK=none
 PASS=0
 ok() { PASS=$((PASS + 1)); printf 'PASS: %s\n' "$1"; }
 fail() { printf 'FAIL: %s\n%s\n' "$1" "${out:-}"; exit 1; }

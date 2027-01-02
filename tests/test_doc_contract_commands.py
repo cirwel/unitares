@@ -294,8 +294,8 @@ def check_doc_text(rel: str, text: str, sources: Sources) -> list[str]:
 # (doc, claim) pairs that legitimately do not resolve. Each entry must still
 # match a real failure, so a fixed or reworded doc forces its removal.
 _ALLOWED = {
-    # Bare `make install` after the fenced Apache AGE source build (PGXS
-    # target in the AGE tree); this repo's Makefile has no install rule.
+    # `make install` in the optional pgvector PGXS source build; this repo's
+    # Makefile has no install rule.
     ("docs/install/PLAYBOOK.md", "make install"),
     # Quotes the 2026-09-12 CI log verbatim; the flag existed then and was
     # removed with the tracked manifest in #2402.

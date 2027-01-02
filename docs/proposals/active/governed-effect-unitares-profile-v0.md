@@ -1,7 +1,7 @@
 # UNITARES Profile of the Governed Effect IR (v0)
 
 **Status:** profile + runtime mapper implemented. Companion to
-[`governed-effect-convergence-v0.md`](../archive/governed-effect-convergence-v0.md) and the
+[`governed-effect-convergence-v0.md`](https://github.com/cirwel/unitares/blob/6737ec05575e9505d9325cc0ba71104ac1b92f1f/docs/proposals/archive/governed-effect-convergence-v0.md) and the
 Governed-Effect Plane contract ([`governed-effect-plane-v0.md`](governed-effect-plane-v0.md)).
 
 This defines the **UNITARES profile** of fermata's canonical Governed Effect IR:

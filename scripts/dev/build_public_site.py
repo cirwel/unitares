@@ -2,6 +2,7 @@
 """Build the public UNITARES site from canonical repository markdown.
 
 Single-source by construction: this renders ``docs/public-site/index.md``,
+``docs/public-site/decision-retrieval.md``,
 ``docs/public-site/demo.md`` (filled from the accountability-journey test
 fixture), ``docs/ontology/glossary.md``, and the latest
 ``glossary-drift-audit-*.md`` directly to HTML, and generates the interactive glossary viewer from a
@@ -224,18 +225,27 @@ def add_glossary_anchors(data: dict, tokens: list[dict]) -> dict:
     return data
 
 
-def page(*, title: str, description: str, nav: str, source_path: str, body: str) -> str:
+def page(
+    *,
+    title: str,
+    description: str,
+    nav: str,
+    source_path: str,
+    body: str,
+    canonical_url: str,
+) -> str:
     """Fill the shared shell. ``nav`` names the section to mark as current."""
     text = PAGE_TEMPLATE.read_text(encoding="utf-8")
     values = {
         "TITLE": html.escape(title),
         "DESCRIPTION": html.escape(description),
+        "CANONICAL_URL": html.escape(canonical_url, quote=True),
         "SITE_URL": SITE_URL,
         "REPO_URL": REPO_URL,
         "SOURCE_PATH": source_path,
         "SOURCE_URL": f"{REPO_URL}/blob/master/{source_path}",
     }
-    for section in ("home", "demo", "glossary"):
+    for section in ("home", "demo", "study", "glossary"):
         values[f"NAV_{section.upper()}"] = ' class="active"' if section == nav else ""
     for key, value in values.items():
         text = text.replace(f"__{key}__", value)
@@ -607,13 +617,19 @@ def latest_drift_audit() -> Path | None:
 
 
 def build(out_dir: Path, cname: str | None) -> None:
+    cname = cname.strip() if cname else None
+    canonical_base = f"https://{cname}/" if cname else SITE_URL
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(FAVICON, out_dir / "favicon.svg")
     for name in SITE_ASSETS:
         shutil.copyfile(ASSETS / name, out_dir / name)
 
     def _write(name: str, **fields: str) -> None:
-        out_dir.joinpath(name).write_text(page(**fields), encoding="utf-8")
+        path = "" if name == "index.html" else name
+        canonical_url = f"{canonical_base}{path}"
+        out_dir.joinpath(name).write_text(
+            page(canonical_url=canonical_url, **fields), encoding="utf-8"
+        )
 
     _write(
         "index.html",
@@ -626,6 +642,21 @@ def build(out_dir: Path, cname: str | None) -> None:
         nav="home",
         source_path="docs/public-site/index.md",
         body=render((SITE / "index.md").read_text(encoding="utf-8"), source_dir=SITE),
+    )
+
+    _write(
+        "decision-retrieval.html",
+        title="UNITARES shared memory — Can a new agent tell what you decided?",
+        description=(
+            "We left a decision out of four of five handoffs. An internal case study of what "
+            "fresh agents recovered with UNITARES and with T3 Code conversation search."
+        ),
+        nav="study",
+        source_path="docs/public-site/decision-retrieval.md",
+        body=render(
+            (SITE / "decision-retrieval.md").read_text(encoding="utf-8"),
+            source_dir=SITE,
+        ),
     )
 
     # Read-only demo: one incident from the tested fixture, nothing to install.
@@ -697,7 +728,7 @@ def build(out_dir: Path, cname: str | None) -> None:
 
     # Optional custom domain for GitHub Pages.
     if cname:
-        out_dir.joinpath("CNAME").write_text(cname.strip() + "\n", encoding="utf-8")
+        out_dir.joinpath("CNAME").write_text(cname + "\n", encoding="utf-8")
 
     print(f"Built public site -> {out_dir} ({'with' if cname else 'no'} CNAME)")
 

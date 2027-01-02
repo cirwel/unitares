@@ -27,8 +27,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-PROGRESSIVE_FLOOR_BYTES = 35_600
-PROGRESSIVE_CEILING_BYTES = 37_600
+PROGRESSIVE_FLOOR_BYTES = 37_200
+PROGRESSIVE_CEILING_BYTES = 39_200
 
 SURFACE_POLICY_ENV = (
     "UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS",
@@ -521,6 +521,15 @@ def run_doc_checks(root: Path, diff: DiffResolution) -> list[str]:
                     dcv.contract_version_failures(
                         "docs/INTERFACE_CONTRACT.md",
                         contract_doc.read_text(encoding="utf-8", errors="replace"),
+                        current_contract,
+                    )
+                )
+            history_doc = root / getattr(dcv, "_CONTRACT_HISTORY", "docs/INTERFACE_CHANGELOG.md")
+            if history_doc.is_file() and hasattr(dcv, "contract_history_failures"):
+                version_failures.extend(
+                    dcv.contract_history_failures(
+                        "docs/INTERFACE_CHANGELOG.md",
+                        history_doc.read_text(encoding="utf-8", errors="replace"),
                         current_contract,
                     )
                 )
