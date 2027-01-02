@@ -20,7 +20,7 @@ wired). See
 [`dormant-capability-registry.md`](../operations/dormant-capability-registry.md)
 for the false-positive history this avoids.
 
-**45 registered tools · 10 consolidated (63 actions) · 9 aliases.**
+**43 registered tools · 10 consolidated (63 actions) · 9 aliases.**
 
 ## Content-addressed snapshots
 
@@ -48,11 +48,11 @@ removal authority.
 | Mode | Declared | Advertised | Declared only | Advertised only |
 |---|---:|---:|---|---|
 | `progressive` | 14 | 14 | — | — |
-| `minimal` | 53 | 53 | — | — |
-| `lite` | 53 | 53 | — | — |
-| `operator_readonly` | 53 | 53 | — | — |
-| `operator_recovery` | 53 | 53 | — | — |
-| `full` | 53 | 53 | — | — |
+| `minimal` | 51 | 51 | — | — |
+| `lite` | 51 | 51 | — | — |
+| `operator_readonly` | 51 | 51 | — | — |
+| `operator_recovery` | 51 | 51 | — | — |
+| `full` | 51 | 51 | — | — |
 
 ### Workflow alias views
 
@@ -71,7 +71,7 @@ note for why the raw rendering is not.
 | `search_shared_memory` | `knowledge` | 26 | — | `sha256:7c9308cdb3c0484bfedc8a8c9a7f55c7af7315db083bf508bafa701488cb51a2` |
 | `start_session` | `onboard` | 20 | — | `sha256:55f70a088a2b6f0e6589d0dd8b6a79d953563f1619d82b13037b6f0126603f59` |
 | `store_finding` | `knowledge` | 15 | — | `sha256:2fce6949062ccb4fbe3cfc3cd142aba442f200968957ed930a90d3b13d07b001` |
-| `sync_state` | `process_agent_update` | 25 | — | `sha256:1b391082734114f11215669a886cd9d7a71aa135f32d81940424fe50a44961ae` |
+| `sync_state` | `process_agent_update` | 26 | — | `sha256:6f8ccc875266c31745284ec535288431f83b6fed19cb52c53bcf4e02fede0f1c` |
 | `update_finding` | `knowledge` | 15 | — | `sha256:feeda47699c135f79a6a4f2d10ca0f56a2e868224a2bc7518bac94746c1b3d1e` |
 
 ## Deterministic findings
@@ -100,7 +100,6 @@ edits that changed no edge.
 | `archive_orphan_agents` | `src/mcp_handlers/lifecycle/operations.py handle_archive_orphan_agents` | `src/mcp_handlers/schemas/lifecycle.py ArchiveOrphanAgentsParams` | 30s | — |
 | `bind_session` | `src/mcp_handlers/identity/handlers.py handle_bind_session` | `src/mcp_handlers/schemas/identity.py BindSessionParams` | 5s | identity=pre_onboard |
 | `calibration` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/calibration.py CalibrationParams` | 60s | — |
-| `call_model` | `src/mcp_handlers/support/model_inference.py handle_call_model` | `src/mcp_handlers/schemas/core.py CallModelParams` | 240s | deprecated→`consult` |
 | `cirs_protocol` | `src/mcp_handlers/cirs/protocol.py handle_cirs_protocol` | `src/mcp_handlers/schemas/core.py CirsProtocolParams` | 15s | — |
 | `config` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/admin.py ConfigParams` | 15s | — |
 | `consult` | `src/mcp_handlers/support/consultation.py handle_consult` | `src/mcp_handlers/schemas/core.py ConsultParams` | 480s | — |
@@ -131,7 +130,6 @@ edits that changed no edge.
 | `outcome_event` | `src/mcp_handlers/observability/outcome_events.py handle_outcome_event` | `src/mcp_handlers/schemas/core.py OutcomeEventParams` | 15s | — |
 | `process_agent_update` | `src/mcp_handlers/core.py handle_process_agent_update` | `src/mcp_handlers/schemas/core.py ProcessAgentUpdateParams` | 60s | — |
 | `record_progress_pulse` | `src/mcp_handlers/resident_progress.py handle_record_progress_pulse` | `src/mcp_handlers/schemas/progress_flat.py RecordProgressPulseParams` | 5s | — |
-| `search_knowledge_graph` | `src/mcp_handlers/knowledge/handlers.py handle_search_knowledge_graph` | `src/mcp_handlers/schemas/knowledge.py SearchKnowledgeGraphParams` | 15s | identity=pre_onboard |
 | `self_recovery` | `src/mcp_handlers/lifecycle/self_recovery.py handle_self_recovery` | `src/mcp_handlers/schemas/lifecycle.py SelfRecoveryParams` | 15s | — |
 | `set_thresholds` | `src/mcp_handlers/admin/config.py handle_set_thresholds` | `src/mcp_handlers/schemas/admin.py SetThresholdsParams` | 15s | deprecated→`config` |
 | `simulate_update` | `src/mcp_handlers/core.py handle_simulate_update` | `src/mcp_handlers/schemas/core.py SimulateUpdateParams` | 30s | — |
@@ -279,7 +277,7 @@ the caller had passed it.
 
 ## Coverage
 
-- Schema models defined but bound to no registered tool: **48**.
+- Schema models defined but bound to no registered tool: **50**.
   Expected — `_load_pydantic_schemas` collects every `*Params` class in the
   schema modules, including nested and per-action models that never carry a
   tool's own name.

@@ -217,7 +217,9 @@ async def test_record_agent_state_persists_the_excerpt():
 
 def test_both_record_sites_pass_one_excerpt_computed_outside_the_write():
     source = (REPO_ROOT / "src" / "mcp_handlers" / "updates" / "phases.py").read_text(encoding="utf-8")
-    assert source.count("report_excerpt=report_excerpt,") == 2
+    # All three state-record sites (atomic checkpoint commit + primary/recovery
+    # record_agent_state) must pass an excerpt computed outside any try block.
+    assert source.count("report_excerpt=report_excerpt,") == 3
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     computes = [
@@ -226,12 +228,13 @@ def test_both_record_sites_pass_one_excerpt_computed_outside_the_write():
         and isinstance(node.value, ast.Call)
         and getattr(node.value.func, "id", None) == "make_report_excerpt"
     ]
-    assert len(computes) == 1
+    assert len(computes) == 2
     # No enclosing try: an exception there would be caught with the write's.
-    node = computes[0]
-    while node in parents:
-        node = parents[node]
-        assert not isinstance(node, ast.Try), "make_report_excerpt is inside a try"
+    for node in computes:
+        cur = node
+        while cur in parents:
+            cur = parents[cur]
+            assert not isinstance(cur, ast.Try), "make_report_excerpt is inside a try"
 
 
 @pytest.mark.parametrize(

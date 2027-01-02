@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -62,6 +63,18 @@ def _probe(module, name: str, status: str = "ok", detail: str = "ok"):
         detail=detail,
         command=[],
     )
+
+
+def test_ship_calls_identify_the_wrapper_to_its_child_only(autopilot_module, tmp_path, monkeypatch):
+    monkeypatch.delenv("_UNITARES_SHIP_WRAPPER_PID", raising=False)
+    script = tmp_path / "scripts/dev/ship.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text('#!/bin/sh\necho "$_UNITARES_SHIP_WRAPPER_PID"\n')
+    script.chmod(0o755)
+    for invoke in (autopilot_module.run_ship_plan, autopilot_module.run_ship):
+        probe = invoke(tmp_path, "test", stage_all=False)
+        assert probe.stdout.strip() == str(os.getpid())
+    assert "_UNITARES_SHIP_WRAPPER_PID" not in os.environ
 
 
 def test_auto_test_policy_skips_docs_only_changes(autopilot_module):

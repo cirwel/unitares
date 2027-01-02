@@ -185,7 +185,8 @@ def test_successive_publications_restore_outdated_anchor_when_followup_activates
         if "minimizeComment(" in q:
             out = {}
             for j, nid in enumerate(re.findall(r'subjectId: "(IC_[^"]+)"', q)):
-                state[nid] = (True, "outdated")
+                # Live GitHub GraphQL IssueComment.minimizedReason returns uppercase "OUTDATED".
+                state[nid] = (True, "OUTDATED")
                 out[f"m{j}"] = {"minimizedComment": {"isMinimized": True}}
             return SimpleNamespace(returncode=0, stdout=json.dumps({"data": out}), stderr="")
         raise AssertionError(f"unexpected graphql query: {q}")
@@ -204,24 +205,24 @@ def test_successive_publications_restore_outdated_anchor_when_followup_activates
     rec_h2 = rg.Record(key=k2, verdict="CLEAN", findings=0, disposed=False,
                        reviewer="antigravity", head=h2, base=base, scope="full")
     assert rg.minimize_superseded_records(1, rec_h2, [c_h1, c_h1_spam], equivalents=()) == 1
-    assert state["IC_kwDOH1Clean"] == (True, "outdated")
+    assert state["IC_kwDOH1Clean"] == (True, "OUTDATED")
     assert state["IC_kwDOH1Spam"] == (True, "spam")
 
     # Step 2: Revert back to K1 (same diff key as H1 while H2 record still exists) ->
-    #         minimizes H2 as outdated AND restores H1 (outdated), leaving spam collapsed.
+    #         minimizes H2 as outdated AND restores H1 (OUTDATED), leaving spam collapsed.
     live_head["headRefOid"] = h1
     rec_h1_again = rg.Record(key=k1, verdict="CLEAN", findings=0, disposed=False,
                              reviewer="antigravity", head=h1, base=base, scope="full")
     assert rg.minimize_superseded_records(1, rec_h1_again, [c_h1, c_h1_spam, c_h2], equivalents=()) == 1
     assert state["IC_kwDOH1Clean"] == (False, None)
-    assert state["IC_kwDOH2Clean"] == (True, "outdated")
+    assert state["IC_kwDOH2Clean"] == (True, "OUTDATED")
     assert state["IC_kwDOH1Spam"] == (True, "spam")
 
     # Step 3: H2 re-minimizes H1, then H3 scope=fix follow-up anchored to H1 restores BOTH H1 and H2
     #         while leaving moderator-minimized spam comment collapsed.
     live_head["headRefOid"] = h2
     assert rg.minimize_superseded_records(1, rec_h2, [c_h1, c_h1_spam, c_h2], equivalents=()) == 1
-    assert state["IC_kwDOH1Clean"] == (True, "outdated")
+    assert state["IC_kwDOH1Clean"] == (True, "OUTDATED")
     assert state["IC_kwDOH2Clean"] == (False, None)
 
     live_head["headRefOid"] = h3
@@ -280,6 +281,115 @@ def test_minimize_comment_nodes_handles_already_minimized_partial_errors_and_bad
     monkeypatch.setattr(rg, "_launch", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="null", stderr=""))
     with pytest.raises(ValueError):
         rg._minimize_comment_nodes(["IC_kwDOOpen2"])
+
+    # Total GraphQL failure (HTTP 200 with all-null data + errors, empty stderr) surfaces
+    # the GraphQL error message instead of silently returning 0.
+    monkeypatch.setattr(
+        rg, "_launch",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=1,
+            stdout=json.dumps({
+                "data": {"m0": None},
+                "errors": [{"message": "Resource not accessible by integration"}],
+            }),
+            stderr="",
+        ),
+    )
+    with pytest.raises(ValueError, match="Resource not accessible by integration"):
+        rg._graphql_best_effort("mutation { m0: minimizeComment(...) }")
+
+
+def test_real_base_merge_equivalents_preserved_and_minimized_rest_comments_still_read(tmp_path, monkeypatch):
+    """End-to-end verification of GLM #3902 checks:
+    1. Real `base_merge_equivalents(base, head)` returns `(key, commit)` pairs and preserves
+       records carried across a diff-key-moving clean base merge while collapsing truly superseded records.
+    2. `pr_comments`, `carry_records`, `failed_runs`, and `current_record` read GitHub's REST
+       `issues/{pr}/comments` listing without filtering minimized comments.
+    """
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q", "-b", "master", str(tmp_path)], check=True)
+    for k, v in (("user.name", "t"), ("user.email", "t@e"), ("commit.gpgsign", "false")):
+        subprocess.run(["git", "-C", str(tmp_path), "config", k, v], check=True)
+    # Disjoint top/bottom lines in a shared file so a clean base merge moves diff_key!
+    initial_lines = [f"line-{i}\n" for i in range(20)]
+    (tmp_path / "shared.txt").write_text("".join(initial_lines))
+    subprocess.run(["git", "-C", str(tmp_path), "add", "shared.txt"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "base"], check=True)
+    base0 = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+
+    subprocess.run(["git", "-C", str(tmp_path), "checkout", "-qb", "gemini/feature"], check=True)
+    draft_lines = list(initial_lines)
+    draft_lines[19] = "feature-draft\n"
+    (tmp_path / "shared.txt").write_text("".join(draft_lines))
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qam", "draft"], check=True)
+    h_draft = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+    k_draft = rg.diff_key(base0, h_draft)
+
+    feat_lines = list(initial_lines)
+    feat_lines[19] = "feature-final\n"
+    (tmp_path / "shared.txt").write_text("".join(feat_lines))
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qam", "final"], check=True)
+    h_pre_merge = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+    k_pre_merge = rg.diff_key(base0, h_pre_merge)
+
+    # Advance master on line 0 so merging master into gemini/feature is clean AND moves diff_key.
+    subprocess.run(["git", "-C", str(tmp_path), "checkout", "-q", "master"], check=True)
+    master_lines = list(initial_lines)
+    master_lines[0] = "master-advance\n"
+    (tmp_path / "shared.txt").write_text("".join(master_lines))
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qam", "master advance"], check=True)
+    master_tip = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+
+    subprocess.run(["git", "-C", str(tmp_path), "checkout", "-q", "gemini/feature"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "merge", "--no-edit", "-q", "master"], check=True)
+    h_merged = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+    k_merged = rg.diff_key(master_tip, h_merged)
+    assert k_merged != k_pre_merge
+
+    # Unmocked base_merge_equivalents must return (k_pre_merge, h_pre_merge) key-first.
+    real_eq = rg.base_merge_equivalents(master_tip, h_merged)
+    assert real_eq == [(k_pre_merge, h_pre_merge)]
+
+    superseded_draft = _trusted(
+        _rec_body(k_draft, "FINDINGS", 1, False, "codex", head=h_draft, base=base0),
+        node_id="IC_kwDODraftOld", url="https://github.com/o/r/pull/2#issuecomment-1",
+    )
+    carried_clean = _trusted(
+        _rec_body(k_pre_merge, "CLEAN", 0, False, "codex", head=h_pre_merge, base=base0),
+        node_id="IC_kwDOCarriedPreMerge", url="https://github.com/o/r/pull/2#issuecomment-2",
+    )
+    minimized_calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(rg, "pr_view", lambda pr: {"headRefOid": h_merged})
+    monkeypatch.setattr(
+        rg, "_minimize_comment_nodes",
+        lambda ids, *, restore_ids=(): minimized_calls.append((list(ids), list(restore_ids))) or len(ids),
+    )
+    rec_second_fam = rg.Record(
+        key=k_merged, verdict="CLEAN", findings=0, disposed=False,
+        reviewer="claude", head=h_merged, base=master_tip, scope="full",
+    )
+    # Call minimize_superseded_records with equivalents=None so it invokes REAL base_merge_equivalents!
+    assert rg.minimize_superseded_records(2, rec_second_fam, [superseded_draft, carried_clean]) == 1
+    assert minimized_calls == [(["IC_kwDODraftOld"], ["IC_kwDOCarriedPreMerge"])]
+
+    # Verify pr_comments / failed_runs / current_record still count minimized REST entries.
+    minimized_failed = _trusted(
+        rg.render_body(
+            rg.Record(key=k_draft, verdict="FAILED", findings=0, disposed=False, reviewer="codex"),
+            "FAILED", "timeout",
+        ),
+        node_id="IC_kwDOMinFailed", url="https://github.com/o/r/pull/2#issuecomment-3",
+    )
+    minimized_failed["is_minimized"] = True
+    minimized_failed["minimized_reason"] = "outdated"
+    superseded_draft["is_minimized"] = True
+    superseded_draft["minimized_reason"] = "outdated"
+    monkeypatch.setattr(rg, "api_pages", lambda endpoint: [superseded_draft, minimized_failed])
+    fetched = rg.pr_comments("o/r", 2)
+    assert len(fetched) == 2
+    assert rg.failed_runs(fetched, k_draft, "codex") == 1
+    rec_open = rg.current_record("o/r", 2, k_draft, h_draft, fetched)
+    assert rec_open is not None and rec_open.verdict == "FINDINGS" and not rec_open.disposed
 
 
 def test_minimize_comment_nodes_skips_mutation_when_all_already_minimized(monkeypatch):
@@ -511,6 +621,7 @@ def test_cmd_sweep_parallel_gemini_pr_uses_codex_and_agy_anthropic_lane(monkeypa
     "followup_exists",
     "codex_native_enabled",
     "codex_cooling_with_native",
+    "codex_absent_cli_with_native",
 ])
 def test_cmd_sweep_keeps_single_reviewer_when_parallel_must_not_expand(monkeypatch, tmp_path, case):
     pr = _mock_sweep_pr(9, branch="claude/fix", requested=(case != "not_requested"))
@@ -523,6 +634,9 @@ def test_cmd_sweep_keeps_single_reviewer_when_parallel_must_not_expand(monkeypat
     elif case == "codex_cooling_with_native":
         monkeypatch.setattr(rg, "native_enabled", lambda: True)
         monkeypatch.setattr(rg, "provider_cooldown", lambda p: "quota" if p == "codex" else None)
+    elif case == "codex_absent_cli_with_native":
+        monkeypatch.setattr(rg, "native_enabled", lambda: True)
+        monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "codex")
 
     run_calls: list[list[str]] = []
     monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: run_calls.append(cmd) or SimpleNamespace(returncode=0))
@@ -535,7 +649,7 @@ def test_cmd_sweep_keeps_single_reviewer_when_parallel_must_not_expand(monkeypat
     assert rc == 0
     assert len(run_calls) == 1
     # Native route must NOT pass --reviewer/--respect-provider-cooldown on pass 1.
-    if case in ("codex_native_enabled", "codex_cooling_with_native"):
+    if case in ("codex_native_enabled", "codex_cooling_with_native", "codex_absent_cli_with_native"):
         assert "--reviewer" not in run_calls[0]
         assert "--respect-provider-cooldown" not in run_calls[0]
 
