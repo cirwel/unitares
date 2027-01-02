@@ -1367,11 +1367,13 @@ second_family_file() {  # <compare-json> -> prints the first file on the policy'
 
 # The label is best-effort (CI tolerates failing to apply it), so before
 # arming, the queue checks the diff itself against the same manifest CI uses
-# (scripts/dev/check_governance_sensitivity.sh's --diff rules), read from
-# GitHub's compare of base...<head>. It fails closed: a 300+-file compare or a
-# matched file with no patch counts as hand-merge only, while an unreadable
-# manifest or compare holds briefly without posting false sensitivity notices
-# and escalates after PR_QUEUE_UNREADABLE_TICKS ticks.
+# (scripts/dev/check_governance_sensitivity.sh's --diff rules: diff-line regex
+# matching plus Python AST declaration-span overlap across merge-base and HEAD
+# snapshots fetched via GitHub contents API), read from GitHub's compare of
+# base...<head>. It fails closed: a 300+-file compare or a matched file with no
+# patch counts as hand-merge only, while an unreadable manifest, compare, or
+# Python snapshot holds briefly without posting false sensitivity notices and
+# escalates after PR_QUEUE_UNREADABLE_TICKS ticks.
 # The manifest is read from the base branch through GitHub, not from this
 # script's checkout: the deploy tree can lag master, and CI judges against
 # master's manifest. PR_QUEUE_SENSITIVITY_MANIFEST names a local file instead
@@ -1398,6 +1400,250 @@ load_manifest() {
       && [ -n "$manifest_rows" ] && manifest_state="ok" || manifest_state="unreadable"
   fi
 }
+
+# Fetch and cache a repository file snapshot at <ref> via GitHub's contents API.
+# Prints the local file path; returns 1 when unreadable (fail closed).
+fetch_repo_snapshot() {
+  local cache_dir="$1" ref="$2" repo_path="$3" key dest encoded=""
+  [ -n "$ref" ] && [ -n "$repo_path" ] || return 1
+  key=$(printf '%s\0%s' "$ref" "$repo_path" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') || return 1
+  dest="$cache_dir/$key.py"
+  if [ -f "$dest" ]; then
+    printf '%s\n' "$dest"
+    return 0
+  fi
+  encoded=$(gh_read_once_retry gh api "repos/$REPO/contents/$repo_path?ref=$ref" --jq 'select(.encoding == "base64") | .content // empty') || return 1
+  [ -n "$encoded" ] || return 1
+  printf '%s' "$encoded" | python3 -c '
+import base64
+import binascii
+import sys
+from pathlib import Path
+
+raw = "".join(sys.stdin.read().split())
+if not raw:
+    sys.exit(1)
+try:
+    data = base64.b64decode(raw, validate=True)
+except (binascii.Error, ValueError):
+    sys.exit(1)
+Path(sys.argv[1]).write_bytes(data)
+' "$dest" || return 1
+  printf '%s\n' "$dest"
+}
+
+# Check whether any changed line in a unified diff patch falls inside the
+# Python AST declaration span of a manifest symbol in merge-base or HEAD.
+# Exit 0: hit (or unparseable touched Python file, failing closed).
+# Exit 1: no hit.
+# Exit 2: needed snapshot could not be read from GitHub (caller -> unreadable-diff).
+# Exit 3: python3 unavailable (caller -> hand).
+sensitive_python_ast_match() {
+  local cache_dir="$1" symbol="$2" patch="$3" status="$4" old_rev="$5" old_path="$6" new_rev="$7" new_path="$8"
+  command -v python3 >/dev/null 2>&1 || return 3
+  local patch_file="$cache_dir/current.patch"
+  printf '%s' "$patch" > "$patch_file"
+  local sides need_old need_new old_file="" new_file=""
+  sides=$(python3 - "$patch_file" "$symbol" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+syms = [s for s in sys.argv[2].split("|") if IDENT_RE.match(s)]
+if not syms:
+    print("0 0")
+    sys.exit(0)
+
+has_old = False
+has_new = False
+old_rem = 0
+new_rem = 0
+for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+    if old_rem == 0 and new_rem == 0:
+        m = HUNK_RE.match(line)
+        if m:
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+        continue
+    if line.startswith("\\"):
+        continue
+    if line.startswith("-"):
+        has_old = True
+        old_rem = max(0, old_rem - 1)
+    elif line.startswith("+"):
+        has_new = True
+        new_rem = max(0, new_rem - 1)
+    elif line.startswith(" "):
+        old_rem = max(0, old_rem - 1)
+        new_rem = max(0, new_rem - 1)
+    else:
+        old_rem = 0
+        new_rem = 0
+        m = HUNK_RE.match(line)
+        if m:
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+print(f"{1 if has_old else 0} {1 if has_new else 0}")
+PY
+  ) || return 2
+  read -r need_old need_new <<<"$sides"
+  if [ "$need_old" = "0" ] && [ "$need_new" = "0" ]; then
+    return 1
+  fi
+  if [ "$need_old" = "1" ] && [ "$status" != "added" ]; then
+    old_file=$(fetch_repo_snapshot "$cache_dir" "$old_rev" "$old_path") || return 2
+  fi
+  if [ "$need_new" = "1" ] && [ "$status" != "removed" ]; then
+    new_file=$(fetch_repo_snapshot "$cache_dir" "$new_rev" "$new_path") || return 2
+  fi
+  python3 - "$patch_file" "$symbol" "$old_file" "$new_file" <<'PY'
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+import sys
+
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+patch_path = Path(sys.argv[1])
+syms = {s for s in sys.argv[2].split("|") if IDENT_RE.match(s)}
+old_file = sys.argv[3]
+new_file = sys.argv[4]
+if not syms:
+    sys.exit(1)
+
+old_lines: set[int] = set()
+new_lines: set[int] = set()
+old_ln = 0
+new_ln = 0
+old_rem = 0
+new_rem = 0
+for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    if old_rem == 0 and new_rem == 0:
+        m = HUNK_RE.match(line)
+        if m:
+            old_ln = int(m.group(1))
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_ln = int(m.group(3))
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+        continue
+    if line.startswith("\\"):
+        continue
+    if line.startswith("-"):
+        old_lines.add(old_ln)
+        old_ln += 1
+        old_rem = max(0, old_rem - 1)
+    elif line.startswith("+"):
+        new_lines.add(new_ln)
+        new_ln += 1
+        new_rem = max(0, new_rem - 1)
+    elif line.startswith(" "):
+        old_ln += 1
+        new_ln += 1
+        old_rem = max(0, old_rem - 1)
+        new_rem = max(0, new_rem - 1)
+    else:
+        old_rem = 0
+        new_rem = 0
+        m = HUNK_RE.match(line)
+        if m:
+            old_ln = int(m.group(1))
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            new_ln = int(m.group(3))
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+
+
+def _target_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_target_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.update(_target_names(target.value))
+    return names
+
+
+def _node_span(node: ast.stmt) -> tuple[int, int]:
+    decs = getattr(node, "decorator_list", ())
+    start = min([node.lineno] + [d.lineno for d in decs])
+    end = node.end_lineno if node.end_lineno is not None else node.lineno
+    return (start, end)
+
+
+def _declaration_spans(tree: ast.Module) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name in syms:
+                spans.append(_node_span(stmt))
+        elif isinstance(stmt, ast.ClassDef):
+            if stmt.name in syms:
+                spans.append(_node_span(stmt))
+            for cstmt in stmt.body:
+                if isinstance(cstmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if cstmt.name in syms:
+                        spans.append(_node_span(cstmt))
+                    if isinstance(cstmt, ast.FunctionDef) and cstmt.name == "__init__":
+                        params = list(cstmt.args.posonlyargs) + list(cstmt.args.args)
+                        if params:
+                            recv = params[0].arg
+                            for istmt in cstmt.body:
+                                attr_name: str | None = None
+                                if (
+                                    isinstance(istmt, ast.Assign)
+                                    and len(istmt.targets) == 1
+                                    and isinstance(istmt.targets[0], ast.Attribute)
+                                    and isinstance(istmt.targets[0].value, ast.Name)
+                                    and istmt.targets[0].value.id == recv
+                                ):
+                                    attr_name = istmt.targets[0].attr
+                                elif (
+                                    isinstance(istmt, ast.AnnAssign)
+                                    and isinstance(istmt.target, ast.Attribute)
+                                    and isinstance(istmt.target.value, ast.Name)
+                                    and istmt.target.value.id == recv
+                                ):
+                                    attr_name = istmt.target.attr
+                                if attr_name in syms:
+                                    spans.append(_node_span(istmt))
+                elif isinstance(cstmt, ast.Assign):
+                    if any(_target_names(t) & syms for t in cstmt.targets):
+                        spans.append(_node_span(cstmt))
+                elif isinstance(cstmt, ast.AnnAssign):
+                    if _target_names(cstmt.target) & syms:
+                        spans.append(_node_span(cstmt))
+        elif isinstance(stmt, ast.Assign):
+            if any(_target_names(t) & syms for t in stmt.targets):
+                spans.append(_node_span(stmt))
+        elif isinstance(stmt, ast.AnnAssign):
+            if _target_names(stmt.target) & syms:
+                spans.append(_node_span(stmt))
+    return spans
+
+
+def _check_file(path_str: str, changed: set[int]) -> bool:
+    if not path_str or not changed:
+        return False
+    try:
+        tree = ast.parse(Path(path_str).read_bytes(), filename=path_str)
+    except (SyntaxError, ValueError):
+        return True
+    spans = _declaration_spans(tree)
+    return any(start <= ln <= end for ln in changed for start, end in spans)
+
+
+if _check_file(old_file, old_lines) or _check_file(new_file, new_lines):
+    sys.exit(0)
+sys.exit(1)
+PY
+}
 # <pr-json> -> "<class><TAB><why>"; fails when the PR is not sensitive.
 #   unreadable-manifest  the base manifest could not be read this tick
 #   unreadable-diff      the PR compare could not be read this tick
@@ -1413,6 +1659,7 @@ load_manifest() {
 # patch fails the whole diff closed even when another row matched first.
 sensitive_verdict() {
   local label="" cmp path symbol why file patch hit=""
+  local old_rev="" head_sha="" status="" old_path="" new_path="" ast_cache_dir="" ast_rc=0
   case " $OPERATOR_ONLY_LABELS " in
     *" $SENSITIVE_LABEL "*)
       jq -e --arg l "$SENSITIVE_LABEL" 'any(.labels[]?; .name == $l)' <<<"$1" >/dev/null && label=1 ;;
@@ -1425,11 +1672,13 @@ sensitive_verdict() {
   elif [ "$manifest_state" != "ok" ]; then
     printf 'unreadable-manifest\tthe sensitivity manifest could not be read\n'; return 0
   fi
-  cmp=$(gh_read_once_retry gh api "repos/$REPO/compare/${base_sha:-$BASE}...$(jq -r .headRefOid <<<"$1")") \
+  head_sha=$(jq -r '.headRefOid // empty' <<<"$1")
+  cmp=$(gh_read_once_retry gh api "repos/$REPO/compare/${base_sha:-$BASE}...$head_sha") \
     && jq -e '(.files | type) == "array"' <<<"$cmp" >/dev/null 2>&1 \
     || { printf 'unreadable-diff\tits diff could not be checked\n'; return 0; }
   jq -e '(.files | length) < 300' <<<"$cmp" >/dev/null 2>&1 \
     || { printf 'hand\tits diff has 300+ files and could not be checked in full\n'; return 0; }
+  old_rev=$(jq -r --arg fb "${base_sha:-$BASE}" '.merge_base_commit.sha // $fb' <<<"$cmp")
   if [ "$manifest_state" = "ok" ]; then
     while IFS=$'\t' read -r path symbol why; do
       [ -n "$path" ] || continue
@@ -1439,12 +1688,43 @@ sensitive_verdict() {
         [ -n "$hit" ] || hit="$path"
         continue
       fi
+      status=$(jq -r '.status // "modified"' <<<"$file")
+      old_path=$(jq -r '.previous_filename // .filename' <<<"$file")
+      new_path=$(jq -r '.filename' <<<"$file")
+      if [ "$status" = "renamed" ] && [ "$old_path" = "$path" ] && [ "$new_path" != "$path" ]; then
+        [ -n "$hit" ] || hit="$path"
+        continue
+      fi
       patch=$(jq -r '.patch // empty' <<<"$file")
-      [ -n "$patch" ] || { printf 'hand\t%s (no patch to check)\n' "$path"; return 0; }
+      if [ -z "$patch" ]; then
+        [ -n "$ast_cache_dir" ] && rm -rf "$ast_cache_dir"
+        printf 'hand\t%s (no patch to check)\n' "$path"
+        return 0
+      fi
       if grep -E '^[+-][^+-]' <<<"$patch" | grep -Eq -- "$symbol"; then
         [ -n "$hit" ] || hit="$path"
+        continue
+      fi
+      if [ -z "$hit" ] && [[ "$path" == *.py ]]; then
+        if [ -z "$ast_cache_dir" ]; then
+          ast_cache_dir=$(mktemp -d "${TMPDIR:-/tmp}/pr-queue-ast.XXXXXX")
+        fi
+        ast_rc=0
+        sensitive_python_ast_match "$ast_cache_dir" "$symbol" "$patch" "$status" "$old_rev" "$old_path" "$head_sha" "$new_path" || ast_rc=$?
+        if [ "$ast_rc" -eq 0 ]; then
+          hit="$path"
+        elif [ "$ast_rc" -eq 2 ]; then
+          rm -rf "$ast_cache_dir"
+          printf 'unreadable-diff\t%s (file contents could not be read for AST check)\n' "$path"
+          return 0
+        elif [ "$ast_rc" -eq 3 ]; then
+          rm -rf "$ast_cache_dir"
+          printf 'hand\t%s (python3 unavailable for AST check)\n' "$path"
+          return 0
+        fi
       fi
     done < <(grep -v '^#' <<<"$manifest_rows" | grep -v '^[[:space:]]*$')
+    [ -n "$ast_cache_dir" ] && rm -rf "$ast_cache_dir"
   fi
   if [ "$SENSITIVE_DELEGATED" = "0" ]; then
     # The old rule. The label never reaches here: operator_only took it.

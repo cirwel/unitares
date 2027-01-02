@@ -224,7 +224,14 @@ class DialecticParams(AgentIdentityMixin):
                 "observed_metrics", "reviewer_provenance",
         ),
         # An outside verdict filed beside the review, with no authority: it
-        # needs no reviewer slot and never advances a phase.
+        # needs no reviewer slot and never advances a phase. `record_external_verdict`
+        # is the preferred spelling; `consult` remains as a deprecated alias so
+        # callers do not confuse it with the top-level `consult` advice tool.
+        "record_external_verdict": (
+                "session_id", "reasoning", "reviewer_provenance", "agrees",
+                "proposed_conditions", "conditions", "concerns", "root_cause",
+                "judgment_formed",
+        ),
         "consult": (
                 "session_id", "reasoning", "reviewer_provenance", "agrees",
                 "proposed_conditions", "conditions", "concerns", "root_cause",
@@ -256,6 +263,7 @@ class DialecticParams(AgentIdentityMixin):
         "thesis": ("session_id",),
         "antithesis": ("session_id",),
         "synthesis": ("session_id",),
+        "record_external_verdict": ("session_id", "reasoning", "reviewer_provenance"),
         "consult": ("session_id", "reasoning", "reviewer_provenance"),
         "reassign": ("session_id",),
         "reconcile_effect": ("session_id",),
@@ -264,13 +272,14 @@ class DialecticParams(AgentIdentityMixin):
     # validated BEFORE the router and a required field here made
     # dialectic({}) error despite the router's fallback (PR #611 council
     # live battery, probe 3g).
-    action: Literal["get", "list", "quick", "request", "thesis", "antithesis", "synthesis", "consult", "reassign", "reconcile_effect"] = Field("list", description="Operation: get, list, quick, request, thesis, antithesis, synthesis, consult (file an outside verdict as a record with no authority; needs no reviewer slot), reassign, reconcile_effect (operator-only durable effect recovery)")
+    action: Literal["get", "list", "quick", "request", "thesis", "antithesis", "synthesis", "record_external_verdict", "consult", "reassign", "reconcile_effect"] = Field("list", description="Operation: get, list, quick, request, thesis, antithesis, synthesis, record_external_verdict (file an outside verdict as a record with no authority; deprecated alias: consult), reassign, reconcile_effect (operator-only durable effect recovery)")
     session_id: Optional[str] = Field(
         None,
         description=(
             "Dialectic session ID. Required for action=thesis, antithesis, "
-            "synthesis, consult, reassign and reconcile_effect; action=get "
-            "takes this or agent_id; request, quick and list do not use it."
+            "synthesis, record_external_verdict (alias: consult), reassign and "
+            "reconcile_effect; action=get takes this or agent_id; request, "
+            "quick and list do not use it."
         ),
         json_schema_extra={
             "brief": "Session ID; required to write to a session (get: this or agent_id)."
@@ -417,13 +426,14 @@ class DialecticParams(AgentIdentityMixin):
         ``true``. A consult records the position it is given; only a real
         boolean or the strings "true"/"false" are unambiguous.
         """
-        if isinstance(data, dict) and data.get("action") == "consult":
+        if isinstance(data, dict) and data.get("action") in ("consult", "record_external_verdict"):
             value = data.get("agrees")
             if value is not None and not isinstance(value, bool) and not (
                 isinstance(value, str) and value.strip().lower() in ("true", "false")
             ):
+                action_name = data.get("action")
                 raise ValueError(
-                    f"agrees must be true or false for action=consult, not {value!r}; "
+                    f"agrees must be true or false for action={action_name}, not {value!r}; "
                     "omit it to state no position"
                 )
         return data

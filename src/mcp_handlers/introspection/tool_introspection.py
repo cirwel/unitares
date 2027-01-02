@@ -427,6 +427,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     #     removed (2026-08-29).
     from ..tool_stability import list_all_aliases
     from ..decorators import get_registered_tool_definitions
+    from src.tool_modes import PROGRESSIVE_MODE_TOOLS
     tool_definitions = get_registered_tool_definitions()
     deprecated_aliases = (
         set(list_all_aliases().keys()) - set(AGENT_WORKFLOW_ALIASES)
@@ -434,7 +435,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     deprecated_handlers = {
         name for name, definition in tool_definitions.items()
         if definition.deprecated
-    }
+    } | set(tool_catalog.DEPRECATION_REGISTRY.keys())
     _deprecated = deprecated_aliases | deprecated_handlers
     # ...but never hide a name this deployment exposes in its complete public
     # catalog. list_tools is the negotiation index even when tools/list starts
@@ -511,11 +512,16 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             "advertised": (
                 True if advertised_names is None else tool_name in advertised_names
             ),
+            # Explicit progressive allowlist membership, separate from task
+            # importance (`tier`).
+            "advertised_in_progressive": tool_name in PROGRESSIVE_MODE_TOOLS,
         }
         if tool_name in _deprecated:
             tool_info["deprecated"] = True
             superseded_by = getattr(
                 tool_definitions.get(tool_name), "superseded_by", None
+            ) or (tool_catalog.DEPRECATION_REGISTRY.get(tool_name) or {}).get(
+                "superseded_by"
             )
             if superseded_by:
                 tool_info["superseded_by"] = superseded_by
@@ -594,7 +600,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 "onboard", "identity", "process_agent_update",
                 "get_governance_metrics", "list_tools", "describe_tool",
                 "agent", "knowledge", "dialectic", "health_check",
-                "search_knowledge_graph", "leave_note",
+                "leave_note",
             ]
             lite_tools.sort(key=lambda x: order.index(x["name"]) if x["name"] in order else 99)
         
@@ -1192,6 +1198,21 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                             "related_tools": [router],
                         },
                         context={"tool_name": requested_tool_name, "router": router, "action": action},
+                    )]
+                _RETIRED_TOOL_REPLACEMENTS = {
+                    "call_model": "consult",
+                }
+                replacement = _RETIRED_TOOL_REPLACEMENTS.get(tool_name)
+                if replacement:
+                    return [error_response(
+                        f"Unknown tool: {requested_tool_name}. It was retired in favor of "
+                        f"{replacement}.",
+                        error_code="TOOL_NOT_FOUND",
+                        recovery={
+                            "action": f"Call describe_tool(tool_name='{replacement}')",
+                            "related_tools": [replacement],
+                        },
+                        context={"tool_name": requested_tool_name, "replacement": replacement},
                     )]
         stability = get_tool_stability(tool_name).value
 

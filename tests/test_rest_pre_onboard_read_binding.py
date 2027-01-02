@@ -101,7 +101,7 @@ async def test_server_inferred_read_stays_unbound(tool_name):
 @pytest.mark.parametrize(
     "tool_name, arguments",
     [
-        ("search_knowledge_graph", {"client_session_id": SESSION_KEY, "query": "backup"}),
+        ("search_shared_memory", {"client_session_id": SESSION_KEY, "query": "backup"}),
         ("knowledge", {"client_session_id": SESSION_KEY, "action": "search", "query": "backup"}),
         ("check_working_state", {"client_session_id": SESSION_KEY}),
     ],

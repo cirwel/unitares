@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -81,6 +82,10 @@ def run_cmd(
         completed = subprocess.run(
             args,
             cwd=str(cwd),
+            # Let ship.sh see through this Python wrapper only. Other Python
+            # launchers may themselves be the client.
+            env={**os.environ, "_UNITARES_SHIP_WRAPPER_PID": str(os.getpid())}
+            if args[0] == "./scripts/dev/ship.sh" else None,
             capture_output=True,
             text=True,
             timeout=timeout,

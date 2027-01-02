@@ -573,7 +573,6 @@ TOOLS_NEEDING_SESSION_INJECTION = call_set(
         "identity",
         "process_agent_update",
         "get_governance_metrics",
-        "search_knowledge_graph",
         "leave_note",
         "mark_response_complete",
         "dialectic",
