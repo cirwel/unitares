@@ -124,3 +124,58 @@ def test_store_finding_fields_carry_no_router_vocabulary():
             assert "S22" not in text, (name, text)
         return
     pytest.fail("store_finding is not on the progressive surface")
+
+
+@pytest.mark.asyncio
+async def test_search_shared_memory_opens_full_details_by_discovery_id():
+    import json
+    from unittest.mock import AsyncMock, patch
+    from mcp.types import TextContent
+    from src.mcp_handlers.knowledge.handlers import handle_search_knowledge_graph
+
+    fake_details = {
+        "success": True,
+        "discovery": {
+            "id": "disc-123",
+            "summary": "Root cause found",
+            "details": "Full untruncated evidence body.",
+            "status": "open",
+        },
+        "message": "Full details for discovery 'disc-123'",
+    }
+    mock_details = AsyncMock(
+        return_value=[TextContent(type="text", text=json.dumps(fake_details))]
+    )
+    with patch(
+        "src.mcp_handlers.knowledge.handlers.handle_get_discovery_details",
+        mock_details,
+    ):
+        res = await handle_search_knowledge_graph({"discovery_id": "disc-123"})
+    mock_details.assert_awaited_once()
+    payload = json.loads(res[0].text)
+    assert payload["discovery"]["id"] == "disc-123"
+    assert payload["discovery"]["details"] == "Full untruncated evidence body."
+
+    env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        arguments={"discovery_id": "disc-123"},
+    )
+    assert env["discovery"]["details"] == "Full untruncated evidence body."
+    assert "raw_governance" not in env
+    assert "memory_suggestions" not in env
+    assert "disc-123" in env["next_action"]
+
+
+@pytest.mark.asyncio
+async def test_search_shared_memory_rejects_discovery_id_with_query():
+    import json
+    from src.mcp_handlers.knowledge.handlers import handle_search_knowledge_graph
+
+    res = await handle_search_knowledge_graph(
+        {"discovery_id": "disc-123", "query": "conflict"}
+    )
+    payload = json.loads(res[0].text)
+    assert payload["success"] is False
+    assert payload["error_code"] == "INVALID_PARAM"

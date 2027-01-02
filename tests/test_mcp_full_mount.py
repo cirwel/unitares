@@ -642,3 +642,61 @@ async def test_streamable_mcp_asgi_resets_advertisement_mode_in_same_task():
     finally:
         reset_request_advertisement_mode(outer_token)
     assert get_request_advertisement_mode() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "expected_mode"),
+    [
+        ("/mcp/", "progressive"),
+        ("/mcp/full/", "full"),
+        ("/mcp/full", "full"),
+        ("/mcp/?mode=full", "full"),
+    ],
+)
+async def test_mcp_modern_server_discover_returns_mode_aware_instructions(
+    path: str,
+    expected_mode: str,
+):
+    """MCP 2.x modern `server/discover` skips `create_initialization_options()`.
+
+    Without wrapping `server/discover`, `/mcp/full/` clients receive the static
+    process-default progressive instructions while `tools/list` serves all 53
+    tools.
+    """
+    ll = lowlevel_server(mcp_server.mcp)
+    handlers = getattr(ll, "_request_handlers", {})
+    if "server/discover" not in handlers:
+        pytest.skip("Installed mcp package does not expose server/discover")
+
+    httpx = mcp_httpx()
+    async with _mounted_mcp_app() as app:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=BASE_URL,
+            timeout=15,
+        ) as http_client:
+            resp = await http_client.post(
+                path,
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "MCP-Protocol-Version": "2026-07-28",
+                    "MCP-Method": "server/discover",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        }
+                    },
+                },
+            )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["result"]["instructions"] == build_server_instructions(expected_mode)

@@ -1189,7 +1189,20 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
 async def handle_search_knowledge_graph(
     arguments: Dict[str, Any],
 ) -> Sequence[TextContent]:
-    """Search the KG through the explicit retrieval and response pipeline."""
+    """Search the KG through the explicit retrieval and response pipeline.
+
+    When ``discovery_id`` is passed without a search query, delegates directly
+    to ``handle_get_discovery_details`` so progressive callers can open full
+    finding details via ``search_shared_memory(discovery_id=...)`` in one call.
+    """
+    discovery_id = arguments.get("discovery_id")
+    if isinstance(discovery_id, str) and discovery_id.strip():
+        if arguments.get("query") or arguments.get("search_query"):
+            return [error_response(
+                "Pass either discovery_id (to open one finding's full details) or query (to search), not both.",
+                error_code="INVALID_PARAM",
+            )]
+        return await handle_get_discovery_details(arguments)
     # The decorator's timeout started a moment earlier; the second pass's
     # response reserve covers the difference.
     deadline = time.monotonic() + KNOWLEDGE_SEARCH_TIMEOUT_S

@@ -942,6 +942,10 @@ def _raw_governance_policy(
     response_mode = str(
         arguments.get("response_mode") or "lean"
     ).strip().lower()
+    if isinstance((payload or {}).get("discovery"), dict):
+        # Single-discovery detail lookup via search_shared_memory(discovery_id=...):
+        # discovery/details/pagination are lifted directly onto the envelope.
+        return response_mode == "full", None
     return response_mode == "full", _SEARCH_FULL_MODE_HINT
 
 
@@ -1662,6 +1666,20 @@ def build_experience_envelope(
                     "resolution_notes='...')."
                 )
 
+    elif canonical_name == "knowledge" and isinstance(source_payload.get("discovery"), dict):
+        # Single-discovery detail lookup via search_shared_memory(discovery_id=...):
+        # return the full finding record directly without search-list budgeting.
+        discovery = source_payload["discovery"]
+        envelope["discovery"] = discovery
+        for detail_key in ("details", "pagination", "resolution_notes_hint"):
+            if detail_key in source_payload and source_payload[detail_key] is not None:
+                envelope[detail_key] = source_payload[detail_key]
+        target_id = discovery.get("id") or arguments.get("discovery_id") or "..."
+        next_action = (
+            f"Full details loaded for '{target_id}'. Revise with "
+            f"knowledge(action='update', discovery_id='{target_id}', ...) when needed."
+        )
+
     elif canonical_name == "knowledge":
         is_knowledge_search = True
         candidates = source_payload.get("results") or source_payload.get("discoveries") or []
@@ -2130,7 +2148,11 @@ def build_experience_envelope(
         _drop_routine_proceed_duplicates(envelope)
     if canonical_name == "process_agent_update":
         _drop_all_clear_status(envelope)
-    bounded_search =friendly_name == "search_shared_memory" and not include_raw
+    bounded_search = (
+        friendly_name == "search_shared_memory"
+        and not include_raw
+        and not isinstance(source_payload.get("discovery"), dict)
+    )
     bounded_start = friendly_name == "start_session" and not include_raw
     if bounded_search:
         # Preview the separately bounded extra rows to reserve coaching only
