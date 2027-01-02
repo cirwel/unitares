@@ -37,6 +37,8 @@ def ship_repo(tmp_path: Path) -> Path:
     script_path = repo / "scripts" / "dev" / "ship.sh"
     script_path.parent.mkdir(parents=True)
     shutil.copy2(SHIP_SOURCE, script_path)
+    for name in ("_ship_branch.py", "agent_branch_prefixes.txt"):
+        shutil.copy2(SHIP_SOURCE.with_name(name), script_path.with_name(name))
     script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
 
     run(["git", "init", "-q", "-b", "main"], repo)
@@ -88,6 +90,78 @@ def run_direct_ship(repo: Path, *, env: dict[str, str]) -> tuple[str, str]:
     )
     message = run(["git", "log", "-1", "--format=%B"], repo).stdout
     return result.stdout, message
+
+
+@pytest.mark.parametrize("executable,expected", [
+    ("muse-bin-1.5.5", "muse"), ("muse", "muse"), ("codex", "codex"),
+    ("claude", "claude"), ("agy", "agy"), ("opencode", "opencode"),
+    ("node", None), ("unknown-client", None),
+])
+def test_visible_client_stops_at_first_launcher(executable, expected):
+    from scripts.dev._ship_branch import visible_client
+
+    processes = {7: (6, "bash"), 6: (5, "sh"), 5: (4, executable), 4: (1, "claude")}
+    assert visible_client(7, processes) == expected
+    assert visible_client(7, {}) is None
+    assert visible_client(7, {7: (7, "bash")}) is None
+
+
+def test_inherited_override_cannot_contradict_visible_client():
+    from scripts.dev._ship_branch import branch_prefix
+
+    with pytest.raises(ValueError, match="conflicts"):
+        branch_prefix("muse", "claude")
+    assert branch_prefix("muse", None) == "muse"
+    assert branch_prefix(None, "muse") == "muse"
+    assert branch_prefix("agy", "gemini") == "gemini"
+    assert branch_prefix("cursor", "grok") == "grok"
+
+
+def test_hidden_client_never_inherits_parent_or_defaults_to_codex(ship_repo: Path, tmp_path: Path):
+    (ship_repo / "README.md").write_text("changed\n")
+    # Simulate a hidden process tree, even when running inside an agent.
+    ps = tmp_path / "ps"
+    ps.write_text("#!/bin/sh\nexit 1\n")
+    ps.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+           "CLAUDECODE": "1", "UNITARES_SECRETS_ENV": ""}
+    env.pop("UNITARES_SHIP_AGENT", None)
+    for prefix in (None, "", "muse/other", "unlisted"):
+        if prefix is not None:
+            env["UNITARES_SHIP_AGENT"] = prefix
+        result = subprocess.run([str(ship_repo / "scripts/dev/ship.sh"), "--stage-all", "test"],
+                                cwd=ship_repo, env=env, capture_output=True, text=True)
+        assert result.returncode == 2 and "UNITARES_SHIP_AGENT" in result.stderr
+        assert run(["git", "branch", "--show-current"], ship_repo).stdout.strip() == "main"
+        assert run(["git", "diff", "--cached", "--name-only"], ship_repo).stdout == ""
+
+
+def test_explicit_muse_branch_in_nested_session(ship_repo: Path, tmp_path: Path):
+    stage_file(ship_repo, "agents/change.py")
+    ps = tmp_path / "ps"
+    ps.write_text("#!/bin/sh\nexit 1\n")
+    ps.chmod(0o755)
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\necho "https://example.invalid/pr/1"\n')
+    gh.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "CLAUDECODE": "1",
+           "UNITARES_SHIP_AGENT": "muse", "UNITARES_SECRETS_ENV": "", "SHIP_NO_REVIEW": "1"}
+    run([str(ship_repo / "scripts/dev/ship.sh"), "test: nested session"], ship_repo, env=env)
+    branch = run(["git", "branch", "--show-current"], ship_repo).stdout.strip()
+    assert branch.startswith("muse/auto/")
+    assert run(["git", "rev-parse", "HEAD"], ship_repo).stdout == run(
+        ["git", "rev-parse", f"origin/{branch}"], ship_repo).stdout
+
+
+def test_stage_all_ignores_canceled_staged_runtime_edit(ship_repo: Path):
+    run(["git", "checkout", "-q", "-b", "docs/topic"], ship_repo)
+    stage_file(ship_repo, "agents/change.py")
+    (ship_repo / "agents/change.py").unlink()
+    (ship_repo / "README.md").write_text("actual change\n")
+    plan = ship_plan(ship_repo, "--stage-all")
+    assert plan["kind"] == "other"
+    assert plan["force_auto_branch"] == "0"
+    assert run(["git", "diff", "--cached", "--name-only"], ship_repo).stdout == "agents/change.py\n"
 
 
 def test_auto_routes_runtime_changes_to_draft_pr_branch(ship_repo: Path) -> None:

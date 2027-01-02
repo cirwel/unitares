@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # ship.sh — agent-friendly commit-and-deliver
 #
-# Default delivery is a draft PR for everything — Codex and Claude share one
-# contract so concurrent sessions stay predictable and the operator is the
-# merge gate (docs/operations/github-workflow-conventions.md). In `auto` mode:
+# All clients share the draft PR delivery contract
+# (docs/operations/github-workflow-conventions.md). In `auto` mode:
 #   - Runtime code (agents/, src/mcp_handlers/, src/mcp_server*, src/core.py,
 #     src/background_tasks.py) and detached HEAD work → fresh agent-prefixed
 #     branch + draft PR.
@@ -106,8 +105,8 @@ classify() {
 
 worktree_changed_files() {
     {
-        git diff --name-only
-        git diff --cached --name-only
+        # A worktree edit may undo something already in the index.
+        git diff --name-only HEAD
         git ls-files --others --exclude-standard
     } | sort -u
 }
@@ -133,8 +132,10 @@ Modes:
   --auto-merge
                commit, push current/new branch, open a ready PR, and enable auto-merge
   --direct    commit and push the current branch; refuses detached HEAD
-  --stage-all stage the full current worktree before classifying/committing.
+  --stage-all classify the net worktree changes and stage them before committing.
                With --plan, previews that route without mutating the index.
+  New branches use the visible client. Set UNITARES_SHIP_AGENT to its prefix
+  when the client is hidden, for example UNITARES_SHIP_AGENT=muse.
   --resume    resume an opening-session, clean, pushed docs/tests/tooling PR from live evidence;
                join review, check CI, run prepr, and declare readiness/queue it.
                Requires UNITARES_AGENT_UUID matching the opening author footer with no handover marker (Delivery mode: manual).
@@ -197,12 +198,7 @@ if [[ -z "$MESSAGE" ]]; then
     exit 2
 fi
 
-if [[ "$STAGE_ALL" == "1" && "$PLAN_ONLY" != "1" ]]; then
-    echo "[ship] staging all worktree changes"
-    git add -A
-fi
-
-if [[ "$STAGE_ALL" == "1" && "$PLAN_ONLY" == "1" ]]; then
+if [[ "$STAGE_ALL" == "1" ]]; then
     KIND=$(classify_worktree)
 else
     KIND=$(classify)
@@ -280,6 +276,19 @@ if [[ "$PLAN_ONLY" == "1" ]]; then
     exit 0
 fi
 
+# Resolve before changing the index, acquiring a lease or creating a branch.
+if [[ "$FORCE_AUTO_BRANCH" == "1" ]]; then
+    AGENT_PREFIX="$(python3 "$PROJECT_ROOT/scripts/dev/_ship_branch.py")"
+fi
+if [[ "$STAGE_ALL" == "1" ]]; then
+    echo "[ship] staging all worktree changes"
+    git add -A
+    if [[ "$(classify)" != "$KIND" ]]; then
+        echo "[ship] staged change classification differs from the preview. Check the index and retry." >&2
+        exit 2
+    fi
+fi
+
 # Phase A advisory / Phase B enforcement lease. In advisory mode a
 # held_by_other or service_unavailable outcome is telemetry-only. When
 # LEASE_PLANE_ENFORCED_SURFACE_KINDS includes this surface kind, a missing
@@ -344,18 +353,7 @@ create_auto_branch_if_needed() {
         slug="change"
     fi
 
-    # Agent-scoped prefix so concurrent agents' auto-branches are self-identifying.
-    # Override with UNITARES_SHIP_AGENT=<name>; otherwise detect from env.
-    local agent_prefix="${UNITARES_SHIP_AGENT:-}"
-    if [[ -z "$agent_prefix" ]]; then
-        if [[ -n "${CLAUDECODE:-}" ]]; then
-            agent_prefix="claude"
-        else
-            agent_prefix="codex"
-        fi
-    fi
-
-    local new_branch="${agent_prefix}/auto/$(date +%Y%m%d-%H%M%S)-${slug}"
+    local new_branch="${AGENT_PREFIX}/auto/$(date +%Y%m%d-%H%M%S)-${slug}"
     echo "[ship] creating PR branch: $new_branch"
     git checkout -b "$new_branch"
     BRANCH="$new_branch"

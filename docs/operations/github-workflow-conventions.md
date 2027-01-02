@@ -28,9 +28,17 @@ delivery artifact (draft PR; opt-outs `--direct` for docs/tests-only and
 - `<topic>`: short kebab-case slug.
 - `<short-id>`: timestamp or short hash.
 
-Existing generators already match: `ship.sh` mints
-`<author>/auto/<timestamp>-<slug>` (prefix from `CLAUDECODE` or
-`UNITARES_SHIP_AGENT`); web/cloud harnesses assign `claude/<topic>-<id>`.
+For a new automatic branch, `ship.sh` uses
+`<client>/auto/<timestamp>-<slug>`. It recognizes the client through
+intervening shells. If the launcher is hidden or unknown, name the writing
+client explicitly, for example `UNITARES_SHIP_AGENT=muse`. A conflicting
+override stops delivery. Inherited session variables such as `CLAUDECODE`
+cannot select a client. Keep an existing PR's branch intact.
+
+The [client prefixes](../../scripts/dev/agent_branch_prefixes.txt) also
+select branches for the PR owner audit and orphan-push guard. When adding a
+client, update the guard's static filters in the same change. A test checks
+that they match. Model attribution and review eligibility have separate rules.
 Never push to `main` or `master` — create a feature branch first.
 
 ### 2. Delivery — draft PR for everything
@@ -1156,7 +1164,7 @@ Three server-side workflows detect silent loss and file/update a deduped
 
 | Workflow | Loss mode surfaced | When it runs |
 | --- | --- | --- |
-| `orphan-push-guard.yml` | Commits pushed to a branch after its PR merged/closed (real-time counterpart to weekly `stranded-work.yml`) | Pushes to `claude/**` / `codex/**` on branches cut after the workflow landed (older branches use weekly audit) |
+| `orphan-push-guard.yml` | Commits pushed to a branch after its PR merged/closed (real-time counterpart to weekly `stranded-work.yml`) | Registered client branches with the matching workflow on the pushed ref (older branches use weekly audit) |
 | `merge-content-check.yml` | Merged PR whose head lacks the branch's newest recorded push (post-merge pushes route to orphan-push; base-side, covers old branches) | Every merged PR into `master` |
 | `automerge-disarm.yml` | Auto-merge silently disarmed by a transient check failure (`automerge-hold` mutes intentional holds) | Every 6h; one tracking issue updated in place |
 
