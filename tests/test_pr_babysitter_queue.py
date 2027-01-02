@@ -3928,6 +3928,8 @@ def test_unqueued_attention_replaces_old_blockers_without_adopting(tmp_path: Pat
         ("Model: deepseek-v3\n", (), "deepseek"),
         ("Model: muse-spark-1.3\n", (), "meta"),
         ("Model: unavailable\n", ("agent/grok",), "xai"),
+        ("Model: o3-mini\n", (), "openai"),
+        ("", ("not agent/claude",), "unclassified"),
         ("", (), "unclassified"),
     ],
 )

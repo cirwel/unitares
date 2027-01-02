@@ -12,7 +12,9 @@ models from more than one family.
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
+import re
 import sys
 
 GATE = Path(__file__).resolve().parents[1] / "dev" / "review_gate.py"
@@ -25,6 +27,9 @@ LABEL_FAMILY = {
     "agent/deepseek": "deepseek",
     "agent/muse": "meta",
 }
+# The previous queue classifier treated these as OpenAI. The gate tokenizer
+# drops digits, so o3-mini is otherwise unclassified.
+_O_SERIES = re.compile(r"^o[134](?:-|$)", re.IGNORECASE)
 
 
 def _gate():
@@ -37,8 +42,21 @@ def _gate():
     return module
 
 
+def _model_family(model: str) -> str | None:
+    text = (model or "").strip()
+    try:
+        family = _gate()._author_model_family(text)
+    except Exception:
+        family = None
+    if family:
+        return family
+    if _O_SERIES.match(text):
+        return "openai"
+    return None
+
+
 def author_family(model: str, labels: list[str] | None = None) -> str:
-    family = _gate()._author_model_family(model or "")
+    family = _model_family(model)
     if family:
         return family
     for label in labels or []:
@@ -50,7 +68,16 @@ def author_family(model: str, labels: list[str] | None = None) -> str:
 
 def main(argv: list[str]) -> int:
     model = argv[1] if len(argv) > 1 else ""
-    labels = argv[2:]
+    labels: list[str] = []
+    rest = argv[2:]
+    if rest[:1] == ["--labels-json"]:
+        raw = rest[1] if len(rest) > 1 else "[]"
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise SystemExit("labels-json must be a JSON array of strings")
+        labels = parsed
+    else:
+        labels = rest
     print(author_family(model, labels))
     return 0
 

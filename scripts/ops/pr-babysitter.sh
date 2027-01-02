@@ -344,20 +344,27 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
         esac ;;
     esac
   fi
-  local model="" labels="" family="unclassified"
+  local model="" labels_json="[]" family=""
   # -n: without it jq reads stdin, and empty stdin yields no Model line.
   model=$(jq -nr --argjson pr "$pr_json" "$OBSERVATION_LINES"'
     ($pr | plain_lines) as $plain
     | ([$plain[] | capture("^Model:[ \\t]*(?<v>[^\\r\\n]*?)[ \\t]*$"; "i") | .v] | last // "")
   ' 2>/dev/null) || model=""
-  labels=$(jq -nr --argjson pr "$pr_json" '[($pr.labels // [])[] | .name] | join(" ")' 2>/dev/null) || labels=""
+  labels_json=$(jq -c '[.labels[]?.name]' <<<"$pr_json" 2>/dev/null) || labels_json="[]"
   if command -v python3 >/dev/null 2>&1; then
-    # bash 3.2 treats "${empty[@]}" as unbound under set -u.
-    if [ -n "$labels" ]; then
-      family=$(python3 "$SCRIPT_DIR/queue_author_family.py" "$model" $labels 2>/dev/null) || family="unclassified"
-    else
-      family=$(python3 "$SCRIPT_DIR/queue_author_family.py" "$model" 2>/dev/null) || family="unclassified"
-    fi
+    family=$(python3 "$SCRIPT_DIR/queue_author_family.py" "$model" --labels-json "$labels_json" 2>/dev/null) || family=""
+  fi
+  if [ -z "$family" ]; then
+    # python3 missing or the helper failed: keep the previous three-family rule.
+    family=$(jq -nr --arg model "$model" --argjson labels "$labels_json" '
+      if ($model | test("^claude"; "i")) then "anthropic"
+      elif ($model | test("^(gpt|o[134](-|$)|codex)"; "i")) then "openai"
+      elif ($model | test("^gemini"; "i")) then "google"
+      elif any($labels[]; . == "agent/claude") then "anthropic"
+      elif any($labels[]; . == "agent/gpt") then "openai"
+      elif any($labels[]; . == "agent/gemini") then "google"
+      else "unclassified" end
+    ' 2>/dev/null) || family="unclassified"
   fi
   case "$family" in
     anthropic|openai|google|zhipu|xai|deepseek|meta|unclassified) ;;
