@@ -1,0 +1,1 @@
+- **Health watchdog** — Set `UNITARES_HEALTH_SKIP_PORTS` to skip selected registry ports on a host. Each skip is logged. Governance and external probes remain active (#3798).

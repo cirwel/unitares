@@ -124,3 +124,193 @@ def test_store_finding_fields_carry_no_router_vocabulary():
             assert "S22" not in text, (name, text)
         return
     pytest.fail("store_finding is not on the progressive surface")
+
+
+@pytest.mark.asyncio
+async def test_search_shared_memory_opens_full_details_by_discovery_id():
+    import json
+    from unittest.mock import AsyncMock, patch
+    from mcp.types import TextContent
+    from src.mcp_handlers.knowledge.handlers import handle_search_knowledge_graph
+
+    fake_details = {
+        "success": True,
+        "discovery": {
+            "id": "disc-123",
+            "summary": "Root cause found",
+            "details": "Full untruncated evidence body.",
+            "status": "open",
+        },
+        "message": "Full details for discovery 'disc-123'",
+    }
+    mock_details = AsyncMock(
+        return_value=[TextContent(type="text", text=json.dumps(fake_details))]
+    )
+    with patch(
+        "src.mcp_handlers.knowledge.handlers.handle_get_discovery_details",
+        mock_details,
+    ):
+        res = await handle_search_knowledge_graph({
+            "discovery_id": "  disc-123  ",
+            "client_session_id": "agent-abc-123",
+            "agent_id": "00000000-0000-0000-0000-000000000001",
+            "offset": 99,
+        })
+    mock_details.assert_awaited_once_with({
+        "discovery_id": "disc-123",
+        "client_session_id": "agent-abc-123",
+        "agent_id": "00000000-0000-0000-0000-000000000001",
+    })
+    payload = json.loads(res[0].text)
+    assert payload["discovery"]["id"] == "disc-123"
+    assert payload["discovery"]["details"] == "Full untruncated evidence body."
+
+    env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        payload,
+        arguments={"discovery_id": "disc-123"},
+    )
+    assert env["discovery"]["details"] == "Full untruncated evidence body."
+    assert "raw_governance" not in env
+    assert "raw_governance_available" not in env
+    assert "response_options" not in env
+    assert "memory_suggestions" not in env
+    assert "disc-123" in env["next_action"]
+    assert "use_tool(tool_name='update_finding'" in env["next_action"]
+    assert not re.search(r"(?<!['\"])update_finding\(", env["next_action"])
+
+    # arguments=None must not crash when discovery has no id.
+    env_no_args = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        {"success": True, "discovery": {"summary": "no id"}},
+        arguments=None,
+    )
+    assert env_no_args["discovery"]["summary"] == "no id"
+
+
+def test_search_shared_memory_paginated_details_rewrites_hints_to_use_tool():
+    paginated_payload = {
+        "success": True,
+        "discovery": {"id": "disc-big", "summary": "Large finding", "status": "open"},
+        "details": "x" * 2000,
+        "pagination": {
+            "offset": 0,
+            "length": 2000,
+            "total_length": 5000,
+            "has_more": True,
+            "next_offset": 2000,
+            "hint": "Pass offset=2000 to continue, or increase length (e.g. length=5000) to read more in one call.",
+        },
+    }
+    env = build_experience_envelope(
+        "search_shared_memory",
+        "knowledge",
+        paginated_payload,
+        arguments={"discovery_id": "disc-big", "response_mode": "compact"},
+    )
+    assert "Full details loaded" not in env["next_action"]
+    assert "0-2000 of 5000" in env["next_action"]
+    assert "use_tool(tool_name='knowledge'" in env["next_action"]
+    assert "use_tool(tool_name='knowledge'" in env["pagination"]["hint"]
+    assert "Pass offset=2000 to continue" not in env["pagination"]["hint"]
+    assert "response_options" not in env
+    assert "raw_governance_available" not in env
+
+
+def test_search_shared_memory_normalizer_skips_detail_suppression_for_discovery_id():
+    from src.mcp_handlers.support.param_normalization import normalize_compact_search_details
+
+    args = {"discovery_id": "disc-123", "include_details": True}
+    changes = normalize_compact_search_details(args)
+    assert changes == {}
+    assert args["include_details"] is True
+
+
+@pytest.mark.asyncio
+async def test_search_shared_memory_rejects_discovery_id_with_query_or_blank():
+    import json
+    from src.mcp_handlers.knowledge.handlers import handle_search_knowledge_graph
+
+    res = await handle_search_knowledge_graph(
+        {"discovery_id": "disc-123", "query": "conflict"}
+    )
+    payload = json.loads(res[0].text)
+    assert payload["success"] is False
+    assert payload["error_code"] == "INVALID_PARAM"
+
+    blank_res = await handle_search_knowledge_graph({"discovery_id": "   "})
+    blank_payload = json.loads(blank_res[0].text)
+    assert blank_payload["success"] is False
+    assert blank_payload["error_code"] == "INVALID_PARAM"
+
+    filter_res = await handle_search_knowledge_graph(
+        {"discovery_id": "disc-123", "tags": ["governance"]}
+    )
+    filter_payload = json.loads(filter_res[0].text)
+    assert filter_payload["success"] is False
+    assert filter_payload["error_code"] == "INVALID_PARAM"
+
+
+@pytest.mark.asyncio
+async def test_canonical_knowledge_search_discovery_id_bypasses_alias_envelope():
+    """Canonical `knowledge(action='search', discovery_id=...)` is not an
+    experience alias, so envelope_step passes its raw discovery payload through
+    unchanged."""
+    import json
+    from types import SimpleNamespace
+    from mcp.types import TextContent
+    from src.mcp_handlers.middleware.envelope_step import _apply_experience_envelope
+
+    raw = {
+        "success": True,
+        "discovery": {"id": "disc-canon", "summary": "Canon", "details": "Body"},
+    }
+    raw_result = [TextContent(type="text", text=json.dumps(raw))]
+    ctx = SimpleNamespace(original_name="knowledge", alias_info=None)
+    returned = await _apply_experience_envelope(
+        "knowledge",
+        {"action": "search", "discovery_id": "disc-canon"},
+        ctx,
+        raw_result,
+    )
+    assert returned is raw_result
+    assert json.loads(returned[0].text)["discovery"]["details"] == "Body"
+
+
+@pytest.mark.asyncio
+async def test_canonical_knowledge_search_discovery_id_rewrites_paginated_hint():
+    """Canonical `knowledge(action='search', discovery_id=...)` bypasses the
+    alias envelope, so the handler itself rewrites truncated pagination hints to
+    name `knowledge(action='details', ...)` instead of dropped offset/length."""
+    import json
+    from unittest.mock import AsyncMock, patch
+    from mcp.types import TextContent
+    from src.mcp_handlers.knowledge.handlers import handle_search_knowledge_graph
+
+    paginated = {
+        "success": True,
+        "discovery": {"id": "disc-big", "summary": "Big"},
+        "details": "x" * 2000,
+        "pagination": {
+            "offset": 0,
+            "length": 2000,
+            "total_length": 5000,
+            "has_more": True,
+            "next_offset": 2000,
+            "hint": "Pass offset=2000 to continue, or increase length (e.g. length=5000) to read more in one call.",
+        },
+    }
+    mock_details = AsyncMock(
+        return_value=[TextContent(type="text", text=json.dumps(paginated))]
+    )
+    with patch(
+        "src.mcp_handlers.knowledge.handlers.handle_get_discovery_details",
+        mock_details,
+    ):
+        res = await handle_search_knowledge_graph({"discovery_id": "disc-big"})
+    payload = json.loads(res[0].text)
+    hint = payload["pagination"]["hint"]
+    assert "knowledge(action='details', discovery_id='disc-big', offset=2000)" in hint
+    assert "Pass offset=2000 to continue" not in hint

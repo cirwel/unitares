@@ -379,10 +379,9 @@ pass `--build` when enabling a model on an existing stack. Legacy
 were removed in v3.3.0 and are silently ignored — rename them in `.env` or your
 LaunchAgent plist (`./scripts/unitares model` updates `.env` only).
 
-**Where the prompt goes.** `consult` (and deprecated `call_model`, kept at
-least through 2026-12-02) default to `privacy='local'`; the in-process
-reviewer, check-in coaching, and knowledge synthesis are always local. Local
-classification checks the URL only, never DNS:
+**Where the prompt goes.** `consult` defaults to `privacy='local'`; the
+in-process reviewer, check-in coaching, and knowledge synthesis are always
+local. Local classification checks the URL only, never DNS:
 
 - **IPs:** loopback, RFC 1918 private ranges, or `UNITARES_TRUSTED_NETWORKS`
   (e.g. `100.64.0.0/10` for Tailscale or IPv6 ULA; on source installs this also
@@ -393,8 +392,7 @@ classification checks the URL only, never DNS:
 - **Override:** `UNITARES_MODEL_PRIVACY=local` or `external`.
 
 Non-local endpoints are refused before sending with `MODEL_ENDPOINT_NOT_LOCAL`.
-Pass `consult(privacy='cloud_allowed')` (or deprecated
-`call_model(privacy='auto')`) to permit external endpoints.
+Pass `consult(privacy='cloud_allowed')` to permit external endpoints.
 
 ---
 

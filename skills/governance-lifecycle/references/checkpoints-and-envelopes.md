@@ -118,14 +118,27 @@ New servers return `checkpoint` when neutral acceptance is known:
 - To ask without retrying, send the same key and content with
   `receipt_only=true`. It records nothing and answers even when a pause or
   cooldown would refuse the retry. `CHECKPOINT_NOT_FOUND` means not committed
-  yet; a check-in still being handled can be accepted afterwards.
+  yet; a check-in still being handled can be accepted afterwards. Add
+  `include_assessment_result=true` on `receipt_only=true` to attach the
+  persisted read-only `assessment_result` (`verdict`, `action`, `risk_score`,
+  `coherence`, `E`/`I`/`S`/`V`, `regime`, `prediction_id`, `recorded_at`,
+  `checkpoint_id`, `state_id`) once completed, or a `pending` status without
+  any synthetic verdict while the delivery is still `pending` or `started`.
 - Acceptance `status: unconfirmed` may follow a committed record whose
   acknowledgement was lost; without an explicit key, another call can create a
   new record.
-- `checkpoint.assessment.status` reports execution: `completed` means execution
-  returned (not atomic durability of every effect); `failed` may have partial
-  effects; a crash can leave `started` ambiguous. Keyed retries never restart
-  these deliveries, including ones that never started.
+- `checkpoint.assessment.status` reports execution: `completed` means state row
+  and delivery committed atomically (monitor and post-update effects publish
+  only after DB commit); `failed` is terminal; `started` carries fenced
+  `attempt_generation` and `lease_expires_at` (90 s default, above the 60 s
+  handler timeout). Active `started` deliveries never reclaim; once a post-095
+  lease expires, a keyed retry reclaims with bumped `attempt_generation`
+  (reconciling without re-stepping ODE/EMA if `core.agent_state` committed, or
+  running once cleanly otherwise). Pre-095 `NULL`-lease deliveries never
+  reclaim. Later checkpoints cannot overtake unresolved predecessors
+  (`CHECKPOINT_PREDECESSOR_PENDING`); expired keyless and pre-095 predecessors
+  retire on later claims, while post-095 keyed predecessors remain reclaimable
+  by their original `idempotency_key`.
 - On a server with no assessor (`assessor: "none"`, the opt-in core profile)
   the status is `not_requested`, or `not_repeated` on a keyed replay, and no
   `state_persistence` receipt follows: no assessment row is written.

@@ -717,7 +717,8 @@ defmodule UnitaresLeasePlane.HTTPRouter do
   # ---------- /v1/checkin-intake/submit ----------
   # Stores a check-in in the intake's journal and answers once it is
   # synced. 202: the report is held, and nothing is yet known about whether
-  # the Python server accepts it. Off unless UNITARES_CHECKIN_INTAKE=1.
+  # the Python server accepts it. Off unless UNITARES_CHECKIN_INTAKE is
+  # "1" or "drain" (in drain mode, returns 503 intake_draining).
   post "/v1/checkin-intake/submit" do
     alias UnitaresLeasePlane.CheckinIntake
 
@@ -735,13 +736,143 @@ defmodule UnitaresLeasePlane.HTTPRouter do
         {:error, :key_conflict} ->
           json(conn, 409, %{ok: false, error: "key_conflict"})
 
-        {:error, reason} when reason in [:full, :fenced, :not_running, :unavailable] ->
+        {:error, reason} when reason in [:draining, :full, :fenced, :not_running, :unavailable] ->
           json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})
       end
     else
       json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is off"})
     end
   end
+
+  # ---------- /v1/checkin-intake/drain ----------
+  # Stops accepting new /v1/checkin-intake/submit requests (503 intake_draining)
+  # while keeping the forwarder running to drain held pending items.
+  # Behind the same lease-plane bearer auth; 404 when intake is off or observing.
+  post "/v1/checkin-intake/drain" do
+    alias UnitaresLeasePlane.CheckinIntake
+
+    if CheckinIntake.enabled?() do
+      case CheckinIntake.drain() do
+        {:ok, status} ->
+          json(conn, 200, %{
+            ok: true,
+            draining: true,
+            state: status.state,
+            pending: get_in(status, [:journal, :pending]),
+            parked: get_in(status, [:journal, :parked]),
+            checkin_intake: status
+          })
+
+        {:error, :not_running} ->
+          json(conn, 503, %{ok: false, error: "intake_not_running"})
+
+        {:error, _reason} ->
+          json(conn, 503, %{ok: false, error: "intake_unavailable"})
+      end
+    else
+      json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is off"})
+    end
+  end
+
+  # ---------- /v1/checkin-intake/export ----------
+  # Non-mutating, bounded export of held pending and parked journal entries
+  # (with credential fields in payload arguments redacted). Behind the same
+  # lease-plane bearer auth; 404 when intake is off or observing.
+  get "/v1/checkin-intake/export" do
+    alias UnitaresLeasePlane.CheckinIntake
+
+    if CheckinIntake.enabled?() do
+      with {:ok, export_opts} <- parse_intake_export_query(conn.query_params),
+           {:ok, snapshot} <- CheckinIntake.export(export_opts) do
+        json(conn, 200, Map.put(snapshot, :ok, true))
+      else
+        {:error, {:invalid, detail}} ->
+          json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
+
+        {:error, :off} ->
+          json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is off"})
+
+        {:error, reason} when reason in [:not_running, :unavailable] ->
+          json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})
+      end
+    else
+      json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is off"})
+    end
+  end
+
+  # ---------- /v1/checkin-intake/clear-fence ----------
+  # Explicitly clears checkin-intake.fenced after operator inspection while
+  # preserving held entries and any .damaged-* forensic copies. Behind the same
+  # lease-plane bearer auth; 404 when intake is off or observing.
+  post "/v1/checkin-intake/clear-fence" do
+    alias UnitaresLeasePlane.CheckinIntake
+
+    if CheckinIntake.enabled?() do
+      params =
+        case conn.body_params do
+          %Plug.Conn.Unfetched{} -> %{}
+          other -> other
+        end
+
+      case CheckinIntake.clear_fence(params) do
+        {:ok, result} ->
+          json(conn, 200, Map.put(result, :ok, true))
+
+        {:error, {:invalid, detail}} ->
+          json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
+
+        {:error, reason} when reason in [:not_running, :unavailable] ->
+          json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})
+
+        {:error, _reason} ->
+          json(conn, 503, %{ok: false, error: "intake_unavailable"})
+      end
+    else
+      json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is off"})
+    end
+  end
+
+  defp parse_intake_export_query(query) when is_map(query) do
+    with {:ok, limit} <- parse_export_limit(Map.get(query, "limit")),
+         {:ok, after_ordinal} <- parse_export_after_ordinal(Map.get(query, "after_ordinal")),
+         {:ok, status} <- parse_export_status(Map.get(query, "status")) do
+      {:ok, [limit: limit, after_ordinal: after_ordinal, status: status]}
+    end
+  end
+
+  defp parse_export_limit(nil), do: {:ok, 100}
+  defp parse_export_limit(""), do: {:ok, 100}
+
+  defp parse_export_limit(raw) when is_binary(raw) do
+    case Integer.parse(raw) do
+      {n, ""} when n >= 1 and n <= 500 -> {:ok, n}
+      _ -> {:error, {:invalid, "limit must be an integer between 1 and 500"}}
+    end
+  end
+
+  defp parse_export_limit(_), do: {:error, {:invalid, "limit must be an integer between 1 and 500"}}
+
+  defp parse_export_after_ordinal(nil), do: {:ok, 0}
+  defp parse_export_after_ordinal(""), do: {:ok, 0}
+
+  defp parse_export_after_ordinal(raw) when is_binary(raw) do
+    case Integer.parse(raw) do
+      {n, ""} when n >= 0 -> {:ok, n}
+      _ -> {:error, {:invalid, "after_ordinal must be a non-negative integer"}}
+    end
+  end
+
+  defp parse_export_after_ordinal(_),
+    do: {:error, {:invalid, "after_ordinal must be a non-negative integer"}}
+
+  defp parse_export_status(nil), do: {:ok, :all}
+  defp parse_export_status(""), do: {:ok, :all}
+  defp parse_export_status("all"), do: {:ok, :all}
+  defp parse_export_status("pending"), do: {:ok, :pending}
+  defp parse_export_status("parked"), do: {:ok, :parked}
+
+  defp parse_export_status(_),
+    do: {:error, {:invalid, "status must be one of all, pending, parked"}}
 
   # ---------- /v1/checkin-intake/notice ----------
   # Records that the Python server received a check-in, or what came of

@@ -241,13 +241,18 @@ done <<EOF
 $needs
 EOF
 
+_summary_val() {
+  local v="${1# }"
+  printf '%s' "${v:-none}"
+}
+
 echo
 echo "[apply] summary:"
-echo "  deployed:${deployed:-  none}"
-echo "  skipped: ${skipped:-  none}"
-echo "  held:    ${held:-  none}"
-echo "  failed:  ${failed:-  none}"
-echo "  down:    ${down:-  none}"
+printf '  %-10s %s\n' "deployed:" "$(_summary_val "$deployed")"
+printf '  %-10s %s\n' "skipped:"  "$(_summary_val "$skipped")"
+printf '  %-10s %s\n' "held:"     "$(_summary_val "$held")"
+printf '  %-10s %s\n' "failed:"   "$(_summary_val "$failed")"
+printf '  %-10s %s\n' "down:"     "$(_summary_val "$down")"
 [ -n "$held" ] && echo "  (held = not attempted: shares a checkout with a failed deploy. Fix that failure, then re-run.)"
 if [ -n "$skipped" ]; then
   if [ -n "$requested_services" ]; then
