@@ -129,6 +129,16 @@ if [ "$1" = "api" ]; then
   esac
 fi
 printf '%s\n' "${*//$'\n'/ }" >> "$d/calls.log"
+if [ -f "$d/arm_base_updated" ]; then
+  while IFS= read -r pattern; do
+    [ -n "$pattern" ] && [[ "$*" == *"$pattern"* ]] && { echo "[pr-queue] base updated; fresh head checks and approval validation are required" >&2; exit 3; }
+  done < "$d/arm_base_updated"
+fi
+if [ -f "$d/arm_wrapper_error" ]; then
+  while IFS= read -r pattern; do
+    [ -n "$pattern" ] && [[ "$*" == *"$pattern"* ]] && { echo "[pr-queue] refused: required GitHub readiness read failed" >&2; exit 2; }
+  done < "$d/arm_wrapper_error"
+fi
 if [ -f "$d/refuse" ]; then
   while IFS= read -r pattern; do
     [ -n "$pattern" ] && [[ "$*" == *"$pattern"* ]] && { echo "fake gh wrapper refused: $pattern" >&2; exit 2; }
@@ -889,6 +899,108 @@ def test_without_the_refusal_exit_a_wrapper_refusal_is_an_ordinary_failed_arm(tm
     assert _arm_refusals(tmp_path) == []
 
 
+def _arm_failures(tmp_path: Path) -> list[str]:
+    f = tmp_path / "state" / "approvals.arm-failures"
+    return f.read_text().split("\n")[:-1] if f.exists() else []
+
+
+def _seed_arm_failures(tmp_path: Path, line: str, count: int) -> None:
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / "approvals.arm-failures").write_text(f"{line}\n" * count)
+
+
+def test_arm_failures_hold_at_first_then_yield_with_github_error_notice(tmp_path: Path) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    obs = tmp_path / "obs.jsonl"
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines=timelines, fail=("pr merge 1",), PR_QUEUE_NOTIFY="1",
+    )
+    assert calls == [_arm(1)]
+    assert "(1 of 12 on sha1)" in out
+    assert _notices(calls) == []
+    assert _arm_failures(tmp_path) == ["1 sha1"]
+
+    _seed_arm_failures(tmp_path, "1 sha1", 11)
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines=timelines, fail=("pr merge 1",),
+        PR_QUEUE_NOTIFY="1", PR_QUEUE_OBSERVATIONS_FILE=str(obs),
+    )
+    assert _arm(1) in calls and _arm(2) in calls
+    assert "#1 arm failed (12 times on sha1); no longer holding the queue" in out
+    notices = _notices(calls)
+    assert len(notices) == 1
+    assert "arm-failed sha1" in notices[0]
+    assert "fake gh refused: pr merge 1" in notices[0]
+    _, rows = _read_obs(obs)
+    assert any(r["pr_number"] == 1 and r["category"] == "automation_broken" and r["reason_key"] == "arm-failed" for r in rows)
+
+
+def test_arm_failures_clear_on_success_refusal_or_new_head(tmp_path: Path) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    _seed_arm_failures(tmp_path, "1 old", 20)
+    calls, out = _run(tmp_path, [_pr(1), _pr(2)], timelines=timelines, fail=("pr merge 1",))
+    assert calls == [_arm(1)] and "(1 of 12 on sha1)" in out
+
+    # Pre-arm refusal (wrapper exit 75) clears ordinary arm failures.
+    calls, _ = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines=timelines,
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2",
+    )
+    assert calls == [_arm(1)]
+    assert _arm_failures(tmp_path) == []
+
+    # Recovery on the same head arms and clears arm failures.
+    _seed_arm_failures(tmp_path, "1 sha1", 15)
+    calls, _ = _run(tmp_path, [_pr(1), _pr(2)], timelines=timelines)
+    assert calls == [_arm(1)]
+    assert _arm_failures(tmp_path) == []
+
+
+def test_arm_failures_hold_closed_when_record_unwritable(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "approvals.arm-failures").mkdir()
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)}, fail=("pr merge 1",),
+    )
+    assert calls == [_arm(1)]
+    assert "the failure could not be recorded" in out
+
+
+def test_arm_failure_from_wrapper_base_update_is_not_counted(tmp_path: Path) -> None:
+    (tmp_path / "gh").mkdir()
+    (tmp_path / "gh" / "arm_base_updated").write_text("pr merge 1\n")
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        PR_QUEUE_ARM_REFUSAL_EXIT="75",
+    )
+    assert calls == [_arm(1)]
+    assert "#1 arm failed (base updated)" in out
+    assert _arm_failures(tmp_path) == []
+
+
+def test_arm_failure_from_wrapper_pre_arm_error_is_not_counted(tmp_path: Path) -> None:
+    # pr-queue-gh.py exits 2 with "[pr-queue] refused: ..." on API read/race errors
+    # so transient wrapper failures are not counted as GitHub merge blocks.
+    (tmp_path / "gh").mkdir()
+    (tmp_path / "gh" / "arm_wrapper_error").write_text("pr merge 1\n")
+    calls, out = _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        PR_QUEUE_ARM_REFUSAL_EXIT="75",
+    )
+    assert calls == [_arm(1)]
+    assert "#1 arm failed (wrapper pre-arm error)" in out
+    assert _arm_failures(tmp_path) == []
+
+
+def test_invalid_required_wait_and_arm_failure_tick_knobs_rejected(tmp_path: Path) -> None:
+    _, out = _run(tmp_path, [_pr(1)], expect_rc=1, PR_QUEUE_REQUIRED_WAIT_TICKS="0")
+    assert "PR_QUEUE_REQUIRED_WAIT_TICKS" in out
+    _, out = _run(tmp_path, [_pr(1)], expect_rc=1, PR_QUEUE_ARM_FAILURE_TICKS="1")
+    assert "PR_QUEUE_ARM_FAILURE_TICKS" in out
+
+
 # A required check can be absent from a head altogether — for example,
 # `Analyze (...)` when a branch predates the repository's CodeQL workflow or
 # its `pull_request` trigger did not run. The fleet runner passes the branch's
@@ -1602,6 +1714,43 @@ def test_required_wait_holds_on_journal_error(tmp_path: Path) -> None:
     (tmp_path / "state" / "approvals.unreadable").mkdir(parents=True)
     calls, out = _run(tmp_path, [_pr(1, review=None), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)})
     assert calls == [] and "could not record" in out
+
+
+def test_missing_review_on_second_family_path_posts_one_notice_and_yields(tmp_path: Path) -> None:
+    _review_policy(tmp_path, "src/oauth_provider.py")
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    auth_compare = {"files": [{"filename": "src/oauth_provider.py", "status": "modified", "sha": "b1", "patch": "@@ -1 +1 @@\n+x"}]}
+    prs = [_pr(1, review=None, checks=[_check("test")]), _pr(2)]
+    for _ in range(5):
+        calls, _ = _run(
+            tmp_path, prs, timelines=timelines, compares={"sha1": auth_compare},
+            PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1",
+        )
+        assert calls == []
+    calls, out = _run(
+        tmp_path, prs, timelines=timelines, compares={"sha1": auth_compare},
+        PR_QUEUE_REQUIRED_CHECKS="", PR_QUEUE_NOTIFY="1",
+    )
+    assert _arm(2) in calls
+    assert "still waiting on review=MISSING" in out
+    notices = _notices(calls)
+    assert len(notices) == 1
+    assert "required-missing sha1" in notices[0]
+    assert "review=MISSING" in notices[0]
+    assert "review-gate" in notices[0]
+
+    # A pending check that actually started yields without posting a missing notice.
+    pending_dir = tmp_path / "pending"
+    pending_dir.mkdir()
+    journal = pending_dir / "state" / "approvals.unreadable"
+    journal.parent.mkdir()
+    journal.write_text(f"required-wait-1 sha1:{timelines[1][-1]['created_at']}\n" * 5)
+    calls, _ = _run(
+        pending_dir, [_pr(1, review=None, checks=[_check("review", "", status="QUEUED")]), _pr(2)],
+        timelines=timelines, PR_QUEUE_NOTIFY="1",
+    )
+    assert calls == [_arm(2)]
+    assert _notices(calls) == []
 
 
 def test_review_is_advisory_by_default(tmp_path: Path) -> None:
@@ -2841,6 +2990,205 @@ def test_a_declared_draft_failing_only_with_the_base_is_not_told_to_fix_it(tmp_p
     assert "declared ready but checks failed" not in out
     _, obs = _read_obs(obs_file)
     assert [(o["category"], o["reason_key"]) for o in obs] == [("automation_broken", "base-red")]
+
+
+def test_queued_base_checks_wait_without_spending_merge_retried(tmp_path: Path) -> None:
+    # Base-red master just advanced to a fix commit whose CI is still queued:
+    # on a non-strict repo reporting UNSTABLE, do not burn merge-retried on old heads.
+    obs_file = tmp_path / "obs.jsonl"
+    queued_base = [_base_run("test", None, status="queued")]
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="UNSTABLE", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=queued_base,
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+    )
+    assert calls == [_arm(10)]
+    assert "#9: test still pending on master" in out
+    _, obs = _read_obs(obs_file)
+    assert any(o["pr_number"] == 9 and o["category"] == "automation_broken" and o["reason_key"] == "base-pending" for o in obs)
+
+
+def test_cancelled_plus_queued_base_check_still_counts_as_pending(tmp_path: Path) -> None:
+    base = [
+        _base_run("test", "cancelled", started="2027-01-01T00:10:00Z"),
+        _base_run("test", None, status="queued", started="2027-01-01T00:20:00Z"),
+    ]
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="UNSTABLE", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=base,
+    )
+    assert calls == [_arm(10)]
+    assert "#9: test still pending on master" in out
+
+
+def test_mixed_base_red_and_base_pending_waits_without_retry(tmp_path: Path) -> None:
+    base = [_base_run("test", "failure"), _base_run("lint", None, status="in_progress")]
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="UNSTABLE", checks=[_check("test", "FAILURE", run=77), _check("lint", "FAILURE", run=78)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=base,
+    )
+    assert calls == [_arm(10)]
+    assert "#9: lint, test still pending on master" in out
+
+
+def test_pending_base_with_unrelated_pr_failure_still_retries(tmp_path: Path) -> None:
+    queued_base = [_base_run("test", None, status="queued")]
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="UNSTABLE", checks=[_check("test", "FAILURE", run=77), _check("smoke", "FAILURE", run=78)])],
+        base_checks=queued_base,
+    )
+    assert calls == [
+        f"pr edit 9 -R o/r --add-label {RETRIED}",
+        "run rerun 77 --failed -R o/r",
+        "run rerun 78 --failed -R o/r",
+    ]
+    assert "still pending on master" not in out
+
+
+def test_pending_base_status_context_waits_without_retry(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="UNSTABLE", checks=[_status("external-ci")]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_statuses=[{"context": "external-ci", "state": "pending"}],
+    )
+    assert calls == [_arm(10)]
+    assert "#9: external-ci still pending on master" in out
+
+
+def test_unnamed_failing_status_does_not_match_pending_base(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, state="UNSTABLE", checks=[_status(""), _status("external-ci")])],
+        base_statuses=[{"context": "external-ci", "state": "pending"}],
+    )
+    assert "still pending on master" not in out
+    assert "not Actions runs" in out
+
+
+def test_declared_draft_waits_while_base_checks_are_pending(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _run(
+        tmp_path,
+        [_declared(checks=[_check("test", "FAILURE", run=77)])],
+        timelines={1: _declaration()},
+        base_checks=[_base_run("test", None, status="queued")],
+        PR_QUEUE_NOTIFY="1",
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+    )
+    assert calls == []
+    assert _notices(calls) == []
+    assert "#1 declared ready; test still pending on master" in out
+    _, obs = _read_obs(obs_file)
+    assert [(o["category"], o["reason_key"]) for o in obs] == [("automation_broken", "base-pending")]
+
+
+def test_armed_behind_pr_disarms_without_update_while_base_pending(tmp_path: Path) -> None:
+    calls, out = _run(
+        tmp_path,
+        [_pr(3, armed_min_ago=30, state="BEHIND", checks=[_check("test", "FAILURE", run=77)])],
+        base_idle_min=20, arms={3: 30}, base_checks=[_base_run("test", None, status="queued")],
+    )
+    assert calls == ["pr merge 3 -R o/r --disable-auto"]
+    assert "still pending on master; disarming without an update" in out
+
+
+def test_unstable_failing_pr_behind_green_base_updates_instead_of_retrying(tmp_path: Path) -> None:
+    # Non-strict repo: GitHub reports UNSTABLE (not BEHIND) when behind master with a failing check.
+    behind_compare = {
+        "status": "diverged",
+        "behind_by": 1,
+        "merge_base_commit": {"sha": "older-base"},
+        "files": [{"filename": "f", "status": "modified", "sha": "b1", "patch": "@@ -1 +1 @@\n+x"}],
+    }
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, head="old9", state="UNSTABLE", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=[_base_run("test", "success")],
+        compares={"old9": behind_compare},
+        PR_QUEUE_REQUIRED_CHECKS="",
+    )
+    assert calls == ["api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=old9"]
+    assert "#9 updating before arming" in out
+
+
+def test_unstable_failing_required_check_behind_green_base_updates_instead_of_skipping(tmp_path: Path) -> None:
+    # Even when the failing check itself is in PR_QUEUE_REQUIRED_CHECKS, an unretried
+    # behind PR must update onto green master rather than skipping without update or retry.
+    behind_compare = {
+        "status": "diverged",
+        "behind_by": 1,
+        "merge_base_commit": {"sha": "older-base"},
+        "files": [{"filename": "f", "status": "modified", "sha": "b1", "patch": "@@ -1 +1 @@\n+x"}],
+    }
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, head="old9", state="UNSTABLE", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=[_base_run("test", "success")],
+        compares={"old9": behind_compare},
+        PR_QUEUE_REQUIRED_CHECKS="test review",
+    )
+    assert calls == ["api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=old9"]
+    assert "#9 updating before arming" in out
+
+    # If `review` itself is NEUTRAL (unreviewed), do not auto-update; skip and request review.
+    unrev = tmp_path / "unrev"
+    unrev.mkdir()
+    calls, out = _run(
+        unrev,
+        [_pr(9, head="old9", state="UNSTABLE", review="NEUTRAL", checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=[_base_run("test", "success")],
+        compares={"old9": behind_compare},
+        PR_QUEUE_REQUIRED_CHECKS="test review",
+    )
+    assert "api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=old9" not in calls
+    assert _arm(10) in calls
+    assert "review=NEUTRAL" in out
+
+
+def test_unstable_failing_pr_already_retried_behind_green_base_does_not_update(tmp_path: Path) -> None:
+    behind_compare = {
+        "status": "diverged",
+        "behind_by": 2,
+        "merge_base_commit": {"sha": "older-base"},
+        "files": [{"filename": "f", "status": "modified", "sha": "b1", "patch": "@@ -1 +1 @@\n+x"}],
+    }
+    calls, out = _run(
+        tmp_path,
+        [_pr(9, head="old9", state="UNSTABLE", labels=(LABEL, RETRIED), checks=[_check("test", "FAILURE", run=77)]), _pr(10)],
+        timelines={9: _timeline(12), 10: _timeline(8)},
+        base_checks=[_base_run("test", "success")],
+        compares={"old9": behind_compare},
+        PR_QUEUE_REQUIRED_CHECKS="",
+    )
+    assert calls == [_arm(10)]
+    assert "still failing after one retry" in out
+
+
+def test_unstable_failing_pr_at_current_base_still_retries(tmp_path: Path) -> None:
+    up_to_date_compare = {
+        "status": "ahead",
+        "behind_by": 0,
+        "files": [{"filename": "f", "status": "modified", "sha": "b1", "patch": "@@ -1 +1 @@\n+x"}],
+    }
+    calls, _ = _run(
+        tmp_path,
+        [_pr(9, head="cur9", state="UNSTABLE", checks=[_check("test", "FAILURE", run=77)])],
+        base_checks=[_base_run("test", "success")],
+        compares={"cur9": up_to_date_compare},
+        PR_QUEUE_REQUIRED_CHECKS="",
+    )
+    assert calls == [f"pr edit 9 -R o/r --add-label {RETRIED}", "run rerun 77 --failed -R o/r"]
 
 
 # --- declared readiness ----------------------------------------------------------

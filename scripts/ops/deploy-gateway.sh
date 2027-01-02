@@ -35,6 +35,7 @@ deploy_lib_acquire_lock "$TAG" "$DEPLOY"
 # Match the exact program path so a kickstart can't silently restart the dev
 # checkout and then have /health pass against the OLD process.
 deploy_lib_require_plist_target "$TAG" "$PLIST" "$DEPLOY/src/gateway_server.py" \
+  --require-exists \
   --allow-env UNITARES_GATEWAY_ALLOW_DEV \
   --recipe "[deploy]   cp \"$PLIST\" \"$PLIST.bak\"
 [deploy]   sed -i '' 's|$REPO|$DEPLOY|g' \"$PLIST\""
@@ -44,7 +45,10 @@ deploy_lib_nudge_lease_plane "$TAG" "deploy-gateway.sh" "$DEPLOY"
 mkdir -p "$DEPLOY/data/logs"
 
 echo "[deploy] restarting $LABEL"
-launchctl kickstart -k "gui/$UID_NUM/$LABEL"
+if ! deploy_lib_restart_service "$TAG" "gui/$UID_NUM" "$LABEL" "$PLIST"; then
+  echo "[deploy] FAILED — gateway-mcp restart did not complete (see above)." >&2
+  exit 1
+fi
 
 check_gateway_health() {
   curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1

@@ -63,6 +63,9 @@ def full_record(*args, **kwargs):
     return rg.Record(*args, **kwargs)
 
 
+_REAL_OPTIONAL_CLI_INSTALLED = rg.optional_cli_installed
+
+
 @pytest.fixture(autouse=True)
 def no_cloud_reads(monkeypatch, tmp_path):
     """Unit commands must not contact GitHub; native fixtures opt in explicitly."""
@@ -77,8 +80,9 @@ def no_cloud_reads(monkeypatch, tmp_path):
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
     # Pin the approved bounded policy; switch-off compatibility has its own tests.
     monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", True)
-    # Whether the agy CLI is installed must not change unit behaviour.
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p not in rg.OPTIONAL_CLI)
+    # Pin installed CLIs in unit tests (claude and codex installed, agy off) so
+    # host PATH differences do not change unrelated tests.
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "antigravity")
 
 
 
@@ -3944,6 +3948,80 @@ def test_automatic_candidates_require_available_cli(monkeypatch, installed):
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "antigravity" or installed)
     expected = ["antigravity", "claude", "codex"] if installed else ["claude", "codex"]
     assert rg.reviewer_candidates("claude/x") == expected
+
+
+def test_optional_cli_installed_checks_path_for_all_local_providers(monkeypatch):
+    monkeypatch.setattr(rg, "optional_cli_installed", _REAL_OPTIONAL_CLI_INSTALLED)
+    present = {"codex", "agy"}
+    monkeypatch.setattr(rg.shutil, "which", lambda name: f"/usr/bin/{name}" if name in present else None)
+    assert rg.optional_cli_installed("codex") is True
+    assert rg.optional_cli_installed("antigravity") is True
+    assert rg.optional_cli_installed("claude") is False
+    assert rg.reviewer_candidates("codex/x") == ["antigravity", "codex"]
+    assert rg.second_family_candidates("codex/x", {"openai"}, [], "k") == ["antigravity"]
+
+
+def test_missing_claude_cli_skipped_in_sweep_and_second_family_advice_but_explicit_fails(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "claude")
+    assert "claude" not in rg.reviewer_candidates("codex/x")
+    assert "claude" not in rg.second_family_candidates("codex/x", {"openai"}, [], "k")
+
+    # Sweep skips uninstalled claude and falls through to installed codex.
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [{**_pr(3), "headRefName": "gemini/change"}])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "current_record", lambda *a: None)
+    monkeypatch.setattr(rg, "native_enabled", lambda: False)
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    ran = []
+    monkeypatch.setattr(
+        rg.subprocess,
+        "run",
+        lambda cmd, **kw: ran.append(kw["env"]["UNITARES_REVIEWER"]) or SimpleNamespace(returncode=0),
+    )
+    assert rg.cmd_sweep(
+        SimpleNamespace(reviewer=["claude", "codex"], quiet_minutes=0, dry_run=False, worktree=str(tmp_path / "wt"))
+    ) == 0
+    assert ran == ["codex"]
+
+    # Explicit --reviewer claude still attempts launch and surfaces startup failure + cooldown.
+    monkeypatch.setattr(rg.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("claude")))
+    text, note = rg.run_reviewer("claude", "prompt", tmp_path, 30)
+    assert "could not start claude" in note
+
+
+@pytest.mark.parametrize("native,disabled,expected", [
+    (True, {}, ["codex"]),
+    (False, {}, []),
+    (True, {"codex": "outage"}, []),
+])
+def test_sweep_missing_codex_cli_preserves_native_route_unless_disabled(
+    monkeypatch, tmp_path, native, disabled, expected
+):
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "codex")
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [{**_pr(3), "headRefName": "gemini/change"}])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "current_record", lambda *a: None)
+    monkeypatch.setattr(rg, "disabled_providers", lambda: disabled)
+    monkeypatch.setattr(rg, "native_enabled", lambda: native)
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    ran = []
+    monkeypatch.setattr(
+        rg.subprocess,
+        "run",
+        lambda cmd, **kw: ran.append(kw["env"]["UNITARES_REVIEWER"]) or SimpleNamespace(returncode=0),
+    )
+    assert rg.cmd_sweep(
+        SimpleNamespace(reviewer=["codex"], quiet_minutes=0, dry_run=False, worktree=str(tmp_path / "wt"))
+    ) == 0
+    assert ran == expected
 
 
 def test_installed_candidates_do_not_imply_a_fallback_order(monkeypatch):

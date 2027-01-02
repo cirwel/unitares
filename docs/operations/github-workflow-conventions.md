@@ -1014,29 +1014,44 @@ update-branch loop (`unitares-governance-plugin` uses manual
   targeting `master` are queued.
 - **Waiting for required checks.** An unarmed PR keeps its turn for five
   observations of missing or pending required checks. On the sixth, the
-  queue records `required-wait` and considers later PRs. The original PR
-  keeps its priority and still needs every required check. A new head,
-  renewed approval or a completed evaluation resets the wait.
+  queue records `required-wait` (and posts one `required-missing` notice when a
+  required check such as `review` is `MISSING`) and considers later PRs. The
+  original PR keeps its priority and still needs every required check. A new
+  head, renewed approval or a completed evaluation resets the wait.
+- **Repeated arm failures.** If `gh pr merge` fails across
+  `PR_QUEUE_ARM_FAILURE_TICKS` (default `12`, matching pre-arm refusals) failed
+  arm attempts on the same head while the PR stays unarmed (for example, an
+  unresolved review thread in a repository with auto-merge disabled), the queue
+  posts one `arm-failed` notice naming GitHub's error, records
+  `automation_broken`/`arm-failed`, and considers later PRs while retrying the
+  head each tick. Wrapper pre-arm read/race errors (exit `2`) and
+  wrapper-triggered base updates (exit `3`) are not counted as arm failures.
 - **Failed checks & infra retries:**
   - Up-to-date head failures re-run failed Actions jobs once with
     `merge-retried` (applied before re-run, removed if nothing started), then
     skip until fixed and unlabelled. Stale `merge-retried` auto-clears when
-    checks pass or head advances past the retried head. `BEHIND` failures
-    without an active retry on that head update onto `master` and re-run;
+    checks pass or head advances past the retried head. Behind-base failures
+    without an active retry on that head — whether GitHub reports `BEHIND` or,
+    on repositories without strict branch protection, `UNSTABLE` while compare
+    shows the head lacks `master` — update onto `master` and re-run;
     still-failing `merge-retried` PRs stay skipped across base moves.
-  - **Failures `master` shares:** when every failing check on a PR is also
-    failing on the `master` commit the tick judges against (the newest
-    finished, non-skipped run of each name, read with `filter=all`; a
-    failing status context is matched against the base's commit statuses), the PR
-    waits for `master` (first for its other checks to finish, and ahead of
-    the macOS infra lane): no re-run, no update, no `merge-retried`. One it
-    already carries comes off, at most once per approval, so a flaky `master`
-    cannot cycle it. It is recorded `automation_broken`/`base-red`, never
-    adoptable, with one notice per head; `ready-when-validated` drafts get the
-    same. A PR whose own checks pass (such as the fix) still arms. Matching is
-    by check name, so a PR's own failure inside a check `master` also fails
-    shows only once `master` is green. An unreadable `master` falls back to
-    the rule above.
+  - **Failures `master` shares (or still pending on `master`):** when every
+    failing check on a PR is also failing on the `master` commit the tick
+    judges against (the newest finished, non-skipped run of each name, read
+    with `filter=all`; a failing status context is matched against the base's
+    commit statuses), the PR waits for `master` (first for its other checks to
+    finish, and ahead of the macOS infra lane): no re-run, no update, no
+    `merge-retried`. One it already carries comes off, at most once per
+    approval, so a flaky `master` cannot cycle it. It is recorded
+    `automation_broken`/`base-red`, never adoptable, with one notice per head;
+    `ready-when-validated` drafts get the same. When `master` has just advanced
+    and one or more of those failing check names are still queued or in
+    progress on `master` with no completed verdict yet, the PR likewise waits
+    (`automation_broken`/`base-pending`, no notice, no retry spent, no update)
+    until `master` settles. A PR whose own checks pass (such as the fix) still
+    arms. Matching is by check name, so a PR's own failure inside a check
+    `master` also fails shows only once `master` is green. An unreadable
+    `master` falls back to the rule above.
   - **Unassigned macOS runner starvation** (`macos platform tests` cancelled
     with no runner, no steps, `"was not acquired by Runner"` annotation, all
     other jobs passed/skipped; verified by

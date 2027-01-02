@@ -74,8 +74,10 @@ prev_lines=0
 [[ -f "$LOG" ]] && prev_lines="$(wc -l < "$LOG" | tr -d ' ')"
 
 echo "[deploy] restarting $LABEL (gui domain — it is a LaunchAgent, not a system daemon)"
-deploy_lib_require_loaded_secrets_env "$TAG" "$PLIST" "gui/$UID_NUM/$LABEL"
-launchctl kickstart -k "gui/$UID_NUM/$LABEL"
+if ! deploy_lib_restart_service "$TAG" "gui/$UID_NUM" "$LABEL" "$PLIST"; then
+  echo "[deploy] FAILED — sentinel-beam restart did not complete (see above)." >&2
+  exit 1
+fi
 
 check_sentinel_boot_stamp() {
   [[ -f "$LOG" ]] && \
