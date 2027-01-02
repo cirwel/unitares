@@ -156,7 +156,7 @@ Scores a trajectory_signature you supply against the calling agent's stored curr
 List live execution contexts bound to one agent to detect concurrent bindings; for behavioral continuity use verify_trajectory_identity.
 Defaults to your bound agent; live means seen within 5 minutes via start_session(process_fingerprint=...).
 
-Lists the live execution contexts bound to one agent, defaulting to yours, and sets concurrent_binding_detected when two or more distinct contexts are live: the diagnostic for two processes sharing one identity. Live means last seen within 5 minutes, only an onboard call carrying a process_fingerprint ever writes a row, and a database failure returns an empty list rather than an error, so an empty result never proves nothing is attached. For behavioral continuity rather than process attachment, use verify_trajectory_identity.
+Lists the live execution contexts bound to one agent, defaulting to yours, and sets concurrent_binding_detected when two or more distinct contexts are live: the diagnostic for two processes sharing one identity. Live means last seen within 5 minutes, only a start_session call carrying a process_fingerprint ever writes a row, and a database failure returns an empty list rather than an error, so an empty result never proves nothing is attached. For behavioral continuity rather than process attachment, use verify_trajectory_identity.
 
 ## Core Governance
 
