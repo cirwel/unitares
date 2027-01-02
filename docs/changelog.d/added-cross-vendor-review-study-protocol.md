@@ -1,0 +1,1 @@
+- **evaluation:** Register the cross-vendor review protocol with its original approval and two amendments. Amendment 2 awaits Google checking and renewed operator approval for the amended rules. The original execution window has expired. No study calls or enrollment are authorized by this change.

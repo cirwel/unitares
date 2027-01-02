@@ -53,6 +53,8 @@ def _relay_script() -> str:
 
 
 def test_both_workflows_cover_all_hosted_agent_prefixes_and_body_markers() -> None:
+    registry = REPO_ROOT / "scripts/dev/agent_branch_prefixes.txt"
+    assert set(REQUIRED_PREFIXES) == {prefix + "/" for prefix in registry.read_text().splitlines()}
     relay_wf = _load(RELAY_PATH)
     label_wf = _load(LABEL_PATH)
     relay_on = relay_wf[True] if True in relay_wf else relay_wf["on"]

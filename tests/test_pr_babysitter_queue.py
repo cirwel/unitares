@@ -68,6 +68,19 @@ if [ "$1" = "api" ]; then
       cat "$d/comments_$n.txt" 2>/dev/null
       exit 0 ;;
     */contents/*)
+      req="${2#*/contents/}"
+      ref="${req##*?ref=}"
+      cpath="${req%%\?*}"
+      safe="${cpath//\//__}"
+      if [ -f "$d/contents_${ref}_${safe}" ]; then
+        base64 < "$d/contents_${ref}_${safe}" | tr -d '\n'; echo
+        exit 0
+      fi
+      if [ -f "$d/contents_${safe}" ]; then
+        base64 < "$d/contents_${safe}" | tr -d '\n'; echo
+        exit 0
+      fi
+      [ "$cpath" = "scripts/dev/governance_sensitivity_manifest.tsv" ] || exit 1
       [ -f "$d/manifest_remote.tsv" ] || exit 1
       base64 < "$d/manifest_remote.tsv" | tr -d '\n'; echo
       exit 0 ;;
@@ -1904,6 +1917,125 @@ def test_a_symbol_entry_matches_only_changed_lines(tmp_path: Path) -> None:
         _manifest(d, "f\tRISK_APPROVE_THRESHOLD\trisk line")
         calls, _ = _run(d, [_pr(1, head="aaa")], compares={"aaa": compare})
         assert calls == expected, sub
+
+
+def test_python_function_body_edit_is_caught_by_queue_ast_check(tmp_path: Path) -> None:
+    """Parity with check_governance_sensitivity.sh --diff: body edits inside a listed Python function are sensitive even without the symbol name on changed lines or a label."""
+    old_py = (
+        "ADMISSION_WEIGHT_FLOOR = 0.65\n"
+        "\n"
+        "def calibration_admission_refusals(weight: float, conf: float | None) -> list[str]:\n"
+        "    reasons: list[str] = []\n"
+        "    if conf is None:\n"
+        "        reasons.append('no_confidence')\n"
+        "    if weight < ADMISSION_WEIGHT_FLOOR:\n"
+        "        reasons.append('below_floor')\n"
+        "    return reasons\n"
+        "\n"
+        "def unrelated_helper() -> int:\n"
+        "    return 1\n"
+    )
+    hit_py = old_py.replace("    if conf is None:\n        reasons.append('no_confidence')\n", "")
+    miss_py = old_py.replace("    return 1\n", "    return 2\n")
+    bad_syntax_py = old_py + "\ndef broken(:\n"
+
+    # 1. Deleting a refusal condition inside calibration_admission_refusals (no symbol name on changed lines)
+    #    must be caught as sensitive — never armed under delegation=0 and never promoted as ready-when-validated.
+    d_hit = tmp_path / "hit"
+    d_hit.mkdir()
+    _manifest(d_hit, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    gh_hit = d_hit / "gh"
+    gh_hit.mkdir(parents=True)
+    (gh_hit / "contents_master_src__calibration_delivery.py").write_text(old_py)
+    (gh_hit / "contents_aaa_src__calibration_delivery.py").write_text(hit_py)
+    hit_patch = (
+        "@@ -3,7 +3,5 @@ def calibration_admission_refusals(weight: float, conf: float | None) -> list[st\n"
+        " def calibration_admission_refusals(weight: float, conf: float | None) -> list[str]:\n"
+        "     reasons: list[str] = []\n"
+        "-    if conf is None:\n"
+        "-        reasons.append('no_confidence')\n"
+        "     if weight < ADMISSION_WEIGHT_FLOOR:\n"
+        "         reasons.append('below_floor')\n"
+        "     return reasons\n"
+    )
+    calls, out = _run(
+        d_hit,
+        [_pr(1, head="aaa")],
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b1", hit_patch))},
+    )
+    assert calls == []
+    assert "governance-sensitive surface (src/calibration_delivery.py)" in out
+
+    # Also verify a ready-when-validated draft with that same body edit is NOT promoted
+    # even when delegation is enabled and review_policy covers the path.
+    d_decl = tmp_path / "declared_hit"
+    d_decl.mkdir()
+    _manifest(d_decl, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    _review_policy(d_decl, "src/calibration_delivery.py")
+    gh_decl = d_decl / "gh"
+    gh_decl.mkdir(parents=True)
+    (gh_decl / "contents_master_src__calibration_delivery.py").write_text(old_py)
+    (gh_decl / "contents_aaa_src__calibration_delivery.py").write_text(hit_py)
+    calls_decl, out_decl = _run(
+        d_decl,
+        [_declared(head="aaa", body="Classification: fix\n")],
+        timelines={1: _declaration(declared_min_ago=DAY + 60, pushed_min_ago=DAY + 90)},
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b1", hit_patch))},
+        PR_QUEUE_SENSITIVE_DELEGATED="1",
+    )
+    assert calls_decl == []
+    assert "declared ready but touches a governance-sensitive surface" in out_decl
+
+    # 2. Editing an unrelated helper outside listed symbol spans in the same .py file is NOT sensitive.
+    d_miss = tmp_path / "miss"
+    d_miss.mkdir()
+    _manifest(d_miss, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    gh_miss = d_miss / "gh"
+    gh_miss.mkdir(parents=True)
+    (gh_miss / "contents_master_src__calibration_delivery.py").write_text(old_py)
+    (gh_miss / "contents_aaa_src__calibration_delivery.py").write_text(miss_py)
+    miss_patch = (
+        "@@ -10,3 +10,3 @@\n"
+        " \n"
+        " def unrelated_helper() -> int:\n"
+        "-    return 1\n"
+        "+    return 2\n"
+    )
+    calls_miss, _ = _run(
+        d_miss,
+        [_pr(1, head="aaa")],
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b2", miss_patch))},
+    )
+    assert calls_miss == [_arm(1, "aaa")]
+
+    # 3. Unreadable file snapshot from GitHub contents API fails closed (not armed, no false sensitive notice).
+    d_unreadable = tmp_path / "unreadable"
+    d_unreadable.mkdir()
+    _manifest(d_unreadable, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    calls_unr, out_unr = _run(
+        d_unreadable,
+        [_pr(1, head="aaa")],
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b3", miss_patch))},
+    )
+    assert calls_unr == []
+    assert "file contents could not be read for AST check" in out_unr
+
+    # 4. SyntaxError in touched manifest .py file fails closed as sensitive.
+    d_syntax = tmp_path / "syntax"
+    d_syntax.mkdir()
+    _manifest(d_syntax, "src/calibration_delivery.py\tADMISSION_WEIGHT_FLOOR|calibration_admission_refusals\trefusal gate")
+    gh_syn = d_syntax / "gh"
+    gh_syn.mkdir(parents=True)
+    (gh_syn / "contents_master_src__calibration_delivery.py").write_text(old_py)
+    (gh_syn / "contents_aaa_src__calibration_delivery.py").write_text(bad_syntax_py)
+    syn_patch = "@@ -12,0 +13,2 @@\n+\n+def broken(:\n"
+    calls_syn, out_syn = _run(
+        d_syntax,
+        [_pr(1, head="aaa")],
+        compares={"aaa": _files(("src/calibration_delivery.py", "modified", "b4", syn_patch))},
+    )
+    assert calls_syn == []
+    assert "governance-sensitive surface (src/calibration_delivery.py)" in out_syn
 
 
 def test_a_sensitive_file_with_no_patch_fails_closed(tmp_path: Path) -> None:
