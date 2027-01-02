@@ -17,8 +17,12 @@ defmodule UnitaresLeasePlane.CheckinIntakeObserverTest do
   @env_keys [
     :checkin_intake_enabled,
     :checkin_intake_observe,
+    :checkin_intake_draining,
     :checkin_intake_dir,
-    :checkin_intake_start_error
+    :checkin_intake_start_error,
+    :checkin_intake_parked_escalation_seconds,
+    :checkin_intake_max_bytes,
+    :checkin_intake_reserve_bytes
   ]
 
   setup do
@@ -112,9 +116,20 @@ defmodule UnitaresLeasePlane.CheckinIntakeObserverTest do
       refute Process.whereis(CheckinIntake.forwarder())
       refute CheckinIntake.enabled?()
 
-      # A report sent for delivery is refused, not stored.
+      # A report sent for delivery is refused, not stored, and delivering
+      # operator routes (drain, export, clear-fence) stay 404 in observe mode.
       body = %{"queue_key" => "a", "arguments" => %{"client_session_id" => "x"}}
       assert post("/v1/checkin-intake/submit", body).status == 404
+      assert post("/v1/checkin-intake/drain", %{}).status == 404
+      assert post("/v1/checkin-intake/clear-fence", %{}).status == 404
+
+      export_resp =
+        :get
+        |> conn("/v1/checkin-intake/export")
+        |> put_req_header("authorization", "Bearer " <> @bearer)
+        |> HTTPRouter.call(@opts)
+
+      assert export_resp.status == 404
       assert CheckinIntake.status().journal.pending == 0
     end
 

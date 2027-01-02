@@ -797,6 +797,14 @@ def test_disarm_detector_updates_tracker_in_place(guard_env):
 # --- workflow files ---------------------------------------------------------
 
 
+def test_orphan_push_guard_covers_the_client_branch_registry():
+    registry = REPO_ROOT / "scripts/dev/agent_branch_prefixes.txt"
+    prefixes = registry.read_text().splitlines()
+    workflow = yaml.safe_load((WORKFLOWS / "orphan-push-guard.yml").read_text())
+    events = workflow.get("on") or workflow[True]  # YAML 1.1 parses 'on' as True
+    assert events["push"]["branches"] == [f"{prefix}/**" for prefix in prefixes]
+
+
 @pytest.mark.parametrize(
     "workflow", ["orphan-push-guard.yml", "merge-content-check.yml", "automerge-disarm.yml"]
 )

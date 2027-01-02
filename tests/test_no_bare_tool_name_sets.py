@@ -127,7 +127,7 @@ EXCEPTIONS: dict[str, str] = {
     ),
     # --- not a membership decision ----------------------------------------
     "src/mcp_handlers/error_helpers.py::tool_not_found_error()"
-    "[t in describe_tool,health_check,list_tools,process_agent_update,search_knowledge_graph]": (
+    "[t in describe_tool,health_check,list_tools,process_agent_update,search_shared_memory]": (
         "suggestion list filtered through the registry at call time"
     ),
     "src/mcp_handlers/validators.py::RESERVED_NAMES": "reserved agent display names, not tool names",

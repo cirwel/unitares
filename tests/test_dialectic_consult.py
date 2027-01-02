@@ -218,8 +218,9 @@ def test_a_consult_is_not_a_verdict_the_guard_reads():
     assert session._reviewer_objection_stands() is True
 
 
+@pytest.mark.parametrize("action", ["consult", "record_external_verdict"])
 @pytest.mark.parametrize("value", [1, 0, "1", "approve"])
-def test_the_routed_schema_refuses_an_ambiguous_position_before_coercion(value):
+def test_the_routed_schema_refuses_an_ambiguous_position_before_coercion(action, value):
     """Review on #2540: lax validation turned a JSON 1 into True before the
     handler saw it, so the handler-level check alone was bypassed."""
     from pydantic import ValidationError
@@ -227,14 +228,42 @@ def test_the_routed_schema_refuses_an_ambiguous_position_before_coercion(value):
     from src.mcp_handlers.schemas.dialectic import DialecticParams
 
     with pytest.raises(ValidationError, match="true or false"):
-        DialecticParams.model_validate({"action": "consult", "session_id": "s", "agrees": value})
+        DialecticParams.model_validate({"action": action, "session_id": "s", "agrees": value})
 
 
+@pytest.mark.parametrize("action", ["consult", "record_external_verdict"])
 @pytest.mark.parametrize("value", [True, False, "TRUE", "false", None])
-def test_the_routed_schema_accepts_the_two_positions(value):
+def test_the_routed_schema_accepts_the_two_positions(action, value):
     from src.mcp_handlers.schemas.dialectic import DialecticParams
 
-    DialecticParams.model_validate({"action": "consult", "session_id": "s", "agrees": value})
+    DialecticParams.model_validate({"action": action, "session_id": "s", "agrees": value})
+
+
+@pytest.mark.asyncio
+async def test_record_external_verdict_dispatches_to_consult_handler():
+    import json
+    from unittest.mock import AsyncMock, patch
+    from mcp.types import TextContent
+    from src.mcp_handlers.consolidated import handle_dialectic
+    from src.mcp_handlers.decorators import _TOOL_DEFINITIONS
+
+    td = _TOOL_DEFINITIONS["dialectic"]
+    assert "record_external_verdict" in (td.known_actions or ())
+    assert "consult" in (td.known_actions or ())
+
+    fake_reply = [TextContent(type="text", text=json.dumps({"success": True, "recorded_as": "consult"}))]
+    with patch(
+        "src.mcp_handlers.dialectic.handlers._handle_submit_consult",
+        AsyncMock(return_value=fake_reply),
+    ) as mock_consult:
+        res = await handle_dialectic({
+            "action": "record_external_verdict",
+            "session_id": "sess-1",
+            "reasoning": "outside view",
+            "reviewer_provenance": {"backend": "codex-cli"},
+        })
+    mock_consult.assert_awaited_once()
+    assert json.loads(res[0].text)["recorded_as"] == "consult"
 
 
 def test_synthesis_keeps_its_existing_agrees_coercion():

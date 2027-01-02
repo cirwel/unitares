@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # ship.sh — agent-friendly commit-and-deliver
 #
-# Default delivery is a draft PR for everything — Codex and Claude share one
-# contract so concurrent sessions stay predictable and the operator is the
-# merge gate (docs/operations/github-workflow-conventions.md). In `auto` mode:
+# All clients share the draft PR delivery contract
+# (docs/operations/github-workflow-conventions.md). In `auto` mode:
 #   - Runtime code (agents/, src/mcp_handlers/, src/mcp_server*, src/core.py,
 #     src/background_tasks.py) and detached HEAD work → fresh agent-prefixed
 #     branch + draft PR.
@@ -85,37 +84,42 @@ RUNTIME_PATTERNS=(
 )
 
 classify_paths() {
-    local files="$1"
-    if [[ -z "$files" ]]; then
-        echo "empty"; return
-    fi
-    while IFS= read -r f; do
+    local kind=empty f pat
+    while IFS= read -r -d '' f; do
+        # Drain the pipeline even after a match so pipefail sees Git's status.
+        [[ "$kind" == runtime ]] && continue
+        kind=other
         for pat in "${RUNTIME_PATTERNS[@]}"; do
             if [[ "$f" =~ $pat ]]; then
-                echo "runtime"; return
+                kind=runtime
+                break
             fi
         done
-    done <<< "$files"
-    echo "other"
+    done
+    echo "$kind"
 }
 
 classify() {
-    local files; files=$(git diff --cached --name-only)
-    classify_paths "$files"
+    # A move out of a runtime directory still removes a runtime path.
+    git diff --cached --no-renames --name-only -z | classify_paths
 }
 
-worktree_changed_files() {
-    {
-        git diff --name-only
-        git diff --cached --name-only
-        git ls-files --others --exclude-standard
-    } | sort -u
-}
-
-classify_worktree() {
-    local files; files=$(worktree_changed_files)
-    classify_paths "$files"
-}
+classify_worktree() (
+    # Rehearse the actual add, including re-adds after git rm --cached.
+    # Keep both the index and any new blobs out of the real repository.
+    index=$(git rev-parse --path-format=absolute --git-path index) || exit 1
+    objects=$(git rev-parse --path-format=absolute --git-path objects) || exit 1
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/ship-preview.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$scratch"' EXIT
+    if [[ -f "$index" ]]; then
+        cp "$index" "$scratch/index" || exit 1
+    fi
+    mkdir -p "$scratch/objects/info" || exit 1
+    printf '%s\n' "$objects" > "$scratch/objects/info/alternates" || exit 1
+    export GIT_INDEX_FILE="$scratch/index" GIT_OBJECT_DIRECTORY="$scratch/objects"
+    git add -A || exit 1
+    classify
+)
 
 usage() {
     cat >&2 <<'USAGE'
@@ -133,8 +137,10 @@ Modes:
   --auto-merge
                commit, push current/new branch, open a ready PR, and enable auto-merge
   --direct    commit and push the current branch; refuses detached HEAD
-  --stage-all stage the full current worktree before classifying/committing.
+  --stage-all classify the net worktree changes and stage them before committing.
                With --plan, previews that route without mutating the index.
+  New branches use the visible client. Set UNITARES_SHIP_AGENT to its prefix
+  when the client is hidden, for example UNITARES_SHIP_AGENT=muse.
   --resume    resume an opening-session, clean, pushed docs/tests/tooling PR from live evidence;
                join review, check CI, run prepr, and declare readiness/queue it.
                Requires UNITARES_AGENT_UUID matching the opening author footer with no handover marker (Delivery mode: manual).
@@ -197,12 +203,7 @@ if [[ -z "$MESSAGE" ]]; then
     exit 2
 fi
 
-if [[ "$STAGE_ALL" == "1" && "$PLAN_ONLY" != "1" ]]; then
-    echo "[ship] staging all worktree changes"
-    git add -A
-fi
-
-if [[ "$STAGE_ALL" == "1" && "$PLAN_ONLY" == "1" ]]; then
+if [[ "$STAGE_ALL" == "1" ]]; then
     KIND=$(classify_worktree)
 else
     KIND=$(classify)
@@ -268,6 +269,16 @@ if [[ "$BRANCH" == "main" || "$BRANCH" == "master" ]]; then
     esac
 fi
 
+# Preview and execute use the same client lookup. A plan can still show the
+# route when the launcher is hidden, but must flag the missing prefix.
+if [[ "$FORCE_AUTO_BRANCH" == "1" ]]; then
+    if ! AGENT_PREFIX="$(python3 "$PROJECT_ROOT/scripts/dev/_ship_branch.py")"; then
+        [[ "$PLAN_ONLY" == "1" ]] || exit 2
+        AGENT_PREFIX="(unresolved)"
+    fi
+fi
+unset _UNITARES_SHIP_WRAPPER_PID
+
 if [[ "$PLAN_ONLY" == "1" ]]; then
     branch_label="${BRANCH:-"(detached)"}"
     echo "kind=$KIND"
@@ -276,8 +287,20 @@ if [[ "$PLAN_ONLY" == "1" ]]; then
     echo "mode=$MODE"
     echo "delivery=$DELIVERY"
     echo "force_auto_branch=$FORCE_AUTO_BRANCH"
+    if [[ "$FORCE_AUTO_BRANCH" == "1" ]]; then
+        echo "auto_branch_prefix=$AGENT_PREFIX"
+    fi
     echo "stage_all=$STAGE_ALL"
     exit 0
+fi
+
+if [[ "$STAGE_ALL" == "1" ]]; then
+    echo "[ship] staging all worktree changes"
+    git add -A
+    if [[ "$(classify)" != "$KIND" ]]; then
+        echo "[ship] staged change classification differs from the preview. Check the index and retry." >&2
+        exit 2
+    fi
 fi
 
 # Phase A advisory / Phase B enforcement lease. In advisory mode a
@@ -344,18 +367,7 @@ create_auto_branch_if_needed() {
         slug="change"
     fi
 
-    # Agent-scoped prefix so concurrent agents' auto-branches are self-identifying.
-    # Override with UNITARES_SHIP_AGENT=<name>; otherwise detect from env.
-    local agent_prefix="${UNITARES_SHIP_AGENT:-}"
-    if [[ -z "$agent_prefix" ]]; then
-        if [[ -n "${CLAUDECODE:-}" ]]; then
-            agent_prefix="claude"
-        else
-            agent_prefix="codex"
-        fi
-    fi
-
-    local new_branch="${agent_prefix}/auto/$(date +%Y%m%d-%H%M%S)-${slug}"
+    local new_branch="${AGENT_PREFIX}/auto/$(date +%Y%m%d-%H%M%S)-${slug}"
     echo "[ship] creating PR branch: $new_branch"
     git checkout -b "$new_branch"
     BRANCH="$new_branch"

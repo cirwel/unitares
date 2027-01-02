@@ -204,9 +204,10 @@ just because the total matches a previous count.
   in both directions. A discovery can have missing and extra pairs at once.
 - **Concepts.** [ConceptExtractor](../../src/concept_extraction.py) groups tags,
   takes the union of their discoveries and derives relations from shared
-  members. Check whether missing memberships concern discoveries created
-  after the corresponding concept was updated. Repeat after the next
-  extraction before diagnosing persistent drift.
+  members. Daily background scheduling is stopped in Stage-1 retirement
+  (KG `2027-01-02T18:08:17.719169+00:00`) while `src/concept_extraction.py` and
+  the SQL concept tables stay intact for one release; missing memberships for
+  newer discoveries are expected unless the extractor is run explicitly.
 - **Embeddings.** Inspect `--model numpy` for pinned local MiniLM,
   `--model minilm` for Sentence Transformers MiniLM, or `--model bge-m3`.
   The default follows the diagnostic process's environment. Counts separate
@@ -227,8 +228,10 @@ just because the total matches a previous count.
    explains the intended architecture and the separate restore and removal checks.
 2. **Merged behavior.** The [factory](../../src/knowledge_graph.py) selects
    PostgreSQL. [Migration 089](../../db/postgres/migrations/089_knowledge_postgres_parity.sql)
-   creates SQL concept tables. The extractor regenerates them from the current
-   corpus and embeddings. It can produce different clusters from a historical run.
+   creates SQL concept tables (retained for one release after Stage-1
+   retirement unscheduled the daily extractor; manual runs regenerate them
+   from the current corpus and embeddings and can produce different clusters
+   from a historical run).
 3. **Deployment.** Check `health_check(lite=false)` under `checks.knowledge_graph`
    for the running backend and `retrieval_config.embedding_model`. Verify
    `pg_extension` and the tables on that same deployment separately. A

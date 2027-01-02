@@ -16,6 +16,9 @@ from typing import Any
 
 CHECKPOINT_SCHEMA = "checkpoint.acceptance.v1"
 CHECKPOINT_EVENT_SCHEMA = "checkpoint.recorded.v1"
+# Strictly above Python's 60 s tool-handler timeout so an in-flight handler is
+# never reclaimed before its timeout/cancellation window has elapsed.
+DEFAULT_ASSESSMENT_LEASE_SECONDS = 90.0
 EPISTEMIC_CLASSES = frozenset({
     "agent_report", "substrate_observation", "substrate_interpretation",
     "prediction", "synthetic",
@@ -111,23 +114,36 @@ class CheckpointReceipt:
 
 @dataclass(frozen=True)
 class CheckpointAssessmentClaim:
-    """Execution receipt, not proof that every assessment effect was durable.
+    """Fenced execution receipt for one checkpoint assessment delivery.
 
-``started`` survives a lost acknowledgement or process death and is never
-automatically reclaimed. ``completed`` means execution returned; it does not
-upgrade the legacy assessment state's independent persistence receipt.
-"""
+    ``started`` carries a monotonic ``attempt_generation`` and lease deadline
+    (``lease_expires_at``). An unexpired ``started`` claim is never reclaimed;
+    once the lease expires, a reclaim increments ``attempt_generation`` and
+    rotates ``claim_token`` so stale attempts are fenced out.
+    """
 
     checkpoint_id: str
     assessor: str
     status: str
     claim_token: str | None
     claimed: bool
+    attempt_generation: int = 1
+    lease_expires_at: datetime | None = None
+    reclaimed: bool = False
+    existing_state_id: int | None = None
+    blocked_by_predecessor_seq: int | None = None
+    reconciled_predecessor_state: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": "checkpoint.assessment_execution.v1",
             "checkpoint_id": self.checkpoint_id, "assessor": self.assessor,
             "status": self.status, "claimed": self.claimed,
+            "attempt_generation": self.attempt_generation,
             "automatic_retry": False,
         }
+        if self.reclaimed:
+            payload["reclaimed"] = True
+        if self.blocked_by_predecessor_seq is not None:
+            payload["blocked_by_predecessor_seq"] = self.blocked_by_predecessor_seq
+        return payload
