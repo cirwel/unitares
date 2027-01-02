@@ -11080,10 +11080,15 @@ def test_distinct_major_fallback_policy_and_ci_boundaries(monkeypatch):
     assert rg.distinct_major_pair_for([g4, g5], key, authors, "origin/master", head,
                                       ["scripts/dev/review.sh"], capability=True) is None
 
-    # Carried record, stale head, or scope=fix follow-up gets no fallback credit.
-    stale_rec = full_record(key, "CLEAN", 0, False, "grok-5-beta", head="9" * 40, base=base)
-    stale_rec.unavailable_families = dict(unavail)
-    assert rg.distinct_major_pair_for([g4, _comment(stale_rec)], key, authors, "origin/master", head,
+    # Clean base merge keeping diff_key unchanged preserves the pair (queue-compatible);
+    # different diff_key, carried records, and scope=fix follow-ups get no fallback credit.
+    updated_head_rec = full_record(key, "CLEAN", 0, False, "grok-5-beta", head="9" * 40, base=base)
+    updated_head_rec.unavailable_families = dict(unavail)
+    assert rg.distinct_major_pair_for([g4, _comment(updated_head_rec)], key, authors, "origin/master",
+                                      head, ["scripts/eval/runner.py"], capability=True) == ("xai", 4, 5)
+    diff_key_rec = full_record("d" * 64, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    diff_key_rec.unavailable_families = dict(unavail)
+    assert rg.distinct_major_pair_for([g4, _comment(diff_key_rec)], key, authors, "origin/master", head,
                                       ["scripts/eval/runner.py"], capability=True) is None
     fix_rec = rg.Record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base, scope="fix",
                         from_head="8" * 40, from_key="f" * 64, unavailable_families=dict(unavail))
@@ -11218,7 +11223,7 @@ def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatc
         extra_records=(g5_att_same_id,),
     ) is None
 
-    # Without attestation, second_family_pass returns NEEDS_SECOND_FAMILY (exit 3).
+    # Without attestation, second_family_pass returns NEEDS_SECOND_FAMILY (exit 3) with anchored hint.
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [g4])
     monkeypatch.setattr(rg, "pr_view", lambda *a: {
         "headRefOid": head, "baseRefName": "master", "state": "OPEN",
@@ -11232,4 +11237,26 @@ def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatc
         passed_family="xai", just_recorded=g5_no_att,
     ) == rg.NEEDS_SECOND_FAMILY
     out = capsys.readouterr().out
+    assert "existing: gen 4,5" in out
     assert "--unavailable-family deepseek:<quota|outage|auth|absent>" in out
+
+    # Unanchored pass (bare codex label without concrete model ID) asks for TWO concrete-model reviews.
+    codex_only = _comment(full_record(key, "CLEAN", 0, False, "codex", head=head, base=base))
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [codex_only])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic", "google"})
+    assert rg.second_family_pass(
+        args, "cirwel/unitares", 3529, key, head, 0, passed_family="openai",
+    ) == rg.NEEDS_SECOND_FAMILY
+    out_codex = capsys.readouterr().out
+    assert "two independent full reviews on this diff from distinct major openai generations" in out_codex
+    assert "a second full review" not in out_codex
+
+    # Meta-only pass omits distinct-major hint (hosted Muse currently has only gen 1).
+    muse_rec = full_record(key, "CLEAN", 0, False, "hosted:t3", head=head, base=base)
+    muse_rec.model = "muse-wonder-1.0"
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [_comment(muse_rec)])
+    assert rg.second_family_pass(
+        args, "cirwel/unitares", 3529, key, head, 0, passed_family="meta",
+    ) == rg.NEEDS_SECOND_FAMILY
+    out_meta = capsys.readouterr().out
+    assert "distinct major" not in out_meta

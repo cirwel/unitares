@@ -711,18 +711,24 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     `review_policy.json`, a non-proposal `Classification: capability` PR whose
     changed paths stay completely outside `second_family_paths`, `WAIVER_NEVER`,
     and `waiver.never_waive` (with known authorship) may satisfy its second
-    review with a second independent full current-head review from a **distinct
-    major model generation** of the same non-author family (for example
-    `grok-4.7` + `grok-5-beta`, `gpt-5.*` + `gpt-6.*`, or `claude-opus-4-*` +
-    `claude-opus-5-*`) — **only** when every remaining non-author family is
-    unavailable and attested on the full record via repeatable
+    review when **both** reviews are independent full reviews on the same diff
+    key (not carried from an earlier diff and not `scope=fix` follow-ups) from
+    two **distinct major model generations** of the same non-author family with
+    verified concrete model IDs (for example `grok-4.7` + `grok-5-beta`,
+    `gpt-5.6-sol` + `gpt-6.1-sol`, or `claude-opus-4-8` + `claude-opus-5-5`) —
+    **only** when every remaining non-author family is unavailable and attested
+    on at least one full record via repeatable
     `--unavailable-family FAMILY:REASON` (`quota`, `outage`, `auth`, or
-    `absent`). Same-generation variants/tiers (`grok-4.7` +
-    `grok-4-fast-reasoning`, `claude-opus-5-5` + `claude-sonnet-5-5`,
-    `gpt-6.1-sol` + `gpt-6.3-astra`), non-mainline/placeholder IDs
-    (`grok-code-*`, `gpt-oss-*`, `deepseek-r1`, `default`), carried records, and
-    `scope=fix` follow-ups never earn fallback credit. `second_family_paths` and
-    gate files still require two distinct non-author families unconditionally.
+    `absent`). Bare lane labels without a concrete model ID (such as `codex`),
+    same-generation variants/tiers (`grok-4.7` + `grok-4-fast-reasoning`,
+    `claude-opus-5-5` + `claude-sonnet-5-5`, `gpt-6.1-sol` + `gpt-6.3-astra`),
+    non-mainline/placeholder IDs (`grok-code-*`, `gpt-oss-*`, `deepseek-r1`,
+    `default`), carried records, and `scope=fix` follow-ups never anchor or
+    earn fallback credit. Clean base merges that leave `diff_key` unchanged
+    preserve the pair (matching the non-head-binding rule for second-family
+    evidence); any diff-changing edit requires fresh reviews.
+    `second_family_paths` and gate files still require two distinct non-author
+    families unconditionally.
   - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
     non-core hosted-lab families when recorded with a concrete eligible model
     ID (e.g. `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`).

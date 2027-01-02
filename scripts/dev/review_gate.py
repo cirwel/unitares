@@ -3042,12 +3042,12 @@ def with_local_muse_pair(families: set[str], comments: list[dict], key: str, aut
 # --- capability-only distinct major-generation fallback -------------------
 #
 # When a non-sensitive capability PR has all other non-author families
-# unavailable (quota/outage/auth/absent), two independent full current-head
-# reviews from two distinct major model generations of the same non-author
-# family (e.g. grok-4.7 + grok-5-beta) can satisfy the second review slot,
-# gated on literal `capability_distinct_major_fallback: true` from trusted base
-# policy and an explicit structured unavailability attestation covering every
-# remaining non-author family. Never applies on `second_family_paths`,
+# unavailable (quota/outage/auth/absent), two independent full same-diff
+# reviews (not carried) from two distinct major model generations of the same
+# non-author family (e.g. grok-4.7 + grok-5-beta) can satisfy the second review
+# slot, gated on literal `capability_distinct_major_fallback: true` from trusted
+# base policy and an explicit structured unavailability attestation covering
+# every remaining non-author family. Never applies on `second_family_paths`,
 # `WAIVER_NEVER`, `waiver.never_waive`, unknown authorship, or non-capability PRs.
 
 _COUNTED_FAMILIES = frozenset(_FAMILY_TOKENS) | {"meta"}
@@ -3150,22 +3150,20 @@ def distinct_major_fallback_allowed(base: str, changed: list[str] | None,
     return True
 
 
-def distinct_major_pair_for(
+def _distinct_major_passing_state(
     comments: list[dict],
     key: str,
     authors: set[str],
-    base: str,
-    head: str,
-    changed: list[str] | None,
-    capability: bool,
     *,
     extra_records: tuple[Record, ...] = (),
-) -> tuple[str, int, int] | None:
-    """Return ``(family, major_a, major_b)`` when two distinct major generations of one
-    non-author family passed current-head full reviews with structured unavailability
-    attestation for every remaining non-author family; else None."""
-    if not head or not distinct_major_fallback_allowed(base, changed, capability, authors):
-        return None
+) -> tuple[dict[str, set[int]], set[str]]:
+    """Collect passing concrete-model major generations and attested families on ``key``.
+
+    Binds strictly to ``rec.key == key`` with ``not rec.original_key`` (excluding carried
+    records from earlier diffs and ``scope=fix`` follow-ups) while preserving pairs across
+    clean base merges that leave ``diff_key`` unchanged (consistent with the 2026-09-28
+    non-head-binding rule).
+    """
     trusted: list[tuple[str, Record]] = []
     seen_ids: set[tuple[str, bool, str, tuple[tuple[str, str], ...]]] = set()
     for c in comments:
@@ -3194,13 +3192,13 @@ def distinct_major_pair_for(
         if rec.original_key or rec.key != key:
             continue
         if rec.verdict == "FINDINGS" and not rec.disposed:
-            if rec.full() and rec.head == head and _record_model_evidence_valid(rec):
+            if rec.full() and _record_model_evidence_valid(rec):
                 preceding_originals.append(rec)
                 open_originals.append(rec)
             continue
         if rec.verdict == "FINDINGS" and rec.disposed:
             matched = _match_disposed_original(rec, preceding_originals, open_originals)
-            if (matched is not None and matched.full() and matched.head == head
+            if (matched is not None and matched.full()
                     and not matched.original_key and dispositions_complete(body, rec.findings)
                     and _record_model_evidence_valid(rec)
                     and _record_model_evidence_valid(matched)):
@@ -3210,7 +3208,7 @@ def distinct_major_pair_for(
                     open_originals[:] = [o for o in open_originals if o is not matched]
                     passing.append(matched)
             continue
-        if rec.verdict == "CLEAN" and not rec.disposed and rec.full() and rec.head == head:
+        if rec.verdict == "CLEAN" and not rec.disposed and rec.full():
             if _record_model_evidence_valid(rec):
                 passing.append(rec)
 
@@ -3229,7 +3227,28 @@ def distinct_major_pair_for(
         if (fam not in rec.unavailable_families
                 and needed <= set(rec.unavailable_families)):
             attested_families.add(fam)
+    return majors_by_family, attested_families
 
+
+def distinct_major_pair_for(
+    comments: list[dict],
+    key: str,
+    authors: set[str],
+    base: str,
+    head: str,
+    changed: list[str] | None,
+    capability: bool,
+    *,
+    extra_records: tuple[Record, ...] = (),
+) -> tuple[str, int, int] | None:
+    """Return ``(family, major_a, major_b)`` when two distinct major generations of one
+    non-author family passed full same-diff reviews (not carried) with structured
+    unavailability attestation for every remaining non-author family; else None."""
+    if not head or not distinct_major_fallback_allowed(base, changed, capability, authors):
+        return None
+    majors_by_family, attested_families = _distinct_major_passing_state(
+        comments, key, authors, extra_records=extra_records,
+    )
     for fam in sorted(majors_by_family):
         majors = sorted(majors_by_family[fam])
         if len(majors) >= 2 and fam in attested_families:
@@ -6217,11 +6236,22 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     if (capability and not sensitive and not candidates and not lanes and len(independent) == 1
             and distinct_major_fallback_allowed(base, changed, capability, authors)):
         only_fam = next(iter(independent))
-        needed = sorted(_COUNTED_FAMILIES - set(authors) - {only_fam})
-        flags = " ".join(f"--unavailable-family {f}:<quota|outage|auth|absent>" for f in needed)
-        next_step += (f". If all remaining non-author families ({', '.join(needed)}) are unavailable, "
-                      f"a second full review on HEAD from a distinct major {only_fam} generation may "
-                      f"be recorded with {flags}")
+        if only_fam != "meta":
+            needed = sorted(_COUNTED_FAMILIES - set(authors) - {only_fam})
+            flags = " ".join(f"--unavailable-family {f}:<quota|outage|auth|absent>" for f in needed)
+            extra = (just_recorded,) if just_recorded is not None else ()
+            anchors_by_fam, _ = _distinct_major_passing_state(comments, key, authors, extra_records=extra)
+            existing_majors = sorted(anchors_by_fam.get(only_fam, ()))
+            if existing_majors:
+                existing_str = ",".join(str(m) for m in existing_majors)
+                next_step += (f". If all remaining non-author families ({', '.join(needed)}) are unavailable, "
+                              f"a second full review on this diff from a distinct major {only_fam} generation "
+                              f"(existing: gen {existing_str}) may be recorded with {flags}")
+            else:
+                next_step += (f". If all remaining non-author families ({', '.join(needed)}) are unavailable, "
+                              f"two independent full reviews on this diff from distinct major {only_fam} "
+                              f"generations with verified concrete model IDs may be recorded "
+                              f"(at least one with {flags})")
     subject_phrase = (f"{sensitive[0]} is security-sensitive"
                       if sensitive else "this PR is classified as capability")
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
