@@ -388,9 +388,14 @@ def _tool_denied_completion(lane: lanes.Lane, raw: lanes.RawResult | None,
         stderr_text = raw.stderr.decode("utf-8", "replace")
         if lanes.adapter("antigravity").DENIED_MARK in stderr_text:
             return True
-        if any(isinstance(e, dict) and isinstance(e.get("denied_actions"), list)
-               and len(e["denied_actions"]) > 0 for e in events):
-            return True
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            for container in (event, event.get("result")):
+                if (isinstance(container, dict)
+                        and isinstance(container.get("denied_actions"), list)
+                        and len(container["denied_actions"]) > 0):
+                    return True
     return False
 
 
@@ -575,9 +580,35 @@ def _canary_outcome(private: Path, store: CallStore, spec: CallSpec, lane: lanes
         def read(name: str) -> bytes | None:
             return _stored_output(call_dir, receipt, name)
 
-        raw = lanes.RawResult(started=receipt["started"], exit_code=receipt["exit_code"],
-                              signal=receipt["signal"], stdout=read("stdout.bin") or b"",
-                              stderr=read("stderr.bin") or b"", last_message=read("last-message.txt"))
+        def read_json_bytes(data: bytes | None) -> Any:
+            import json
+            return None if data is None else json.loads(data.decode("utf-8"))
+
+        capture_bytes = read("capture.json")
+        if capture_bytes is None and (call_dir / "capture.json").is_file():
+            capture_bytes = (call_dir / "capture.json").read_bytes()
+        capture = read_json_bytes(capture_bytes) or {}
+        argv = read_json_bytes(read("argv.json"))
+        env_names = read_json_bytes(read("env-names.json"))
+        codex_probe = read_json_bytes(read("codex-probe.json"))
+        if codex_probe is None:
+            codex_probe = capture.get("codex_probe")
+        raw = lanes.RawResult(
+            started=receipt["started"], exit_code=receipt["exit_code"],
+            signal=receipt["signal"], stdout=read("stdout.bin") or b"",
+            stderr=read("stderr.bin") or b"", last_message=read("last-message.txt"),
+            argv=list(argv) if isinstance(argv, list) else [],
+            env_names=list(env_names) if isinstance(env_names, list) else [],
+            codex_probe=codex_probe if isinstance(codex_probe, dict) else None,
+            silent_auth=capture.get("silent_auth"),
+            auth_abort=bool(capture.get("auth_abort", False)),
+            timed_out=bool(capture.get("timed_out", False)),
+            deadline=bool(capture.get("deadline", False)),
+            aborted=bool(capture.get("aborted", False)),
+            runner_error=capture.get("runner_error"),
+            stdin_error=capture.get("stdin_error"),
+            capture_error=capture.get("capture_error"),
+        )
         extracted = lanes.extract(lane, raw) if receipt["started"] else None
         return CallOutcome(receipt, None, read("final.bin"), extracted, raw)
     if clock.now() >= KEY_STOP:
@@ -1477,13 +1508,11 @@ def _family_config(lane: lanes.Lane, private: Path) -> dict[str, Any]:
     env_names = {*cfg["env"], "HOME", "TMPDIR"}
     if lane.family == "google":
         env_names.add("SSH_CONNECTION")  # agy_env also prepends the shim to the existing PATH.
-    codex_extra = [x for o in (*lanes.CODEX_STUDY_OVERRIDES, *cfg.get("extra_config", ()))
-                   for x in ("-c", o)]
     argv_template = {"anthropic": lanes.claude_argv(cfg["executable"]),
-                     "openai": lanes.codex_argv(cfg["executable"], ["<lane-args>", *codex_extra],
+                     "openai": lanes.codex_argv(cfg["executable"], ["<lane-args>"],
                                                 "<empty-workdir>", "<private-last-file>"),
                      "google": lanes.gemini_argv(cfg["executable"], "<whole-message>", cfg["effort_flag"])}
-    return {
+    entry: dict[str, Any] = {
         "cli": CLI_NAMES[lane.family], "version": cfg["version"], "binary_sha256": cfg["sha256"],
         "argv": argv_template[lane.family], "env_names": sorted(env_names),
         "auth_class": cfg["auth_class"], "requested_model": PINS[lane.family],
@@ -1505,6 +1534,9 @@ def _family_config(lane: lanes.Lane, private: Path) -> dict[str, Any]:
                                  "auth_rule": cfg["canary_evidence"]["auth"]},
         "canary_ids": [canary_id(lane.family, k) for k in ("confinement", "capture")],
     }
+    if lane.family == "openai":
+        entry["codex_overrides"] = [*cfg.get("extra_config", ()), *lanes.CODEX_STUDY_OVERRIDES]
+    return entry
 
 
 def _schemas() -> dict[str, Any]:

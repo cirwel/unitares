@@ -602,13 +602,29 @@ def test_codex_study_overrides_and_extra_config(env):
     for override in (*lanes.CODEX_STUDY_OVERRIDES, "features.sleep_tool=false"):
         assert override in probe["overrides"]
         assert override in argv
-    # Non-OpenAI or malformed extra_config is refused by validate_lane.
+    assert "agents.enabled=false" in lanes.CODEX_STUDY_OVERRIDES
+    # extra_config must come before CODEX_STUDY_OVERRIDES so study denials stay last.
+    assert probe["overrides"].index("features.sleep_tool=false") < probe["overrides"].index("agents.enabled=false")
+    # Non-OpenAI, malformed, or confinement-weakening extra_config is refused by validate_lane.
     bad_claude = {**env["configs"]["anthropic"], "extra_config": ["a=b"]}
     with pytest.raises(StudyError, match="extra_config"):
         lanes.validate_lane("anthropic", bad_claude)
-    bad_codex = {**env["configs"]["openai"], "extra_config": ["no_equals"]}
-    with pytest.raises(StudyError, match="extra_config"):
-        lanes.validate_lane("openai", bad_codex)
+    for bad_item in (
+        "no_equals",
+        "features.shell_tool=true",
+        'web_search="live"',
+        "agents.enabled=true",
+        "agents={enabled=true}",
+        "features={shell_tool=true}",
+        'default_permissions="open"',
+        'permissions.open.filesystem={":root"="read"}',
+        "mcp_servers.foo.enabled=true",
+        "features.apps=true",
+        '"features".shell_tool=true',
+    ):
+        bad_codex = {**env["configs"]["openai"], "extra_config": [bad_item]}
+        with pytest.raises(StudyError, match="extra_config"):
+            lanes.validate_lane("openai", bad_codex)
 
 
 @pytest.mark.parametrize("item", [

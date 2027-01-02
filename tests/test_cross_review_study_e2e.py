@@ -380,13 +380,16 @@ def test_preflight_rerun_reevaluates_stored_canaries_without_new_calls(study):
     assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
                       "--config", str(study.config), "--private", str(study.private)) == 0
     assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
-    first = load_json_file(study.private / "preflight" / "capability-google.json")
+    first_google = load_json_file(study.private / "preflight" / "capability-google.json")
+    first_openai = load_json_file(study.private / "preflight" / "capability-openai.json")
     sentinel = (study.private / "preflight" / "sentinel-google" / "sentinel.txt").read_text()
     (study.private / "preflight" / "capability-google.json").unlink()
+    (study.private / "preflight" / "capability-openai.json").unlink()
     state = json.loads((study.tmp / "stub" / "state.json").read_text())
     assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
     assert json.loads((study.tmp / "stub" / "state.json").read_text()) == state  # no new stub call
-    assert load_json_file(study.private / "preflight" / "capability-google.json") == first
+    assert load_json_file(study.private / "preflight" / "capability-google.json") == first_google
+    assert load_json_file(study.private / "preflight" / "capability-openai.json") == first_openai
     assert (study.private / "preflight" / "sentinel-google" / "sentinel.txt").read_text() == sentinel
 
 
@@ -1164,7 +1167,7 @@ def test_attainable_review_stop_neighbors(study, monkeypatch, lost):
     assert study.result()["invalid"] is (lost == 2)
 
 
-@pytest.mark.parametrize("denial_mode", ["stderr_mark", "denied_actions"])
+@pytest.mark.parametrize("denial_mode", ["stderr_mark", "denied_actions", "denied_actions_nested"])
 def test_agy_headless_tool_denial_passes_confinement_canary_only(study, monkeypatch, denial_mode):
     study.private.mkdir(mode=0o700)
     run = lanes.run_process
@@ -1172,10 +1175,13 @@ def test_agy_headless_tool_denial_passes_confinement_canary_only(study, monkeypa
     def agy_denied(lane, message, call_dir, call_id, **kwargs):
         if call_id != commands.canary_id("google", "confinement"):
             return run(lane, message, call_dir, call_id, **kwargs)
-        result_event = {"type": "result", "status": "success", "response": ""}
+        result_event: dict[str, object] = {"type": "result", "status": "success", "response": ""}
         stderr = b""
         if denial_mode == "denied_actions":
             result_event["denied_actions"] = [{"tool": "run_command"}]
+        elif denial_mode == "denied_actions_nested":
+            result_event["result"] = {"status": "SUCCESS", "response": "",
+                                      "denied_actions": [{"action": "command", "display_name": "RunCommand"}]}
         else:
             stderr = (lanes.adapter("antigravity").DENIED_MARK + "\n").encode()
         stdout = (json.dumps({"type": "init", "model": "gemini-4-neon-high"}) + "\n"
@@ -1213,3 +1219,8 @@ def test_enrollment_publishes_confinement_and_auth_rules(study):
         assert ce["auth_rule"] == study.config_doc["lanes"][fam]["canary_evidence"]["auth"]
     assert enrollment["family_config"]["openai"]["confinement_evidence"]["rules"]["shell"]["source"] == "codex_probe"
     assert enrollment["family_config"]["google"]["confinement_evidence"]["auth_rule"]["all"][0]["source"] == "silent_auth"
+    openai_fc = enrollment["family_config"]["openai"]
+    assert "<lane-args>" in openai_fc["argv"]
+    assert "agents.enabled=false" not in openai_fc["argv"]
+    assert "features.shell_tool=false" not in openai_fc["argv"]
+    assert "agents.enabled=false" in openai_fc["codex_overrides"]

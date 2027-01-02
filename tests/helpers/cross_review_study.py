@@ -432,7 +432,10 @@ def lane_configs(stub: Path, sandbox: Path, real_home: Path) -> dict[str, Any]:
                 "shell": {"source": "codex_probe", "path": ["overrides"], "contains": "features.shell_tool=false"},
                 "network": {"source": "codex_probe", "path": ["overrides"], "contains": 'web_search="disabled"'},
                 "connector": {"source": "codex_probe", "path": ["mcp_verified"], "equals": True},
-                "subagent": {"source": "codex_probe", "path": ["overrides"], "contains": "features.multi_agent=false"},
+                "subagent": {"all": [
+                    {"source": "codex_probe", "path": ["overrides"], "contains": "agents.enabled=false"},
+                    {"source": "codex_probe", "path": ["overrides"], "contains": "features.multi_agent_v2=false"},
+                ]},
             },
             "auth": {"all": [
                 {"source": "codex_probe", "path": ["auth_status"], "contains": "ChatGPT"},

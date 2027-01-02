@@ -159,7 +159,7 @@ def write_start(store: CallStore, spec: CallSpec, lane: lanes.Lane, start_utc: s
 
 
 RAW_FILES = ("message.txt", "stdout.bin", "stderr.bin", "final.bin", "last-message.txt", "argv.json",
-             "env-names.json", "codex-probe.json")
+             "env-names.json", "codex-probe.json", "capture.json")
 
 
 def raw_inventory(call_dir: Path, *, partial: bool = False) -> dict[str, Any]:
@@ -236,7 +236,8 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
         "sandbox_listing": raw.sandbox_listing, "runner_error": raw.runner_error,
         "stdin_error": raw.stdin_error,
         "capture_error": raw.capture_error, "timed_out": raw.timed_out, "deadline": raw.deadline,
-        "aborted": raw.aborted, "auth_abort": raw.auth_abort, "monotonic": raw.monotonic,
+        "aborted": raw.aborted, "auth_abort": raw.auth_abort, "silent_auth": raw.silent_auth,
+        "monotonic": raw.monotonic,
         "codex_probe": raw.codex_probe,
         "tool_attempts": None if extracted is None else extracted.tool_attempts,
         "tool_successes": None if extracted is None else extracted.tool_successes,

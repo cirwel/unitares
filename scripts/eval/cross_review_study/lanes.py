@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import sys
@@ -87,11 +88,18 @@ CODEX_STUDY_OVERRIDES = (
     'web_search="disabled"',
     "features.shell_tool=false",
     "features.unified_exec=false",
+    "agents.enabled=false",
     "features.multi_agent=false",
     "features.multi_agent_v2=false",
     "features.view_image=false",
     "features.image_generation=false",
 )
+_CODEX_EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
+_PROTECTED_CODEX_ROOTS = frozenset({
+    "default_permissions", "permissions", "sandbox_mode", "sandbox_workspace_write",
+    "approval_policy", "shell_environment_policy", "web_search", "agents", "mcp_servers",
+})
+_PROTECTED_CODEX_STUDY_KEYS = frozenset(o.split("=", 1)[0] for o in CODEX_STUDY_OVERRIDES)
 FIELD_PATH_KEYS = {"final", "completion", "effective_model", "usage", "finish_reason",
                    "tool_events", "reasoning"}
 USAGE_KEYS = ("input", "output", "cache", "reasoning", "total", "native")
@@ -150,12 +158,21 @@ def validate_lane(family: str, config: Any) -> Lane:
     if extra_config is not None:
         if family != "openai":
             raise StudyError(f"{where}.extra_config is only allowed on openai")
-        if not isinstance(extra_config, list) or not all(
-                isinstance(item, str) and "=" in item and not item.startswith("-")
-                and item.split("=", 1)[0].strip() == item.split("=", 1)[0]
-                and item.split("=", 1)[0] and "\n" not in item and "\r" not in item
-                for item in extra_config):
+        if not isinstance(extra_config, list):
             raise StudyError(f"{where}.extra_config must be an array of key=value TOML overrides")
+        disabled_features = frozenset(
+            f"features.{name}" for name in getattr(adapter("codex"), "_DISABLED_FEATURES", ())
+        )
+        protected_keys = _PROTECTED_CODEX_STUDY_KEYS | disabled_features
+        for item in extra_config:
+            if not isinstance(item, str) or "=" not in item or "\n" in item or "\r" in item:
+                raise StudyError(f"{where}.extra_config must be an array of key=value TOML overrides")
+            key = item.split("=", 1)[0]
+            if not _CODEX_EXTRA_KEY_RE.fullmatch(key):
+                raise StudyError(f"{where}.extra_config key {key!r} must be a bare dotted identifier")
+            root = key.split(".", 1)[0]
+            if key == "features" or root in _PROTECTED_CODEX_ROOTS or key in protected_keys:
+                raise StudyError(f"{where}.extra_config cannot override protected key {key!r}")
     exe = config["executable"]
     if not isinstance(exe, str) or not os.path.isabs(exe):
         raise StudyError(f"{where}.executable must be an absolute path")
@@ -652,7 +669,7 @@ def codex_lane_args(exe: str, workdir: str, *, env: Mapping[str, str] | None = N
         raise StudyError(f"administrator Codex configuration present: {conflict}")
     if env is None:
         raise StudyError("Codex lane guards need the scored call's environment")
-    combined_extra = [*CODEX_STUDY_OVERRIDES, *extra_config]
+    combined_extra = [*extra_config, *CODEX_STUDY_OVERRIDES]
     proc = subprocess.Popen([sys.executable, "-I", "-c", _CODEX_PROBE, str(ADAPTER_FILES["codex"]),
                              exe, workdir, json.dumps(combined_extra)], cwd=workdir, env=dict(env),
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
