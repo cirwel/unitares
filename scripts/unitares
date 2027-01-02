@@ -1376,8 +1376,8 @@ SHELL_NAMES = ("sh", "bash", "dash", "ash", "zsh")
 SHELL_MUTATORS = ("env", "export", "unset", "eval", ".", "source", "command", "builtin")
 SQUOTE = "\x27"
 BQUOTE = "\x60"
-CONTROL_CHARS = (";", "|", "&", "\n", "\r", "(", ")", "<", ">")
-UNQUOTED_UNSAFE_VAL_CHARS = ("*", "?", "[", "]", "\"", SQUOTE, "\\", ";", "|", "&", "<", ">", "(", ")", "~")
+CONTROL_CHARS = (";", "|", "&", "\n", "\r", "(", ")", "<", ">", "*", "?", "[", "]", "~", "{", "}")
+UNQUOTED_UNSAFE_VAL_CHARS = ("*", "?", "[", "]", "\"", SQUOTE, "\\", ";", "|", "&", "<", ">", "(", ")", "~", "{", "}")
 
 def parse_env_map(raw_env):
     out = {}
@@ -1418,6 +1418,11 @@ def _strip_and_validate_simple_shell_script(script: str):
         if ch == "\\" and not in_single:
             if i + 1 >= n:
                 return None
+            nxt_esc = script[i + 1]
+            if nxt_esc in ("\n", "\r"):
+                return None
+            if in_double and nxt_esc not in ("\"", "\\"):
+                return None
             at_word_start = False
             i += 2
             continue
@@ -1431,19 +1436,12 @@ def _strip_and_validate_simple_shell_script(script: str):
             at_word_start = False
             i += 1
             continue
-        if not in_single and not in_double:
-            if ch in CONTROL_CHARS:
-                return None
-            if ch in (" ", "\t"):
-                at_word_start = True
-                i += 1
-                continue
-            at_word_start = False
         if not in_single and ch == BQUOTE:
             return None
         if not in_single and ch == "$":
             if i + 1 >= n:
                 return None
+            at_word_start = False
             nxt = script[i + 1]
             if _is_ident_start(nxt):
                 j = i + 2
@@ -1461,6 +1459,14 @@ def _strip_and_validate_simple_shell_script(script: str):
                 i = close + 1
                 continue
             return None
+        if not in_single and not in_double:
+            if ch in CONTROL_CHARS:
+                return None
+            if ch in (" ", "\t"):
+                at_word_start = True
+                i += 1
+                continue
+            at_word_start = False
         i += 1
     if in_single or in_double:
         return None

@@ -4971,6 +4971,27 @@ def test_shell_wrapper_expands_pgdata_env_refs_and_fails_closed_on_unknown(
             ["/bin/sh", "-c"],
             {"PGDATA": "/pgdata/old"},
         ),
+        # Unquoted glob/tilde/brace expansion in shell command must fail closed (rc=2)
+        (
+            ['exec postgres -D "$ROOT"/cluster?'],
+            ["/bin/sh", "-c"],
+            {"ROOT": "/pgdata"},
+        ),
+        (
+            ["exec postgres -D /pgdata/cluster*"],
+            ["/bin/sh", "-c"],
+            {},
+        ),
+        (
+            ["exec postgres -D ~/pgdata"],
+            ["/bin/sh", "-c"],
+            {},
+        ),
+        (
+            ["exec postgres -D /pgdata/{a,b}"],
+            ["bash", "-c"],
+            {},
+        ),
         # Inline simple-command assignment prefix PGDATA=/new postgres -D "$PGDATA" -> fail closed
         (
             ['PGDATA=/pgdata/new postgres -D "$PGDATA"'],
