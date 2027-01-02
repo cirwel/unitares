@@ -781,6 +781,32 @@ def check(**changes):
     return body
 
 
+def test_reverify_key_distinguishes_boolean_and_integer_values(tmp_path, new_file_candidate):
+    cand, matcher = new_file_candidate
+    aid = artifact_id(30, 32)
+    private = tmp_path / "private"
+    keys = private / "keys"
+    proposal = draft(severity=1)
+    for role, value in (("draft", proposal), ("check", check())):
+        directory = keys / key_call_id(aid, role)
+        directory.mkdir(parents=True)
+        (directory / "final.bin").write_text(J(value))
+    _, card = commands.draft_problems(cand, proposal, matcher)
+    stored = J({"accepted": True, "card": card, "draft": proposal, "check": check()})
+    path = keys / f"{aid}.json"
+    path.write_text(stored + "\n")
+    commands._reverify_key(private, aid, matcher)
+    for field in ("card", "draft", "accepted"):
+        changed = json.loads(stored)
+        if field == "accepted":
+            changed[field] = 1
+        else:
+            changed[field]["target"]["severity"] = True
+        path.write_text(J(changed) + "\n")
+        with pytest.raises(StudyError, match="differs from its receipts"):
+            commands._reverify_key(private, aid, matcher)
+
+
 def test_draft_rules(new_file_candidate, monkeypatch):
     cand, matcher = new_file_candidate
     assert commands.draft_problems(cand, draft(), matcher)[0] == []
@@ -849,10 +875,14 @@ def test_witness_references_must_exist_and_have_the_right_type(new_file_candidat
 # ---------------------------------------------------------------------------
 
 
-def test_protocol_check_on_this_checkout_records_registration_and_amendment_1():
+def test_protocol_check_on_this_checkout_records_registration_and_amendments():
     registration_utc, amendments = commands._protocol_check(commands.REPO_ROOT)
     assert registration_utc == "2026-12-09T09:02:03.000000Z"
-    assert len(amendments) == 2
+    assert len(amendments) == 3
+    latest = amendments[-1]
+    assert (latest["amendment"], latest["commit"], latest["utc"]) == (
+        3, "7696ce4d50a73dcfb6a43f3658093075c3a17be1", "2027-01-02T10:38:28.000000Z")
+    assert latest["protocol_sha256"] == "8984154e747b7967e09f7c966da32ec4eb77d8638cff2c887b962cb6110a833e"
     record = amendments[0]
     assert (record["amendment"], record["commit"], record["utc"]) == (
         1, "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1", "2026-12-09T21:41:13.000000Z")
@@ -860,7 +890,7 @@ def test_protocol_check_on_this_checkout_records_registration_and_amendment_1():
     assert {"author", "reason", "approval", "changed"} <= set(record)
 
 
-@pytest.mark.parametrize("changed", ["registration.txt", "amendment-1.txt", "current"])
+@pytest.mark.parametrize("changed", ["registration.txt", "amendment-1.txt", "amendment-2.txt", "current"])
 def test_protocol_check_after_squash_and_tamper(tmp_path, changed):
     import shutil
 
@@ -881,8 +911,17 @@ def test_approval_bound_to_amendment_and_time():
     config = {"approval": {"ref": "prior", "utc": "2026-12-09T09:07:05Z"}}
     with pytest.raises(StudyError, match="SHA-256"):
         commands.approval(config)
-    config["approval"]["protocol_sha256"] = commands.PROTOCOL_IN_FORCE_SHA256
+    approval = config["approval"]
+    approval.update(utc="2027-01-02T10:38:28Z", protocol_sha256=commands.AMENDMENTS[1]["protocol_sha256"])
+    with pytest.raises(StudyError, match="SHA-256"):
+        commands.approval(config)
+    approval["protocol_sha256"] = commands.PROTOCOL_IN_FORCE_SHA256
+    assert commands.approval(config)[1] == commands.APPROVAL_FLOOR
+    approval["utc"] = "2027-01-02T10:38:27Z"
     with pytest.raises(StudyError, match="predates"):
+        commands.approval(config)
+    approval["utc"] = "2027-01-09T17:30:00Z"
+    with pytest.raises(StudyError, match="preparation window"):
         commands.approval(config)
 
 
@@ -935,9 +974,9 @@ def test_detection_parser_is_the_pinned_copy(tmp_path):
 def reading(value, minute, *, usage="study_only", calls=1, reset="r1", meter="m", family="google",
             unit="percent", binding=True, exhausted=False, resolution=1):
     return {"meter": meter, "family": family, "unit": unit, "display_resolution": resolution,
-            "time": f"2026-12-10T10:{minute:02d}:00Z", "reset_id": reset, "value": value, "binding": binding,
+            "time": f"2027-01-09T10:{minute:02d}:00Z", "reset_id": reset, "value": value, "binding": binding,
             "exhausted": exhausted, "interval_usage": usage, "study_calls_since_previous": calls,
-            "_time": parse_utc(f"2026-12-10T10:{minute:02d}:00Z")}
+            "_time": parse_utc(f"2027-01-09T10:{minute:02d}:00Z")}
 
 
 @pytest.mark.parametrize("resolutions, expected_rate", [
@@ -1026,7 +1065,7 @@ def test_calculation_record_keeps_spans_exclusions_and_rates():
 
 
 def usage_row(**changes):
-    row = {"family": "openai", "role": "design", "period_end_utc": "2026-12-09T23:00:00Z", "sessions": 2,
+    row = {"family": "openai", "role": "design", "period_end_utc": "2027-01-08T23:00:00Z", "sessions": 2,
            "individual_turns": 10, "coverage": "observed", "source": "cli log", "unobserved_continuations": 0}
     row.update(changes)
     return row
@@ -1086,7 +1125,7 @@ def test_frame_ledger_records_skips_attempts_acceptance_and_unused_tail():
 
 
 def _receipt(call_id, family="google", role="review", status="valid", klass="observed", started=True,
-             end="2026-12-11T10:00:00.000000Z"):
+             end="2027-01-10T10:00:00.000000Z"):
     return {"call_id": call_id, "family": family, "role": role, "status": status, "class": klass,
             "started": started, "scheduled": True, "artifact_id": "a", "end_utc": end, "incident": "i"}
 
@@ -1096,7 +1135,7 @@ def _entries(*events):
             for i, (e, c, s, u) in enumerate(events)]
 
 
-T = "2026-12-11T10:00:00.000000Z"
+T = "2027-01-10T10:00:00.000000Z"
 
 
 def test_stop_replay_accepts_justified_stops_and_rejects_unjustified_ones(tmp_path):
@@ -1124,6 +1163,24 @@ def test_stop_replay_accepts_justified_stops_and_rejects_unjustified_ones(tmp_pa
     receipts["c"] = _receipt("c", family="openai")
     with pytest.raises(StudyError, match="after the cohort was invalid"):
         commands.replay_stops(late_start, receipts, 1, [], tmp_path)
+
+
+def test_missing_inventoried_capture_names_the_file(tmp_path):
+    store = commands.CallStore(tmp_path)
+    receipt = {"call_id": "lost", "status": "interrupted", "raw_inventory": {"capture.json": {}}}
+    with pytest.raises(StudyError, match="capture.json") as exc:
+        commands._captured_stop(store, receipt, None)
+    assert str(exc.value.path) == str(store.call_dir("lost") / "capture.json")
+
+
+def test_recognition_absent_includes_stale_invalid_answers():
+    from scripts.eval.cross_review_study import reporting
+    from tests.test_cross_review_study_analysis import build
+
+    data = build({"a": "google", "b": "openai"}, status_of={("a", "google", 1): "leakage"},
+                 recognized={("a", "google", 1): "yes", ("b", "openai", 2): None})
+    _, notes = reporting.recall_rows(data)
+    assert notes[0] == {"recognition_absent": 2, "recognition_flagged_artifacts": 0}
 
 
 def test_released_receipts_reclassify_timeout_streaks_and_breaches():
@@ -1331,7 +1388,7 @@ def test_preparation_window_cannot_be_reopened_by_approval(tmp_path):
     from tests.helpers.cross_review_study import FakeClock, utc
 
     with pytest.raises(StudyError, match="expired"):
-        commands.preflight(config={}, private=tmp_path, clock=FakeClock(utc("2026-12-26T00:00Z")))
+        commands.preflight(config={}, private=tmp_path, clock=FakeClock(utc("2027-01-09T17:31Z")))
     assert not (tmp_path / "preflight").exists()
 
 
@@ -1342,5 +1399,5 @@ def test_closed_cohort_cannot_enroll_again(tmp_path):
     path.parent.mkdir()
     path.write_text("{}")
     with pytest.raises(StudyError, match="already closed"):
-        commands.enroll(private=tmp_path, config={}, out=tmp_path, clock=FakeClock(utc("2026-12-10T18:00Z")))
+        commands.enroll(private=tmp_path, config={}, out=tmp_path, clock=FakeClock(utc("2027-01-09T18:00Z")))
     assert path.read_text() == "{}"

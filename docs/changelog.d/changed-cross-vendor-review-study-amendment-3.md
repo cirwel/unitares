@@ -1,0 +1,1 @@
+- **evaluation:** Pin cross-vendor review study Amendment 3, preserve Amendment 2, move execution to January 9–11, 2027, and clarify native single-host `consult` exports. Independent Google checking and renewed dated operator approval remain pending. No study calls are authorized.

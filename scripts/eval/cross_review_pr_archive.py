@@ -51,7 +51,7 @@ PR_FIELDS = """
 
 def trailer_lines(message: str) -> list[str]:
     """Lines of the final paragraph when every line there is a ``Key: value`` trailer."""
-    lines = message.replace("\r\n", "\n").split("\n")
+    lines = message.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     while lines and not lines[-1].strip(" \t"):
         lines.pop()
     start = len(lines)

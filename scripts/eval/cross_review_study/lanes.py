@@ -853,45 +853,55 @@ def _ps(*args: str) -> str:
     return proc.stdout
 
 
-def process_start_time(pid: int) -> str:
-    """Require a start time for a newly spawned or observed live leader."""
-    return _ps("-o", "lstart=", "-p", str(pid)).strip()
+def _group_snapshot(pgid: int) -> tuple[str | None, dict[int, str]]:
+    """Read leader identity and live members together, including a zombie leader as evidence."""
+    leader = None
+    live = {}
+    for line in _ps("-A", "-o", "pid=,pgid=,stat=,lstart=").splitlines():
+        parts = line.split(maxsplit=3)
+        if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise StudyError("cannot confirm process state from malformed ps output")
+        if int(parts[1]) != pgid:
+            continue
+        pid, start = int(parts[0]), parts[3].strip()
+        if pid == pgid:
+            leader = start
+        if not parts[2].startswith("Z"):
+            live[pid] = start
+    return leader, live
 
 
 def group_members(pgid: int) -> list[int]:
     """Live (non-zombie) processes whose process group is ``pgid``."""
-    members = []
-    for line in _ps("-A", "-o", "pid=,pgid=,stat=").splitlines():
-        parts = line.split()
-        if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
-            raise StudyError("cannot confirm process state from malformed ps output")
-        if parts[1] == str(pgid) and not parts[2].startswith("Z"):
-            members.append(int(parts[0]))
-    return members
+    return list(_group_snapshot(pgid)[1])
 
 
 def spawn_record(pid: int, executable: str) -> dict[str, Any]:
-    """What ``recover_interrupted`` needs to confirm an owned group: its ID and the
-    leader's start time (a reused ID has a different leader start time)."""
-    return {"pid": pid, "pgid": pid, "executable": executable, "leader_start": process_start_time(pid)}
+    """Record any children already visible alongside the new session leader."""
+    leader, live = _group_snapshot(pid)
+    if not leader:
+        raise StudyError(f"cannot confirm leader start time for group {pid}")
+    return {"pid": pid, "pgid": pid, "executable": executable, "leader_start": leader,
+            "child_starts": {str(child): start for child, start in live.items() if child != pid}}
 
 
 def owned_group_alive(info: Mapping[str, Any]) -> bool:
-    """Whether the owned process group recorded in ``info`` still has a live member.
+    """Confirm ownership before recovery signals a group (Section 12).
 
-    The group was created by ``start_new_session``; its ID cannot be reused while
-    any member lives. If the leader is present, its start time must match the
-    recorded one (otherwise the ID now names another group and ours has exited).
-    A leader that exited while children remain leaves the group alive.
+    A missing leader could also mean a reused PGID whose new leader has exited.
+    Require a surviving child observed with our leader, or leave recovery pending.
     """
     pgid = int(info["pgid"])
-    members = group_members(pgid)
-    if not members:
+    leader, live = _group_snapshot(pgid)
+    if not live:
         return False
     if not info.get("leader_start"):
         raise StudyError(f"cannot confirm ownership of group {pgid} without leader start time")
-    if pgid in members and process_start_time(pgid) != info["leader_start"]:
-        return False
+    if leader is not None:
+        return leader == info["leader_start"]
+    children = info.get("child_starts", {})
+    if not any(children.get(str(pid)) == start for pid, start in live.items()):
+        raise StudyError(f"cannot confirm ownership of leaderless group {pgid}")
     return True
 
 
@@ -900,22 +910,29 @@ def process_alive(pgid: int, executable: str | None = None) -> bool:
     return bool(group_members(pgid))
 
 
-def terminate_group(pgid: int) -> None:
+def terminate_group(info: Mapping[str, Any]) -> None:
     """SIGTERM the owned group, allow the cleanup period, then SIGKILL what remains."""
     import time
 
+    pgid = int(info["pgid"])
+    if not owned_group_alive(info):
+        return
     try:
         os.killpg(pgid, signal.SIGTERM)
     except OSError:
         return
     end = time.monotonic() + CLEANUP_SECONDS
-    while time.monotonic() < end and group_members(pgid):
+    while time.monotonic() < end:
+        if not owned_group_alive(info):
+            return
         time.sleep(0.05)
+    if not owned_group_alive(info):
+        return
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
         return
     for _ in range(100):
-        if not group_members(pgid):
+        if not owned_group_alive(info):
             return
         time.sleep(0.05)

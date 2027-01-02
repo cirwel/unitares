@@ -255,7 +255,7 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
     models = [] if extracted is None else extracted.effective_models
     effective = models[-1] if models else None
     recognized = finding_count = None
-    if spec.role == "review" and value is not None:
+    if status == "valid" and spec.role == "review" and value is not None:
         recognized = value["recognized"]
         finding_count = len(value["findings"])
     # Section 12: a shared closure takes a shared incident; "Otherwise use a separate
@@ -330,10 +330,9 @@ def recover_interrupted(store: CallStore, specs: Mapping[str, CallSpec], clock: 
         spawn = call_dir / "spawn.json"
         if process.exists():
             info = load_json_file(process)
+            lanes.terminate_group(info)
             if lanes.owned_group_alive(info):
-                lanes.terminate_group(int(info["pgid"]))
-                if lanes.owned_group_alive(info):
-                    raise StudyError(f"owned process for {call_id} is still running", path=process)
+                raise StudyError(f"owned process for {call_id} is still running", path=process)
         elif spawn.exists():
             sandbox = Path(load_json_file(spawn)["sandbox"])
             if sandbox.exists():

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from scripts.eval import run_cross_review_study as cli
-from scripts.eval.cross_review_study import screening
+from scripts.eval.cross_review_study import gitsrc, screening
 from scripts.eval.cross_review_study.core import PINS, artifact_id, h_sort_key, load_json_file, load_jsonl_file
 from tests.helpers.cross_review_study import SyntheticRepo, empty_archive, three_author_repo
 
@@ -145,6 +145,16 @@ def archive_row(pr, landing, **kw):
     return row
 
 
+def test_blame_and_quoted_patch_headers_preserve_utf8_paths(tmp_path):
+    repo = make_repo(tmp_path)
+    path = "src/café.py"
+    intro = repo.commit({path: "return_value = 1\n"}, "introduce UTF-8 path")
+    [line] = gitsrc.blame(str(repo.path), intro, path)
+    assert line.origin_path == path
+    patch = repo.git("diff", f"{intro}^", intro).encode()
+    assert screening._patch_sections(patch, path)[path][0].lines[0].content == b"return_value = 1"
+
+
 def test_archive_check_states(tmp_path):
     repo = make_repo(tmp_path)
     base = repo.head()
@@ -161,7 +171,12 @@ def test_archive_check_states(tmp_path):
     typechange = (b"diff --git a/link b/link\ndeleted file mode 120000\n--- a/link\n+++ /dev/null\n"
                   b"@@ -1 +0,0 @@\n-target\ndiff --git a/link b/link\nnew file mode 100644\n"
                   b"--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+text\n")
+    quoted = (b'diff --git "a/caf\\303\\251" "b/caf\\303\\251"\nold mode 100644\nnew mode 100755\n'
+              b'diff --git a/old "b/new\\tname"\nnew file mode 100644\n'
+              b'diff --git "a/\\377" "b/\\377"\nBinary files differ\n')
     cases = {
+        "unrelated_quoted": (archive_row(40, intro, patch_locator="40.diff"), landed + quoted,
+                             "changed_lines_only"),
         "unrelated_typechange": (archive_row(40, intro, patch_locator="40.diff"), landed + typechange,
                                  "changed_lines_only"),
         "selected_twice": (archive_row(40, intro, patch_locator="40.diff"), landed + landed, "patch_conflict"),

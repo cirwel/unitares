@@ -42,9 +42,7 @@ class KeyEnv:
         self.config.write_text(json.dumps(study_config(lane_configs(self.stub, tmp_path / "sandbox",
                                                                     tmp_path / "realhome"))))
         self.private = tmp_path / "private"
-        self.clock = FakeClock(utc("2026-12-10T08:00Z"))
-        # Replay the historical calendar with a synthetic amendment date for stub calls only.
-        monkeypatch.setattr(commands, "APPROVAL_FLOOR", utc("2026-12-09T22:00Z"))
+        self.clock = FakeClock(utc("2027-01-09T08:00Z"))
         monkeypatch.setenv("HOME", str(tmp_path / "runnerhome"))
         monkeypatch.setattr(screening, "SNAPSHOT", repo.head())
         monkeypatch.setattr(lanes.adapter("codex"), "admin_config_conflict", lambda paths=None: None)
@@ -130,7 +128,7 @@ def test_key_time_limit_stops_globally(tmp_path, monkeypatch):
     repo, pairs = pairs_repo(tmp_path / "repo", 2)
     env = KeyEnv(tmp_path, monkeypatch, repo)
     assert env.preflight() == 0
-    env.clock.current = utc("2026-12-10T17:30Z")
+    env.clock.current = utc("2027-01-09T17:30Z")
     assert env.key() == 0
     cursor = env.cursor()
     assert cursor["stopped"]["reason"] == "key_time_limit" and cursor["steps"] == []
@@ -180,17 +178,17 @@ def reading(family, time, value, usage=None, calls=None):
 def test_fresh_readings_gate_and_resume(tmp_path, monkeypatch):
     repo, pairs = pairs_repo(tmp_path / "repo", 2)
     env = KeyEnv(tmp_path, monkeypatch, repo)
-    readings_file(env, [reading("openai", "2026-12-10T07:00:00Z", 60), reading("google", "2026-12-10T07:00:00Z", 60)])
+    readings_file(env, [reading("openai", "2027-01-09T07:00:00Z", 60), reading("google", "2027-01-09T07:00:00Z", 60)])
     assert env.preflight() == 0
     assert env.key() == cli.EXIT_AWAITING_READINGS  # readings predate the canaries
-    readings_file(env, [reading("openai", "2026-12-10T08:30:00Z", 58, "study_only", 2),
-                        reading("google", "2026-12-10T08:30:00Z", 58, "study_only", 2)])
-    env.clock.current = utc("2026-12-10T09:00Z")
+    readings_file(env, [reading("openai", "2027-01-09T08:30:00Z", 58, "study_only", 2),
+                        reading("google", "2027-01-09T08:30:00Z", 58, "study_only", 2)])
+    env.clock.current = utc("2027-01-09T09:00Z")
     assert env.key() == cli.EXIT_AWAITING_READINGS  # one pair ran; the next needs fresh readings
     assert len(env.cursor()["steps"]) == 1
-    readings_file(env, [reading("openai", "2026-12-10T09:30:00Z", 57, "study_only", 1),
-                        reading("google", "2026-12-10T09:30:00Z", 57, "study_only", 1)])
-    env.clock.current = utc("2026-12-10T10:00Z")
+    readings_file(env, [reading("openai", "2027-01-09T09:30:00Z", 57, "study_only", 1),
+                        reading("google", "2027-01-09T09:30:00Z", 57, "study_only", 1)])
+    env.clock.current = utc("2027-01-09T10:00Z")
     assert env.key() == 0
     assert len(env.cursor()["accepted"]["openai"]) == 2
 
@@ -199,8 +197,8 @@ def test_interrupted_draft_requires_a_new_meter_reading(tmp_path, monkeypatch):
     repo, _ = pairs_repo(tmp_path / "repo", 2)
     env = KeyEnv(tmp_path, monkeypatch, repo)
     assert env.preflight() == 0
-    readings_file(env, [reading("openai", "2026-12-10T08:30:00Z", 58)])
-    env.clock.current = utc("2026-12-10T09:00Z")
+    readings_file(env, [reading("openai", "2027-01-09T08:30:00Z", 58)])
+    env.clock.current = utc("2027-01-09T09:00Z")
     with monkeypatch.context() as patch:
         def interrupt(*args, **kwargs):
             raise KeyboardInterrupt
@@ -208,13 +206,13 @@ def test_interrupted_draft_requires_a_new_meter_reading(tmp_path, monkeypatch):
         patch.setattr(lanes, "run_process", interrupt)
         with pytest.raises(KeyboardInterrupt):
             env.key()
-    readings_file(env, [reading("openai", "2026-12-10T09:05:00Z", 57, "study_only", 1)])
-    env.clock.current = utc("2026-12-10T09:15Z")
+    readings_file(env, [reading("openai", "2027-01-09T09:05:00Z", 57, "study_only", 1)])
+    env.clock.current = utc("2027-01-09T09:15Z")
     assert env.key() == cli.EXIT_AWAITING_READINGS
     interrupted, = CallStore(env.private / "keys").terminals()
     assert interrupted["status"] == "interrupted" and interrupted["end_utc"] is None
-    readings_file(env, [reading("openai", "2026-12-10T09:30:00Z", 57, "study_only", 0)])
-    env.clock.current = utc("2026-12-10T10:00Z")
+    readings_file(env, [reading("openai", "2027-01-09T09:30:00Z", 57, "study_only", 0)])
+    env.clock.current = utc("2027-01-09T10:00Z")
     assert env.key() == 0
 
 
@@ -278,7 +276,7 @@ def test_auth_failure_on_a_key_lane_closes_the_family_and_stops_key_dispatch(tmp
     assert json.loads((env.tmp / "stub" / "state.json").read_text()) == state  # no further key call
     assert env.cursor() == cursor
     monkeypatch.setattr(commands, "_git_head", lambda repo_: ("f" * 40, True))
-    env.clock.current = utc("2026-12-10T18:00Z")
+    env.clock.current = utc("2027-01-09T18:00Z")
     out = tmp_path / "public"
     assert cli.main(["enroll", "--private", str(env.private), "--config", str(env.config), "--out", str(out)],
                     clock=env.clock) == 1
@@ -324,7 +322,7 @@ def test_pin_mismatch_on_a_key_check_invalidates_the_cohort_and_stops_key_dispat
     assert json.loads((env.tmp / "stub" / "state.json").read_text()) == state
     assert env.cursor() == cursor
     monkeypatch.setattr(commands, "_git_head", lambda repo_: ("f" * 40, True))
-    env.clock.current = utc("2026-12-10T18:00Z")
+    env.clock.current = utc("2027-01-09T18:00Z")
     out = tmp_path / "public"
     capsys.readouterr()
     assert cli.main(["enroll", "--private", str(env.private), "--config", str(env.config), "--out", str(out)],
@@ -376,16 +374,16 @@ def test_fresh_readings_use_each_meters_latest_reading(tmp_path, monkeypatch):
     from scripts.eval.cross_review_study import capacity as cap
 
     ends = {r["family"]: r["end_utc"] for r in CallStore(env.private / "preflight").terminals()}
-    rows = [dict(reading("google", "2026-12-10T07:00:00Z", 60), meter="g"),
-            dict(reading("google", "2026-12-10T07:10:00Z", 59, "study_only", 0), meter="g", binding=False)]
+    rows = [dict(reading("google", "2027-01-09T07:00:00Z", 60), meter="g"),
+            dict(reading("google", "2027-01-09T07:10:00Z", 59, "study_only", 0), meter="g", binding=False)]
     readings_file(env, rows)
     readings = cap.load_readings(env.private / "inputs" / "capacity-readings.jsonl")
-    assert all(parse_utc(e) > utc("2026-12-10T07:10Z") for e in ends.values())
+    assert all(parse_utc(e) > utc("2027-01-09T07:10Z") for e in ends.values())
     assert commands._fresh_readings(env.private, readings) == []
     meter = cap.meters(readings)[0]
     assert meter.binding is False
     # The same meter with a binding latest reading that predates the canaries is stale.
-    readings_file(env, [dict(reading("google", "2026-12-10T07:20:00Z", 58, "study_only", 0), meter="g")])
+    readings_file(env, [dict(reading("google", "2027-01-09T07:20:00Z", 58, "study_only", 0), meter="g")])
     readings = cap.load_readings(env.private / "inputs" / "capacity-readings.jsonl")
     assert commands._fresh_readings(env.private, readings) == ["g"]
 

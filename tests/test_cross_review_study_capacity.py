@@ -11,9 +11,9 @@ from scripts.eval.cross_review_study.core import parse_utc
 def reading(value, minute, *, usage="study_only", calls=1, reset="r1", meter="m", family="google",
             unit="percent", binding=True, exhausted=False, resolution=1):
     return {"meter": meter, "family": family, "unit": unit, "display_resolution": resolution,
-            "time": f"2026-12-10T10:{minute:02d}:00Z", "reset_id": reset, "value": value, "binding": binding,
+            "time": f"2027-01-09T10:{minute:02d}:00Z", "reset_id": reset, "value": value, "binding": binding,
             "exhausted": exhausted, "interval_usage": usage, "study_calls_since_previous": calls,
-            "_time": parse_utc(f"2026-12-10T10:{minute:02d}:00Z")}
+            "_time": parse_utc(f"2027-01-09T10:{minute:02d}:00Z")}
 
 
 def test_protocol_example_adjacent_one_call_readings_form_one_span():

@@ -178,6 +178,8 @@ def approval(config: Mapping[str, Any]) -> tuple[str, Any]:
         when = parse_utc(value["utc"], where="approval.utc")
         if when < APPROVAL_FLOOR:
             raise StudyError("approval predates the amendment")
+        if when >= KEY_STOP:
+            raise StudyError("approval falls outside the study preparation window")
         return value["ref"], when
     except StudyError as exc:
         raise StudyError(str(exc), path=config_path(config)) from exc
@@ -288,6 +290,8 @@ def _captured_stop(store: CallStore, receipt: Mapping[str, Any], lane: lanes.Lan
         status, _ = lanes.classify(lanes.observe(lane, raw, extracted, None))
     else:
         path = store.call_dir(receipt["call_id"]) / "capture.json"
+        if not path.is_file():
+            raise StudyError("interrupted capture missing", path=path)
         capture = load_json_file(path)
         if bytes_entry(path.name, (J(capture) + "\n").encode()) != receipt["raw_inventory"][path.name]:
             raise StudyError("interrupted capture changed", path=path)
@@ -893,15 +897,19 @@ def _git_head(repo: Path) -> tuple[str, bool]:
     return head, status.strip() == ""
 
 
+_PROTOCOL = Path(PROTOCOL_RELPATH)
+_HISTORY = _PROTOCOL.parent / "cross-review-history"
+HISTORY_FILES = {
+    _HISTORY / "registration.txt": REGISTRATION_PROTOCOL_SHA256,
+    **{_HISTORY / f"amendment-{a['amendment']}.txt": a["protocol_sha256"] for a in AMENDMENTS[:-1]},
+    _PROTOCOL: PROTOCOL_IN_FORCE_SHA256,
+}
+
+
 def _protocol_check(repo: Path) -> tuple[str, list[dict[str, Any]]]:
     """Verify the bytes preserved on the default branch even after a squash."""
-    where = repo / PROTOCOL_RELPATH
-    history = where.parent / "cross-review-history"
-    for path, digest in (
-        (history / "registration.txt", REGISTRATION_PROTOCOL_SHA256),
-        (history / "amendment-1.txt", AMENDMENTS[0]["protocol_sha256"]),
-        (where, PROTOCOL_IN_FORCE_SHA256),
-    ):
+    for relative, digest in HISTORY_FILES.items():
+        path = repo / relative
         if not path.is_file() or sha256_bytes(path.read_bytes()) != digest:
             raise StudyError("protocol file differs from the registered text as amended", path=path)
     return "2026-12-09T09:02:03.000000Z", [dict(a) for a in AMENDMENTS]
@@ -1314,8 +1322,8 @@ def _reverify_key(private: Path, aid: str, matcher: Matcher) -> None:
         raise StudyError(f"accepted key {aid} fails re-verification: {problems}",
                          path=private / "keys" / f"{aid}.json")
     stored = load_json_file(private / "keys" / f"{aid}.json")
-    if (stored["card"] != card or stored["draft"] != draft.value
-            or J(stored.get("check")) != J(check.value) or not stored["accepted"]):
+    if (J(stored.get("card")) != J(card) or J(stored.get("draft")) != J(draft.value)
+            or J(stored.get("check")) != J(check.value) or stored.get("accepted") is not True):
         raise StudyError(f"stored key {aid} differs from its receipts", path=private / "keys" / f"{aid}.json")
 
 
@@ -1449,10 +1457,9 @@ def verify_committed_freeze(enrollment_path: Path, enrollment: Mapping[str, Any]
     if not gitsrc.git_ok(str(repo), "merge-base", "--is-ancestor", commit, "HEAD"):
         raise Unavailable("reviewed implementation",
                           f"implementation commit {commit} is not in the checked-out history", path=repo)
-    protocol = Path(PROTOCOL_RELPATH)
-    for path in (protocol, *(protocol.parent / "cross-review-history" / name
-                            for name in ("registration.txt", "amendment-1.txt"))):
-        if gitsrc.blob_at(str(repo), commit, str(path)) != (REPO_ROOT / path).read_bytes():
+    for path, digest in HISTORY_FILES.items():
+        blob = gitsrc.blob_at(str(repo), commit, str(path))
+        if blob is None or sha256_bytes(blob) != digest:
             raise Unavailable("reviewed implementation", "implementation lacks pinned protocol bytes",
                               path=repo / path)
 
@@ -1630,7 +1637,7 @@ class Runner:
         if not used and clock.now() > SCORING_START_LATEST:
             # Section 10: "Before the first scored call, close without a scored result if ...
             # [the] reserved time window is unavailable." Section 3: start scoring by
-            # 2026-12-12T15:00Z at the latest.
+            # 2027-01-11T15:00Z at the latest.
             exclusive_write_json(closure_path, {
                 "status": "closed_before_scoring", "reason": "reserved time window unavailable",
                 "utc": utc_text(clock.now()), "scoring_start_latest": utc_text(SCORING_START_LATEST)})
@@ -2089,6 +2096,8 @@ def released_receipts(receipts: Sequence[Mapping[str, Any]], order: Sequence[str
         row = by_id[breach["call_id"]]
         row["status"], row["class"] = breach["code"], "integrity_breach"
     for row in released:
+        if row["status"] != "valid":
+            row["recognized"] = row["finding_count"] = None
         if row["status"] != original[row["call_id"]]:
             row["reclassified_from"] = original[row["call_id"]]
             row["incident"] = incident_id(row["family"], row["call_id"], row["status"])
@@ -2158,8 +2167,9 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
             for repeat in (1, 2):
                 rid = review_id(aid, family, repeat)
                 receipt = by_id[rid]
+                valid = receipt["status"] == "valid"
                 record = an.ReviewRecord(rid, aid, family, repeat, receipt["status"], receipt["class"],
-                                         receipt["status"] == "valid", receipt["recognized"])
+                                         valid, receipt["recognized"] if valid else None)
                 reviews[(aid, family, repeat)] = record
                 if not record.valid:
                     continue

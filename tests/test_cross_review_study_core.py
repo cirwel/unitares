@@ -46,6 +46,7 @@ def test_protocol_file_is_the_registered_text_as_amended():
     history = PROTOCOL.parent / "cross-review-history"
     assert hashlib.sha256((history / "registration.txt").read_bytes()).hexdigest() == core.REGISTRATION_PROTOCOL_SHA256
     assert hashlib.sha256((history / "amendment-1.txt").read_bytes()).hexdigest() == core.AMENDMENTS[0]["protocol_sha256"]
+    assert hashlib.sha256((history / "amendment-2.txt").read_bytes()).hexdigest() == core.AMENDMENTS[1]["protocol_sha256"]
     assert core.PROTOCOL_IN_FORCE_SHA256 == core.AMENDMENTS[-1]["protocol_sha256"]
     index = (REPO / "docs/proposals/registered/README.md").read_text(encoding="utf-8")
     assert core.REGISTRATION_COMMIT[:8] in index and core.REGISTRATION_PROTOCOL_SHA256 in index
@@ -57,12 +58,12 @@ def test_amendment_records_are_verbatim_from_the_amendment_log():
     log = protocol_text().split("## 13. Amendment log\n", 1)[1]
     entries = re.findall(r"^Amendment (\d+), ", log, re.M)
     assert [int(n) for n in entries] == [a["amendment"] for a in core.AMENDMENTS]
-    for amendment in core.AMENDMENTS:
-        paragraph = next(p for p in log.strip().split("\n\n")
-                         if p.startswith(f"Amendment {amendment['amendment']}, "))
-        assert f"author {amendment['author']}. Reason: {amendment['reason']}. Approval: {amendment['approval']}" \
-            in paragraph
-        assert amendment["changed"] in log
+    sections = re.split(r"(?m)(?=^Amendment \d+, )", log)[1:]
+    for amendment, section in zip(core.AMENDMENTS, sections, strict=True):
+        assert section.startswith(f"Amendment {amendment['amendment']}, {amendment['utc'][:10]}, "
+                                  f"author {amendment['author']}.")
+        for field in ("reason", "approval", "changed"):
+            assert amendment[field] in section
 
 
 def test_templates_are_byte_equal_to_the_registered_fences():
@@ -94,8 +95,9 @@ def test_registered_constants_match_protocol_text():
         assert sum(core.CEILINGS[role].values()) == {"review": 72, "judge": 24, "key": 60, "canary": 6}[role]
     for f in core.FAMILIES:
         assert sum(core.CEILINGS[r][f] for r in core.CEILINGS) == core.HARD_CEILING[f]
-    assert "**2026-12-10T17:30Z**" in text and "**2026-12-12T20:00Z**" in text
-    assert "2026-12-12T15:00Z" in text and "**2026-10-01T00:00Z**" in text
+    for boundary in (core.KEY_STOP, core.FREEZE_TARGET, core.SCORING_START_LATEST, core.SCORED_DEADLINE):
+        assert f"**{boundary:%Y-%m-%dT%H:%MZ}**" in text
+    assert "**2026-10-01T00:00Z**" in text
 
 
 def test_registered_regex_literals_are_byte_equal_to_the_protocol():

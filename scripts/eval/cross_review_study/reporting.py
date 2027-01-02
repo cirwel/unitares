@@ -257,7 +257,7 @@ def judge_agreement(data: an.Data) -> list[dict[str, Any]]:
 def recall_rows(data: an.Data) -> tuple[list[an.Estimate], list[dict[str, Any]]]:
     clean = an.recall_clean_artifacts(data)
     estimates = [an.contrast(data, "recall_clean", "foreign_minus_same", clean, an.y_primary)]
-    absent = sum(1 for r in data.all_reviews() if r.recognized is None)
+    absent = sum(1 for r in data.all_reviews() if not r.valid or r.recognized is None)
     notes = [{"recognition_absent": absent,
               "recognition_flagged_artifacts": len(data.cohort.artifacts) - len(clean)}]
     for x, y in combinations(FAMILIES, 2):
