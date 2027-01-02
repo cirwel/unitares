@@ -1,0 +1,1 @@
+- Interface contract 4.2.0: `identity` with no proof signal names no agent under strict identity, and a named `agent_uuid` is ownership-checked whether or not `resume` is set.

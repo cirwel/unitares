@@ -208,7 +208,11 @@ def status_cmd():
     # Get identity
     identity_result = call_tool("identity", {})
     identity_ok = bool(identity_result.get("success") or "agent_id" in identity_result)
-    if identity_ok:
+    if identity_result.get("refused"):
+        # No saved session: strict identity names no agent for a bare call.
+        identity_ok = False
+        print(f"⚪ Not bound: {identity_result.get('error', 'identity named no agent')}\n")
+    elif identity_ok:
         agent_id = identity_result.get("agent_id") or identity_result.get("result", {}).get("agent_id", "Unknown")
         print(f"👤 Agent ID: {agent_id}\n")
     else:

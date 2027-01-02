@@ -13,6 +13,7 @@ from typing import Any
 
 from unitares_sdk._checkin_fields import parse_checkin_result
 from unitares_sdk._metrics_fields import resolve_metrics_fields
+from unitares_sdk.client import _raise_if_guidance
 from unitares_sdk.errors import (
     GovernanceConnectionError,
     GovernanceTimeoutError,
@@ -177,6 +178,7 @@ class SyncGovernanceClient:
             args["continuity_token"] = continuity_token
         args.update(kwargs)
         raw = self.call_tool("identity", args)
+        _raise_if_guidance("identity", raw)
         self._capture_identity(raw)
         # RFC §7.13: capture resident name from identity() too (mirrors UnitaresClient).
         # Substrate-anchored residents resume via identity() across restarts and

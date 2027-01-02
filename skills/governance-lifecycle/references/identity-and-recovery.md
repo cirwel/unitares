@@ -71,10 +71,11 @@ the progressive surface) only for older servers or unwrapped handler payloads.
     via `X-Session-ID`) is refused as `rebind_refused: "foreign_stable_session_id"`,
     whichever transport header carried it. Your identity is unchanged; do not
     retry or forge — retry from a client sending its own session identifier.
-- Never call `identity()` with no arguments: a call carrying no proof signal is
-  gated to a fresh mint (`[FRESH_INSTANCE]`, S13) to keep unauthenticated reads
-  off the User-Agent pin path, returning a newly created identity and leaving a
-  spurious record. Always pass `identity(client_session_id="<your id>")`.
+- Never call `identity()` with no arguments: a call carrying no proof signal
+  names no agent. Under strict identity (the default) it answers
+  `identity_required` with `surface_context.minted: false`; with strict
+  identity off it mints a new identity and leaves a spurious record. Always
+  pass `identity(client_session_id="<your id>")`.
 - Trust `identity()` only when `identity_assurance.caller_proven` is true. A
   `weak` tier with `proof_origin: "server_inferred"` means the server guessed;
   under strict identity it returns `client_session_id: null`, no

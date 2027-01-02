@@ -1516,3 +1516,37 @@ Adds opt-in `include_assessment_result` (`bool`, default `false`) on `process_ag
 - **P3 fenced reclaim & commit-before-monitor-mutation (migration 095):** Links `core.agent_state.checkpoint_id` (partial unique), records `core.checkpoints.retry_safe` (`FALSE` default for pre-095 rows), enforces unique advertised/per-index tactical predictions per checkpoint, adds `attempt_generation` fencing + `lease_expires_at` (90 s default, strictly above Python's 60 s handler timeout; left `NULL` on pre-095 deliveries so unlinked pre-095 state is never double-stepped on retry and retires after 90 s on later claims) on `assessment.checkpoint_deliveries`, prevents later checkpoints from overtaking active `pending`/`started` predecessors (`CHECKPOINT_PREDECESSOR_PENDING`) while retiring expired keyless and pre-095 legacy predecessors without revoking post-095 keyed reclaim windows, evaluates ODE/EMA on an isolated staged monitor clone published only after durable DB commit succeeds, and reconciles post-state-commit crashes without re-stepping ODE/EMA or repeating non-idempotent side effects.
 
 Compatibility: additive and backwards-compatible for 4.x clients; default `receipt_only=true` continues omitting `assessment_result`, while `checkpoint.assessment.completion_means` now reflects atomic state+delivery commits and keyed retries of expired post-095 `started` deliveries reclaim instead of returning a no-op replay. Input schema digests move for `process_agent_update` and `sync_state` (plus `surface_sha256`); clients pinning schema hashes should re-pin.
+
+## 4.2.0 (2027-01-02)
+
+`identity` with no proof signal names no agent under strict identity.
+
+- **Output:** under strict identity (the default) `identity` called with no
+  proof signal and no `force_new` returns `status: identity_required`,
+  `refused: true` and `surface_context` `{reason:
+  identity_call_without_proof, bound: false, minted: false}`. It creates no
+  agent and names none. With `name` it adds `label_saved: false` and saves no
+  name. It used to mint an agent and report on that one.
+- **Proof:** a `client_session_id` the REST route wrote into the call is not a
+  proof signal, so a bare REST `identity` call gets the same answer.
+- **`agent_uuid`:** a named UUID reaches the ownership check when `resume` is
+  omitted or false, unless `force_new=true` is sent without a true `resume`. Under
+  `UNITARES_IDENTITY_STRICT=strict` a bare UUID is refused and nothing is
+  minted; under `log` or `off` it resumes that UUID. It used to mint a second
+  agent.
+- **`parent_agent_id`:** over REST a no-proof `identity` call that declared a
+  parent used to mint with that lineage; it now gets the same answer. `/mcp/`
+  never declared the parameter on `identity` and drops it. Declare lineage on
+  `start_session(force_new=true, parent_agent_id=...)`.
+- **Unchanged:** `force_new=true` mints on a no-proof call;
+  `STRICT_IDENTITY_REQUIRED=false` keeps the no-proof mint; a
+  caller-sent `client_session_id` or `agent_id` that names no agent still
+  mints, as does `name` sent with a session header that has nothing bound. A
+  bare call with only such a header gets the new answer.
+- **Descriptions:** `identity` and `onboard` descriptions and the `identity`
+  parameter descriptions say the above. The `identity` input schema digest
+  and the surface digest move; no parameter is added or removed.
+- **Client action:** a client that used a bare `identity()` to register calls
+  `start_session(force_new=true)` (it accepts `name`). A client that reads
+  tool-usage records should expect bare `identity` calls as failures with
+  error type `identity_required`.

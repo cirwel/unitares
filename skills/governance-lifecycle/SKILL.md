@@ -56,7 +56,7 @@ source_files:
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `4.1.0` on 2027-01-02.
+contract `4.2.0` on 2027-01-02.
 
 1. **Keep process identity honest.** If your host has not bound this process,
    call `start_session(force_new=true)` once and reuse its `client_session_id`

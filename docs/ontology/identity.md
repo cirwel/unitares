@@ -201,6 +201,28 @@ is**:
    - *Server-side failure* (the resolver raised, returned nothing usable, or
      could not read the session table): retry; onboarding is not offered.
 
+   `identity` follows the same rule although it is how a caller asks who it
+   is. A call with no proof signal and no `force_new` gets
+   `status: identity_required` with `surface_context.minted: false`: no agent
+   is created and none is named, and a `name` sent with it is not saved. A
+   `client_session_id` the REST route wrote into the call is not a proof
+   signal. A call with no proof signal mints only when it sends
+   `force_new=true`; with `STRICT_IDENTITY_REQUIRED=false` it mints without
+   it. A `parent_agent_id` on such a call does not ask for a mint (`/mcp/`
+   drops it from `identity`); lineage is declared on `start_session`. A call that does
+   carry a signal is resolved first, and one that resolves to no agent still
+   mints: a `client_session_id` or `agent_id` that names none, or a `name`
+   sent with a session header that has nothing bound. That is a known
+   exception to this rule (`onboard` refuses the same session miss). A
+   `parent_agent_id` sent with a proof that resolves resumes that agent and
+   does not mint.
+
+   A named `agent_uuid` reaches the PATH 0 ownership check whether or not
+   `resume` is set, unless `force_new=true` without a true `resume` asks for a
+   different agent. That check is governed by `UNITARES_IDENTITY_STRICT`, not
+   `STRICT_IDENTITY_REQUIRED`: under `strict` a bare UUID is refused and
+   nothing is minted; under `log` or `off` it resumes that UUID.
+
    (Pre-`pre_onboard` *reads* with no proof short-circuit to unbound without
    resolving at all — they never produce a cacheable identity. Session
    headers are judged alike on both transports: only `X-Session-ID` proves a

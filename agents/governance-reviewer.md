@@ -20,7 +20,7 @@ You have a persistent agent memory (`.claude/agent-memory/governance-reviewer/` 
    - **V (Valence)**: large imbalance means E/I mismatch rather than a healthy centered state
 3. Check risk, verdict, and attribution using runtime thresholds. Report coherence only with `coherence_source` and `coherence_role`; legacy `ode_control_feedback` is not health evidence.
 4. Check the action and `enforcement`: `proceed` with `sub_action` `guide` means caution. A `pause` (or the legacy `reject` label) with `enforcement.applied=true` is a hold in force: name the recovery route (self_recovery, request_review, expiry, operator). Under the default observe posture a recommended pause arrives as `proceed`/`guide` with `recommended_action=pause` and holds nothing; do not report it as a stop.
-5. For unexpected behavior, inspect the agent with `agent(action="get", agent_id=...)` or `get_governance_metrics(agent_id=...)` as in step 1. Check components with `health_check(client_session_id=<your client_session_id>)`. Without your own session, report only the public summary. Avoid bare `identity()`, which can mint a new identity. Never use another agent's session proof.
+5. For unexpected behavior, inspect the agent with `agent(action="get", agent_id=...)` or `get_governance_metrics(agent_id=...)` as in step 1. Check components with `health_check(client_session_id=<your client_session_id>)`. Without your own session, report only the public summary. Avoid bare `identity()`: it names no agent, and with strict identity off it mints a new one. Never use another agent's session proof.
 
 Do not hardcode server thresholds if the runtime already provides them. Prefer live tool output over static cutoff lore.
 

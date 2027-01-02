@@ -267,7 +267,7 @@ async def _handle_request_dialectic_review(
             recovery={
                 "action": "Ensure your session is bound to this agent",
                 "related_tools": ["identity"],
-                "workflow": "Pass client_session_id on this call to bind as yourself. identity(client_session_id=...) reports the binding; a bare identity() mints a new agent instead of reading yours."
+                "workflow": "Pass client_session_id on this call to bind as yourself. identity(client_session_id=...) reports the binding; a bare identity() proves nothing and names no agent."
             },
             arguments=arguments
         )]
@@ -279,7 +279,7 @@ async def _handle_request_dialectic_review(
             error_code="AGENT_NOT_FOUND",
             error_category="validation_error",
             recovery={
-                "action": "Call identity() or sync_state() to register.",
+                "action": "Call start_session(force_new=true) to register, then pass its client_session_id.",
                 "related_tools": ["identity", "process_agent_update"]
             },
             arguments=arguments

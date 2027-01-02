@@ -2,7 +2,7 @@
 description: "Manual UNITARES governance check-in with an agent-authored judgment"
 ---
 
-The canonical copy of this command lives in the companion `unitares-governance-plugin` repo (`commands/checkin.md`). This copy adapts helper paths to this repo's `scripts/client/session_cache.py` and deliberately keeps repo-specific guidance the plugin copy does not yet carry: the `response_mode="compact"` default, the explanation that an argless `identity()` is gated to a fresh mint, the cache-token rule, the `--json` payload on the slot stamp, and no `reset-milestone` step (this repo's helper has none). Sections marked `<!-- repo-specific: keep on plugin sync -->` must survive a future sync from the plugin.
+The canonical copy of this command lives in the companion `unitares-governance-plugin` repo (`commands/checkin.md`). This copy adapts helper paths to this repo's `scripts/client/session_cache.py` and deliberately keeps repo-specific guidance the plugin copy does not yet carry: the `response_mode="compact"` default, the explanation that an argless `identity()` names no agent, the cache-token rule, the `--json` payload on the slot stamp, and no `reset-milestone` step (this repo's helper has none). Sections marked `<!-- repo-specific: keep on plugin sync -->` must survive a future sync from the plugin.
 
 Before calling tools, check for slot-scoped session caches in the current workspace.
 
@@ -20,7 +20,7 @@ If a matching cache exists:
 - do not pass `continuity_token` to `process_agent_update`; it is reserved for explicit PATH 0 ownership rebinds
 
 <!-- repo-specific: keep on plugin sync -->
-If current binding is unclear, call `identity(client_session_id=<your client_session_id>)` to inspect the active binding. Never call `identity()` with no arguments: a call carrying no proof argument is gated to a fresh mint, so it reports on a newly created identity instead of yours. Trust the answer only when `identity_assurance.caller_proven` is true.
+If current binding is unclear, call `identity(client_session_id=<your client_session_id>)` to inspect the active binding. Never call `identity()` with no arguments: a call carrying no proof argument names no agent (and with strict identity off it mints a new one), so it cannot report yours. Trust the answer only when `identity_assurance.caller_proven` is true.
 
 If you must rebind to a cached UUID, include a matching live `continuity_token`
 from the same process response: `identity(agent_uuid=<uuid>,

@@ -1603,18 +1603,18 @@ class TestHandleIdentityAdapter:
 
     @pytest.mark.asyncio
     async def test_identity_none_arguments_handled(self, patch_identity_deps, mock_db, mock_redis):
-        """identity() with None arguments does not crash (line 1407-1408)."""
+        """identity() with None arguments does not crash; with no proof it is
+        answered as any other no-proof call."""
         from src.mcp_handlers.identity.handlers import handle_identity_adapter
 
         mock_redis.get.return_value = None
         mock_db.get_session.return_value = None
 
-        # The decorator passes arguments=arguments, so None would come from decorator
-        # but the function defaults to {} if None. Test with empty dict.
-        result = await handle_identity_adapter({})
+        result = await handle_identity_adapter(None)
         data = parse_result(result)
 
         assert data["success"] is True
+        assert data["status"] == "identity_required"
 
     @pytest.mark.asyncio
     async def test_identity_existing_under_model_key_resumes(self, patch_identity_deps, mock_db, mock_redis, mock_raw_redis):
@@ -2750,8 +2750,181 @@ class TestHandleOnboardV2:
         ), "v2 gate should emit [FRESH_INSTANCE] log line for arg-less onboard()"
 
     @pytest.mark.asyncio
-    async def test_arg_less_identity_gates_to_fresh_per_v2_ontology(self, patch_onboard_deps, mock_db, mock_redis, caplog):
-        """S13 (2026-04-25): arg-less identity() with no proof signal mints fresh.
+    async def test_strict_arg_less_identity_answers_unbound_and_mints_nothing(
+        self, patch_onboard_deps, mock_db, mock_redis
+    ):
+        """Under strict identity (the default) identity() with no proof signal
+        and no force_new creates no agent and names none."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+
+        data = parse_result(await handle_identity_adapter({}))
+
+        assert data["success"] is True
+        assert data["refused"] is True
+        assert data["status"] == "identity_required"
+        assert data["tool"] == "identity"
+        assert data["surface_context"] == {
+            "reason": "identity_call_without_proof",
+            "bound": False,
+            "minted": False,
+        }
+        assert "uuid" not in data and "client_session_id" not in data
+        assert "continuity_token" not in data
+        assert data["agent_signature"].get("uuid") is None
+        # Recovery leads with the caller's own id, then the mint.
+        assert data["safe_options"][0]["action"] == "read_own_binding"
+        assert data["hint"].index("client_session_id") < data["hint"].index("force_new=true")
+        mock_db.upsert_agent.assert_not_awaited()
+        mock_db.upsert_identity.assert_not_awaited()
+        mock_db.create_session.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_strict_transport_written_session_id_is_not_proof(
+        self, patch_onboard_deps, mock_db, mock_redis
+    ):
+        """The REST route writes a client_session_id into every call that
+        lacks one. That id is the transport's, not the caller's, so a bare
+        REST identity() is answered like any other no-proof call."""
+        from src.mcp_handlers.context import (
+            reset_csid_transport_injected,
+            set_csid_transport_injected,
+        )
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+
+        token = set_csid_transport_injected(True)
+        try:
+            data = parse_result(await handle_identity_adapter(
+                {"client_session_id": "http:10.6.6.6:4fcd54e6-2c6"}
+            ))
+        finally:
+            reset_csid_transport_injected(token)
+
+        assert data["refused"] is True
+        assert data["surface_context"]["minted"] is False
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("token", [1, ["x"], {"a": 1}, "   "])
+    async def test_strict_non_string_continuity_token_is_not_proof(
+        self, patch_onboard_deps, mock_db, mock_redis, token
+    ):
+        """REST and use_tool skip schema validation, so continuity_token can
+        arrive as any JSON value. Only a non-empty string is a token."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+
+        data = parse_result(await handle_identity_adapter({"continuity_token": token}))
+
+        assert data["refused"] is True
+        assert data["surface_context"]["minted"] is False
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["   ", 1, ["x"]])
+    async def test_strict_blank_or_non_string_name_is_not_a_name(
+        self, patch_onboard_deps, mock_db, mock_redis, name
+    ):
+        """A blank or non-string name is no name: with a session header that
+        has nothing bound it must not count toward proof, and the answer must
+        not claim a label was withheld."""
+        from src.mcp_handlers.identity import handlers
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+        with patch.object(handlers, "_has_valid_header_session", return_value=True):
+            data = parse_result(await handle_identity_adapter({"name": name}))
+
+        assert data["refused"] is True
+        assert "label_saved" not in data["surface_context"]
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_strict_name_only_identity_saves_no_label_and_names_no_neighbour(
+        self, patch_onboard_deps, mock_db, mock_redis
+    ):
+        """identity(name=...) with no proof is refused under strict: the label
+        is not saved, nothing is minted, and an agent the transport merely
+        resolved to (a pin, a sticky fingerprint) is not named (#2708)."""
+        from src.mcp_handlers.context import set_session_proof_origin
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        neighbour = str(uuid.uuid4())
+        mock_redis.get.return_value = {
+            "agent_id": neighbour,
+            "display_agent_id": "Victim_20260207",
+            "label": "VictimLabel",
+        }
+        mock_db.get_session.return_value = None
+
+        for arguments in ({"name": "CosmeticOnly"}, {"name": "CosmeticOnly", "agent_id": neighbour}):
+            set_session_proof_origin("server_inferred")
+            try:
+                result = await handle_identity_adapter(dict(arguments))
+            finally:
+                set_session_proof_origin(None)
+            data = parse_result(result)
+            assert data["refused"] is True
+            assert data["status"] == "identity_required"
+            assert data["surface_context"]["label_saved"] is False
+            assert data["surface_context"]["minted"] is False
+            assert "NOT saved" in data["hint"]
+            assert neighbour not in result[0].text
+        mock_db.upsert_agent.assert_not_awaited()
+        mock_db.upsert_identity.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_strict_identity_with_parent_but_no_proof_mints_nothing(
+        self, patch_onboard_deps, mock_db, mock_redis
+    ):
+        """parent_agent_id is not a mint request on identity: /mcp/ drops it
+        from this tool's arguments, so honouring it here would make REST and
+        /mcp/ answer the same call differently."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+        from src.mcp_handlers.schemas.identity import IdentityParams
+
+        assert "parent_agent_id" not in IdentityParams.model_fields
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+        data = parse_result(await handle_identity_adapter(
+            {"parent_agent_id": str(uuid.uuid4()), "spawn_reason": "explicit"}
+        ))
+        assert data["refused"] is True
+        assert data["surface_context"]["minted"] is False
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", [
+        {"agent_id": "   "}, {"agent_id": 1}, {"agent_id": ["x"]},
+        {"agent_uuid": "  "}, {"agent_uuid": 7}, {"agent_uuid": {"a": 1}},
+    ])
+    async def test_strict_blank_or_non_string_handles_are_not_proof(
+        self, patch_onboard_deps, mock_db, mock_redis, arguments
+    ):
+        """REST and use_tool skip schema validation. A blank or non-string
+        agent_id / agent_uuid proves nothing and must not crash PATH 0."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+        data = parse_result(await handle_identity_adapter(dict(arguments)))
+        assert data["refused"] is True
+        assert data["surface_context"]["minted"] is False
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_arg_less_identity_gates_to_fresh_per_v2_ontology(self, patch_onboard_deps, mock_db, mock_redis, caplog, monkeypatch):
+        """S13 (2026-04-25): with strict identity OFF, arg-less identity() with
+        no proof signal mints fresh.
 
         Mirror of test_arg_less_onboard_gates_to_fresh — handle_identity_adapter
         gained a v2 gate analogous to handle_onboard_v2's so identity() also
@@ -2770,11 +2943,13 @@ class TestHandleOnboardV2:
             SimpleNamespace(identity_id="new-ident-v2", metadata={}),
         ]
 
+        monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
         with caplog.at_level(logging.INFO, logger="src.mcp_handlers.identity.handlers"):
-            await handle_identity_adapter({})
+            data = parse_result(await handle_identity_adapter({}))
 
+        assert data["identity_status"] == "created"
         assert any(
-            "[FRESH_INSTANCE]" in record.getMessage()
+            "defaulting to force_new=true" in record.getMessage()
             and "identity()" in record.getMessage()
             for record in caplog.records
         ), "v2 gate should emit [FRESH_INSTANCE] log line for arg-less identity()"
@@ -2811,11 +2986,14 @@ class TestHandleOnboardV2:
 
     @pytest.mark.asyncio
     async def test_cosmetic_name_alone_does_not_bypass_identity_v2_gate(
-        self, patch_onboard_deps, mock_db, mock_redis, caplog
+        self, patch_onboard_deps, mock_db, mock_redis, caplog, monkeypatch
     ):
         """#2708: passing only cosmetic `name` to identity() must NOT count as
-        a proof signal for the S13 fresh-instance gate."""
+        a proof signal for the S13 fresh-instance gate. Strict identity is off
+        here, so the gate mints; the strict answer is pinned by
+        test_strict_name_only_identity_saves_no_label_and_names_no_neighbour."""
         import logging
+        monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
         from src.mcp_handlers.identity.handlers import handle_identity_adapter
 
         existing_uuid = str(uuid.uuid4())
@@ -3115,7 +3293,7 @@ class TestHandleOnboardV2:
             assert "fresh-lazy-only-key" in _session_identities
             assert f"agent-{lazy_uuid[:12]}" not in _session_identities
 
-            # Plain arg-less identity() on a fresh transport must both bind the
+            # A plain identity(force_new=true) on a fresh transport must both bind the
             # fresh transport key (in memory and durable PG core.sessions) and
             # persist its own public_agent_id/auto-label.
             _session_identities.clear()
@@ -3129,7 +3307,9 @@ class TestHandleOnboardV2:
                 SimpleNamespace(identity_id="plain-ident-2707", metadata={}),
                 SimpleNamespace(identity_id="plain-ident-2707", metadata={}),
             ]
-            plain_res = await handle_identity_adapter({"model_type": "claude-opus-4"})
+            plain_res = await handle_identity_adapter(
+                {"model_type": "claude-opus-4", "force_new": True}
+            )
             plain_data = parse_result(plain_res)
             plain_uuid = plain_data["uuid"]
             plain_meta = mock_db.upsert_identity.await_args.kwargs.get("metadata") or {}
@@ -3163,6 +3343,7 @@ class TestHandleOnboardV2:
                 named_res = await handle_identity_adapter({
                     "name": "NamedFresh2707",
                     "model_type": "claude-opus-4",
+                    "force_new": True,
                 })
             named_data = parse_result(named_res)
             named_uuid = named_data["uuid"]
@@ -4872,8 +5053,10 @@ class TestIdentityAgentUuidDirectLookup:
         assert "not active" in data.get("error", "").lower()
 
     @pytest.mark.asyncio
-    async def test_agent_uuid_ignored_when_resume_false(self, patch_uuid_deps, mock_db, mock_redis):
-        """agent_uuid should be ignored when resume=false (follows normal flow)."""
+    async def test_agent_uuid_with_resume_false_still_needs_ownership_proof(self, patch_uuid_deps, mock_db, mock_redis):
+        """A named UUID goes through the PATH 0 ownership check whatever
+        `resume` is. The /mcp/ schema fills an omitted `resume` with False, so
+        identity(agent_uuid=X) used to skip the check and mint a second agent."""
         from src.mcp_handlers.identity.handlers import handle_identity_adapter
 
         test_uuid = str(uuid.uuid4())
@@ -4887,6 +5070,51 @@ class TestIdentityAgentUuidDirectLookup:
         })
         data = parse_result(result)
 
-        # Should create a new identity, not resume the provided UUID
+        assert data["success"] is False
+        assert data.get("uuid") is None
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resume_args", [{}, {"resume": "false"}, {"resume": None}])
+    async def test_agent_uuid_with_force_new_mints_when_resume_is_not_true(
+        self, patch_uuid_deps, mock_db, mock_redis, resume_args
+    ):
+        """REST passes no schema default, so `resume` may be absent, None or a
+        string. force_new without a true resume asks for a different agent in
+        every one of those forms."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        test_uuid = str(uuid.uuid4())
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+
+        data = parse_result(await handle_identity_adapter({
+            "client_session_id": "uuid-force-new",
+            "agent_uuid": test_uuid,
+            "force_new": True,
+            **resume_args,
+        }))
+
+        assert data["success"] is True
+        assert data["uuid"] != test_uuid
+
+    @pytest.mark.asyncio
+    async def test_agent_uuid_with_force_new_mints_a_different_agent(self, patch_uuid_deps, mock_db, mock_redis):
+        """force_new with resume=false is an explicit request for a new agent,
+        so the named UUID is not claimed and no proof of it is needed."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        test_uuid = str(uuid.uuid4())
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+
+        result = await handle_identity_adapter({
+            "client_session_id": "uuid-no-resume",
+            "agent_uuid": test_uuid,
+            "resume": False,
+            "force_new": True,
+        })
+        data = parse_result(result)
+
         assert data["success"] is True
         assert data["uuid"] != test_uuid

@@ -624,12 +624,18 @@ class GovernanceClient:
     ) -> IdentityResult:
         """Resume or query identity. Maps to server tool: identity.
 
-        agent_uuid: pass a known UUID for direct server-side lookup.
-        Skips session/name resolution entirely. Requires resume=True.
+        agent_uuid: pass a known UUID for direct server-side lookup, with the
+        continuity_token that proves it is yours. The server ownership-checks
+        a named UUID whether or not resume is set; a bare UUID is refused
+        under strict identity.
 
         parent_agent_id/spawn_reason: applied only when this call results in
-        identity creation (e.g. name-resume miss falling through to create).
+        identity creation over REST; /mcp/ drops them from identity, and they
+        do not make a no-proof call mint. Declare lineage with onboard().
         Ignored on successful resume.
+
+        Raises IdentityGuidanceReturned when the call proves nothing and the
+        server answers without an agent.
         """
         args: dict[str, Any] = {"resume": resume}
         if name is not None:
@@ -645,6 +651,9 @@ class GovernanceClient:
         args.update(kwargs)
 
         raw = await self.call_tool("identity", args)
+        # A call that proves nothing is answered with guidance and no agent
+        # under strict identity; surface the server's words, not a schema error.
+        _raise_if_guidance("identity", raw)
         self._capture_identity(raw)
         # RFC §7.13: capture resident name from identity() too — substrate-
         # anchored residents (Vigil/Sentinel/Watcher/Chronicler) resume via

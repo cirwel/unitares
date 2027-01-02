@@ -86,3 +86,42 @@ class TestFreshBootstrapDeclaresItself:
         from unitares_sdk import agent as agent_mod
         src = inspect.getsource(agent_mod.GovernanceAgent._ensure_identity)
         assert "force_new=True" in src
+
+
+NO_PROOF_IDENTITY = {
+    "success": True,
+    "status": "identity_required",
+    "refused": True,
+    "tool": "identity",
+    "hint": "This identity() call carried no proof of which agent is asking",
+    "next_step": "identity(client_session_id=<the id start_session returned>)",
+    "surface_context": {"reason": "identity_call_without_proof", "bound": False, "minted": False},
+}
+
+
+class TestIdentityWithoutProofRaisesGuidance:
+    """Under strict identity the server answers a no-proof identity() with no
+    agent. Both clients must hand the caller that answer, not a schema error."""
+
+    @pytest.mark.asyncio
+    async def test_async_client(self):
+        from unittest.mock import AsyncMock
+
+        from unitares_sdk.client import GovernanceClient
+
+        client = GovernanceClient.__new__(GovernanceClient)
+        client.call_tool = AsyncMock(return_value=dict(NO_PROOF_IDENTITY))
+        with pytest.raises(IdentityGuidanceReturned) as exc:
+            await client.identity()
+        assert exc.value.tool == "identity"
+        assert exc.value.status == "identity_required"
+
+    def test_sync_client(self):
+        from unittest.mock import MagicMock
+
+        from unitares_sdk.sync_client import SyncGovernanceClient
+
+        client = SyncGovernanceClient.__new__(SyncGovernanceClient)
+        client.call_tool = MagicMock(return_value=dict(NO_PROOF_IDENTITY))
+        with pytest.raises(IdentityGuidanceReturned):
+            client.identity()

@@ -386,9 +386,9 @@ shares the workspace.
 Each of these is a real failure mode, and the identity rules exist because of
 them:
 
-- Calling `start_session()` or `identity()` with no arguments to find out who
-  you are. A bare call can let weak session evidence resume an unrelated
-  identity. Use `force_new=true`.
+- Calling bare `start_session()` or `identity()` to check who you are. Without
+  proof it names no agent (`force_new=true` mints; `identity(client_session_id=...)`
+  reads).
 - Resuming from a bare `agent_uuid` or a display name. A UUID is a server
   record, not proof that the current process owns it.
 - Passing `continuity_token` on every call. It is an advanced same-process

@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "971de34456dae81e443e1590480f391df09cabb329f686926355a92e9c2db761",
+  "surface_sha256": "d4355e6449eb49cc31fc4056220c6be5924f09f8f368eba605b88dd4a66b6ba8",
   "capabilities": [
     {
       "name": "start_session",
@@ -356,7 +356,7 @@
       "name": "identity",
       "implementation": "identity",
       "kind": "canonical_tool",
-      "input_schema_sha256": "b4be897ee80e691951fb550139fbfaa1c13dc9ef9c77886b4e707678a5d90143",
+      "input_schema_sha256": "7ee59b6d9d1460a02f7527126e43f3f0180449a3f5498d34d3f31f4fbb4aa653",
       "transport_names": {
         "mcp_streamable_http": "identity",
         "rest_v1_tools": "identity",

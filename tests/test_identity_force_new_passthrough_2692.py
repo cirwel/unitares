@@ -7,6 +7,7 @@ hardens direct callers; the flag is also coerced from MCP strings.
 """
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -82,9 +83,11 @@ async def test_dispatch_refuses_a_forged_session_id_even_with_force_new(monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sent", [False, "false", None, True, "true"])
-async def test_the_adapter_reads_the_flag_once_before_the_s13_default(sent):
-    """With no proof signal, the S13 default mints whatever form false takes,
-    and the coerced value is what handle_identity_v2 sees."""
+async def test_the_adapter_reads_the_flag_once_before_the_s13_default(sent, monkeypatch):
+    """With strict identity off and no proof signal, the S13 default mints
+    whatever form false takes, and the coerced value is what
+    handle_identity_v2 sees."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
     seen = {}
 
     async def v2(arguments, session_key, model_type=None):
@@ -99,3 +102,32 @@ async def test_the_adapter_reads_the_flag_once_before_the_s13_default(sent):
         await handlers.handle_identity_adapter(args)  # the tool wrapper reports the stop
 
     assert seen["force_new"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent,reaches_handler", [
+    (False, False), ("false", False), (None, False), (True, True), ("true", True),
+])
+async def test_strict_mints_only_for_a_true_flag(sent, reaches_handler):
+    """Under strict identity a no-proof call reaches the mint only when the
+    caller sent a true force_new; every form of false is answered unbound."""
+    seen = {}
+
+    async def v2(arguments, session_key, model_type=None):
+        seen["force_new"] = arguments["force_new"]
+        raise RuntimeError("stop after the handler is reached")
+
+    args = {} if sent is None else {"force_new": sent}
+    with patch.object(handlers, "handle_identity_v2", v2), \
+         patch.object(handlers, "derive_session_key", AsyncMock(return_value="fp-key")), \
+         patch.object(handlers, "_try_resume_by_agent_uuid_direct", AsyncMock(return_value=None)), \
+         patch.object(handlers, "_try_resume_by_session_key", AsyncMock(return_value=(None, None))):
+        result = await handlers.handle_identity_adapter(args)
+
+    if reaches_handler:
+        assert seen["force_new"] is True
+    else:
+        assert seen == {}
+        payload = json.loads(result[0].text)
+        assert payload["refused"] is True
+        assert payload["surface_context"]["minted"] is False
