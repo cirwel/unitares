@@ -3058,13 +3058,13 @@ _RECOGNIZED_MODEL_PREFIXES = frozenset({
     "cloudflare-ai-gateway", "nous", "cursor", "hosted", "t3", "cli",
 })
 _MAJOR_MODEL_PATTERNS: dict[str, re.Pattern[str]] = {
-    "xai": re.compile(r"grok-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*", re.ASCII),
-    "anthropic": re.compile(r"claude-(?:opus|sonnet|haiku|fable)-([1-9]\d?)(?:-[a-z0-9]+)*", re.ASCII),
-    "openai": re.compile(r"gpt-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
-    "google": re.compile(r"gemini-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
-    "deepseek": re.compile(r"deepseek-v([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
-    "zhipu": re.compile(r"glm-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
-    "meta": re.compile(r"muse-(?:wonder|spark|ember|glimmer)-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "xai": re.compile(r"grok-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*", re.ASCII),
+    "anthropic": re.compile(r"claude-(?:opus|sonnet|haiku|fable)-([1-9])(?:-[a-z0-9]+)*", re.ASCII),
+    "openai": re.compile(r"gpt-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "google": re.compile(r"gemini-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "deepseek": re.compile(r"deepseek-v([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "zhipu": re.compile(r"glm-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "meta": re.compile(r"muse-(?:wonder|spark|ember|glimmer)-([1-9])(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
 }
 _FORBIDDEN_MAJOR_TOKENS = _GROK_NON_MODEL_TOKENS | {"oss"}
 
@@ -3167,7 +3167,7 @@ def distinct_major_pair_for(
     if not head or not distinct_major_fallback_allowed(base, changed, capability, authors):
         return None
     trusted: list[tuple[str, Record]] = []
-    seen_ids: set[tuple[str, bool, str]] = set()
+    seen_ids: set[tuple[str, bool, str, tuple[tuple[str, str], ...]]] = set()
     for c in comments:
         if not trusted_review_comment(c):
             continue
@@ -3175,12 +3175,15 @@ def distinct_major_pair_for(
         if rec is None:
             continue
         if rec.review_id:
-            seen_ids.add((rec.review_id, rec.disposed, rec.verdict))
+            seen_ids.add((rec.review_id, rec.disposed, rec.verdict,
+                          tuple(sorted(rec.unavailable_families.items()))))
         trusted.append((c.get("body", ""), rec))
     for rec in extra_records:
         if rec is None:
             continue
-        if rec.review_id and (rec.review_id, rec.disposed, rec.verdict) in seen_ids:
+        dedupe_key = (rec.review_id, rec.disposed, rec.verdict,
+                      tuple(sorted(rec.unavailable_families.items())))
+        if rec.review_id and dedupe_key in seen_ids:
             continue
         trusted.append((rec.text or "", rec))
 
@@ -3253,7 +3256,7 @@ def distinct_major_pair_local(
         if (info["state"] != "OPEN" or base != f"origin/{info['baseRefName']}"
                 or not is_capability_pr(info.get("body") or "") or diff_key(base, head) != key):
             return None
-    except (SystemExit, subprocess.SubprocessError, OSError, KeyError, ValueError):
+    except (GhUnavailable, SystemExit, subprocess.SubprocessError, OSError, KeyError, ValueError):
         return None
     return distinct_major_pair_for(comments, key, authors, base, head, changed, capability,
                                    extra_records=extra_records)

@@ -11009,6 +11009,8 @@ def test_concrete_model_major_extraction_and_anti_gaming():
         ("grok-5-reviewer", ""),
         ("unknown-host/grok-5-beta", ""),
         ("grok-4.7", "grok-5-beta"),  # conflicting model/reviewer
+        ("deepseek-v41-flash-1017", ""),  # 2-digit slug cannot masquerade as gen 41 vs v4.1
+        ("cursor:deepseek-v41-flash-1017", ""),
     ):
         assert rg._concrete_model_major(_rec(reviewer, model)) is None, (reviewer, model)
 
@@ -11196,7 +11198,32 @@ def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatc
     ) == 0
     assert "distinct-major fallback satisfied (xai gen 4+5" in capsys.readouterr().out
 
+    # Re-recording the exact same review_id with --unavailable-family must not be dropped as a duplicate.
+    g5_plain_same_id = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    g5_plain_same_id.review_id = "rev-same-123"
+    g5_att_same_id = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    g5_att_same_id.review_id = "rev-same-123"
+    g5_att_same_id.unavailable_families = dict(unavail)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [g4, _comment(g5_plain_same_id)])
+    assert rg.second_family_pass(
+        args, "cirwel/unitares", 3529, key, head, 0,
+        passed_family="xai", just_recorded=g5_att_same_id,
+    ) == 0
+    assert "distinct-major fallback satisfied (xai gen 4+5" in capsys.readouterr().out
+
+    # GhUnavailable in distinct_major_pair_local fails closed as None instead of raising.
+    monkeypatch.setattr(rg, "pr_view", lambda *a: (_ for _ in ()).throw(rg.GhUnavailable("gh down")))
+    assert rg.distinct_major_pair_local(
+        [g4], key, authors, "origin/master", 3529, ["scripts/eval/runner.py"], True,
+        extra_records=(g5_att_same_id,),
+    ) is None
+
     # Without attestation, second_family_pass returns NEEDS_SECOND_FAMILY (exit 3).
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [g4])
+    monkeypatch.setattr(rg, "pr_view", lambda *a: {
+        "headRefOid": head, "baseRefName": "master", "state": "OPEN",
+        "body": "Classification: capability\n",
+    })
     g5_no_att = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
     monkeypatch.setattr(rg, "second_family_candidates", lambda *a, **kw: [])
     monkeypatch.setattr(rg, "agy_family_lanes", lambda *a, **kw: [])
