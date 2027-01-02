@@ -4809,6 +4809,33 @@ def test_harness_isolates_ambient_state_and_session_vars_and_fails_fast_on_sourc
             "/pgdata/cluster",
             "/pgdata/cluster",
         ),
+        # Codex Round-3 [P1]: POSIX word-start '#' comment discards trailing '# -D /pgdata/other'
+        (
+            ["exec postgres # -D /pgdata/other"],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/real"},
+            ["PGDATA=/pgdata/real"],
+            "/pgdata/real",
+            "/pgdata/real",
+        ),
+        # Mid-word '#' is NOT a POSIX shell comment and must be preserved
+        (
+            ["exec postgres -D /pgdata/foo#bar"],
+            ["/bin/sh", "-c"],
+            {},
+            [],
+            "/pgdata/foo#bar",
+            "/pgdata/foo#bar",
+        ),
+        # Codex Round-3 [P2]: data directory named 'sh' before '-c shared_preload_libraries=...'
+        (
+            ["postgres", "-D", "/pgdata/sh", "-c", "shared_preload_libraries=pg_stat_statements"],
+            [],
+            {},
+            [],
+            "/pgdata/sh",
+            "/pgdata/sh",
+        ),
     ],
 )
 def test_shell_wrapper_expands_pgdata_env_refs_and_fails_closed_on_unknown(
@@ -4906,6 +4933,18 @@ def test_shell_wrapper_expands_pgdata_env_refs_and_fails_closed_on_unknown(
             [],
             ["/bin/sh", "-c"],
             {"PGDATA": "/pgdata/custom"},
+        ),
+        # Multiline script after '#' comment must fail closed
+        (
+            ['exec postgres # comment\nexport PGDATA=/pgdata/new; exec postgres -D "$PGDATA"'],
+            ["/bin/sh", "-c"],
+            {"PGDATA": "/pgdata/old"},
+        ),
+        # Direct execve '/usr/bin/env PGDATA=...' mutator must fail closed
+        (
+            ["PGDATA=/pgdata/new", "postgres"],
+            ["/usr/bin/env"],
+            {"PGDATA": "/pgdata/old"},
         ),
         # Inline simple-command assignment prefix PGDATA=/new postgres -D "$PGDATA" -> fail closed
         (
