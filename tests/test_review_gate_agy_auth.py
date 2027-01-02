@@ -127,8 +127,17 @@ def test_agy_silent_auth_failed_kills_process_group_under_1s_without_fallbacks_o
 
     if child_pid_file.exists():
         child_pid = int(child_pid_file.read_text().strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        # On Linux, os.kill(pid, 0) succeeds briefly while init reaps a killed
+        # orphaned grandchild under multi-core load; poll briefly before failing.
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail(f"grandchild pid {child_pid} still alive after silent-auth kill")
+            time.sleep(0.025)
 
     rg.remember_unavailable("antigravity", text, note)
     assert rg.provider_cooldown("antigravity") == "authentication"

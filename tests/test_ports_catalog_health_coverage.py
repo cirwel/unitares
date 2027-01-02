@@ -278,3 +278,59 @@ def test_watchdog_external_probes_are_explicit(tmp_path):
     probes.unlink()
     subprocess.run(['bash', str(ops/WATCHDOG.name)], env=env, check=True)
     assert 'configured file is unreadable' in log.read_text()
+
+
+def test_watchdog_skip_ports_opt_out_never_skips_governance(tmp_path):
+    """UNITARES_HEALTH_SKIP_PORTS skips named optional ports, never governance."""
+    import os
+    import shutil
+
+    root = tmp_path / 'fixture'
+    ops = root / 'scripts/ops'
+    dev = root / 'scripts/dev'
+    ops.mkdir(parents=True)
+    dev.mkdir(parents=True)
+    shutil.copy2(WATCHDOG, ops / WATCHDOG.name)
+    shutil.copy2(CATALOG, dev / CATALOG.name)
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    curl = bin_dir / 'curl'
+    curl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$PROBE_TRACE"\ncase "$*" in *http_code*) printf 200;; *) printf \'{"database":{"status":"connected"}}\';; esac\n')
+    curl.chmod(0o755)
+    trace = tmp_path / 'trace'
+    log = tmp_path / 'log'
+    extra = tmp_path / 'extra.tsv'
+    extra.write_text('external\thttp://configured.invalid:8768/check\t200\t10\n')
+    env = dict(
+        PATH=str(bin_dir) + ':' + os.environ['PATH'],
+        PROBE_TRACE=str(trace),
+        UNITARES_HEALTH_LOG=str(log),
+        UNITARES_PYTHON=sys.executable,
+        UNITARES_HEALTH_EXTRA_PROBES=str(extra),
+    )
+    for value in ('', '876,87680', '87 68'):
+        env['UNITARES_HEALTH_SKIP_PORTS'] = value
+        trace.write_text('')
+        subprocess.run(['bash', str(ops / WATCHDOG.name)], env=env, check=True)
+        assert ':8768/health' in trace.read_text()
+        assert not log.exists() or not log.read_text()
+
+    trace.write_text('')
+    env['UNITARES_HEALTH_SKIP_PORTS'] = '8767, 8768 , 8770'
+    subprocess.run(['bash', str(ops / WATCHDOG.name)], env=env, check=True)
+    probed = trace.read_text()
+    assert probed.count(':8767/health') == 2  # health and database pool
+    assert 'http://configured.invalid:8768/check' in probed
+    assert ':8788/health' in probed
+    assert ':8768/health' not in probed
+    assert ':8770/health' not in probed
+    lines = log.read_text().splitlines()
+    assert len(lines) == 2
+    assert all('] SKIP ' in line and 'UNITARES_HEALTH_SKIP_PORTS' in line for line in lines)
+    assert ':8768/health' in lines[0] and ':8770/health' in lines[1]
+
+    # An unrecorded exemption must not suppress monitoring.
+    trace.write_text('')
+    env['UNITARES_HEALTH_LOG'] = str(tmp_path / 'missing' / 'log')
+    subprocess.run(['bash', str(ops / WATCHDOG.name)], env=env, check=True, capture_output=True)
+    assert ':8768/health' in trace.read_text() and ':8770/health' in trace.read_text()

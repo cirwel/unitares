@@ -453,13 +453,12 @@ def test_catches_served_couplings_described_as_listed():
 def test_catches_exemption_list_with_extra_and_missing_entries():
     stale = (
         "<!-- mirrors: scripts/dev/check_fleet_identity_leak.py::NOT_IDENTITIES -->\n"
-        "- `src/evaluation/resident_validation/model.py`: a role.\n"
         "- `src/coordination_events.py`: service ids.\n"
     )
     failures = check_doc("docs/x.md", stale)
     joined = "\n".join(failures)
-    assert "missing `src/watcher_state_reader.py`" in joined
-    assert "docs/x.md:3: the copy of" in joined and "`src/coordination_events.py`" in joined
+    assert "missing `src/evaluation/resident_validation/model.py`" in joined
+    assert "docs/x.md:2: the copy of" in joined and "`src/coordination_events.py`" in joined
 
 
 def test_unresolvable_marker_fails():
@@ -474,7 +473,6 @@ def test_accepts_current_shapes():
         "\n"
         "<!-- mirrors: scripts/dev/check_fleet_identity_leak.py::NOT_IDENTITIES -->\n"
         "- `src/evaluation/resident_validation/model.py`: a role.\n"
-        "- `src/watcher_state_reader.py`: a legacy path.\n"
     )
     assert check_doc("docs/x.md", ok) == []
 

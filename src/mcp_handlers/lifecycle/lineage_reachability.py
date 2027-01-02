@@ -1,6 +1,5 @@
-"""Transitive lineage-succession reachability — a de-risk capability for the
-AGE-canonical knowledge-graph move, wired in SHADOW mode over the archival
-decision.
+"""Transitive lineage-succession reachability over canonical relational
+``core.identities``, wired in SHADOW mode by default over the archival decision.
 
 Single-hop ``_live_lineage_parent_ids`` marks a parent "superseded" when it has
 an active, recent child whose ``spawn_reason`` is a SUCCESSION. Registered
@@ -9,19 +8,13 @@ design (#779, #1485). The flat one-hop pass misses a chain ``P -> M -> C`` where
 the intermediate ``M`` has exited but a deeper descendant ``C`` is live: ``P``'s
 lineage continued, but one hop can't see past the stale ``M``.
 
-This module computes the TRANSITIVE succession-ancestor set:
+This module computes the TRANSITIVE succession-ancestor set from a single
+authoritative source:
 
-  * Authoritative source = a recursive CTE over ``core.identities``, applying the
-    SAME succession filter as the single-hop pass (``spawn_reason`` not in the
-    canonical non-succession registry). Relational truth, deterministic, no AGE
-    dependency.
-  * AGE cross-check = a single-round-trip ``SPAWNED*1..N`` Cypher walk. AGE 1.7.0
-    cannot causal-filter a variable-length path (no ``ALL()`` predicate, no
-    ``relationships()`` property access — both raise), so the walk is UNFILTERED
-    and ADVISORY: it measures whether the graph's reachability TOPOLOGY matches
-    the relational truth. That agreement is the evidence the step-1 (discovery
-    canonical-collapse) decision needs, and it is the one thing only the graph
-    can show cheaply.
+  * A recursive CTE over ``core.identities`` (``fetch_succession_ancestors``),
+    applying the same succession filter as the single-hop pass (``spawn_reason``
+    not in the canonical non-succession registry). Relational truth,
+    deterministic, with no Apache AGE dependency.
 
 Recoverable by construction: every failure path yields an EMPTY set, so a caller
 keeps its existing single-hop behavior. The module can only ever ADD succeeded
@@ -74,10 +67,9 @@ async def reachable_ancestors(
     """Transitive succession-ancestor UUIDs of the given live child agents.
 
     Returns the set of agent UUIDs that are ancestors (1..depth_limit hops) of
-    any live child via SUCCESSION lineage, per the authoritative relational CTE.
-    Runs the AGE walk alongside purely to log topology agreement. Returns an
-    EMPTY set on empty input or ANY error — the caller then keeps its single-hop
-    behavior.
+    any live child via SUCCESSION lineage, per the sole authoritative relational
+    CTE over ``core.identities``. Returns an EMPTY set on empty input or ANY
+    error — the caller then keeps its single-hop behavior.
     """
     child_ids = {c for c in live_child_ids if c}
     if not child_ids:
@@ -90,19 +82,10 @@ async def reachable_ancestors(
         return set()
 
     try:
-        causal = await _cte_ancestors(db, child_ids, depth_limit)
+        return await _cte_ancestors(db, child_ids, depth_limit)
     except Exception as e:
         logger.warning("lineage_reachability: CTE failed (%s); no expansion", type(e).__name__)
         return set()
-
-    # Advisory AGE cross-check — never drives the returned set.
-    try:
-        age = await _age_ancestors(db, child_ids, depth_limit)
-        _record_reachability_agreement(age, causal)
-    except Exception as e:
-        logger.debug("lineage_reachability: AGE cross-check unavailable (%s)", type(e).__name__)
-
-    return causal
 
 
 async def _cte_ancestors(db, child_ids: set[str], depth_limit: int) -> set[str]:
@@ -121,56 +104,14 @@ async def _cte_ancestors(db, child_ids: set[str], depth_limit: int) -> set[str]:
         )
 
 
-async def _age_ancestors(db, child_ids: set[str], depth_limit: int) -> set[str]:
-    """AGE SPAWNED*1..N walk (UNFILTERED — advisory cross-check only).
-
-    AGE 1.7.0 cannot filter a variable-length path by edge property, so this is
-    the full reachability including coincidental new_session edges. Used solely
-    to measure topology agreement against the authoritative CTE — never to drive
-    archival.
-    """
-    depth = max(1, min(int(depth_limit), _MAX_DEPTH))
-    cypher = (
-        f"MATCH (ancestor:Agent)-[:SPAWNED*1..{depth}]->(child:Agent) "
-        "WHERE child.id IN ${child_ids} AND ancestor.id <> child.id "
-        "RETURN DISTINCT {ancestor: ancestor.id}"
-    )
-    rows = await db.graph_query(cypher, {"child_ids": sorted(child_ids)})
-    out: set[str] = set()
-    for row in rows or []:
-        if isinstance(row, dict) and row.get("ancestor"):
-            out.add(row["ancestor"])
-    return out
-
-
-def _record_reachability_agreement(age: set[str], causal: set[str]) -> None:
-    """Log AGE-vs-CTE reachability agreement — evidence for the step-1 decision.
-
-    AGE (unfiltered) should be a SUPERSET of the causal CTE: the extra entries are
-    reachable only via non-succession (coincidental) edges, and any causal entry
-    AGE misses indicates a stale/missing SPAWNED edge (write-path lag).
-    """
-    if age == causal:
-        logger.info("lineage_reachability: AGE==CTE topology match (%d ancestors)", len(causal))
-        return
-    coincidental_only = age - causal
-    missing_in_age = causal - age
-    logger.info(
-        "lineage_reachability: AGE/CTE divergence — causal=%d age=%d "
-        "coincidental_only=%d missing_in_age=%d",
-        len(causal), len(age), len(coincidental_only), len(missing_in_age),
-    )
-
-
 async def measure_transitive_expansion(
     live_child_ids: Iterable[str],
     single_hop_parent_ids: Iterable[str],
     depth_limit: int = _MAX_DEPTH,
 ) -> dict:
     """SHADOW measurement: what transitive succession-reachability WOULD add to
-    the single-hop superseded set (and the AGE/CTE agreement logged inside
-    ``reachable_ancestors``). Read-only — logs a summary and returns it, never
-    mutates the archival decision.
+    the single-hop superseded set. Read-only — logs a summary and returns it,
+    never mutates the archival decision.
     """
     single_hop = {p for p in single_hop_parent_ids if p}
     ancestors = await reachable_ancestors(live_child_ids, depth_limit)

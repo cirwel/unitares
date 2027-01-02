@@ -45,19 +45,19 @@ have the agent make the call:
 |---|---|
 | A local model's view | `consult(brief="...", purpose="critique")` |
 | A strong model from another company | `consult(brief="...", purpose="critique", effort="thorough", privacy="cloud_allowed")` |
-| Two or three models at once | `consult(brief="...", purpose="critique", host_ids=["codex:host-adapter", "antigravity:host-adapter"], privacy="cloud_allowed")` |
+| A specific model on a CLI host | `consult(brief="...", host_id="claude:host-adapter", model="opus", privacy="cloud_allowed")` |
+| Two or three models at once | `consult(brief="...", purpose="critique", host_ids=["codex:host-adapter", "antigravity:host-adapter"], models={"codex:host-adapter": "gpt-6.3-astra"}, privacy="cloud_allowed")` |
 
 What to expect:
 
-- **The other model is given only what you paste,** unless you let it read a
-  project (below). Put the diff or the text in `brief` (up to 32,000 characters).
-- **Your text stays on local models unless the call says otherwise.** An outside
-  model is used only with `privacy="cloud_allowed"`.
-- **Answers stay separate.** When you ask several models, nothing merges or
-  ranks what they say.
-- **It is advice.** The server logs who was asked and a fingerprint of the text,
-  not the text. To keep an objection attached to the work until someone settles
-  it, use `request_review`.
+- **Only what you paste goes to the model,** unless you add `project_dir`
+  (below). Put the diff or text in `brief` (up to 32,000 characters).
+- **Optional wait cap.** Pass `timeout_s` (5–420s) when your MCP client has a
+  shorter per-tool timeout.
+- **Local by default.** Outside models require `privacy="cloud_allowed"`.
+- **Answers stay separate.** Nothing merges or ranks multi-model replies.
+- **It is advice.** The server logs route and keyed hashes, not text. For an
+  on-record verdict, use `request_review`.
 
 ## Turn it on
 
@@ -85,44 +85,62 @@ tell UNITARES which model to use:
 - **Homebrew install:** put the same two settings in
   `$(brew --prefix)/etc/unitares/native.env` and restart the server.
 
+To let agents choose a local model in one call, set
+`UNITARES_CONSULT_MODEL_HINTS=gemma4:latest,qwen3.8:27b` in the server
+environment using IDs from your own installation. Restart and refresh the
+client tool list. The first three distinct valid IDs appear as examples in
+the `model` description when field descriptions are enabled. Use up to 48
+ASCII letters, digits, dots, underscores, colons or hyphens per ID, starting
+with a letter or digit. Only name models you want all clients to see.
+
+By default no examples are published. Registration never queries the model
+server for hints. Examples neither select a default nor restrict model choice.
+If an example becomes stale, pick a served ID from the `MODEL_NOT_SERVED`
+response or check `list_inference_hosts`.
+
 Other servers, and which addresses count as local, are in
 [Choose a model](../manual/02-install.md#choose-a-model-optional).
 
-### Claude, Codex, Antigravity and Hermes
+### Claude, Codex, Antigravity, Hermes, Muse, Grok and OpenCode
 
 This uses the command-line tools you are already signed in to, on your existing
 plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
 family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
+Muse uses `muse`. Grok uses the standalone `grok` CLI (isolated home, tools
+denied) or optional `cursor_sdk` via `UNITARES_GROK_CLI`.
+On CLI hosts, `model` (with `host_id`) or `models` (with `host_ids`) picks a
+model within that host's family (`opencode` stays on its operator DeepSeek
+model). See [inference hosts](../operations/inference-hosts-reference.md).
 
-**With the one-command install (`uvx unitares`)** there is nothing to set up.
-If `claude`, `codex`, `agy` or `hermes` is installed and signed in on the machine,
-`consult` can ask it. `other_models = false` in the server's `settings.toml`
-(`uvx unitares status` shows where it is while the server runs) turns this off.
+**With the one-command install (`uvx unitares`)**, check `list_inference_hosts`
+and sign in to the corresponding CLI. Hermes, Muse and Grok can use MCP
+independently of consult.
+
+Set `other_models = false` in the server's `settings.toml`
+to disable consultations through these CLIs. `uvx unitares status` shows the file path while the server runs.
 
 **With a source install,** the server has to run directly on the
 same machine as the tools, which the Docker image does not contain. It also
 needs one extra service, the agent orchestrator, which starts the tools and
 collects their answers. You need [Elixir](https://elixir-lang.org/install.html).
 
-1. Make a token that the server and the service share:
+1. Make a shared token:
 
    ```bash
    mkdir -p ~/.config/unitares
    (umask 077; echo "export AGENT_ORCHESTRATOR_BEARER_TOKEN=$(openssl rand -hex 32)" > ~/.config/unitares/orchestrator.env)
    ```
 
-2. Build and start the service, from your checkout. It listens on
-   `127.0.0.1:8789` only, and refuses callers without the token:
+2. Build and start the service (listens on `127.0.0.1:8789`, bearer-gated):
 
    ```bash
    (cd elixir/agent_orchestrator && MIX_ENV=prod mix deps.get --only prod)
    UNITARES_SECRETS_ENV=~/.config/unitares/orchestrator.env ./elixir/agent_orchestrator/scripts/start.sh
    ```
 
-   It logs a warning that the idempotency database is not configured. `consult`
-   does not use it.
+   Ignore the idempotency database warning (`consult` does not use it).
 
-3. Start the UNITARES server with the same token and the feature switched on:
+3. Start UNITARES with that token:
 
    ```bash
    source ~/.config/unitares/orchestrator.env
@@ -165,8 +183,8 @@ consult(brief="...", purpose="critique", host_id="codex:host-adapter",
 - **Not under `/tmp` or `/var/tmp`.** Hosts are never given those.
 - **No git history.** Paste the diff if the question is about a change. A project
   that contains a bare repository or a separate git directory is refused.
-- **Antigravity and Hermes cannot read a project.** Asked alongside the others in
-  `host_ids`, they answer from the brief.
+- **Other thorough hosts cannot read a project.** Asked alongside
+  the others in `host_ids`, they answer from the brief.
 
 Each consultation's audit record says whether the host had the `brief` or a
 `project`, and which one. A call in which no host was started says `brief`.

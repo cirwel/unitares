@@ -383,7 +383,7 @@ def test_every_metadata_field_is_classified():
     accident.
     """
     transformed = {"lifecycle_events", "dialectic_conditions", "preferences", "active_session_key"}
-    withheld = {"api_key"}
+    withheld = {"api_key", "api_key_hash"}
     classified = (
         set(export_mod._METADATA_PLAIN_FIELDS)
         | set(export_mod._METADATA_TEXT_FIELDS)

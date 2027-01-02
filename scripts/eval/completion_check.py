@@ -31,9 +31,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -70,6 +72,84 @@ class CompletionCheckError(ValueError):
     """Raised when a fixture or contract is malformed."""
 
 
+def _valid_local_id(check_id: str) -> bool:
+    token = f"[check:{check_id}]"
+    return len(token) <= 400 and CHECK_TOKEN.fullmatch(token) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class LocalTest:
+    """Trusted local configuration, never loaded from a fixture or a check-in."""
+
+    root: Path
+    argv: tuple[str, ...]
+    files: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.files, str) or isinstance(self.argv, str):
+            raise CompletionCheckError("provide separate arguments and input paths")
+        names = tuple(Path(name).as_posix() for name in self.files)
+        object.__setattr__(self, "argv", tuple(self.argv))
+        object.__setattr__(self, "files", names)
+        if not self.argv or not names or len(set(names)) != len(names):
+            raise CompletionCheckError("expected a command and distinct test inputs")
+        for name in self.files:
+            path = Path(name)
+            if (
+                not path.parts or path.anchor or ".." in path.parts
+                or any(PureWindowsPath(part).anchor for part in path.parts)
+            ):
+                raise CompletionCheckError("expected a relative input path under the test root")
+
+    def _summary(self, check_id: str) -> str:
+        token = f"[check:{check_id}]"
+        if not _valid_local_id(check_id):
+            raise CompletionCheckError("invalid local test check ID")
+        inputs = []
+        for name in sorted(self.files):
+            path = self.root
+            for part in Path(name).parts:
+                path = path / part
+                if path.is_symlink() or path.is_junction():
+                    raise OSError("symlink in local test inputs")
+            if not path.is_file():
+                raise FileNotFoundError(name)
+            with path.open("rb") as stream:
+                inputs.append((name, hashlib.file_digest(stream, "sha256").hexdigest()))
+        payload = json.dumps([check_id, self.argv, inputs], separators=(",", ":"))
+        return f"{token} local-test-v1 {hashlib.sha256(payload.encode()).hexdigest()}"
+
+    def run(self, check_id: str) -> dict[str, Any]:
+        """Return a tool result. Reject passes if the endpoint snapshots differ."""
+        before = self._summary(check_id)
+        code = subprocess.run(self.argv, cwd=self.root, check=False).returncode
+        observed_at = datetime.now(timezone.utc).isoformat()
+        if code == 0 and before != self._summary(check_id):
+            raise CompletionCheckError("inputs changed during the test, rerun on stable files")
+        summary = before if code == 0 else f"[check:{check_id}] local test failed"
+        return {
+            "kind": "test", "tool": "local-test", "summary": summary,
+            "exit_code": code, "observed_at": observed_at,
+        }
+
+    def latest_pass(self, check_id: str, candidates: Sequence[Evidence]) -> Evidence | None:
+        """Find the newest qualifying local pass using one snapshot of the files."""
+        try:
+            expected = self._summary(check_id)
+        except OSError:
+            return None
+        for item in reversed(candidates):
+            if (
+                item.source == "tool_result:test"
+                and item.tool == "local-test"
+                and item.passed
+                and not item.is_bad
+                and item.summary == expected
+            ):
+                return item
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class Check:
     id: str
@@ -100,6 +180,7 @@ class Evidence:
     # The evidence says it passed: an exit code of 0, or is_bad false. A
     # result with no outcome is not a pass.
     passed: bool = False
+    tool: str = ""
 
 
 @dataclass(slots=True)
@@ -327,6 +408,7 @@ def collect_evidence(records: Sequence[Mapping[str, Any]], cutoff: datetime) -> 
                             at=observed,
                             is_bad=is_bad,
                             passed=passed,
+                            tool=str(result.get("tool", "")),
                             grade=grade,
                             weight=weight,
                             summary=str(result.get("summary", "")),
@@ -418,6 +500,7 @@ def _evaluate_evidence_check(
     items: list[Evidence],
     records: Sequence[Mapping[str, Any]],
     cutoff: datetime,
+    local_test: LocalTest | None = None,
 ) -> CheckResult:
     items = [item for item in items if _accepts(check, item)]
     if not items:
@@ -473,6 +556,16 @@ def _evaluate_evidence_check(
             f"evidence {best.record_id} predates change {change[1]}",
             items,
         )
+    if local_test is not None:
+        eligible = [item for item in qualifying if not change or item.order > change[0]]
+        match = local_test.latest_pass(check.id, eligible)
+        if match is None:
+            return CheckResult(
+                check, STALE,
+                "no qualifying pass confirms the current command and files, rerun the test",
+                items,
+            )
+        best = match
     return CheckResult(check, MET, f"{best.record_id} grades {best.grade} ({best.weight:.2f})", items)
 
 
@@ -660,20 +753,42 @@ def evaluate_claim(
     checks: Sequence[Check],
     records: Sequence[Mapping[str, Any]],
     claim: Mapping[str, Any],
+    *,
+    local_tests: Mapping[str, LocalTest] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate one done claim: the completion check and the plain checklist."""
+    """Evaluate a claim. Supply trusted local tests only for current recovery.
+
+    Historical replay uses the original record alone. Recovery compares inputs
+    without running the command or taking any paths from the recorded claim.
+    """
+    bindings = local_tests or {}
+    evidence_ids = {
+        check.id for check in checks
+        if check.kind == "evidence"
+        and "tool_result" in check.accepts
+        and (not check.tool_kinds or "test" in check.tool_kinds)
+        and _RANK[check.min_grade] <= _RANK[TOOL_OBSERVED]
+        and _valid_local_id(check.id)
+    }
+    for key, test in bindings.items():
+        if key not in evidence_ids or not isinstance(test, LocalTest):
+            raise CompletionCheckError(f"invalid local test binding for {key}")
     cutoff = _ts(claim["at"])
     # Records after the claim in run order do not count, even when they
     # share its timestamp.
     claim_position = next(i for i, record in enumerate(records) if record is claim)
     records = records[: claim_position + 1]
+    if bindings:
+        _check_tool_results(records)
     evidence = collect_evidence(records, cutoff)
     results: list[CheckResult] = []
     for check in checks:
         if check.kind == "review":
             results.append(_evaluate_review_check(check, records, cutoff))
         else:
-            results.append(_evaluate_evidence_check(check, evidence.get(check.id, []), records, cutoff))
+            results.append(_evaluate_evidence_check(
+                check, evidence.get(check.id, []), records, cutoff, bindings.get(check.id)
+            ))
     ticks = parse_ticks(str(claim.get("response_text", "")))
     open_required = [r for r in results if r.check.required and r.status != MET]
     recheck_items = [

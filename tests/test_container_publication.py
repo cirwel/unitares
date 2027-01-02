@@ -122,8 +122,15 @@ def test_a_published_image_without_provenance_fails_instead_of_being_attested():
 
 _DIGEST = "sha256:" + "a" * 64
 _FAKE_DOCKER = f"""#!/bin/sh
-[ "$FAKE_IMAGE" = present ] || exit 1
-echo '{{"digest":"{_DIGEST}"}}'
+case "$FAKE_IMAGE" in
+  present) echo '{{"digest":"{_DIGEST}"}}'; exit 0 ;;
+  absent) echo "ERROR: ghcr.io/cirwel/unitares:v9.9.9: manifest unknown" >&2; exit 1 ;;
+  absent_code) echo "ERROR: MANIFEST_UNKNOWN: manifest unknown to registry" >&2; exit 1 ;;
+  absent_head_404) echo "ERROR: unexpected status from HEAD request to https://ghcr.io/v2/cirwel/unitares/manifests/v9.9.9: 404 Not Found" >&2; exit 1 ;;
+  registry_error) echo "ERROR: unexpected status from HEAD request: 502 Bad Gateway" >&2; exit 1 ;;
+  auth_404) echo "ERROR: failed to fetch token from https://ghcr.io/token: 404 Not Found" >&2; exit 1 ;;
+  *) echo "unknown FAKE_IMAGE=$FAKE_IMAGE" >&2; exit 2 ;;
+esac
 """
 _FAKE_GH = """#!/bin/sh
 case "$1" in
@@ -173,6 +180,10 @@ DELETE_ADVICE = "Delete that package version in GHCR"
 
 @pytest.mark.parametrize("case, kwargs, code, says, skip", [
     ("new release", {"image": "absent"}, 0, None, "skip=false"),
+    ("new release (OCI code)", {"image": "absent_code"}, 0, None, "skip=false"),
+    ("new release (manifest HEAD 404)", {"image": "absent_head_404"}, 0, None, "skip=false"),
+    ("registry inspection outage fails closed", {"image": "registry_error"}, 1, "failing closed", None),
+    ("auth endpoint 404 fails closed", {"image": "auth_404"}, 1, "failing closed", None),
     ("attested release", {"verify": "ok"}, 0, "already published", "skip=true"),
     ("no attestation (empty list)", {"verify": "none", "api": "0"}, 1, DELETE_ADVICE, None),
     ("no attestation (404)", {"verify": "none", "api": "404"}, 1, DELETE_ADVICE, None),
@@ -195,7 +206,7 @@ def test_the_guard_names_its_remedy_only_for_the_case_it_found(
         assert skip in github_output, (case, github_output)
     else:
         assert "skip=" not in github_output, (case, github_output)
-    if kwargs.get("verify", "ok") != "ok" and kwargs.get("image") != "absent":
+    if kwargs.get("verify", "ok") != "ok" and kwargs.get("image") not in ("absent", "absent_code", "absent_head_404", "registry_error", "auth_404"):
         assert "verification failed" in out, (case, out)
 
 
@@ -292,15 +303,15 @@ def test_database_image_builds_pgvector_from_a_verified_commit():
 @pytest.mark.parametrize(
     "var_prefix, repo_url, subdir",
     [
-        ("AGE", "https://github.com/apache/age.git", "age"),
         ("PGVECTOR", "https://github.com/pgvector/pgvector.git", "vector"),
     ],
 )
 def test_glama_install_builds_extensions_from_verified_commits(var_prefix, repo_url, subdir):
     """docker/glama/install.sh verifies each cloned extension tag against a
     full 40-hex commit pin before running make, with no HEAD-moving git
-    commands in between."""
+    commands in between, and no longer builds retired Apache AGE."""
     script = (ROOT / "docker/glama/install.sh").read_text()
+    assert "apache/age" not in script
     version_pin = re.search(rf'^{var_prefix}_VERSION="([^"]+)"$', script, re.M)
     commit_pin = re.search(rf'^{var_prefix}_COMMIT="([0-9a-f]{{40}})"$', script, re.M)
     assert version_pin, f"{var_prefix}_VERSION must be defined in docker/glama/install.sh"

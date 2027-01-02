@@ -2,7 +2,7 @@
 
 The name stays registered and callable for the deprecation window: the gateway
 intent classifier and the KG stale-entry check still call the handler, and
-consult takes no model, temperature or max_tokens. These tests pin that the
+consult takes no temperature or max_tokens. These tests pin that the
 deprecation is visible on every surface that reports one, and that nothing
 was removed along with it.
 """
@@ -37,10 +37,10 @@ def test_describe_tool_carries_the_migration():
     assert block["deprecated_since"] == "2026-10-16"
     assert block["superseded_by"] == "consult"
     assert "consult(brief=..., effort='standard')" in block["migration"]
-    # The migration names the controls that retire with the tool rather than
-    # pretending consult covers them, and states the deprecation window.
-    for knob in ("model", "temperature", "max_tokens"):
+    assert "consult(model=...)" in block["migration"]
+    for knob in ("HF model selection", "temperature", "max_tokens"):
         assert knob in block["migration"]
+        assert knob in TOOL_DESCRIPTIONS["call_model"]
     assert "no earlier than 2026-12-02" in block["migration"]
 
 
@@ -57,3 +57,35 @@ def test_no_description_still_recommends_call_model():
     assert "for a raw completion use call_model" not in TOOL_DESCRIPTIONS["delegate_inference"]
     assert "Use call_model or delegate_inference" not in TOOL_DESCRIPTIONS["consult"]
     assert "call_model or delegate_inference" not in TOOL_DESCRIPTIONS["describe_inference_host"]
+
+
+def test_consult_local_examples_are_opt_in_and_only_documentation(monkeypatch):
+    from src.tool_schemas import advertised_input_schema
+
+    schema = {"properties": {"model": {"description": "Full", "brief": "Short"}}}
+
+    def model(mode):
+        return advertised_input_schema("consult", schema, field_descriptions=mode)["properties"]["model"]
+
+    monkeypatch.delenv("UNITARES_CONSULT_MODEL_HINTS", raising=False)
+    assert model("brief") == {"description": "Short"}
+    monkeypatch.setenv("UNITARES_CONSULT_MODEL_HINTS",
+                       "bad/path, a:1, a:1, bad name, b-2, c.3, fourth")
+    assert model("brief") == {"description": "Short Local examples: a:1, b-2, c.3."}
+    assert model("full") == {"description": "Full Local examples: a:1, b-2, c.3."}
+    assert model("off") == {}
+    assert advertised_input_schema("call_model", schema)["properties"]["model"] == {"description": "Full"}
+    assert "local model" in TOOL_SUMMARIES["consult"]
+
+
+def test_delegate_inference_is_deprecated_in_favour_of_consult():
+    assert "delegate_inference" in get_tool_registry()
+    assert is_tool_deprecated("delegate_inference")
+    assert get_tool_metadata("delegate_inference")["superseded_by"] == "consult"
+    block = describe_tool_deprecation_block("delegate_inference")
+    assert block is not None
+    assert block["superseded_by"] == "consult"
+    assert "consult(" in block["migration"]
+    assert "deprecated" in TOOL_SUMMARIES["delegate_inference"].lower()
+    assert "consult(" in TOOL_SUMMARIES["delegate_inference"]
+    assert "Use delegate_inference for model" not in TOOL_DESCRIPTIONS["consult"]

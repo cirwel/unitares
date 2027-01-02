@@ -78,30 +78,16 @@ if postgres_ready; then
 
     KG_COUNTS="$(
         psql "$DB_POSTGRES_URL" -Atq <<'SQL' 2>/dev/null
-LOAD 'age';
-SET search_path = ag_catalog, core, audit, public;
-WITH durable AS (
-    SELECT count(*)::bigint AS durable_count
-    FROM knowledge.discoveries
-),
-graph AS (
-    SELECT count(*)::bigint AS graph_count
-    FROM cypher('governance_graph', $$ MATCH (d:Discovery) RETURN d $$) AS (d agtype)
-)
-SELECT durable_count || '|' || graph_count
-FROM durable, graph;
+SELECT
+    (SELECT count(*)::bigint FROM knowledge.discoveries) || '|' ||
+    (SELECT count(*)::bigint FROM knowledge.discovery_edges);
 SQL
     )"
     if [ -n "$KG_COUNTS" ]; then
-        IFS='|' read -r DURABLE_COUNT GRAPH_COUNT <<<"$KG_COUNTS"
-        if [ "$DURABLE_COUNT" = "$GRAPH_COUNT" ]; then
-            echo "✓ Knowledge graph: durable and AGE counts match ($DURABLE_COUNT)"
-        else
-            echo "✗ Knowledge graph drift: durable=$DURABLE_COUNT AGE=$GRAPH_COUNT"
-            EXIT_CODE=1
-        fi
+        IFS='|' read -r DURABLE_COUNT EDGE_COUNT <<<"$KG_COUNTS"
+        echo "✓ Knowledge graph: discoveries=$DURABLE_COUNT edges=$EDGE_COUNT (PostgreSQL)"
     else
-        echo "✗ Knowledge graph: unable to compare durable and AGE counts"
+        echo "✗ Knowledge graph: unable to query knowledge.discoveries / knowledge.discovery_edges"
         EXIT_CODE=1
     fi
 else

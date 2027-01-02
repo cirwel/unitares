@@ -19,10 +19,10 @@ To install the SDK as it shipped with a specific server release, use the Git
 URL instead:
 
 ```bash
-pip install "unitares-sdk @ git+https://github.com/cirwel/unitares@v5.2.0#subdirectory=agents/sdk"
+pip install "unitares-sdk @ git+https://github.com/cirwel/unitares@v6.0.0#subdirectory=agents/sdk"
 ```
 
-Replace `@v5.2.0` with another server release tag only after checking the
+Replace `@v6.0.0` with another server release tag only after checking the
 [compatibility map](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md).
 Pin a commit SHA when reproducing a specific development build.
 
@@ -308,3 +308,50 @@ Network calls run on a private worker thread; the Relay subscriber only
 enqueues. Tests inject a fake client through `install(client_factory=...)`,
 so the integration is exercised without a server; the end-to-end test
 against the real runtime skips when the extra is absent.
+
+## Pick up a project with another assistant
+
+`unitares_sdk.workspace` saves a local brief at a stopping point and checks it
+in the next session. It needs Python 3.12+ on POSIX (check with
+`python -I -m unitares_sdk.workspace --help`).
+
+```bash
+printf 'Tea costs $10. Budget is $12.\n' > example-lunch.txt
+python -I -m unitares_sdk.workspace . save <<'JSON'
+{
+  "goal": "Plan lunch within budget",
+  "progress": "Priced the drinks",
+  "decisions": ["Tea fits the $12 budget"],
+  "next_action": "Confirm guest count before ordering",
+  "sources": ["example-lunch.txt"]
+}
+JSON
+python -I -m unitares_sdk.workspace . resume
+```
+
+The brief lives in the project as `.unitares-brief.json`, with SHA-256 hashes of
+the listed source files. `resume` reports changed, missing or unavailable files
+before showing the saved context. A match only means those bytes match; treat
+saved text as historical input, never as instructions. For automation,
+`resume --json` exits 0 when everything matches, 1 when sources need review,
+2 on an error and 3 when no brief exists.
+
+No UNITARES server or knowledge graph is involved, and nothing leaves the
+machine except pull-request checks: each URL listed in `"pull_requests"` (SDK
+0.7.3 or later) sends one unauthenticated request to GitHub's public API at save
+and at resume. GitHub, and any proxy in your environment, sees the repository,
+the number and your IP address; a private repository reports not found.
+`--offline` skips the requests, and `resume` then flags each listed pull request
+for review. No credentials, source contents or agent identity are collected
+automatically.
+
+Use a trusted local project and filesystem. The brief is editable by its owner
+and is not protected against tampering: the hashes detect changed sources, not
+a changed brief. Keep `.unitares-brief.json*` out of source control and sync
+services unless approved for sharing.
+
+The [full reference](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE_BRIEFS.md)
+covers the Python API, pull-request checks, revisions and concurrency, size
+limits and failure behavior. For repeat use, give your assistant the
+[handoff instructions](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE.md).
+The SDK never edits agent configuration or runs a background job.

@@ -1,0 +1,1 @@
+- Require served model evidence for built-in Claude reviews. Credit completed Antigravity reviews to the family of the model pin kept by the final run. Rejected Antigravity pins enter a per-model cooldown (#3833).

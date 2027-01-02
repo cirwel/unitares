@@ -262,6 +262,10 @@ function activateSection(id, updateHash = false) {
   nav.querySelectorAll("a").forEach((x) => x.classList.toggle("active", x === link));
   document.querySelectorAll("[data-pane]").forEach((p) => { p.hidden = p.dataset.pane !== id; });
   if (activeSection === "connectors" && id !== "connectors") window.Connectors?.clearCredentials();
+  if (activeSection === "activity" && id !== "activity") {
+    window.Activity?.clear();
+    delete loaded.activity;
+  }
   activeSection = id;
   lazyLoad(id);
   updateLivePill();

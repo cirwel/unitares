@@ -1,7 +1,7 @@
 """Render docs/assets/social-preview.png, the 1280x640 GitHub share card.
 
 The card is built here as one self-contained HTML page around the lockup in
-docs/assets/unitares-lockup.svg, painted by headless Google Chrome at 2x, and
+docs/assets/unitares-lockup-dark.svg, painted by headless Google Chrome at 2x, and
 downsampled by Pillow so text edges stay crisp. It carries the README's
 tagline and no counts. Maintainer tool: nothing in the install or CI path
 depends on it.
@@ -19,7 +19,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ASSETS = HERE.parents[2] / "docs" / "assets"
-LOCKUP = ASSETS / "unitares-lockup.svg"
+LOCKUP = ASSETS / "unitares-lockup-dark.svg"
 OUT = ASSETS / "social-preview.png"
 CHROME_CANDIDATES = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -29,26 +29,29 @@ CHROME_CANDIDATES = (
 
 TAGLINE = "Accountability infrastructure for long-running AI agents."
 SUBLINE = (
-    "One shared record for Claude Code, Codex, Antigravity &amp; MCP:<br>"
-    "findings, linked corrections, file claims, and cross-model review."
+    "One shared record for your AI coding agents: what each one found,<br>"
+    "what is still open, and which files are taken."
 )
 
 PAGE = """<!doctype html>
 <html><head><meta charset="utf-8">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;1,400&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:opsz,wght@6..96,400..700&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap">
 <style>
-  body {{ margin:0; background:#F5F1E8; color:#1A1612; font-family:"EB Garamond",Garamond,Georgia,serif; -webkit-font-smoothing:antialiased; }}
+  /* The public site's dark tokens (docs/public-site/page.template.html). The
+     tagline is the wordmark's face at a small optical size, so its hairlines
+     survive on a dark ground; the description is a plain sans. */
+  body {{ margin:0; background:#15110D; color:#F5F1E8; font-family:"IBM Plex Sans",Helvetica,Arial,sans-serif; -webkit-font-smoothing:antialiased; }}
   .card {{ width:1280px; height:640px; box-sizing:border-box; padding:56px 96px 48px; display:flex; flex-direction:column; justify-content:space-between; }}
-  .mono {{ font-family:"JetBrains Mono",ui-monospace,Menlo,monospace; font-size:15px; letter-spacing:.18em; text-transform:uppercase; color:#5C544A; }}
-  .rule {{ height:1px; background:#C9C0AE; flex:1; }}
+  .mono {{ font-family:"JetBrains Mono",ui-monospace,Menlo,monospace; font-size:15px; letter-spacing:.18em; text-transform:uppercase; color:#A89F90; }}
+  .rule {{ height:1px; background:#554A3C; flex:1; }}
   .row {{ display:flex; align-items:center; gap:24px; }}
-  .mid {{ display:flex; flex-direction:column; align-items:center; gap:26px; }}
-  .tag {{ font-size:42px; line-height:1.2; text-align:center; white-space:nowrap; }}
-  .sub {{ font-size:27px; line-height:1.42; text-align:center; color:#5C544A; font-style:italic; }}
+  .mid {{ display:flex; flex-direction:column; align-items:center; gap:28px; }}
+  .tag {{ font-family:"Bodoni Moda",Didot,serif; font-optical-sizing:none; font-variation-settings:"opsz" 14,"wght" 560; font-size:39px; line-height:1.2; text-align:center; white-space:nowrap; }}
+  .sub {{ font-size:23px; line-height:1.5; text-align:center; color:#A89F90; }}
   .foot {{ display:grid; grid-template-columns:1fr auto 1fr; align-items:baseline; }}
   .foot > :last-child {{ text-align:right; }}
   .foot .mono {{ letter-spacing:.08em; text-transform:none; }}
-  .foot .cmd {{ color:#7A1F1F; font-weight:500; font-size:16px; }}
+  .foot .cmd {{ color:#7FAFA2; font-weight:500; font-size:16px; }}
 </style></head>
 <body><div class="card">
   <div class="row"><div class="rule"></div><div class="mono">Self-hosted MCP server · Apache-2.0 · No API keys</div><div class="rule"></div></div>

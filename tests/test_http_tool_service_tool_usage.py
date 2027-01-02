@@ -37,7 +37,9 @@ async def test_dispatch_fallback_records_success():
 
     mock_tracker = MagicMock()
 
-    with patch("src.services.http_tool_service.get_direct_http_tool_handler",
+    with patch("src.mcp_handlers.context.get_context_resolved_agent_id",
+               return_value="a1"), \
+         patch("src.services.http_tool_service.get_direct_http_tool_handler",
                return_value=None), \
          patch("src.services.http_tool_service.execute_http_dispatch_fallback",
                new_callable=AsyncMock, return_value=[MagicMock()]), \
@@ -57,7 +59,9 @@ async def test_exception_records_failure_and_reraises():
     mock_tracker = MagicMock()
     failing = AsyncMock(side_effect=ValueError("bad input"))
 
-    with patch("src.services.http_tool_service.get_direct_http_tool_handler",
+    with patch("src.mcp_handlers.context.get_context_resolved_agent_id",
+               return_value="a1"), \
+         patch("src.services.http_tool_service.get_direct_http_tool_handler",
                return_value=failing), \
          patch("src.tool_usage_tracker.get_tool_usage_tracker", return_value=mock_tracker), \
          patch("src.background_tasks.create_tracked_task", side_effect=_consume_coro) as mock_track:

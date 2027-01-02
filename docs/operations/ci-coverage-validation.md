@@ -45,9 +45,57 @@ retain the prior 3.14 environment and image for rollback until the new process
 passes readiness. Do not copy a venv across minor versions or edit a managed
 deployment checkout.
 
+## File timings and queue tests
+
+The job names remain stable. Both interpreters move just
+`tests/test_pr_babysitter_queue.py` from the l-r shard to s-z plus agents.
+Across the seven refreshed PR heads ending with #3582 (#3758, #3761, #3750,
+#3769, #3759, #3764 and #3582), s-z finished a median six minutes before
+the last shard on its interpreter. For each interpreter subtract the final
+s-z log timestamp from the latest final shard timestamp, then take the
+median of all 14 differences. The Tests run IDs in PR order were
+`52416114353`, `52423629708`, `52428333204`, `52436398795`,
+`52441661205`, `52452476075` and `52466479281`. Finish times include runner delays.
+A local Python 3.14 run of the three queue modules measured 139 seconds
+of setup, call and teardown for that file. This is a trial placement.
+Measure the new critical path on hosted runners before claiming a saving.
+
+Each successful shard attempts to publish a separate `timings-<python>-<shard>`
+artifact for 14 days. In `shard-timing.json`, `seconds` maps file paths to
+the sum of pytest report durations, including setup and teardown.
+`session_seconds` measures the interval from plugin configuration to the
+session finish hook in single-process `shard_timing.py` runs, and the outer
+parallel shard wall-clock interval across workers when merged by
+`run_shard_parallel.py`. To rebalance again, compare per-file medians from
+complete runs on the same interpreter, sum by the actual workflow selector,
+and compare the slowest totals on both versions. Check Actions job start
+times separately for runner delays. The selector never reads downloaded
+artifacts. The gate executes the selector against the full test inventory
+and deliberately tests dropping or duplicating the moved file.
+
+### In-shard worker parallelism
+
+Each `test_shard` job runs its resolved `"${targets[@]}"` through
+`scripts/ci/run_shard_parallel.py` (`--workers auto --max-workers 4`), which
+deterministically packs the shard's test files across up to four parallel
+`pytest` subprocesses on the same runner without adding GitHub Actions jobs or
+changing the matrix legs. Each worker uses its own pytest `cache_dir`,
+`SENTINEL_LOG_FILE`, `UNITARES_TEST_AGENT_STATE_ROOT` (redirecting `data/agents`
+state files and per-test ghost-file cleanup out of the shared checkout), and
+`.coverage.w<n>` data file (leaving `TMPDIR` intact so
+Unix-socket `sun_path` bounds hold), while live PostgreSQL tests continue to
+serialize across worker processes through `tests/test_db_utils.py`'s
+`/tmp/unitares-test-db-governance_test.lock` flock. After all workers finish,
+`run_shard_parallel.py` combines the worker coverage files into the shard's
+`COVERAGE_FILE` (failing closed if any worker's coverage is missing on a passing
+run) and merges per-file timings into `shard-timing.json`. Static LPT weights in
+`scripts/ci/run_shard_parallel.py` are advisory scheduling hints seeded from
+hosted CI run `52641973889`; confirm actual hosted-runner savings from
+subsequent `Tests` runs.
+
 ## Four-shard rebalance, 2026-10-20
 
-The alphabetical boundaries are now `a-d`, `e-k`, `l-r`, and `s-z` with
+The original alphabetical boundaries were `a-d`, `e-k`, `l-r`, and `s-z` with
 nested tests and `agents/` in the last shard. All tests, four isolated
 database-backed jobs, sysmon coverage, and the combined 75% floor remain.
 
