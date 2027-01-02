@@ -862,7 +862,11 @@ jobs:
       run: |
         trap 'cd /tmp && unitares stop || true' EXIT
         uv venv --python "$(command -v python)" /tmp/clients
-        uv pip install --python /tmp/clients/bin/python -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@65d59fd2a5b18f47a6c3e5f0085da0de853aba5b"
+        # Override Resident's published PyPI minor-window pin (`<0.8.0`) with the
+        # in-tree `./agents/sdk` candidate under test so SDK minor-bump PRs run
+        # Resident against the candidate SDK before `sdk-v*` reaches PyPI.
+        printf 'unitares-sdk @ file://%s/agents/sdk\n' "$PWD" > "$RUNNER_TEMP/sdk-override.txt"
+        uv pip install --python /tmp/clients/bin/python -q --overrides "$RUNNER_TEMP/sdk-override.txt" ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@65d59fd2a5b18f47a6c3e5f0085da0de853aba5b"
         check() {
           sed -i "s/^check_in_scores = .*/check_in_scores = $1/" "$UNITARES_LOCAL_HOME/settings.toml"
           grep -qx "check_in_scores = $1" "$UNITARES_LOCAL_HOME/settings.toml"
