@@ -118,6 +118,18 @@ def test_inherited_override_cannot_contradict_visible_client():
     assert branch_prefix("cursor", "grok") == "grok"
 
 
+@pytest.mark.parametrize("shell", ["-zsh", "-bash", "-sh", "-dash", "-fish"])
+def test_login_shell_keeps_inner_writer_visible(shell):
+    from scripts.dev._ship_branch import branch_prefix, visible_client
+
+    tree = {7: (6, "bash"), 6: (5, shell), 5: (4, "muse"), 4: (1, "claude")}
+    writer = visible_client(7, tree)
+    assert writer == "muse"
+    with pytest.raises(ValueError, match="conflicts"):
+        branch_prefix(writer, "claude")
+    assert visible_client(7, {7: (6, "-unknown"), 6: (1, "claude")}) is None
+
+
 def test_only_the_closeout_caller_is_transparent():
     from scripts.dev._ship_branch import visible_client
 
@@ -178,6 +190,36 @@ def test_stage_all_ignores_canceled_staged_runtime_edit(ship_repo: Path):
     assert plan["kind"] == "other"
     assert plan["force_auto_branch"] == "0"
     assert run(["git", "diff", "--cached", "--name-only"], ship_repo).stdout == "agents/change.py\n"
+
+
+@pytest.mark.parametrize("move,expected", [(True, "runtime"), (False, "other")])
+def test_stage_all_plan_matches_actual_index_for_moves_and_readds(ship_repo: Path, move, expected):
+    run(["git", "checkout", "-q", "-b", "docs/topic"], ship_repo)
+    stage_file(ship_repo, "agents/change.py")
+    run(["git", "commit", "-qm", "track runtime path"], ship_repo)
+    if move:
+        (ship_repo / "agents/change.py").rename(ship_repo / "moved.txt")
+    else:
+        run(["git", "rm", "--cached", "agents/change.py"], ship_repo)
+    (ship_repo / "README.md").write_text("only a preview\n")
+    index = ship_repo / ".git/index"
+    before = index.read_bytes()
+    objects = set((ship_repo / ".git/objects").rglob("*"))
+    plan = ship_plan(ship_repo, "--stage-all")
+    assert index.read_bytes() == before
+    assert set((ship_repo / ".git/objects").rglob("*")) == objects
+    assert plan["kind"] == expected
+    assert plan["force_auto_branch"] == ("1" if move else "0")
+    run(["git", "add", "-A"], ship_repo)
+    assert ship_plan(ship_repo)["kind"] == expected
+
+
+def test_quoted_runtime_path_still_requires_automatic_branch(ship_repo: Path):
+    run(["git", "checkout", "-q", "-b", "docs/topic"], ship_repo)
+    run(["git", "config", "core.quotePath", "true"], ship_repo)
+    stage_file(ship_repo, "agents/café.py")
+    for options in [(), ("--stage-all",)]:
+        assert ship_plan(ship_repo, *options)["force_auto_branch"] == "1"
 
 
 def test_auto_routes_runtime_changes_to_draft_pr_branch(ship_repo: Path) -> None:

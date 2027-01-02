@@ -875,7 +875,9 @@ opens a draft PR for every change:
   PR (runtime and detached-HEAD mint fresh branches; non-runtime on a named
   branch reuses it).
 - `./scripts/dev/ship.sh --plan "..."` / `--stage-all --plan`: preview the route
-  and any new branch prefix without mutating the index. If the prefix is
+  and any new branch prefix without mutating the index. The whole-worktree
+  preview stages into a temporary index and object directory. Moving a file
+  out of a runtime directory counts as a runtime change. If the prefix is
   unresolved, set `UNITARES_SHIP_AGENT` before shipping.
 - `--direct`: docs/tests-only opt-out knowingly skipping a PR. `--auto-merge`:
   opt-in only when explicitly operator-requested.

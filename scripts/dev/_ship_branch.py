@@ -21,7 +21,8 @@ def visible_client(pid: int, processes: dict[int, tuple[int, str]], wrapper_pid:
             return name
         if str(pid) == wrapper_pid and name.lower().startswith("python"):
             wrapper_pid = ""
-        elif name not in {"bash", "sh", "zsh", "dash", "fish", "env"}:
+        # Login shells can appear in ps as "-zsh". Keep unknown launchers opaque.
+        elif name != "env" and name.removeprefix("-") not in {"bash", "sh", "zsh", "dash", "fish"}:
             break
         pid = parent
     return None

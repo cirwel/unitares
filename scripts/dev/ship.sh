@@ -84,37 +84,42 @@ RUNTIME_PATTERNS=(
 )
 
 classify_paths() {
-    local files="$1"
-    if [[ -z "$files" ]]; then
-        echo "empty"; return
-    fi
-    while IFS= read -r f; do
+    local kind=empty f pat
+    while IFS= read -r -d '' f; do
+        # Drain the pipeline even after a match so pipefail sees Git's status.
+        [[ "$kind" == runtime ]] && continue
+        kind=other
         for pat in "${RUNTIME_PATTERNS[@]}"; do
             if [[ "$f" =~ $pat ]]; then
-                echo "runtime"; return
+                kind=runtime
+                break
             fi
         done
-    done <<< "$files"
-    echo "other"
+    done
+    echo "$kind"
 }
 
 classify() {
-    local files; files=$(git diff --cached --name-only)
-    classify_paths "$files"
+    # A move out of a runtime directory still removes a runtime path.
+    git diff --cached --no-renames --name-only -z | classify_paths
 }
 
-worktree_changed_files() {
-    {
-        # A worktree edit may undo something already in the index.
-        git diff --name-only HEAD
-        git ls-files --others --exclude-standard
-    } | sort -u
-}
-
-classify_worktree() {
-    local files; files=$(worktree_changed_files)
-    classify_paths "$files"
-}
+classify_worktree() (
+    # Rehearse the actual add, including re-adds after git rm --cached.
+    # Keep both the index and any new blobs out of the real repository.
+    index=$(git rev-parse --path-format=absolute --git-path index) || exit 1
+    objects=$(git rev-parse --path-format=absolute --git-path objects) || exit 1
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/ship-preview.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$scratch"' EXIT
+    if [[ -f "$index" ]]; then
+        cp "$index" "$scratch/index" || exit 1
+    fi
+    mkdir -p "$scratch/objects/info" || exit 1
+    printf '%s\n' "$objects" > "$scratch/objects/info/alternates" || exit 1
+    export GIT_INDEX_FILE="$scratch/index" GIT_OBJECT_DIRECTORY="$scratch/objects"
+    git add -A || exit 1
+    classify
+)
 
 usage() {
     cat >&2 <<'USAGE'
