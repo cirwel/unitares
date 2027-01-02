@@ -612,3 +612,76 @@ def test_parallel_peer_boundaries_in_cmd_review(tmp_path, monkeypatch, capsys):
         respect_provider_cooldown=True, parallel_peer=True,
     ))
     assert rc_peer == 1 and ran == ["antigravity"]
+
+
+def test_sigterm_to_driver_forwards_cancellation_to_detached_reviewer_group(tmp_path):
+    """Real subprocess test: SIGTERM sent to a review driver must kill and reap its
+    start_new_session=True reviewer CLI process group (Codex #3902 P2)."""
+    import os
+    import time
+
+    pid_file = tmp_path / "reviewer.pid"
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    fake_cli = stub_bin / "claude"
+    fake_cli.write_text(
+        f"#!/bin/sh\necho $$ > {pid_file}\nsleep 60 &\nwait\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+
+    driver_script = tmp_path / "driver.py"
+    driver_script.write_text(
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        f"spec = importlib.util.spec_from_file_location('rg', {str(SCRIPT)!r})\n"
+        "rg = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['rg'] = rg\n"
+        "spec.loader.exec_module(rg)\n"
+        f"rg.run_reviewer('claude', 'prompt', Path({str(tmp_path / 'out')!r}), 60)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "out").mkdir()
+    driver_env = {**os.environ, "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+    driver = subprocess.Popen(
+        [sys.executable, str(driver_script)],
+        cwd=str(tmp_path),
+        env=driver_env,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    grandchild_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if pid_file.exists() and pid_file.read_text().strip().isdigit():
+                grandchild_pid = int(pid_file.read_text().strip())
+                break
+            assert driver.poll() is None, f"driver exited early: {driver.stderr.read()}"
+            time.sleep(0.05)
+        assert grandchild_pid is not None, "detached reviewer process did not start"
+        # Confirm detached reviewer is alive in its own session/process group.
+        os.kill(grandchild_pid, 0)
+        assert os.getpgid(grandchild_pid) == grandchild_pid
+        assert grandchild_pid != driver.pid
+
+        # Cancel the driver exactly as _run_sweep_parallel does.
+        rg._stop_child_group(driver)
+        rc = driver.wait(timeout=10)
+        assert rc != 0
+
+        # The detached reviewer process group must now be dead and reaped.
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+    finally:
+        if driver.poll() is None:
+            rg._kill_child_group(driver)
+            driver.wait(timeout=5)
+        if grandchild_pid is not None:
+            try:
+                os.killpg(grandchild_pid, 9)
+            except OSError:
+                pass
+

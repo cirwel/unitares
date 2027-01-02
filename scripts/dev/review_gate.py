@@ -4501,6 +4501,13 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         # answer to `last` itself (--output-last-message).
         out = _private_output(last) if separate else fh
         lock_fd: int | None = None
+        proc = None
+        prev_term = None
+        try:
+            prev_term = signal.signal(
+                signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
+        except (OSError, ValueError):
+            prev_term = None
         try:
             fh.flush()
             stderr_offset = log.stat().st_size if log.exists() else 0
@@ -4595,6 +4602,23 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                 proc.wait()
                 return None, f"killed at the {budget_s}s budget"
         finally:
+            if prev_term is not None:
+                try:
+                    signal.signal(signal.SIGTERM, prev_term)
+                except (OSError, ValueError):
+                    pass
+            if proc is not None:
+                poll_fn = getattr(proc, "poll", None)
+                if callable(poll_fn) and poll_fn() is None:
+                    _stop_child_group(proc)
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:  # noqa: BLE001 - best-effort reap on cancel
+                        _kill_child_group(proc)
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:  # noqa: BLE001
+                            pass
             fd, lock_fd = lock_fd, None
             _release_agy_auth_lock(fd)
             if out is not fh:
@@ -7284,7 +7308,9 @@ def _run_sweep_parallel(n: int, wt: Path, plan: list[tuple[str, str | None]],
         for _, proc in procs:
             if proc.poll() is None:
                 try:
-                    proc.wait(timeout=5)
+                    # Allow each driver time to forward SIGTERM -> SIGKILL to its
+                    # start_new_session=True reviewer CLI process group and reap it.
+                    proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     _kill_child_group(proc)
                     proc.wait()
