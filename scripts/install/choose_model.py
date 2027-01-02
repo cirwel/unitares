@@ -328,7 +328,7 @@ def print_privacy_note(base: str, env_values: dict[str, str | None]) -> bool:
     if not is_local:
         print(f"⚠ The server will treat {base} as external, not the operator's own machine.")
         print("  consult with the default privacy='local', and the dialectic reviewer, refuse an external endpoint;")
-        print("  only consult(privacy='cloud_allowed') and call_model with privacy='auto' or 'cloud' will use it.")
+        print("  only consult(privacy='cloud_allowed') will use it.")
         print(f"  Why: {reason}.")
     return is_local
 

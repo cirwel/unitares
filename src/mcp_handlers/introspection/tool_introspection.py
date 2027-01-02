@@ -600,7 +600,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 "onboard", "identity", "process_agent_update",
                 "get_governance_metrics", "list_tools", "describe_tool",
                 "agent", "knowledge", "dialectic", "health_check",
-                "search_knowledge_graph", "leave_note",
+                "leave_note",
             ]
             lite_tools.sort(key=lambda x: order.index(x["name"]) if x["name"] in order else 99)
         
@@ -1198,6 +1198,21 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                             "related_tools": [router],
                         },
                         context={"tool_name": requested_tool_name, "router": router, "action": action},
+                    )]
+                _RETIRED_TOOL_REPLACEMENTS = {
+                    "call_model": "consult",
+                }
+                replacement = _RETIRED_TOOL_REPLACEMENTS.get(tool_name)
+                if replacement:
+                    return [error_response(
+                        f"Unknown tool: {requested_tool_name}. It was retired in favor of "
+                        f"{replacement}.",
+                        error_code="TOOL_NOT_FOUND",
+                        recovery={
+                            "action": f"Call describe_tool(tool_name='{replacement}')",
+                            "related_tools": [replacement],
+                        },
+                        context={"tool_name": requested_tool_name, "replacement": replacement},
                     )]
         stability = get_tool_stability(tool_name).value
 

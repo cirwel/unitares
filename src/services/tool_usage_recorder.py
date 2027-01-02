@@ -158,7 +158,7 @@ _IDENTITY_MINTING_TOOLS = call_set("tool_usage.identity_minting", tools={"onboar
 # of those four.
 _PRESENCE_REFRESH_TOOLS = call_set(
     "tool_usage.presence_refresh",
-    tools={"knowledge", "search_knowledge_graph", "leave_note", "outcome_event", "observe"},
+    tools={"knowledge", "leave_note", "outcome_event", "observe"},
 )
 
 

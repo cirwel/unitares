@@ -1498,3 +1498,12 @@ Tool-surface hygiene and ergonomics wave:
 - **Verified-equivalent wrapper deprecations:** `get_workspace_health` (`admin(action="workspace_health")`), `get_thresholds` (`config(action="get")`), and `set_thresholds` (`config(action="set")`) are deprecated (earliest removal `2027-03-01`) while remaining callable and advertised on `/mcp/full/`. `operator_resume_agent` and `leave_note` remain undeprecated.
 
 Compatibility: fully additive and backwards-compatible for 3.x clients; nothing is removed or renamed. Input schema digests move for `dialectic` and `search_shared_memory` (plus `surface_sha256`); clients pinning schema hashes should re-pin.
+
+## 4.0.0 (2027-01-02)
+
+Prunes two duplicate public tool spellings (`search_knowledge_graph` and `call_model`), reducing the complete public catalog from 53 to 51 tools:
+
+- **`search_knowledge_graph` removed:** `search_shared_memory` (progressive) and `knowledge(action="search")` reach the exact same handler; the handler function remains as the internal router delegate.
+- **`call_model` removed:** Deprecated since 2026-10-16 in favour of `consult` (`consult(effort="standard")` and `consult(model=...)`); removed after its earliest-removal date (2026-12-02). HF model selection, `temperature`, and `max_tokens` retire with it, as recorded at deprecation time. The handler function stays importable for internal callers.
+
+Compatibility: breaking major (`4.0.0`) because both public tool names stop dispatching (`register=False`, removed from `ToolMeta`, the schema catalog, `list_tools`, `describe_tool`, and Python SDK client wrappers). Surviving tool schemas are unchanged; `surface_sha256` moves, and `list_inference_hosts` / `describe_inference_host` drop `call_model` from `accepts_host_id_from` and update `invocation.tool` from `"call_model"` to `"consult"` (still `tool_authoritative: false`). Clients calling `search_knowledge_graph` should switch to `search_shared_memory` or `knowledge(action="search")`; clients calling `call_model` should switch to `consult`.

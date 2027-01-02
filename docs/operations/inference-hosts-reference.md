@@ -60,7 +60,7 @@ jobs:
 `muse:host-adapter`, `grok:host-adapter` and `opencode:host-adapter`. The file can set a built-in's
 `enabled` and `family`, and list it in jobs. It cannot change how one runs.
 
-- `enabled: false` stops `consult`, `delegate_inference`, `call_model` and the
+- `enabled: false` stops `consult`, `delegate_inference`, and the
   orchestrated reviewer's list from using that host. Internal local callers (the
   in-process reviewer, check-in coaching, knowledge synthesis) do not read it for
   `ollama:local`; unset `UNITARES_MODEL_ID` to stop those.

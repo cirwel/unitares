@@ -177,23 +177,22 @@ TOOL_META: Tuple[ToolMeta, ...] = (
     ToolMeta("skills", category="admin", tier="common", operation="read", stability=BETA,
              related_to=('list_tools', 'describe_tool')),
     # -- Knowledge (flat)
-    ToolMeta("search_knowledge_graph", category="knowledge", tier="common", operation="read", stability=STABLE,
-             related_to=("knowledge(action='store')", "knowledge(action='details')")),
+    # search_knowledge_graph was pruned as a duplicate public spelling: the
+    # knowledge router's search action delegates to its handler and
+    # search_shared_memory is the advertised workflow name for that read.
     # Not deprecated (operator decision, 2026-08-29): a first-class low-friction write
     ToolMeta("leave_note", category="knowledge", tier="essential", operation="write", stability=BETA,
              related_to=('knowledge', "knowledge(action='store')")),
     # -- Inference
     ToolMeta("list_inference_hosts", category="inference", tier="common", operation="read", stability=BETA,
-             related_to=('describe_inference_host', 'consult', 'call_model', 'delegate_inference')),
+             related_to=('describe_inference_host', 'consult', 'delegate_inference')),
     ToolMeta("describe_inference_host", category="inference", tier="common", operation="read", stability=BETA,
              depends_on=('list_inference_hosts',),
-             related_to=('consult', 'call_model', 'delegate_inference')),
-    # Canonical advisory inference facade
+             related_to=('consult', 'delegate_inference')),
+    # Canonical advisory inference facade. call_model was pruned as its
+    # duplicate public spelling after the 2026-10-16 deprecation window.
     ToolMeta("consult", category="inference", tier="essential", operation="read", stability=BETA,
-             related_to=('call_model', 'delegate_inference', 'request_review')),
-    # Advisory inference; returns an evidence artifact
-    ToolMeta("call_model", category="inference", tier="common", operation="read", stability=BETA,
-             related_to=('consult', 'list_inference_hosts', 'describe_inference_host', 'knowledge', 'dialectic')),
+             related_to=('delegate_inference', 'request_review')),
     # Strong advisory inference; returns an evidence artifact
     ToolMeta("delegate_inference", category="inference", tier="advanced", operation="read", stability=BETA,
              depends_on=('list_inference_hosts',),
@@ -224,7 +223,7 @@ TOOL_META: Tuple[ToolMeta, ...] = (
              related_to=('knowledge',)),
     # Router: search / get / list read; store / update / note / cleanup write. STABLE: every flat predecessor was
     ToolMeta("knowledge", category="knowledge", tier="common", operation="write", stability=STABLE,
-             related_to=('search_knowledge_graph', 'leave_note')),
+             related_to=('leave_note',)),
     # -- Routers and operator tools
     # Router: list / get read; update / archive / resume / delete write. list_agents was STABLE, archive_agent BETA
     ToolMeta("agent", category="lifecycle", tier="common", operation="write", stability=BETA,
@@ -338,6 +337,7 @@ ACTION_OPERATIONS: Dict[Tuple[str, str], str] = {
     ("knowledge", "details"): "read",
     ("knowledge", "get"): "read",
     ("knowledge", "list"): "read",
+    ("knowledge", "search"): "read",
     ("knowledge", "stats"): "read",
     ("observe", "telemetry"): "read",
 }
