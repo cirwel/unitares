@@ -924,6 +924,32 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       # New caller key is refused during drain.
       assert {503, %{"error" => "intake_draining"}} =
                submit("agent-a", %{"response_text" => "brand new", "idempotency_key" => "k-new"})
+
+      # Supervised journal-only restart after runtime drain preserves drain state:
+      # fresh caller-keyed submits remain refused while already-stored duplicates still succeed.
+      old_journal = Process.whereis(CheckinIntake.journal())
+      ref = Process.monitor(old_journal)
+      Process.exit(old_journal, :kill)
+      assert_receive {:DOWN, ^ref, _, _, _}, 2_000
+
+      restarted =
+        Enum.find_value(1..200, fn _ ->
+          case Process.whereis(CheckinIntake.journal()) do
+            pid when is_pid(pid) and pid != old_journal -> pid
+            _ -> Process.sleep(10) && nil
+          end
+        end)
+
+      assert is_pid(restarted)
+      assert health()["checkin_intake"]["state"] == "draining"
+      assert health()["checkin_intake"]["draining"] == true
+
+      assert {503, %{"error" => "intake_draining"}} =
+               submit("agent-a", %{"response_text" => "after restart", "idempotency_key" => "k-after-kill"})
+
+      assert {202, retry_after_kill} = submit("agent-a", report_a)
+      assert retry_after_kill["duplicate"] == true
+      assert retry_after_kill["intake_id"] == first_a["intake_id"]
     end
 
     test "POST /v1/checkin-intake/drain returns 503 intake_unavailable if journal barrier times out",
@@ -931,19 +957,32 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       on(dir)
       Application.put_env(:lease_plane, :checkin_intake_drain_timeout_ms, 50)
       start(parent, deliver: fn _ -> {:error, :failed_connect} end)
-      :sys.suspend(CheckinIntake.journal())
+      journal = Process.whereis(CheckinIntake.journal())
+      :sys.suspend(journal)
 
       try do
+        # Even a keyed submit queued ahead of set_draining sees draining_fn once processed.
+        keyed_ahead =
+          Task.async(fn ->
+            submit("a", %{"response_text" => "queued ahead", "idempotency_key" => "k-ahead"})
+          end)
+
+        await_queued(journal, 1)
+
         capture_log(fn ->
           assert {503, %{"ok" => false, "error" => "intake_unavailable"}} =
                    call(:post, "/v1/checkin-intake/drain")
         end)
 
-        # Admission-blocking flag stays set so new unkeyed submits are still blocked.
+        # Admission-blocking flag stays set so new unkeyed submits are blocked immediately.
         assert CheckinIntake.draining?()
         assert {503, %{"error" => "intake_draining"}} = submit("a", %{"response_text" => "x"})
+
+        :sys.resume(journal)
+        assert {503, %{"error" => "intake_draining"}} = Task.await(keyed_ahead, 5_000)
+        assert health()["checkin_intake"]["journal"]["pending"] == 0
       after
-        :sys.resume(CheckinIntake.journal())
+        :sys.resume(journal)
       end
 
       # Once the journal is responsive again, repeating drain confirms the barrier.

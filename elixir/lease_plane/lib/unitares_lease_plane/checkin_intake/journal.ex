@@ -292,6 +292,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
     max_bytes = Keyword.get(opts, :max_bytes, @default_max_bytes)
     reserve_bytes = Keyword.get(opts, :reserve_bytes, @default_reserve_bytes)
+    draining_opt = Keyword.get(opts, :draining, false)
+    draining_fn = if is_function(draining_opt, 0), do: draining_opt, else: nil
+    draining = if draining_fn, do: draining_fn.() == true, else: draining_opt == true
 
     state = %{
       dir: dir,
@@ -312,7 +315,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       # Arrivals in the file that a release or resubmission has replaced.
       replaced: 0,
       integrity: :ok,
-      draining: Keyword.get(opts, :draining, false) == true,
+      draining: draining,
+      draining_fn: draining_fn,
       # False only when a gap was seen and could not be written down.
       fence_recorded: true,
       repaired: false,
@@ -1252,6 +1256,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   end
 
   defp check_not_draining(%{draining: true}), do: {:error, :draining}
+
+  defp check_not_draining(%{draining_fn: fun}) when is_function(fun, 0) do
+    if fun.() == true, do: {:error, :draining}, else: :ok
+  end
+
   defp check_not_draining(_), do: :ok
 
   defp check_integrity(%{integrity: :ok}), do: :ok

@@ -330,7 +330,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
         |> Keyword.merge(
           dir: Keyword.fetch!(opts, :dir),
           name: CheckinIntake.journal(),
-          draining: CheckinIntake.draining?()
+          draining: &CheckinIntake.draining?/0
         )
 
       forwarder_opts =
