@@ -106,12 +106,21 @@ def server_home() -> Path:
 # --- finding a running server -------------------------------------------------
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
 def _health(port: int, timeout: float = 1.0) -> dict[str, Any] | None:
     """The /health answer of a UNITARES server on this port, or None."""
+    opener = urllib.request.build_opener(_NoRedirect())
     try:
         try:
-            reply = urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout)
+            reply = opener.open(f"http://127.0.0.1:{port}/health", timeout=timeout)
         except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                exc.close()
+                return None
             reply = exc  # A starting server answers 503 with the same kind of body.
         with reply:
             body = reply.read(65536)
@@ -1001,12 +1010,24 @@ def _has_bearer_header(headers: Any) -> bool:
     return False
 
 
-def _has_auth_env_header(headers: Any) -> bool:
-    """True when an env-backed header map binds Authorization to an env var."""
-    return isinstance(headers, dict) and any(
-        str(k).strip().lower() == "authorization" and isinstance(v, str) and bool(v.strip())
-        for k, v in headers.items()
-    )
+def _auth_env_header_var(headers: Any) -> str | None:
+    """Return the env var name bound to Authorization in an env-backed header map, if any."""
+    if not isinstance(headers, dict):
+        return None
+    for k, v in headers.items():
+        if str(k).strip().lower() == "authorization" and isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
+def _env_var_populated(var_name: Any, entry_env: dict[str, Any]) -> bool:
+    if not isinstance(var_name, str) or not var_name.strip():
+        return False
+    key = var_name.strip()
+    raw_val = entry_env.get(key)
+    if isinstance(raw_val, (str, int, float)) and str(raw_val).strip():
+        return True
+    return bool(os.environ.get(key, "").strip())
 
 
 def _deep_merge_dict(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
@@ -1133,7 +1154,8 @@ def _reported_connected(status: str) -> bool:
     low = status.strip().lower()
     if _reported_state(low) in ("off", "auth", "failing"):
         return False
-    return "connected" in low or low.startswith(("✓", "✔"))
+    cleaned = low.lstrip("✓✔ ").strip()
+    return cleaned == "connected" or cleaned.startswith("connected ")
 
 
 def _format_target(target: str | list[str]) -> str | None:
@@ -1217,14 +1239,16 @@ def _servers(tool: _Tool, output: str, port: int = DEFAULT_PORT) -> list[_Regist
                 transport_kind = None
             auth_configured: bool | None = None
             if transport_kind == "http":
+                raw_env_dict = transport.get("env") if isinstance(transport.get("env"), dict) else {}
                 bearer_env = transport.get("bearer_token_env_var")
+                auth_env_var = _auth_env_header_var(transport.get("env_http_headers"))
                 helper = transport.get("http_headers_helper")
-                if (
-                    (isinstance(bearer_env, str) and bearer_env.strip())
-                    or _has_bearer_header(transport.get("http_headers"))
-                    or _has_auth_env_header(transport.get("env_http_headers"))
-                ):
+                if _has_bearer_header(transport.get("http_headers")):
                     auth_configured = True
+                elif isinstance(bearer_env, str) and bearer_env.strip():
+                    auth_configured = True if _env_var_populated(bearer_env, raw_env_dict) else None
+                elif auth_env_var is not None:
+                    auth_configured = True if _env_var_populated(auth_env_var, raw_env_dict) else None
                 elif isinstance(helper, str) and helper.strip():
                     auth_configured = None  # Helper output cannot be inspected statically.
                 else:
@@ -1330,17 +1354,14 @@ def _servers(tool: _Tool, output: str, port: int = DEFAULT_PORT) -> list[_Regist
 
 def _listing(path: str, tool: _Tool, home: Path, port: int = DEFAULT_PORT) -> list[_Registration] | None:
     """Only a readable list with no matches permits an offer. None means unknown."""
-    import tempfile
-
     try:
-        # Run from this install's directory (or a temporary directory on read-only
-        # checks when `home` does not exist) rather than loading project-local config.
-        with contextlib.ExitStack() as stack:
-            cwd = home if home.is_dir() else Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="unitares-probe-")))
-            done = subprocess.run(
-                [path, *tool.list_args], cwd=cwd, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=30,
-            )
+        # Run from this install's directory (or `/` on read-only checks when
+        # `home` does not exist) rather than loading project-local config or creating dirs.
+        cwd = home if home.is_dir() else Path("/")
+        done = subprocess.run(
+            [path, *tool.list_args], cwd=cwd, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=30,
+        )
         return _servers(tool, done.stdout, port) if done.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
         return None
@@ -1867,7 +1888,7 @@ def _welcome(
                       " their tool's `mcp list` shows how each is set.")
     if not first or not record_welcome:
         return not had_failure
-    if not waiting_for_uv:  # Otherwise the next start, after uv is installed, offers it again.
+    if not waiting_for_uv and not had_failure:  # Otherwise the next start offers setup again.
         (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
     print()
     print("Try it: in a new agent session, ask")
@@ -1901,6 +1922,12 @@ def _installed_version() -> str:
 
 _DOCTOR_SCHEMA = "unitares.doctor.v1"
 _HOOK_PYTHON = Path("/usr/bin/python3")
+_SAFE_ENTRY_NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]*")
+
+
+def _configured_server_url() -> str:
+    """Base URL of an external or remote UNITARES server for diagnostics (without /mcp)."""
+    return os.environ.get("UNITARES_SERVER_URL", "").strip()
 
 
 def _read_json_readonly(path: Path) -> Any:
@@ -1933,35 +1960,65 @@ def _extract_url_endpoint(raw: str | None) -> tuple[str, str, int] | None:
     if not raw or not isinstance(raw, str):
         return None
     try:
-        parsed = urllib.parse.urlparse(raw.strip())
+        parsed = urllib.parse.urlsplit(raw.strip())
         port = parsed.port
     except ValueError:
         return None
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         return None
-    return parsed.scheme.lower(), parsed.hostname.lower(), port or (443 if parsed.scheme == "https" else 80)
+    scheme = parsed.scheme.lower()
+    return scheme, parsed.hostname.lower(), port or (443 if scheme == "https" else 80)
+
+
+def _parse_strict_origin(raw: str) -> tuple[tuple[str, str, int] | None, str | None, str | None]:
+    """Validate a base-origin URL (no path beyond `/`, no credentials, query, or fragment)."""
+    try:
+        parsed = urllib.parse.urlsplit(raw.strip())
+        explicit_port = parsed.port
+    except ValueError:
+        return None, None, "is not a valid HTTP(S) URL"
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None, None, "is not a valid HTTP(S) URL"
+    if parsed.username is not None or parsed.password is not None:
+        return None, None, "must not contain embedded credentials"
+    if parsed.query or parsed.fragment:
+        return None, None, "must not contain a query string or fragment"
+    if parsed.path not in ("", "/"):
+        return None, None, "must be a base origin URL without a path (e.g. remove /mcp)"
+    host = parsed.hostname.lower()
+    default_port = 443 if scheme == "https" else 80
+    port = explicit_port or default_port
+    host_fmt = f"[{host}]" if ":" in host else host
+    origin = f"{scheme}://{host_fmt}" if explicit_port is None else f"{scheme}://{host_fmt}:{explicit_port}"
+    return (scheme, host, port), origin, None
 
 
 def _is_loopback_host(host: str) -> bool:
     return host.lower() in ("localhost", "127.0.0.1", "::1")
 
 
-def _is_local_stdio_launcher(entry: _Registration) -> bool:
-    """True when a stdio entry launches the local `unitares` / `uvx unitares` loopback bridge."""
-    if entry.transport != "stdio" or not entry.target:
-        return False
+def _launcher_tokens(target: str | None) -> list[str]:
+    if not target:
+        return []
     import shlex
     try:
-        tokens = shlex.split(entry.target)
+        tokens = shlex.split(target)
     except ValueError:
-        tokens = entry.target.split()
-    if not tokens:
-        return False
-    if Path(tokens[0]).name == "env":
+        tokens = target.split()
+    if tokens and Path(tokens[0]).name == "env":
         idx = 1
         while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
             idx += 1
         tokens = tokens[idx:]
+    return tokens
+
+
+def _is_local_stdio_launcher(entry: _Registration) -> bool:
+    """True when a stdio entry launches the local `unitares` / `uvx unitares` loopback bridge."""
+    if entry.transport != "stdio" or not entry.target:
+        return False
+    tokens = _launcher_tokens(entry.target)
     if not tokens:
         return False
     prog = Path(tokens[0]).name
@@ -1971,6 +2028,30 @@ def _is_local_stdio_launcher(entry: _Registration) -> bool:
         rest = [t for t in tokens[1:] if not t.startswith("-")]
         return bool(rest) and rest[0] == "unitares"
     return False
+
+
+def _redacted_target(entry: _Registration) -> str | None:
+    """Sanitize a registration target so diagnostics never disclose credentials, queries, or env values."""
+    if not entry.target:
+        return None
+    if entry.transport == "http" or entry.target.lower().startswith(("http://", "https://")):
+        try:
+            parsed = urllib.parse.urlsplit(entry.target.strip())
+            explicit_port = parsed.port
+        except ValueError:
+            return None
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        host = parsed.hostname.lower()
+        host_fmt = f"[{host}]" if ":" in host else host
+        port_part = f":{explicit_port}" if explicit_port is not None else ""
+        return f"{scheme}://{host_fmt}{port_part}{parsed.path}"
+    if _is_local_stdio_launcher(entry):
+        tokens = _launcher_tokens(entry.target)
+        return "uvx unitares" if tokens and Path(tokens[0]).name == "uvx" else "unitares"
+    tokens = _launcher_tokens(entry.target)
+    return Path(tokens[0]).name if tokens else None
 
 
 def _extract_stdio_launcher_env(entry: _Registration) -> dict[str, str] | None:
@@ -1993,26 +2074,142 @@ def _extract_stdio_launcher_env(entry: _Registration) -> dict[str, str] | None:
     return env
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+def _claude_config_entry(
+    name: str,
+    cfg: dict[str, Any],
+    port: int,
+    *,
+    require_match: bool = True,
+) -> _Registration | None:
+    raw_target = _target(cfg)
+    known, connection = _connection(raw_target, port)
+    if require_match and not (known or name.lower() == "unitares" or _is_plugin_name(name)):
         return None
+    raw_type = str(cfg.get("type") or "").lower()
+    if raw_type in ("http", "sse", "streamable_http") or (
+        isinstance(raw_target, str) and raw_target.lower().startswith(("http://", "https://"))
+    ):
+        transport_kind: str | None = "http"
+    elif raw_type == "stdio" or (isinstance(raw_target, list) and any(raw_target)):
+        transport_kind = "stdio"
+    else:
+        transport_kind = None
+    auth_configured = _has_bearer_header(cfg.get("headers")) if transport_kind == "http" else None
+    raw_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    env_items = tuple(
+        (str(k), str(v))
+        for k, v in raw_env.items()
+        if isinstance(k, str) and isinstance(v, (str, int, float))
+    )
+    enabled = cfg.get("disabled") is not True
+    launcher = known and not (isinstance(raw_target, str) and raw_target.lower().startswith(("http://", "https://")))
+    return _Registration(
+        name=name,
+        state="configured" if enabled else "off",
+        connection=connection,
+        launcher=launcher,
+        connected=False,
+        transport=transport_kind,
+        target=_format_target(raw_target),
+        auth_configured=auth_configured,
+        env=env_items,
+    )
+
+
+def _claude_config_registrations(user_home: Path, port: int) -> list[_Registration] | None:
+    """Strictly read-only Claude Code MCP inspection from config files on disk.
+
+    Never invokes `claude mcp list`, which executes live health checks that
+    spawn configured stdio MCP servers (including `uvx unitares`).
+    """
+    entries: list[_Registration] = []
+    claude_json_path = user_home / ".claude.json"
+    if claude_json_path.is_file():
+        claude_json = _read_json_readonly(claude_json_path)
+        if not isinstance(claude_json, dict):
+            return None
+        mcp_servers = claude_json.get("mcpServers")
+        if mcp_servers is not None and not isinstance(mcp_servers, dict):
+            return None
+        for name, cfg in (mcp_servers or {}).items():
+            if not isinstance(cfg, dict):
+                if str(name).lower() == "unitares" or _is_plugin_name(str(name)):
+                    return None
+                continue
+            try:
+                reg = _claude_config_entry(str(name), cfg, port)
+            except ValueError:
+                return None
+            if reg is not None:
+                entries.append(reg)
+
+    settings_path = user_home / ".claude" / "settings.json"
+    if settings_path.is_file():
+        settings = _read_json_readonly(settings_path)
+        if not isinstance(settings, dict):
+            return None
+        enabled_plugins = settings.get("enabledPlugins")
+        enabled_keys = [
+            str(k) for k, v in enabled_plugins.items()
+            if _exact_governance_plugin_id(k) and v is True
+        ] if isinstance(enabled_plugins, dict) else []
+        if enabled_keys:
+            installed_path = user_home / ".claude" / "plugins" / "installed_plugins.json"
+            installed_data = _read_json_readonly(installed_path) if installed_path.is_file() else None
+            plugins_map = installed_data.get("plugins") if isinstance(installed_data, dict) else None
+            plugin_added = False
+            if isinstance(plugins_map, dict):
+                for plugin_key in enabled_keys:
+                    record = plugins_map.get(plugin_key)
+                    candidates = record if isinstance(record, list) else ([record] if isinstance(record, dict) else [])
+                    for item in candidates:
+                        install_path = item.get("installPath") if isinstance(item, dict) else None
+                        if not isinstance(install_path, str) or not install_path.strip():
+                            continue
+                        mcp_file = Path(install_path) / ".mcp.json"
+                        mcp_data = _read_json_readonly(mcp_file) if mcp_file.is_file() else None
+                        if not isinstance(mcp_data, dict):
+                            continue
+                        raw_servers = mcp_data.get("mcpServers") if isinstance(mcp_data.get("mcpServers"), dict) else mcp_data
+                        for srv_name, cfg in raw_servers.items():
+                            if not isinstance(cfg, dict):
+                                continue
+                            full_name = f"plugin:unitares-governance:{srv_name}"
+                            try:
+                                reg = _claude_config_entry(full_name, cfg, port, require_match=False)
+                            except ValueError:
+                                continue
+                            if reg is not None:
+                                entries.append(reg)
+                                plugin_added = True
+            if not plugin_added:
+                entries.append(_Registration(
+                    name="plugin:unitares-governance:unitares",
+                    state="configured",
+                    connection="local HTTP, needs a running server",
+                    launcher=False,
+                    connected=False,
+                    transport="http",
+                    target=None,
+                    auth_configured=None,
+                ))
+    return entries
 
 
 def _inspect_lease_plane() -> dict[str, Any]:
     raw = os.environ.get("LEASE_PLANE_BASE_URL", "").strip()
     if not raw:
         return {"configured": False, "url": None, "status": "not_configured"}
-    parsed = _extract_url_endpoint(raw)
-    if parsed is None:
-        return {"configured": True, "url": raw, "status": "invalid"}
-    url = raw.rstrip("/")
+    parsed, origin, err = _parse_strict_origin(raw)
+    if parsed is None or origin is None:
+        return {"configured": True, "url": None, "status": "invalid", "error": err}
     try:
         opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(f"{url}/health", timeout=1.0) as reply:
+        with opener.open(f"{origin}/health", timeout=1.0) as reply:
             ok = 200 <= getattr(reply, "status", 200) < 300
     except (OSError, ValueError, http.client.HTTPException):
         ok = False
-    return {"configured": True, "url": url, "status": "ok" if ok else "unreachable"}
+    return {"configured": True, "url": origin, "status": "ok" if ok else "unreachable"}
 
 
 def _agy_event_has_command(entries: Any) -> bool:
@@ -2057,8 +2254,9 @@ def _inspect_client_report(
     server_mode: str,
     hook_python_ok: bool,
     mcp_bearer_required: bool | None,
+    unauthenticated_probe_ok: bool,
     active_port: int | None,
-    server_url_env: str,
+    server_url_origin: str | None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Build one client's 5-layer doctor report (registration, reachability, auth, trust, enforcement)."""
     entries: tuple[_Registration, ...] = tuple(registrations) if registrations is not None else ()
@@ -2103,7 +2301,7 @@ def _inspect_client_report(
             auth = "unknown"
     elif any(e.auth_configured is True for e in enabled_ours):
         auth = "configured"
-    elif mcp_bearer_required is False and enabled_ours:
+    elif mcp_bearer_required is False and unauthenticated_probe_ok and enabled_ours:
         auth = "not_required"
     else:
         auth = "unknown"
@@ -2162,6 +2360,7 @@ def _inspect_client_report(
         # lease interception proof), so advertise it honestly as advisory.
         enforcement = "advisory" if enabled_ours else "none"
 
+    safe_focus = focus_name if _SAFE_ENTRY_NAME.fullmatch(focus_name) else ""
     if registration == "duplicate":
         names = ", ".join(e.name for e in enabled_ours)
         issues.append(f"{tool.name}: duplicate UNITARES entries ({names})")
@@ -2169,14 +2368,14 @@ def _inspect_client_report(
         plugin_verified = any(e.connected and e.state == "configured" for e in plugin_entries)
         if plugin_entries and not plugin_verified:
             issues.append(f"{tool.name}: keep the working manual entry until the plugin entry is verified reachable")
-        if tool.program in ("claude", "codex"):
-            actions.append(f"{tool.program} mcp get {focus_name}")
+        if tool.program in ("claude", "codex") and safe_focus:
+            actions.append(f"{tool.program} mcp get {safe_focus}")
         actions.append("uvx unitares connect")
     elif registration == "disabled":
         issues.append(f"{tool.name}: UNITARES entry {focus_name!r} is disabled")
         hint = _TURN_ON.get(tool.program)
-        if hint:
-            key = json.dumps(focus_name) if tool.program == "codex" and not re.fullmatch(r"[\w-]+", focus_name) else focus_name
+        if hint and safe_focus:
+            key = json.dumps(safe_focus) if tool.program == "codex" and not re.fullmatch(r"[\w-]+", safe_focus) else safe_focus
             actions.append(hint.format(name=key))
     elif registration == "unknown":
         issues.append(f"{tool.name}: could not inspect MCP registrations")
@@ -2184,31 +2383,40 @@ def _inspect_client_report(
     if reachability == "failing":
         failing_name = next((e.name for e in enabled_ours if e.state == "failing"), focus_name)
         issues.append(f"{tool.name}: UNITARES entry {failing_name!r} failed its last connection check")
-        actions.append(f"{tool.program} mcp get {failing_name}")
+        if _SAFE_ENTRY_NAME.fullmatch(failing_name):
+            actions.append(f"{tool.program} mcp get {failing_name}")
     if auth == "missing":
         issues.append(f"{tool.name}: server requires authentication that the client entry does not carry")
+    elif mcp_bearer_required is True and enabled_ours and auth == "unknown":
+        issues.append(f"{tool.name}: server requires MCP bearer auth, which could not be verified from client config")
     if hooks_installed and not hook_python_ok:
         issues.append(f"{tool.name}: plugin hooks require {_HOOK_PYTHON} on the reset PATH")
 
-    expected_ep = _extract_url_endpoint(server_url_env) if server_url_env else (
+    expected_ep = _extract_url_endpoint(server_url_origin) if server_url_origin else (
         ("http", "127.0.0.1", active_port) if active_port is not None else None
     )
     if expected_ep is not None:
         exp_scheme, exp_host, exp_port = expected_ep
         exp_loopback = _is_loopback_host(exp_host)
         for entry in enabled_ours:
+            safe_target = _redacted_target(entry)
             ep = _extract_url_endpoint(entry.target)
             if ep is None:
                 stdio_env = _extract_stdio_launcher_env(entry)
                 if stdio_env is not None:
                     if not exp_loopback:
                         issues.append(
-                            f"{tool.name}: entry {entry.name!r} runs the local stdio launcher ({entry.target}), "
+                            f"{tool.name}: entry {entry.name!r} runs the local stdio launcher ({safe_target or 'stdio'}), "
                             f"which connects only to loopback, not remote UNITARES_SERVER_URL ({exp_host})"
                         )
                     else:
-                        env_exposed = tool.program in ("codex", "opencode")
-                        default_home = (user_home / ".local" / "share").resolve() / "unitares" / "server"
+                        env_exposed = tool.program in ("claude", "codex", "opencode")
+                        env_xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+                        default_home = (
+                            Path(env_xdg).expanduser().resolve() / "unitares" / "server"
+                            if env_xdg
+                            else (user_home / ".local" / "share").resolve() / "unitares" / "server"
+                        )
                         home_raw = stdio_env.get("UNITARES_LOCAL_HOME", "").strip()
                         xdg_raw = stdio_env.get("XDG_DATA_HOME", "").strip()
                         if home_raw:
@@ -2249,14 +2457,14 @@ def _inspect_client_report(
             c_scheme, c_host, c_port = ep
             c_loopback = _is_loopback_host(c_host)
             if exp_loopback and c_loopback:
-                if c_port != exp_port or (server_url_env and c_scheme != exp_scheme):
+                if c_port != exp_port or (server_url_origin and c_scheme != exp_scheme):
                     issues.append(
                         f"{tool.name}: entry {entry.name!r} targets {c_scheme}://{c_host}:{c_port}, "
                         f"but expected UNITARES endpoint is {exp_scheme}://localhost:{exp_port}"
                     )
             elif not exp_loopback and c_loopback:
                 issues.append(
-                    f"{tool.name}: entry {entry.name!r} targets loopback ({entry.target}), "
+                    f"{tool.name}: entry {entry.name!r} targets loopback ({safe_target or f'{c_scheme}://{c_host}:{c_port}'}), "
                     f"but UNITARES_SERVER_URL points to remote host {exp_host}"
                 )
             elif exp_loopback and not c_loopback:
@@ -2287,7 +2495,7 @@ def _inspect_client_report(
                 "enabled": e.state != "off",
                 "failed": e.state == "failing",
                 "transport": e.transport,
-                "target": e.target,
+                "target": _redacted_target(e),
             }
             for e in entries
         ],
@@ -2388,31 +2596,32 @@ def doctor(
     from concurrent.futures import ThreadPoolExecutor
 
     resolved_user_home = user_home or Path.home()
-    server_url_env = os.environ.get("UNITARES_SERVER_URL", "").strip()
+    server_url_env = _configured_server_url()
     issues: list[str] = []
     next_actions: list[str] = []
     profile_issues: list[str] = []
     is_remote_target = False
+    server_url_origin: str | None = None
 
     if server_url_env:
-        srv_ep = _extract_url_endpoint(server_url_env)
-        if srv_ep is None:
+        srv_ep, origin, url_err = _parse_strict_origin(server_url_env)
+        if srv_ep is None or origin is None:
             port: int | None = None
             health: dict[str, Any] | None = None
             running = False
             mode = "invalid"
-            server_url: str | None = server_url_env
+            server_url: str | None = None
             dashboard_url: str | None = None
-            profile_issues.append(f"UNITARES_SERVER_URL ({server_url_env!r}) is not a valid HTTP(S) URL")
+            profile_issues.append(f"UNITARES_SERVER_URL {url_err or 'is not a valid HTTP(S) URL'}")
         else:
             _, srv_host, srv_port = srv_ep
-            base_url = server_url_env.rstrip("/")
+            server_url_origin = origin
             is_remote_target = not _is_loopback_host(srv_host)
-            health = _health_at_url(base_url)
+            health = _health_at_url(origin)
             running = health is not None
             port = srv_port
-            server_url = base_url
-            dashboard_url = f"{base_url}/dashboard"
+            server_url = origin
+            dashboard_url = f"{origin}/dashboard"
             if is_remote_target:
                 mode = "remote" if running else "stopped"
             else:
@@ -2421,7 +2630,7 @@ def doctor(
                 mode = "stopped" if not running else ("local" if own == srv_port else "external")
                 if local_port is not None and local_port != srv_port:
                     profile_issues.append(
-                        f"UNITARES_SERVER_URL ({server_url_env}) points to port {srv_port}, "
+                        f"UNITARES_SERVER_URL ({origin}) points to port {srv_port}, "
                         f"but local server is on port {local_port}"
                     )
     else:
@@ -2457,7 +2666,7 @@ def doctor(
 
     if mode != "invalid":
         if not running:
-            if server_url_env:
+            if server_url_origin:
                 issues.append(f"configured UNITARES_SERVER_URL ({server_url}) is unreachable")
             else:
                 issues.append("UNITARES server is not running")
@@ -2468,11 +2677,14 @@ def doctor(
         issues.append(settings_error)
 
     lease_plane = _inspect_lease_plane()
-    if lease_plane["status"] in ("unreachable", "invalid"):
-        issues.append(f"LEASE_PLANE_BASE_URL ({lease_plane['url']}) is {lease_plane['status']}")
+    if lease_plane["status"] == "invalid":
+        lp_err = lease_plane.get("error") or "is invalid"
+        issues.append(f"LEASE_PLANE_BASE_URL {lp_err}")
+    elif lease_plane["status"] == "unreachable":
+        issues.append(f"LEASE_PLANE_BASE_URL ({lease_plane['url']}) is unreachable")
 
-    if is_remote_target and server_url_env:
-        srv_ep = _extract_url_endpoint(server_url_env)
+    if is_remote_target and server_url_origin:
+        srv_ep = _extract_url_endpoint(server_url_origin)
         assert srv_ep is not None
         lp_ep = _extract_url_endpoint(lease_plane["url"])
         if not lease_plane["configured"] or (lp_ep is not None and _is_loopback_host(lp_ep[1])):
@@ -2483,7 +2695,6 @@ def doctor(
     issues.extend(profile_issues)
 
     entry = _agent_entry()
-    env = _entry_environment(home)
     hook_python_ok = _HOOK_PYTHON.is_file() and os.access(_HOOK_PYTHON, os.X_OK)
     prerequisites = {
         "launcher": {"available": entry is not None, "command": entry},
@@ -2502,13 +2713,21 @@ def doctor(
         else:
             probe = {"status": "failed", "endpoint": endpoint, "error": problem}
             issues.append(f"MCP initialize probe `POST {endpoint}` failed: {problem}")
+    unauthenticated_probe_ok = probe["status"] == "ok" and not _authorization()
 
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
     clients: list[dict[str, Any]] = []
     if found:
         probe_port = port if port is not None else (_wanted_port() or DEFAULT_PORT)
+
+        def _inspect_tool_readonly(item: tuple[_Tool, str]) -> list[_Registration] | None:
+            tool, cli_path = item
+            if tool.program == "claude":
+                return _claude_config_registrations(resolved_user_home, probe_port)
+            return _listing(cli_path, tool, home, probe_port)
+
         with ThreadPoolExecutor(len(found)) as pool:
-            listings = list(pool.map(lambda item: _listing(item[1], item[0], home, probe_port), found))
+            listings = list(pool.map(_inspect_tool_readonly, found))
         for (tool, path), registrations in zip(found, listings):
             client_report, client_actions = _inspect_client_report(
                 tool,
@@ -2519,8 +2738,9 @@ def doctor(
                 server_mode=mode,
                 hook_python_ok=hook_python_ok,
                 mcp_bearer_required=mcp_bearer_required,
+                unauthenticated_probe_ok=unauthenticated_probe_ok,
                 active_port=port if running else None,
-                server_url_env=server_url_env,
+                server_url_origin=server_url_origin,
             )
             clients.append(client_report)
             issues.extend(client_report["issues"])
@@ -2671,8 +2891,8 @@ def cli_main(argv: list[str] | None = None) -> int:
         port = ensure_running(announce=True) if interactive else ensure_running()
         if interactive:
             code = _show_status(server_home())
-            if code == 0:
-                _welcome(server_home(), port)
+            if code == 0 and _welcome(server_home(), port) is False:
+                code = 1
             return code
         import anyio
 
