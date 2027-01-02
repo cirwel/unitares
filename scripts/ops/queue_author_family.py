@@ -44,10 +44,11 @@ def _gate():
 
 def _model_family(model: str) -> str | None:
     text = (model or "").strip()
-    try:
-        family = _gate()._author_model_family(text)
-    except Exception:
-        family = None
+    if not text:
+        return None
+    # Let gate load/classify failures propagate. The babysitter treats a
+    # non-zero helper exit as "helper failed" and runs the previous jq rule.
+    family = _gate()._author_model_family(text)
     if family:
         return family
     if _O_SERIES.match(text):

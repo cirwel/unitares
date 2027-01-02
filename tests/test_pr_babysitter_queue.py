@@ -3946,6 +3946,44 @@ def test_observation_classifies_counted_author_families(
     assert obs[0]["head_ref"] == "grok/family-fix"
 
 
+def test_observation_falls_back_when_author_family_helper_fails(tmp_path: Path) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real_python = shutil.which("python3")
+    assert real_python is not None
+    wrapper = bindir / "python3"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        "for arg in \"$@\"; do\n"
+        "  case \"$arg\" in\n"
+        "    *queue_author_family.py) exit 1 ;;\n"
+        "  esac\n"
+        "done\n"
+        f'exec "{real_python}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    obs_file = tmp_path / "obs.jsonl"
+    pr = dict(
+        _pr(
+            1,
+            draft=True,
+            labels=("agent/gpt",),
+            body="Model: grok-4.7\n",
+        ),
+        updatedAt=_iso(48 * 60),
+    )
+    del pr["statusCheckRollup"]
+    _run(
+        tmp_path,
+        [pr],
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PATH=f"{bindir}{os.pathsep}{tmp_path / 'gh'}{os.pathsep}{os.environ['PATH']}",
+    )
+    _tick, obs = _read_obs(obs_file)
+    # Helper success would record xai. The previous jq rule maps agent/gpt to openai.
+    assert obs[0]["author_family"] == "openai"
+
+
 def test_unqueued_attention_clears_retargeted_and_operator_prs(tmp_path: Path) -> None:
     obs_file = tmp_path / "obs.jsonl"
     pulls = [
