@@ -183,12 +183,14 @@ _ROUTING_PRECEDENCE_NOTE = (
 
 
 def _recommended_tool(host: Dict[str, Any] | None) -> str | None:
-    """The tool that will actually accept THIS host's ``host_id``.
+    """The non-deprecated tool that will actually accept THIS host's ``host_id``.
 
     Derived from the host's own ``accepts_host_id_from`` rather than maintained
     beside it, so the recommendation cannot drift from the reachability rule it
-    claims to summarize. The host's declared order decides, which keeps the
-    answer deterministic without a second precedence table to keep in sync.
+    claims to summarize. Prefers the first non-deprecated tool (``consult``) so
+    discovery does not steer callers at deprecated raw lanes (``call_model`` or
+    ``delegate_inference``), falling back to the first accepted tool if all are
+    deprecated.
 
     Returns None when the caller named no host (the list read) or when nothing
     the host accepts is a tool that takes a host_id — never a guess.
@@ -198,10 +200,15 @@ def _recommended_tool(host: Dict[str, Any] | None) -> str | None:
     accepted = host.get("accepts_host_id_from")
     if not isinstance(accepted, (list, tuple)):
         return None
-    for tool in accepted:
-        if str(tool) in _HOST_ID_ACCEPTING_TOOLS:
-            return str(tool)
-    return None
+    from ..decorators import is_tool_deprecated
+
+    valid = [str(tool) for tool in accepted if str(tool) in _HOST_ID_ACCEPTING_TOOLS]
+    if not valid:
+        return None
+    for tool in valid:
+        if not is_tool_deprecated(tool):
+            return tool
+    return valid[0]
 
 
 def _invocation_gate(host: Dict[str, Any] | None = None) -> Dict[str, Any]:

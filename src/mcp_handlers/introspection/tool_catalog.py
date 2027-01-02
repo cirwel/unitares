@@ -69,6 +69,20 @@ DEPRECATION_REGISTRY: Dict[str, Dict[str, str]] = {
             "and max_tokens retire with it. Report dependencies with leave_note(...)."
         ),
     },
+    # delegate_inference (2027-01-01, operator direction): deprecated because
+    # it is a second public name for the thorough CLI lane consult already owns,
+    # now that consult accepts per-call model/models and optional timeout_s.
+    # Stays registered and callable for existing SDK callers and 100k prompts.
+    "delegate_inference": {
+        "deprecated_since": "2027-01-01",
+        "superseded_by": "consult",
+        "migration": (
+            "Use consult(brief=..., host_id=..., privacy='cloud_allowed') for a CLI "
+            "host, with model=... for one host, host_ids=[...] + models={...} for "
+            "parallel calls, and optional timeout_s (5-420s). delegate_inference "
+            "stays callable for legacy SDK callers."
+        ),
+    },
 }
 
 

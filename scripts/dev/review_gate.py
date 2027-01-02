@@ -811,6 +811,9 @@ class Record:
 
     requested_model: str = ""  # incomplete Antigravity route only, never review evidence
 
+    # Keep native comment boundaries before the display text adds path and line.
+    inline_bodies: tuple[str, ...] = ()
+
     def retry_model(self) -> str:
         return self.requested_model or self.model
 
@@ -990,6 +993,48 @@ def comment_record(comment: dict) -> Record | None:
     return rec
 
 
+# Only exempt the full scale and negative observations about line prefixes (#3884).
+# Backticks alone prove nothing: "escalated to `[P1]`" still requires full review.
+_LABEL_EXAMPLE = re.compile(
+    r"`\[P0\]/\[P1\]/\[P2\]/\[P3\]`|"
+    r"\b[Nn]o (?:example |prompt )?line (?:starts|begins) with (?:a )?"
+    r"`\[P[01]\]` (?:label|badge)\b")
+_QUOTED_TITLE = re.compile(r"^(?: {4}| {0,3}\t|[ \t#*\-]*>)")
+_NESTED_FENCE = re.compile(r"^(?:[ \t>*+\-]|\d+[.)])*(?:`{3,}|~{3,})")
+
+
+def _minor_titles(body: str, declared: int) -> bool:
+    """Require one unambiguous minor title per finding, independent of prose."""
+    count = 0
+    fence = ""
+    for line in body.splitlines():
+        run = _FENCE.match(line)
+        if run:
+            marker, rest = run.groups()
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not rest.strip():
+                fence = ""
+        elif _NESTED_FENCE.match(line):
+            return False  # Indentation or a list makes code boundaries ambiguous.
+        if FINDING_TITLE_RE.match(line):
+            if fence or _QUOTED_TITLE.match(line) or SEVERE_BADGE_RE.search(line):
+                return False
+            count += 1
+        elif SEVERE_BADGE_RE.search(_LABEL_EXAMPLE.sub("", line)):
+            return False  # A possible escalation or unsupported title format.
+    return count == declared and count > 0
+
+
+def _minor_source(source: Record, body: str, native: bool) -> bool:
+    if not native:
+        return _minor_titles(body, source.findings)
+    # One inline comment cannot supply the missing severity of a sibling.
+    return (0 < source.findings == len(source.inline_bodies)
+            and all(FINDING_TITLE_RE.match(text.lstrip()) and _minor_titles(text, 1)
+                    for text in source.inline_bodies))
+
+
 def followup_sources(rec: Record, comments: list[dict], native: list[Record] = ()) -> list[Record]:
     """Full reviews extended by a bounded, independently reviewed follow-up.
 
@@ -1012,15 +1057,13 @@ def followup_sources(rec: Record, comments: list[dict], native: list[Record] = (
         if (source and source.scope == "fix" and source.verdict == "FINDINGS"
                 and not source.disposed and source.head != rec.from_head
                 and (source.from_head == rec.from_head or _is_ancestor(rec.from_head, source.head))
-                and (source.findings < 1 or len(SEVERITY_LABEL_RE.findall(body)) < source.findings
-                     or SEVERE_BADGE_RE.search(body))):
+                and not _minor_source(source, body, actual_native)):
             return []
         full = source and (source.full() or (actual_native and source.reviewer == "codex-native"
                                             and source.scope == "full" and source.head))
         if (full and source.head != rec.from_head and source.verdict == "FINDINGS" and not source.disposed
                 and _is_ancestor(rec.from_head, source.head)
-                and (source.findings < 1 or len(SEVERITY_LABEL_RE.findall(body)) < source.findings
-                     or SEVERE_BADGE_RE.search(body))):
+                and not _minor_source(source, body, actual_native)):
             return []
         anchor = full and source.head == rec.from_head and source.key == rec.from_key
         # Another family may have fully reviewed a later revision within the
@@ -1035,8 +1078,7 @@ def followup_sources(rec: Record, comments: list[dict], native: list[Record] = (
             anchored |= bool(anchor)
             source.text = body
             if source.verdict == "FINDINGS" and not source.disposed:
-                labels = SEVERITY_LABEL_RE.findall(body)
-                if source.findings < 1 or len(labels) < source.findings or SEVERE_BADGE_RE.search(body):
+                if not _minor_source(source, body, actual_native):
                     return []
                 eligible.append(source)
             elif source.verdict == "CLEAN":
@@ -1837,7 +1879,8 @@ def native_records(comments: list[dict], reviews: list[dict], inline: list[dict]
                             for i, c in enumerate(findings, 1)) or review.get("body", "")
         result.records.append(Record(key, "CLEAN" if clean else "FINDINGS",
                                      0 if clean else max(1, len(findings)), False,
-                                     "codex-native", review.get("html_url", ""), text, when))
+                                     "codex-native", review.get("html_url", ""), text, when,
+                                     inline_bodies=tuple(c.get("body") or "" for c in findings)))
     for rec in result.records:
         rec.scope = "full"
         rec.head = head  # actual native reviewed head; base remains unknown
@@ -3048,11 +3091,11 @@ def key_review_coverage(
 
 
 _UNKNOWN_AUTHORS_GUIDANCE = (
-    "no classified Model signature or claude/codex/gemini branch prefix, "
+    "no classified Model signature or codex/claude/gemini branch prefix, "
     "or commit provenance could not be read; "
-    "if written by Anthropic, OpenAI, or Google, record its Model in the PR "
-    "provenance signature; unattributable authorship cannot pass this check or a "
-    "waiver"
+    "record its Model in the PR provenance signature; "
+    "grok/ and other unlisted prefixes name no author family; "
+    "unattributable authorship cannot pass this check or a waiver"
 )
 
 

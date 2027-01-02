@@ -1535,6 +1535,62 @@ def test_a_pending_review_holds_the_order(tmp_path: Path) -> None:
     assert "review=PENDING" in out
 
 
+@pytest.mark.parametrize("checks", [[], [_check("review", "", status="QUEUED")]])
+def test_required_wait_yields_then_recovers_in_order(tmp_path: Path, checks: list[dict]) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    waiting = [_pr(1, review=None, checks=checks), _pr(2)]
+    for _ in range(5):
+        assert _run(tmp_path, waiting, timelines=timelines)[0] == []
+    obs = tmp_path / "obs.jsonl"
+    for _ in range(2):
+        calls, out = _run(tmp_path, waiting, timelines=timelines, PR_QUEUE_OBSERVATIONS_FILE=str(obs))
+        assert any(json.loads(line).get("reason_key") == "required-wait" for line in obs.read_text().splitlines())
+        assert calls == [_arm(2)]
+        assert "trying next PR" in out
+    assert _run(tmp_path, [_pr(1), _pr(2)], timelines=timelines)[0] == [_arm(1)]
+    assert _run(tmp_path, waiting, timelines=timelines)[0] == []
+
+
+@pytest.mark.parametrize("renew", ["head", "label", "retry", "parked"])
+def test_required_wait_is_scoped_to_approval_and_head(tmp_path: Path, renew: str) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    compares = {"aaa": CHANGE_A, "bbb": CHANGE_A_REBASED}
+    waiting = [_pr(1, head="aaa", review=None), _pr(2)]
+    journal = tmp_path / "state" / "approvals.unreadable"
+    journal.parent.mkdir()
+    journal.write_text(f"required-wait-1 aaa:{timelines[1][-1]['created_at']}\n" * 5)
+    if renew in ("retry", "parked"):
+        state = "FAILURE" if renew == "retry" else "ACTION_REQUIRED"
+        _run(tmp_path, [_pr(1, head="aaa", review=state)], timelines=timelines, compares=compares)
+    else:
+        if renew == "label":
+            timelines[1] = _timeline(10)
+        else:
+            waiting[0] = _pr(1, head="bbb", review=None)
+        calls, out = _run(tmp_path, waiting, timelines=timelines, compares=compares)
+        assert calls == [] and "#1 waiting on review=MISSING" in out
+    waiting[0] = _pr(1, head="aaa", review=None)
+    calls, out = _run(tmp_path, waiting, timelines=timelines, compares=compares)
+    assert calls == [] and "#1 waiting on review=MISSING" in out
+
+
+def test_behind_failure_does_not_reset_an_unrelated_required_wait(tmp_path: Path) -> None:
+    timelines = {1: _timeline(12), 2: _timeline(8)}
+    journal = tmp_path / "state" / "approvals.unreadable"
+    journal.parent.mkdir()
+    journal.write_text(f"required-wait-1 sha1:{timelines[1][-1]['created_at']}\n" * 5)
+    behind = _pr(1, state="BEHIND", review=None, checks=[_check("test", "FAILURE")])
+    calls, out = _run(tmp_path, [behind, _pr(2)], timelines=timelines)
+    assert "review=MISSING after 6 observations" in out
+    assert calls == [_arm(2)]
+
+
+def test_required_wait_holds_on_journal_error(tmp_path: Path) -> None:
+    (tmp_path / "state" / "approvals.unreadable").mkdir(parents=True)
+    calls, out = _run(tmp_path, [_pr(1, review=None), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)})
+    assert calls == [] and "could not record" in out
+
+
 def test_review_is_advisory_by_default(tmp_path: Path) -> None:
     # Empty PR_QUEUE_REQUIRED_CHECKS (the script's default): an unreviewed
     # (NEUTRAL) PR is still armed.
@@ -3861,6 +3917,71 @@ def test_unqueued_attention_replaces_old_blockers_without_adopting(tmp_path: Pat
         assert row["category"] == "needs_owner" and row["stage"] == "unqueued"
         assert row["adoptable_candidate"] is False
         assert row["last_substantive_activity_at"] is None
+
+
+@pytest.mark.parametrize(
+    "body,labels,family",
+    [
+        ("Model: grok-4.7\nUNITARES agent: 11111111-2222-4333-8444-555555555555\n", (), "xai"),
+        ("Model: x-ai/grok-4.7\n", (), "xai"),
+        ("Model: glm-5.3\n", (), "zhipu"),
+        ("Model: deepseek-v3\n", (), "deepseek"),
+        ("Model: muse-spark-1.3\n", (), "meta"),
+        ("Model: unavailable\n", ("agent/grok",), "xai"),
+        ("Model: o3-mini\n", (), "openai"),
+        ("", ("not agent/claude",), "unclassified"),
+        ("", (), "unclassified"),
+    ],
+)
+def test_observation_classifies_counted_author_families(
+    tmp_path: Path, body: str, labels: tuple[str, ...], family: str
+) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pr = dict(_pr(1, draft=True, labels=labels, body=body), updatedAt=_iso(48 * 60))
+    pr["headRefName"] = "grok/family-fix"
+    del pr["statusCheckRollup"]
+    _run(tmp_path, [pr], PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    _tick, obs = _read_obs(obs_file)
+    assert obs[0]["author_family"] == family
+    assert obs[0]["head_ref"] == "grok/family-fix"
+
+
+def test_observation_falls_back_when_author_family_helper_fails(tmp_path: Path) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real_python = shutil.which("python3")
+    assert real_python is not None
+    wrapper = bindir / "python3"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        "for arg in \"$@\"; do\n"
+        "  case \"$arg\" in\n"
+        "    *queue_author_family.py) exit 1 ;;\n"
+        "  esac\n"
+        "done\n"
+        f'exec "{real_python}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    obs_file = tmp_path / "obs.jsonl"
+    pr = dict(
+        _pr(
+            1,
+            draft=True,
+            labels=("agent/gpt",),
+            body="Model: grok-4.7\n",
+        ),
+        updatedAt=_iso(48 * 60),
+    )
+    del pr["statusCheckRollup"]
+    _run(
+        tmp_path,
+        [pr],
+        PR_QUEUE_OBSERVATIONS_FILE=str(obs_file),
+        PATH=f"{bindir}{os.pathsep}{tmp_path / 'gh'}{os.pathsep}{os.environ['PATH']}",
+    )
+    _tick, obs = _read_obs(obs_file)
+    # Helper success would record xai. The previous jq rule maps agent/gpt to openai.
+    assert obs[0]["author_family"] == "openai"
 
 
 def test_unqueued_attention_clears_retargeted_and_operator_prs(tmp_path: Path) -> None:

@@ -644,7 +644,17 @@ async def run_delegated_inference(
     )
 
 
-@mcp_tool("delegate_inference", timeout=480.0)
+# Deprecated 2027-01-01 in favour of consult(host_id=..., privacy='cloud_allowed'),
+# which now supports per-call model selection (model=... for a pinned CLI host,
+# models={...} for host_ids) and optional timeout_s (5-420s) on the same
+# run_delegated_inference lane. Kept callable for legacy SDK callers and 100k
+# raw prompts.
+@mcp_tool(
+    "delegate_inference",
+    timeout=480.0,
+    deprecated=True,
+    superseded_by="consult",
+)
 async def handle_delegate_inference(
     arguments: Dict[str, Any],
 ) -> Sequence[TextContent]:

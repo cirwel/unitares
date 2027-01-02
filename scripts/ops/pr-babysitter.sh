@@ -344,6 +344,32 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
         esac ;;
     esac
   fi
+  local model="" labels_json="[]" family=""
+  # -n: without it jq reads stdin, and empty stdin yields no Model line.
+  model=$(jq -nr --argjson pr "$pr_json" "$OBSERVATION_LINES"'
+    ($pr | plain_lines) as $plain
+    | ([$plain[] | capture("^Model:[ \\t]*(?<v>[^\\r\\n]*?)[ \\t]*$"; "i") | .v] | last // "")
+  ' 2>/dev/null) || model=""
+  labels_json=$(jq -c '[.labels[]?.name]' <<<"$pr_json" 2>/dev/null) || labels_json="[]"
+  if command -v python3 >/dev/null 2>&1; then
+    family=$(python3 "$SCRIPT_DIR/queue_author_family.py" "$model" --labels-json "$labels_json" 2>/dev/null) || family=""
+  fi
+  if [ -z "$family" ]; then
+    # python3 missing or the helper failed: keep the previous three-family rule.
+    family=$(jq -nr --arg model "$model" --argjson labels "$labels_json" '
+      if ($model | test("^claude"; "i")) then "anthropic"
+      elif ($model | test("^(gpt|o[134](-|$)|codex)"; "i")) then "openai"
+      elif ($model | test("^gemini"; "i")) then "google"
+      elif any($labels[]; . == "agent/claude") then "anthropic"
+      elif any($labels[]; . == "agent/gpt") then "openai"
+      elif any($labels[]; . == "agent/gemini") then "google"
+      else "unclassified" end
+    ' 2>/dev/null) || family="unclassified"
+  fi
+  case "$family" in
+    anthropic|openai|google|zhipu|xai|deepseek|meta|unclassified) ;;
+    *) family="unclassified" ;;
+  esac
   jq -nc \
     --arg observed_at "$(date -u +%FT%TZ)" \
     --arg repo "$REPO" \
@@ -353,6 +379,7 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
     --arg reason_key "$reason_key" \
     --arg detail "$detail" \
     --arg last_act "$last_act" \
+    --arg family "$family" \
     --argjson adoptable "$adoptable" \
     --argjson second_family_path "$second_family_json" \
     --argjson pr "$pr_json" \
@@ -362,13 +389,6 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
     | ([$plain[] | capture("^UNITARES agent:[ \\t]*(?<v>[0-9A-Fa-f-]{36})[ \\t]*$"; "i") | .v | ascii_downcase]
        | last // "") as $uuid
     | [($pr.labels // [])[] | .name] as $labels
-    | (if ($model | test("^claude"; "i")) then "anthropic"
-       elif ($model | test("^(gpt|o[134](-|$)|codex)"; "i")) then "openai"
-       elif ($model | test("^gemini"; "i")) then "google"
-       elif any($labels[]; . == "agent/claude") then "anthropic"
-       elif any($labels[]; . == "agent/gpt") then "openai"
-       elif any($labels[]; . == "agent/gemini") then "google"
-       else "unclassified" end) as $family
     | {
         schema: "unitares.pr_queue_observation.v1",
         observed_at: $observed_at,
@@ -514,6 +534,7 @@ gh_read_once_retry() {
   [ -z "$out" ] || printf '%s\n' "$out"
 }
 
+REQUIRED_WAIT_TICKS=6
 UNREADABLE_TICKS="${PR_QUEUE_UNREADABLE_TICKS:-3}"
 UNREADABLE_FILE="$STATE_FILE.unreadable"
 record_unreadable() {  # <slot> <head>
@@ -2537,6 +2558,14 @@ while read -r labelled_at n head last_act; do
   [ -n "${n:-}" ] || continue
   pr=$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$prs")
 
+  # Retain only the current approval and head, even on A -> B -> A.
+  wait_slot="required-wait-$n"
+  wait_key="$head:$labelled_at"
+  waits=$(unreadable_ticks "$wait_slot" "$wait_key")
+  if [ "$waits" -eq 0 ]; then
+    clear_unreadable "$wait_slot"
+  fi
+
   if held_by=$(operator_only "$pr"); then
     log "#$n is labelled $held_by; the operator merges it by hand; skipped"
     notify "$n" operator-only "$head" "not armed: this PR is labelled \`$held_by\`, so the operator merges it by hand (docs/SCOPE_AND_THREAT_MODEL.md). The queue has moved on to the next PR."
@@ -2658,6 +2687,7 @@ while read -r labelled_at n head last_act; do
 
 
   if [ "$(q 'parked | length' <<<"$pr")" -gt 0 ]; then
+    clear_unreadable "$wait_slot"
     parked_names=$(q -r parked_check_names <<<"$pr")
     log "#$n requires action on $parked_names (ACTION_REQUIRED); skipped"
     notify "$n" parked "$head" "skipped: $parked_names reported ACTION_REQUIRED. See the check details for the action needed on this head."
@@ -2843,6 +2873,9 @@ while read -r labelled_at n head last_act; do
       fi
     fi
     if [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; then
+      # Reset only when handling the failure here. An unretried BEHIND
+      # head can still be waiting for a different required check below.
+      clear_unreadable "$wait_slot"
       if [ "$has_retried" -eq 1 ]; then
         failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
         mark_evaluated "$n"
@@ -2930,42 +2963,51 @@ while read -r labelled_at n head last_act; do
   # A delegated sensitive PR needs `review` to have passed, stated here and
   # not left to the auth-path rule that normally implies it.
   unmet=$(REQUIRED_CHECKS="$REQUIRED_CHECKS$delegated" unmet_required_checks "$pr")
+  # Give freshly updated heads time to finish CI before another merge
+  # moves the base. A stuck check must not reserve an unarmed slot forever.
+  case "$unmet" in
+    *=MISSING*|*=PENDING*)
+      if [ "$waits" -lt "$REQUIRED_WAIT_TICKS" ]; then
+        if ! record_unreadable "$wait_slot" "$wait_key"; then
+          log "#$n could not record wait for $unmet; holding the queue"
+          exit 0
+        fi
+        waits=$(unreadable_ticks "$wait_slot" "$wait_key")
+      fi
+      if [ "$waits" -lt "$REQUIRED_WAIT_TICKS" ]; then
+        log "#$n waiting on $unmet (must pass before arming)"
+        exit 0
+      fi
+      log "#$n still waiting on $unmet after $waits observations; trying next PR"
+      mark_evaluated "$n"
+      record_observation "$pr" queued automation_broken required-wait "still waiting on $unmet after $waits observations" "$last_act"
+      continue ;;
+    *) if [ "$waits" -gt 0 ]; then clear_unreadable "$wait_slot"; fi ;;
+  esac
   if [ -n "$unmet" ]; then
+    log "#$n: $unmet (must pass before arming); skipped"
+    notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
+    mark_evaluated "$n"
     case " $unmet" in
-      # Still being evaluated (the review gate posts NEUTRAL, not nothing, for
-      # an unreviewed PR): wait rather than let a later PR jump the order.
-      # A delegated sensitive PR waits here like any other. This state is
-      # short: a PR nobody reviewed reads NEUTRAL and is skipped below, so
-      # MISSING or PENDING means the check is being evaluated, usually on the
-      # merge commit this queue just made by updating the branch. Skipping it
-      # then would let the next PR land first, move the base again, and send
-      # this one round the update loop for good.
-      *=MISSING*|*=PENDING*) log "#$n waiting on $unmet (must pass before arming)"; exit 0 ;;
+      *"could not be read"*|*"could not be checked"*)
+        record_observation "$pr" queued automation_broken required-unreadable "skipped: $unmet" "$last_act" ;;
       *)
-        log "#$n: $unmet (must pass before arming); skipped"
-        notify "$n" required "$head" "skipped: \`$unmet\`. The queue arms a PR only after these pass; for \`review\`, run \`scripts/dev/review.sh\` and fix or dispose its findings (NEUTRAL means unreviewed)."
-        mark_evaluated "$n"
-        case " $unmet" in
-          *"could not be read"*|*"could not be checked"*)
-            record_observation "$pr" queued automation_broken required-unreadable "skipped: $unmet" "$last_act" ;;
-          *)
-            record_observation "$pr" queued needs_owner required "skipped: $unmet (must pass before arming)" "$last_act" ;;
-        esac
-        # Mirror step 0: when a queued PR is held on an unreviewed `review`
-        # check (e.g. a base merge reset an auth-path PR to NEUTRAL), ask the
-        # shared review sweep for it once unless explicitly held. Skip when the
-        # policy or diff itself could not be read (transient API error).
-        case " $unmet" in
-          *"could not be read"*|*"could not be checked"*) ;;
-          *review=NEUTRAL*)
-            if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
-              log "#$n queued and waiting on review; requesting review via $REVIEW_REQUEST_LABEL"
-              act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-                || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
-            fi ;;
-        esac
-        continue ;;
+        record_observation "$pr" queued needs_owner required "skipped: $unmet (must pass before arming)" "$last_act" ;;
     esac
+    # Mirror step 0: when a queued PR is held on an unreviewed `review`
+    # check (e.g. a base merge reset an auth-path PR to NEUTRAL), ask the
+    # shared review sweep for it once unless explicitly held. Skip when the
+    # policy or diff itself could not be read (transient API error).
+    case " $unmet" in
+      *"could not be read"*|*"could not be checked"*) ;;
+      *review=NEUTRAL*)
+        if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
+          log "#$n queued and waiting on review; requesting review via $REVIEW_REQUEST_LABEL"
+          act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+            || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+        fi ;;
+    esac
+    continue
   fi
 
   if [ "$(jq -r .mergeStateStatus <<<"$pr")" = "BEHIND" ]; then

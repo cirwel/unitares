@@ -339,8 +339,9 @@ opens PRs nor presses merge, these are agent acts.
   `ready-when-validated`, and `operator-armed` (must be earned on the new PR).
 - The relay adds a filter label (`agent/claude`, `agent/gpt`, `agent/gemini`,
   `agent/grok`, or `agent/glm`) from the last `Model:` line — a GitHub filter,
-  not verified provenance (queue telemetry classifies `anthropic`, `openai`,
-  `google`; `agent/grok` and `agent/glm` log `unclassified`).
+  not verified provenance. Queue telemetry classifies every counted author
+  family from the Model signature, then from the matching agent label.
+  `grok/` names no family.
 - The relayed body notes the operator-login origin; keep pushing to the same
   branch and do follow-ups on the new PR number. `relay-hold` keeps a PR in
   place; a failed relay reopens the original with `relay-hold`.
@@ -520,6 +521,13 @@ provider limits, required family coverage and CI remain authoritative.
     back to the unseparated delta. Upstream file count is not expanded PR scope,
     and an empty author delta does not prove prior reasoning holds; reviewers
     may decline uncertain scope.
+  - **Severity evidence:** Each declared finding needs a title starting with
+    `[P2]` or `[P3]` or the matching badge for a bounded follow-up. Each
+    native inline comment needs its own title. Missing, extra or conflicting
+    titles require full review. Labels in prose cannot supply a missing title.
+    The gate recognizes two literal examples in explanations, the full
+    `[P0]/[P1]/[P2]/[P3]` scale and negative observations such as “no line
+    starts with a `[P0]` label”. Other P0/P1 mentions require full review.
   - **Scope & receipts:** Bounded follow-ups must preserve original design and
     security assumptions (reviewer confirms scope and inspects every changed
     line). Material behavior/trust-boundary changes, invalidated reasoning,
@@ -989,6 +997,11 @@ update-branch loop (`unitares-governance-plugin` uses manual
   without withdrawing `approved-to-merge`. `merge after #N` (or `owner/repo#N`)
   holds until `#N` merges/closes (unreadable dependencies hold). Only PRs
   targeting `master` are queued.
+- **Waiting for required checks.** An unarmed PR keeps its turn for five
+  observations of missing or pending required checks. On the sixth, the
+  queue records `required-wait` and considers later PRs. The original PR
+  keeps its priority and still needs every required check. A new head,
+  renewed approval or a completed evaluation resets the wait.
 - **Failed checks & infra retries:**
   - Up-to-date head failures re-run failed Actions jobs once with
     `merge-retried` (applied before re-run, removed if nothing started), then
