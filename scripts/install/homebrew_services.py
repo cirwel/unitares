@@ -154,6 +154,15 @@ class Homebrew:
                 'remove REDIS_SENTINEL_HOSTS (or set REDIS_ENABLED=0) or manage '
                 'this installation directly.'
             )
+        apply_raw = (config.get('UNITARES_SESSION_MIRROR_APPLY') or '').strip().lower()
+        self.session_mirror_apply_disabled = apply_raw in ('0', 'false', 'no', 'off')
+        if self.session_mirror_apply_disabled and not self.redis_configured:
+            raise Refusal(
+                'UNITARES_SESSION_MIRROR_APPLY=0 (Redis-primary rollback) requires Redis '
+                'to be configured; set REDIS_URL=redis://127.0.0.1:6379/0 (without '
+                'REDIS_ENABLED=0) alongside UNITARES_SESSION_MIRROR_APPLY=0, or remove '
+                'UNITARES_SESSION_MIRROR_APPLY=0 for PostgreSQL-primary mode.'
+            )
         self.check_installation()
         required = ('DB_POSTGRES_URL', 'UNITARES_LEASE_PLANE_DATABASE_URL', 'LEASE_PLANE_BEARER_TOKEN')
         if any(not config.get(key) for key in required):
@@ -398,8 +407,7 @@ class Homebrew:
             raise Refusal('The installed schema check failed. Bootstrap a fresh database or use the documented backed-up native upgrade procedure before starting writers.')
 
     def _session_mirror_apply_disabled(self):
-        raw = str(self.runtime_env.get('UNITARES_SESSION_MIRROR_APPLY', '')).strip().lower()
-        return raw in ('0', 'false', 'no', 'off')
+        return bool(getattr(self, 'session_mirror_apply_disabled', False))
 
     def check_redis_reconciled(self):
         """Require PG-primary reconciliation before starting writers when Redis is configured."""

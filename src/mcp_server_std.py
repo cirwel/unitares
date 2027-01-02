@@ -403,8 +403,8 @@ activity_tracker = get_activity_tracker(HEARTBEAT_CONFIG)
 # because dialectic is; the list used to name the pre-consolidation names only.
 _HEARTBEAT_LIGHTWEIGHT_CALLS = call_set(
     "stdio.heartbeat_lightweight",
-    tools={"process_agent_update", "leave_note", "search_knowledge_graph", "dialectic"},
-    actions={("knowledge", "details"), ("knowledge", "get"), ("knowledge", "list")},
+    tools={"process_agent_update", "leave_note", "dialectic"},
+    actions={("knowledge", "details"), ("knowledge", "get"), ("knowledge", "list"), ("knowledge", "search")},
 )
 
 

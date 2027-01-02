@@ -749,3 +749,39 @@ def test_configure_refuses_redis_sentinel_hosts_unless_explicitly_disabled(manag
     brew.configure()
     assert brew.redis_configured is False
     assert brew.active_services == native.REQUIRED_SERVICES
+
+
+@pytest.mark.parametrize('apply_val', ['0', 'false', 'no', 'off'])
+def test_configure_refuses_apply_zero_without_redis(manager, apply_val):
+    """Round-52 Codex [P2] #1: Homebrew.configure() / start() must fail closed
+    when native.env sets UNITARES_SESSION_MIRROR_APPLY=0 (Redis-primary rollback)
+    without Redis configured (either REDIS_URL omitted or REDIS_ENABLED=0), and
+    must ignore stray shell UNITARES_SESSION_MIRROR_APPLY overrides."""
+    brew, _, calls = manager
+    base_no_redis = "\n".join(
+        line for line in CONFIG.splitlines() if not line.startswith("REDIS_")
+    ) + "\n"
+
+    # 1. APPLY=0 with no REDIS_URL -> Refusal before starting any service!
+    brew.config.write_text(base_no_redis + f"UNITARES_SESSION_MIRROR_APPLY={apply_val}\n")
+    with pytest.raises(native.Refusal, match="UNITARES_SESSION_MIRROR_APPLY=0"):
+        brew.start()
+    assert calls == []
+
+    # 2. APPLY=0 with REDIS_URL set but REDIS_ENABLED=0 -> Refusal!
+    brew.config.write_text(CONFIG + f"REDIS_ENABLED=0\nUNITARES_SESSION_MIRROR_APPLY={apply_val}\n")
+    with pytest.raises(native.Refusal, match="UNITARES_SESSION_MIRROR_APPLY=0"):
+        brew.configure()
+
+    # 3. APPLY=0 with Redis configured -> succeeds and marks rollback active.
+    brew.config.write_text(CONFIG + f"UNITARES_SESSION_MIRROR_APPLY={apply_val}\n")
+    brew.configure()
+    assert brew.redis_configured is True
+    assert brew._session_mirror_apply_disabled() is True
+
+    # 4. Stray shell UNITARES_SESSION_MIRROR_APPLY=0 cannot override native.env!
+    brew.env = dict(brew.env, UNITARES_SESSION_MIRROR_APPLY=apply_val)
+    brew.config.write_text(base_no_redis)
+    brew.configure()
+    assert brew.redis_configured is False
+    assert brew._session_mirror_apply_disabled() is False

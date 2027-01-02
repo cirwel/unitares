@@ -82,8 +82,9 @@ a secret environment and add `--non-interactive`; do not put credentials in
 command arguments or shell history.
 
 Both writers receive the same database URL and one generated lease bearer.
-Redis uses localhost:6379, the server localhost:8767 and the lease plane
-localhost:8788. Model endpoint, model ID and resident roster start empty.
+Optional Redis (when enabled) uses localhost:6379; the server uses
+localhost:8767 and the lease plane localhost:8788. Model endpoint, model ID
+and resident roster start empty.
 Ollama is optional. Setup refuses competing port owners and custom service
 environments so an existing Docker/Colima installation cannot be mistaken for
 the native services.

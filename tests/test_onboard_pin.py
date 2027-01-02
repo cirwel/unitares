@@ -658,7 +658,6 @@ class TestToolSchemaClientSessionId:
         "cirs_protocol",
         "self_recovery",
         "health_check",
-        "search_knowledge_graph",
         "leave_note",
         "process_agent_update",
         "get_governance_metrics",

@@ -132,21 +132,27 @@ async def scrub_stale_redis_session_key(session_id: str) -> None:
         pass
 
 
-async def _pg_delete_session_binding(
+async def _pg_delete_session_binding_status(
     session_id: str,
     *,
     expected_agent_uuid: Optional[str] = None,
     expected_bound_at: Optional[datetime] = None,
     tombstone_ttl_seconds: Optional[int] = None,
-) -> bool:
-    """Delete (or tombstone when Redis is enabled) a session binding in PostgreSQL."""
+) -> str:
+    """Delete (or tombstone when Redis is enabled) a session binding in PostgreSQL.
+
+    Returns:
+      - ``"deleted"``: PG deleted or tombstoned the binding row.
+      - ``"absent"``: PG was reachable and confirmed no matching row existed.
+      - ``"error"``: PG deletion failed, timed out, or backend lacked delete_session_binding.
+    """
     try:
         from src.db import get_db
 
         db = get_db()
         del_fn = getattr(db, "delete_session_binding", None)
         if not callable(del_fn):
-            return False
+            return "error"
         kwargs: Dict[str, Any] = {}
         if expected_agent_uuid is not None and expected_bound_at is not None:
             kwargs["expected_agent_uuid"] = expected_agent_uuid
@@ -159,10 +165,28 @@ async def _pg_delete_session_binding(
             if inspect.isawaitable(res)
             else res
         )
-        return bool(deleted)
+        return "deleted" if bool(deleted) else "absent"
     except Exception as e:
         logger.debug(f"PostgreSQL session binding delete skipped ({type(e).__name__})")
-        return False
+        return "error"
+
+
+async def _pg_delete_session_binding(
+    session_id: str,
+    *,
+    expected_agent_uuid: Optional[str] = None,
+    expected_bound_at: Optional[datetime] = None,
+    tombstone_ttl_seconds: Optional[int] = None,
+) -> bool:
+    """Delete (or tombstone when Redis is enabled) a session binding in PostgreSQL."""
+    return (
+        await _pg_delete_session_binding_status(
+            session_id,
+            expected_agent_uuid=expected_agent_uuid,
+            expected_bound_at=expected_bound_at,
+            tombstone_ttl_seconds=tombstone_ttl_seconds,
+        )
+    ) == "deleted"
 
 # Key prefix for session bindings
 SESSION_PREFIX = "session:"
@@ -1103,8 +1127,9 @@ class SessionCache:
         # and PG-primary APPLY=1 are enabled so a failed Redis delete cannot
         # resurrect the unbound session; APPLY=0 rollback runs plain DELETE)
         # BEFORE awaiting optional Redis.
+        pg_primary = _pg_session_read_enabled()
         tombstone_ttl: Optional[int] = None
-        if is_redis_enabled() and _pg_session_read_enabled():
+        if is_redis_enabled() and pg_primary:
             try:
                 from config.governance_config import GovernanceConfig
                 tombstone_ttl = int(GovernanceConfig.SESSION_TTL_SECONDS)
@@ -1112,10 +1137,11 @@ class SessionCache:
                 tombstone_ttl = _FALLBACK_MAX_AGE_SECONDS
 
         pg_delete_task: Optional[asyncio.Task] = None
+        pg_delete_status: Optional[str] = None
         if _pg_session_write_enabled():
             if cas_uuid is not None and cas_bound_at is not None and _db_supports_cas_delete():
                 pg_delete_task = asyncio.create_task(
-                    _pg_delete_session_binding(
+                    _pg_delete_session_binding_status(
                         session_id,
                         expected_agent_uuid=cas_uuid,
                         expected_bound_at=cas_bound_at,
@@ -1134,9 +1160,10 @@ class SessionCache:
 
                 pg_delete_task.add_done_callback(_consume_pg_delete_result)
             else:
-                if await _pg_delete_session_binding(
+                pg_delete_status = await _pg_delete_session_binding_status(
                     session_id, tombstone_ttl_seconds=tombstone_ttl,
-                ):
+                )
+                if pg_delete_status == "deleted":
                     removed = True
 
         # Best-effort remove from optional Redis cache (bounded by asyncio.wait_for)
@@ -1154,8 +1181,17 @@ class SessionCache:
             except Exception as e:
                 logger.warning(f"Redis unbind failed ({type(e).__name__})")
 
-        if pg_delete_task is not None and await asyncio.shield(pg_delete_task):
-            removed = True
+        if pg_delete_task is not None:
+            pg_delete_status = await asyncio.shield(pg_delete_task)
+            if pg_delete_status == "deleted":
+                removed = True
+
+        # In PostgreSQL-primary mode, never report success when the authoritative
+        # PostgreSQL deletion failed (even if local fallback or optional Redis
+        # deleted a copy): PG still retains the binding and subsequent resolution
+        # can resume it.
+        if pg_primary and pg_delete_status == "error":
+            return False
 
         return removed
 

@@ -849,3 +849,69 @@ async def test_unbind_skips_tombstone_in_apply0_rollback_mode(monkeypatch):
     assert len(seen_calls) == 1
     assert seen_calls[0][0] == "sess-pg-primary-unbind"
     assert isinstance(seen_calls[0][1], int) and seen_calls[0][1] > 0
+
+
+@pytest.mark.asyncio
+async def test_unbind_returns_false_in_pg_primary_mode_when_pg_delete_fails(
+    cache, fake_redis, monkeypatch
+):
+    """Round-52 Codex [P2] #2: in PG-primary mode (UNITARES_SESSION_MIRROR_APPLY=1),
+    SessionCache.unbind() MUST return False whenever authoritative PostgreSQL
+    deletion errors or times out (both unfenced and CAS-shielded paths), even if
+    in-memory fallback and optional Redis deletion succeeded. Under APPLY=0
+    rollback mode (Redis authoritative), Redis/fallback removal still returns True."""
+    from datetime import datetime, timezone
+    from src.cache.session_cache import (
+        bind_in_memory_fallback,
+        clear_observed_pg_binding,
+        record_observed_pg_binding,
+    )
+
+    async def _failing_pg_delete(
+        _session_key,
+        *,
+        expected_agent_uuid=None,
+        expected_bound_at=None,
+        tombstone_ttl_seconds=None,
+    ):
+        raise RuntimeError("pg down")
+
+    fake_db = type("FailingPGDB", (), {"delete_session_binding": staticmethod(_failing_pg_delete)})()
+
+    # 1. APPLY=1 unfenced path: local fallback + Redis both delete, but PG raises -> False!
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    sid_unfenced = "sess-pg-fail-unfenced"
+    clear_observed_pg_binding(sid_unfenced)
+    bind_in_memory_fallback(sid_unfenced, "agent-A")
+    await fake_redis.set(f"{SESSION_PREFIX}{sid_unfenced}", json.dumps({"agent_id": "agent-A"}))
+    with patch("src.db.get_db", return_value=fake_db):
+        res_unfenced = await cache.unbind(sid_unfenced)
+    assert res_unfenced is False
+    assert sid_unfenced not in _fallback_cache
+    assert await fake_redis.get(f"{SESSION_PREFIX}{sid_unfenced}") is None
+
+    # 2. APPLY=1 CAS-shielded path: observed PG coords present, PG raises -> False!
+    sid_cas = "sess-pg-fail-cas"
+    clear_observed_pg_binding(sid_cas)
+    record_observed_pg_binding(sid_cas, "agent-A", datetime.now(timezone.utc))
+    bind_in_memory_fallback(sid_cas, "agent-A")
+    await fake_redis.set(f"{SESSION_PREFIX}{sid_cas}", json.dumps({"agent_id": "agent-A"}))
+    try:
+        with patch("src.db.get_db", return_value=fake_db):
+            res_cas = await cache.unbind(sid_cas)
+        assert res_cas is False
+    finally:
+        clear_observed_pg_binding(sid_cas)
+
+    # 3. APPLY=0 rollback mode (Redis authoritative): PG shadow delete raises,
+    #    Redis + fallback delete succeeds -> True!
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    sid_rollback = "sess-pg-fail-apply0"
+    clear_observed_pg_binding(sid_rollback)
+    bind_in_memory_fallback(sid_rollback, "agent-A")
+    await fake_redis.set(f"{SESSION_PREFIX}{sid_rollback}", json.dumps({"agent_id": "agent-A"}))
+    with patch("src.db.get_db", return_value=fake_db):
+        res_rollback = await cache.unbind(sid_rollback)
+    assert res_rollback is True

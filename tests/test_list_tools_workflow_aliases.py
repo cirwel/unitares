@@ -154,7 +154,6 @@ def test_list_tools_separates_progressive_membership_and_surfaces_deprecations()
 
     # Verified-equivalent wrappers and legacy inference tools advertise deprecation metadata.
     expected_deprecated = {
-        "call_model": "consult",
         "delegate_inference": "consult",
         "get_workspace_health": "admin",
         "get_thresholds": "config",

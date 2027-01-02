@@ -610,7 +610,9 @@ def test_the_live_update_path_advances_before_saving():
 
 def test_both_record_sites_pass_the_stamp():
     source = (REPO_ROOT / "src" / "mcp_handlers" / "updates" / "phases.py").read_text(encoding="utf-8")
-    assert source.count("eisv_instrument=_eisv_instrument_stamp(monitor)") == 2
+    # All three state-record sites in phases.py must pass the instrument stamp:
+    # atomic checkpoint assessment commit, primary record_agent_state, and missing-agent recovery.
+    assert source.count("eisv_instrument=_eisv_instrument_stamp(monitor)") == 3
 
 
 # ---------------------------------------------------------------------------
