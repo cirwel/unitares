@@ -1357,10 +1357,13 @@ class TestVerifyApiKey:
 
     @pytest.mark.asyncio
     async def test_verify_valid_key(self, backend):
+        import hashlib
+
         agent_id = _uuid()
         await _ensure_agent(backend, agent_id)
         async with backend.acquire() as conn:
             hashed = await conn.fetchval("SELECT core.hash_api_key($1)", "my_secret_key")
+        assert hashed == hashlib.sha256(b"my_secret_key").hexdigest()
         await backend.upsert_identity(agent_id, hashed)
         result = await backend.verify_api_key(agent_id, "my_secret_key")
         assert result is True
@@ -1374,6 +1377,63 @@ class TestVerifyApiKey:
         await backend.upsert_identity(agent_id, hashed)
         result = await backend.verify_api_key(agent_id, "wrong_key")
         assert result is False
+
+    @pytest.mark.asyncio
+    async def test_verify_rejects_pass_the_hash_and_empty_credentials(self, backend):
+        import base64
+        import hashlib
+
+        agent_id = _uuid()
+        await _ensure_agent(backend, agent_id)
+        key = "k" * 43
+        digest = hashlib.sha256(key.encode()).digest()
+        hex_hash = digest.hex()
+        b64_hash = base64.b64encode(digest).decode()
+
+        await backend.upsert_identity(agent_id, hex_hash)
+        assert await backend.verify_api_key(agent_id, key) is True
+        assert await backend.verify_api_key(agent_id, hex_hash) is False
+        assert await backend.verify_api_key(agent_id, "") is False
+
+        async with backend.acquire() as conn:
+            await conn.execute(
+                "UPDATE core.identities SET api_key_hash = $2 WHERE agent_id = $1",
+                agent_id,
+                b64_hash,
+            )
+        assert await backend.verify_api_key(agent_id, key) is True
+        assert await backend.verify_api_key(agent_id, b64_hash) is False
+
+        async with backend.acquire() as conn:
+            await conn.execute(
+                "UPDATE core.identities SET api_key_hash = '' WHERE agent_id = $1",
+                agent_id,
+            )
+        assert await backend.verify_api_key(agent_id, "") is False
+        assert await backend.verify_api_key(agent_id, "a\x00b") is False
+        assert await backend.verify_api_key(agent_id, "\ud800") is False
+
+    @pytest.mark.asyncio
+    async def test_verify_historical_bcrypt_hash(self, backend):
+        agent_id = _uuid()
+        await _ensure_agent(backend, agent_id)
+        async with backend.acquire() as conn:
+            legacy_bcrypt = await conn.fetchval(
+                "SELECT crypt($1, gen_salt('bf', 4))", "legacy_bcrypt_key"
+            )
+        await backend.upsert_identity(agent_id, legacy_bcrypt)
+        assert await backend.verify_api_key(agent_id, "legacy_bcrypt_key") is True
+        assert await backend.verify_api_key(agent_id, "wrong_key") is False
+        assert await backend.verify_api_key(agent_id, legacy_bcrypt) is False
+
+    @pytest.mark.asyncio
+    async def test_verify_legacy_raw_token(self, backend):
+        agent_id = _uuid()
+        await _ensure_agent(backend, agent_id)
+        legacy_raw = "r" * 43
+        await backend.upsert_identity(agent_id, legacy_raw)
+        assert await backend.verify_api_key(agent_id, legacy_raw) is True
+        assert await backend.verify_api_key(agent_id, "wrong") is False
 
     @pytest.mark.asyncio
     async def test_verify_key_nonexistent_agent(self, backend):

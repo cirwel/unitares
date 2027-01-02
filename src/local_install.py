@@ -67,7 +67,7 @@ _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", "tests
 # It carries none of these but pgvector, and its x86 Linux build of pgvector
 # needs AVX-512: on a processor without it, the database crashes.
 #   pg_trgm, uuid-ossp  nothing in the schema uses them
-#   pgcrypto            only two API-key functions, which nothing here calls
+#   pgcrypto            canonical API-key helpers use built-in sha256(); historical bcrypt fallback in core.verify_api_key() fails closed without it
 #   age                 graph traversal; the postgres knowledge backend has none
 #   vector              search by meaning, which compares its vectors in memory
 #                       here (src/storage/knowledge_graph_local_search.py)

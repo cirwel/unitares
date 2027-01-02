@@ -72,7 +72,7 @@ COMMAND_TIMEOUT_SECONDS = 30
 # degraded, and tests/test_required_stack_docs.py holds the docs to it.
 # Both ship in stock PostgreSQL contrib; pgvector is optional (for bge-m3/HNSW)
 # and Apache AGE is retired.
-#   pgcrypto - core.hash_api_key()/verify_api_key() call crypt()
+#   pgcrypto - required contrib extension (optional historical bcrypt fallback in core.verify_api_key(); canonical API keys use built-in sha256())
 #   pg_trgm  - created by schema.sql (trigram similarity for FTS)
 REQUIRED_EXTENSIONS = ("pgcrypto", "pg_trgm")
 

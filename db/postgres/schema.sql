@@ -11,7 +11,7 @@
 -- EXTENSIONS
 -- =============================================================================
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;      -- gen_random_uuid(), crypt()
+CREATE EXTENSION IF NOT EXISTS pgcrypto;      -- Required contrib extension (retained in stack contract; core.verify_api_key uses crypt() only for historical bcrypt rows when installed)
 CREATE EXTENSION IF NOT EXISTS pg_trgm;       -- Trigram similarity for FTS
 -- Optional extensions (enabled conditionally by init-extensions.sql / embeddings_schema.sql):
 --   vector  - pgvector for HNSW / bge-m3 similarity search
@@ -67,7 +67,7 @@ CREATE TRIGGER trg_agents_updated_at
 CREATE TABLE IF NOT EXISTS core.identities (
     identity_id         BIGSERIAL PRIMARY KEY,
     agent_id            TEXT NOT NULL UNIQUE REFERENCES core.agents(id) ON DELETE CASCADE,
-    api_key_hash        TEXT NOT NULL,                    -- bcrypt hash, never raw
+    api_key_hash        TEXT NOT NULL,                    -- SHA-256 hex digest ('' when keyless)
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     disabled_at         TIMESTAMPTZ NULL,
@@ -498,21 +498,111 @@ CREATE TABLE IF NOT EXISTS audit.tool_usage (
 -- HELPER FUNCTIONS
 -- =============================================================================
 
--- Hash API key for storage
+-- Hash API key for storage (canonical SHA-256 lowercase hex; matches src/agent_storage.py)
 CREATE OR REPLACE FUNCTION core.hash_api_key(raw_key TEXT)
 RETURNS TEXT AS $$
 BEGIN
-    RETURN crypt(raw_key, gen_salt('bf', 8));
+    IF raw_key IS NULL THEN
+        RETURN NULL;
+    END IF;
+    IF raw_key = '' THEN
+        RETURN '';
+    END IF;
+    RETURN pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(raw_key, 'UTF8')), 'hex');
 END;
-$$ LANGUAGE plpgsql IMMUTABLE;
+$$ LANGUAGE plpgsql STABLE SET search_path = pg_catalog;
 
--- Verify API key
+-- Verify API key against canonical SHA-256 hex, legacy SHA-256 base64,
+-- legacy non-digest raw tokens, or historical bcrypt hashes (via pgcrypto
+-- crypt() when pgcrypto is installed; failing closed without it so embedded
+-- extensionless databases work too). Blocks empty inputs and pass-the-hash.
 CREATE OR REPLACE FUNCTION core.verify_api_key(raw_key TEXT, stored_hash TEXT)
 RETURNS BOOLEAN AS $$
+DECLARE
+    v_raw_bytes       BYTEA;
+    v_digest          BYTEA;
+    v_pgcrypto_schema TEXT;
+    v_bcrypt_hash     TEXT;
+    v_crypted         TEXT;
 BEGIN
-    RETURN stored_hash = crypt(raw_key, stored_hash);
+    IF raw_key IS NULL OR raw_key = '' OR stored_hash IS NULL OR stored_hash = '' THEN
+        RETURN FALSE;
+    END IF;
+
+    v_raw_bytes := pg_catalog.convert_to(raw_key, 'UTF8');
+
+    -- Historical bcrypt hashes ($2a$, $2b$, $2x$, $2y$, $2$): never fall through
+    -- to raw equality (blocks pass-the-hash). When pgcrypto is installed, verify
+    -- valid 60-char $2a$/$2b$/$2x$/$2y$ hashes (keys <= 72 UTF-8 bytes) via its
+    -- extension-owned crypt(text, text); fail closed when absent or malformed.
+    IF pg_catalog.left(stored_hash, 4) IN ('$2a$', '$2b$', '$2x$', '$2y$')
+        OR pg_catalog.left(stored_hash, 3) = '$2$' THEN
+        IF pg_catalog.left(stored_hash, 3) = '$2$'
+            OR pg_catalog.length(stored_hash) <> 60
+            OR pg_catalog.octet_length(v_raw_bytes) > 72 THEN
+            RETURN FALSE;
+        END IF;
+
+        SELECT n.nspname
+          INTO v_pgcrypto_schema
+          FROM pg_catalog.pg_extension e
+          JOIN pg_catalog.pg_depend d
+            ON d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+           AND d.refobjid = e.oid
+           AND d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+           AND d.deptype = 'e'
+          JOIN pg_catalog.pg_proc p ON p.oid = d.objid
+          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         WHERE e.extname = 'pgcrypto'
+           AND p.proname = 'crypt'
+           AND pg_catalog.oidvectortypes(p.proargtypes) = 'text, text'
+         LIMIT 1;
+
+        IF v_pgcrypto_schema IS NULL THEN
+            RETURN FALSE;
+        END IF;
+
+        -- pgcrypto's OpenBSD crypt_blowfish recognizes $2a$ and $2x$ (not $2b$/$2y$);
+        -- $2b$ and $2y$ are algorithmically identical to $2a$ in pgcrypto's implementation.
+        v_bcrypt_hash := CASE
+            WHEN pg_catalog.left(stored_hash, 4) IN ('$2b$', '$2y$')
+                THEN '$2a$' || pg_catalog.substr(stored_hash, 5)
+            ELSE stored_hash
+        END;
+
+        BEGIN
+            EXECUTE pg_catalog.format('SELECT %I.crypt($1, $2)', v_pgcrypto_schema)
+               INTO v_crypted
+              USING raw_key, v_bcrypt_hash;
+        EXCEPTION WHEN OTHERS THEN
+            RETURN FALSE;
+        END;
+
+        IF v_crypted IS NULL THEN
+            RETURN FALSE;
+        END IF;
+
+        RETURN pg_catalog.sha256(pg_catalog.convert_to(v_crypted, 'UTF8'))
+             = pg_catalog.sha256(pg_catalog.convert_to(v_bcrypt_hash, 'UTF8'));
+    END IF;
+
+    v_digest := pg_catalog.sha256(v_raw_bytes);
+    IF pg_catalog.encode(v_digest, 'hex') = stored_hash
+        OR pg_catalog.encode(v_digest, 'base64') = stored_hash THEN
+        RETURN TRUE;
+    END IF;
+
+    -- Legacy rows holding a raw token verify by digest equality (avoiding
+    -- length/prefix timing leaks), except when the stored value has a digest's
+    -- shape (preventing pass-the-hash).
+    IF (pg_catalog.length(stored_hash) = 64 AND stored_hash ~ '^[0-9a-fA-F]{64}$')
+        OR (pg_catalog.length(stored_hash) = 44 AND stored_hash ~ '^[A-Za-z0-9+/]{43}=$') THEN
+        RETURN FALSE;
+    END IF;
+
+    RETURN v_digest = pg_catalog.sha256(pg_catalog.convert_to(stored_hash, 'UTF8'));
 END;
-$$ LANGUAGE plpgsql IMMUTABLE;
+$$ LANGUAGE plpgsql STABLE SET search_path = pg_catalog;
 
 -- Get or create identity (for migration)
 CREATE OR REPLACE FUNCTION core.upsert_identity(
