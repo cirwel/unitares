@@ -1647,7 +1647,12 @@ def _verify_claude_dedupe(
         None if manual_port_raw else DEFAULT_PORT
     )
     manual_home_raw = orig_env.get("UNITARES_LOCAL_HOME", "").strip()
-    default_home = (Path.home() / ".local" / "share").resolve() / "unitares" / "server"
+    env_xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    default_home = (
+        Path(env_xdg).expanduser().resolve() / "unitares" / "server"
+        if env_xdg
+        else (Path.home() / ".local" / "share").resolve() / "unitares" / "server"
+    )
     manual_home = (
         Path(manual_home_raw).expanduser().resolve()
         if manual_home_raw
@@ -1838,10 +1843,17 @@ def _welcome(
                     if (
                         recheck is not None
                         and len(enabled_after) == 1
-                        and enabled_after[0].connected
+                        and _is_plugin_entry(enabled_after[0])
                         and enabled_after[0].state == "configured"
                     ):
-                        print(f"  {tool.name}: removed duplicate manual entry. After a reboot, run `uvx unitares` to start the server.")
+                        if enabled_after[0].connected:
+                            print(f"  {tool.name}: removed duplicate manual entry. After a reboot, run `uvx unitares` to start the server.")
+                        else:
+                            print(
+                                f"  {tool.name}: removed duplicate manual entry "
+                                "(remaining plugin entry was not live-checked; verify in a new session). "
+                                "After a reboot, run `uvx unitares` to start the server."
+                            )
                         print(f"  To restore it: {restore}")
                     elif recheck is not None and len(enabled_after) > 1:
                         had_failure = True
@@ -1923,6 +1935,29 @@ def _installed_version() -> str:
 _DOCTOR_SCHEMA = "unitares.doctor.v1"
 _HOOK_PYTHON = Path("/usr/bin/python3")
 _SAFE_ENTRY_NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]*")
+_VALID_MCP_PATHS = frozenset({
+    "/mcp",
+    "/mcp/",
+    "/mcp/full",
+    "/mcp/full/",
+    "/mcp/progressive",
+    "/mcp/progressive/",
+})
+
+
+def _claude_config_paths(user_home: Path) -> tuple[Path, Path]:
+    """Return ``(claude_json_path, claude_dir)``, honoring ``CLAUDE_CONFIG_DIR``."""
+    raw = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if raw:
+        claude_dir = Path(raw).expanduser()
+        return claude_dir / ".claude.json", claude_dir
+    return user_home / ".claude.json", user_home / ".claude"
+
+
+def _codex_config_dir(user_home: Path) -> Path:
+    """Return Codex config directory, honoring ``CODEX_HOME``."""
+    raw = os.environ.get("CODEX_HOME", "").strip()
+    return Path(raw).expanduser() if raw else user_home / ".codex"
 
 
 def _configured_server_url() -> str:
@@ -2123,7 +2158,7 @@ def _claude_config_registrations(user_home: Path, port: int) -> list[_Registrati
     spawn configured stdio MCP servers (including `uvx unitares`).
     """
     entries: list[_Registration] = []
-    claude_json_path = user_home / ".claude.json"
+    claude_json_path, claude_dir = _claude_config_paths(user_home)
     if claude_json_path.is_file():
         claude_json = _read_json_readonly(claude_json_path)
         if not isinstance(claude_json, dict):
@@ -2143,7 +2178,7 @@ def _claude_config_registrations(user_home: Path, port: int) -> list[_Registrati
             if reg is not None:
                 entries.append(reg)
 
-    settings_path = user_home / ".claude" / "settings.json"
+    settings_path = claude_dir / "settings.json"
     if settings_path.is_file():
         settings = _read_json_readonly(settings_path)
         if not isinstance(settings, dict):
@@ -2154,7 +2189,7 @@ def _claude_config_registrations(user_home: Path, port: int) -> list[_Registrati
             if _exact_governance_plugin_id(k) and v is True
         ] if isinstance(enabled_plugins, dict) else []
         if enabled_keys:
-            installed_path = user_home / ".claude" / "plugins" / "installed_plugins.json"
+            installed_path = claude_dir / "plugins" / "installed_plugins.json"
             installed_data = _read_json_readonly(installed_path) if installed_path.is_file() else None
             plugins_map = installed_data.get("plugins") if isinstance(installed_data, dict) else None
             plugin_added = False
@@ -2203,13 +2238,46 @@ def _inspect_lease_plane() -> dict[str, Any]:
     parsed, origin, err = _parse_strict_origin(raw)
     if parsed is None or origin is None:
         return {"configured": True, "url": None, "status": "invalid", "error": err}
+    _, host, _ = parsed
+    opener = urllib.request.build_opener(_NoRedirect())
+    # 1. BEAM lease plane serves unauthenticated GET /health.
     try:
-        opener = urllib.request.build_opener(_NoRedirect())
         with opener.open(f"{origin}/health", timeout=1.0) as reply:
-            ok = 200 <= getattr(reply, "status", 200) < 300
+            if 200 <= getattr(reply, "status", 200) < 300:
+                return {"configured": True, "url": origin, "status": "ok"}
     except (OSError, ValueError, http.client.HTTPException):
-        ok = False
-    return {"configured": True, "url": origin, "status": "ok" if ok else "unreachable"}
+        pass
+    # 2. Built-in Python lease plane (`src/lease_plane/file_claims.py`) serves
+    # bearer-gated GET /v1/health. Only send the published loopback default token
+    # to loopback hosts; honor LEASE_PLANE_BEARER_TOKEN when configured.
+    token = os.environ.get("LEASE_PLANE_BEARER_TOKEN", "").strip()
+    if not token and _is_loopback_host(host):
+        token = "unitares-local-lease-plane"
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    req = urllib.request.Request(f"{origin}/v1/health", headers=headers)
+    try:
+        try:
+            reply = opener.open(req, timeout=1.0)
+        except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                exc.close()
+                return {"configured": True, "url": origin, "status": "unreachable"}
+            reply = exc
+        with reply:
+            status_code = getattr(reply, "status", 200)
+            body = reply.read(65536)
+        if 200 <= status_code < 300:
+            return {"configured": True, "url": origin, "status": "ok"}
+        if status_code == 401:
+            try:
+                data = json.loads(body)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and "protocol_version" in data:
+                return {"configured": True, "url": origin, "status": "auth_required"}
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return {"configured": True, "url": origin, "status": "unreachable"}
 
 
 def _agy_event_has_command(entries: Any) -> bool:
@@ -2242,6 +2310,20 @@ def _claude_entry_trusted(entry_name: str, allow_rules: list[Any]) -> bool:
 
 def _exact_governance_plugin_id(name: Any) -> bool:
     return str(name).strip().lower().partition("@")[0] == "unitares-governance"
+
+
+def _entry_auth_configured(tool: _Tool, entry: _Registration) -> bool | None:
+    """Whether an entry carries MCP bearer auth (HTTP headers or stdio bridge token env)."""
+    if entry.transport == "http":
+        return entry.auth_configured
+    stdio_env = _extract_stdio_launcher_env(entry)
+    if stdio_env is not None:
+        if any(stdio_env.get(tok, "").strip() for tok in _TOKENS):
+            return True
+        if tool.program in ("claude", "codex", "opencode"):
+            return False
+        return None
+    return entry.auth_configured
 
 
 def _inspect_client_report(
@@ -2290,16 +2372,17 @@ def _inspect_client_report(
     else:
         reachability = "unknown"
 
+    auth_states = [_entry_auth_configured(tool, e) for e in enabled_ours]
     if any(e.state == "auth" for e in enabled_ours):
         auth = "missing"
     elif mcp_bearer_required is True:
-        if any(e.auth_configured is True for e in enabled_ours):
-            auth = "configured"
-        elif any(e.auth_configured is False for e in enabled_ours):
+        if any(s is False for s in auth_states):
             auth = "missing"
+        elif enabled_ours and all(s is True for s in auth_states):
+            auth = "configured"
         else:
             auth = "unknown"
-    elif any(e.auth_configured is True for e in enabled_ours):
+    elif any(s is True for s in auth_states):
         auth = "configured"
     elif mcp_bearer_required is False and unauthenticated_probe_ok and enabled_ours:
         auth = "not_required"
@@ -2311,7 +2394,8 @@ def _inspect_client_report(
     hooks_installed = False
 
     if tool.program == "claude":
-        settings = _read_json_readonly(user_home / ".claude" / "settings.json")
+        _, claude_dir = _claude_config_paths(user_home)
+        settings = _read_json_readonly(claude_dir / "settings.json")
         if isinstance(settings, dict):
             perms = settings.get("permissions")
             allow_rules = perms.get("allow") if isinstance(perms, dict) and isinstance(perms.get("allow"), list) else []
@@ -2330,7 +2414,7 @@ def _inspect_client_report(
         elif registration == "missing":
             enforcement = "none"
     elif tool.program == "codex":
-        cfg_path = user_home / ".codex" / "config.toml"
+        cfg_path = _codex_config_dir(user_home) / "config.toml"
         try:
             codex_cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else None
         except (OSError, ValueError):
@@ -2448,6 +2532,11 @@ def _inspect_client_report(
                                     f"{tool.name}: entry {entry.name!r} sets UNITARES_LOCAL_PORT={port_raw}, "
                                     f"but diagnosed UNITARES is on port {exp_port}"
                                 )
+                        # When `same_local_home` is True for a local install,
+                        # `running_port(home)` reads `home/server.json` via
+                        # `_own_port(home)` and joins that port even without
+                        # `UNITARES_LOCAL_PORT`. External servers (e.g. Docker)
+                        # have `same_local_home=False` and require the port var.
                         elif env_exposed and not same_local_home and exp_port != DEFAULT_PORT:
                             issues.append(
                                 f"{tool.name}: entry {entry.name!r} omits UNITARES_LOCAL_PORT "
@@ -2456,6 +2545,12 @@ def _inspect_client_report(
                 continue
             c_scheme, c_host, c_port = ep
             c_loopback = _is_loopback_host(c_host)
+            c_path = urllib.parse.urlsplit((entry.target or "").strip()).path
+            if c_path not in _VALID_MCP_PATHS:
+                issues.append(
+                    f"{tool.name}: entry {entry.name!r} uses unsupported MCP path {c_path or '/'!r} "
+                    "(expected /mcp/ or /mcp/full/)"
+                )
             if exp_loopback and c_loopback:
                 if c_port != exp_port or (server_url_origin and c_scheme != exp_scheme):
                     issues.append(
@@ -2680,6 +2775,8 @@ def doctor(
     if lease_plane["status"] == "invalid":
         lp_err = lease_plane.get("error") or "is invalid"
         issues.append(f"LEASE_PLANE_BASE_URL {lp_err}")
+    elif lease_plane["status"] == "auth_required":
+        issues.append(f"LEASE_PLANE_BASE_URL ({lease_plane['url']}) requires LEASE_PLANE_BEARER_TOKEN")
     elif lease_plane["status"] == "unreachable":
         issues.append(f"LEASE_PLANE_BASE_URL ({lease_plane['url']}) is unreachable")
 

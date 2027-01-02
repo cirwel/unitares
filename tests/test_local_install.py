@@ -1194,6 +1194,9 @@ def _fake_tools(tmp_path, monkeypatch, listings: dict[str, str]) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path / "user"))  # So _home(tmp_path) is the default data folder.
     monkeypatch.delenv("UNITARES_LOCAL_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("LEASE_PLANE_BEARER_TOKEN", raising=False)
     monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
     return calls
 
@@ -2522,9 +2525,154 @@ def test_doctor_redacts_secrets_validates_origins_honors_inherited_xdg_and_verif
         by_auth2 = {c["host"]: c for c in verified_codex["clients"]}
         assert by_auth2["codex"]["auth"] == "configured"
         assert by_auth2["codex"]["issues"] == []
+
+        # 5. Client HTTP entry with wrong MCP path (e.g. /not-mcp) MUST be flagged;
+        # stdio launcher carrying UNITARES_MCP_BEARER_TOKEN MUST satisfy mcp_bearer_required=True;
+        # duplicate entries where only ONE carries bearer auth MUST still flag auth="missing".
+        path_auth_dir = tmp_path / "path_auth"
+        path_auth_dir.mkdir()
+        _fake_tools(path_auth_dir, monkeypatch, {
+            "opencode": json.dumps([
+                {"type": "document", "path": "/x/opencode.json", "info": {
+                    "mcp": {"servers": {"unitares": {"type": "remote", "url": f"http://localhost:{live_port}/not-mcp"}}},
+                }},
+            ]),
+            "codex": json.dumps([
+                {
+                    "name": "unitares",
+                    "enabled": True,
+                    "transport": {
+                        "type": "stdio",
+                        "command": "uvx",
+                        "args": ["unitares"],
+                        "env": {"UNITARES_MCP_BEARER_TOKEN": "synthetic-stdio-token"},
+                    },
+                },
+            ]),
+        })
+        monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+        monkeypatch.setattr(
+            local_install,
+            "_health",
+            lambda p, timeout=1.0: {
+                "status": "ok",
+                "version": "6.0.0",
+                "database": {"status": "connected"},
+                "auth": {"enabled": True, "mcp_bearer_required": True},
+                "onboarding": {"harness": "agent_only"},
+                "transports": {"streamable_http": "/mcp"},
+            },
+        )
+        monkeypatch.setattr(local_install, "_inspect_lease_plane", lambda: {"configured": False, "url": None, "status": "not_configured"})
+        pa_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        by_pa = {c["host"]: c for c in pa_report["clients"]}
+        assert any("unsupported MCP path '/not-mcp'" in i for i in by_pa["opencode"]["issues"])
+        assert by_pa["codex"]["auth"] == "configured"
+        assert by_pa["codex"]["issues"] == []
+
+        # Duplicate pair where one HTTP entry has Bearer auth and the other does NOT -> auth="missing".
+        dup_auth_dir = tmp_path / "dup_auth"
+        dup_auth_dir.mkdir()
+        _fake_tools(dup_auth_dir, monkeypatch, {
+            "codex": json.dumps([
+                {
+                    "name": "unitares-governance",
+                    "enabled": True,
+                    "transport": {
+                        "type": "streamable_http",
+                        "url": f"http://localhost:{live_port}/mcp/",
+                        "http_headers": {"Authorization": "Bearer synthetic-token"},
+                    },
+                },
+                {
+                    "name": "unitares",
+                    "enabled": True,
+                    "transport": {"type": "streamable_http", "url": f"http://localhost:{live_port}/mcp/"},
+                },
+            ]),
+        })
+        dup_auth_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        assert dup_auth_report["clients"][0]["auth"] == "missing"
+
+        # 6. CLAUDE_CONFIG_DIR and CODEX_HOME overrides are honored by on-disk doctor inspection.
+        custom_claude = tmp_path / "custom-claude"
+        custom_claude.mkdir()
+        (custom_claude / ".claude.json").write_text(json.dumps({
+            "mcpServers": {
+                "unitares": {
+                    "type": "http",
+                    "url": f"http://localhost:{live_port}/mcp/",
+                    "headers": {"Authorization": "Bearer synthetic-claude-tok"},
+                },
+            },
+        }))
+        (custom_claude / "settings.json").write_text(json.dumps({
+            "permissions": {"allow": ["mcp__unitares__*"]},
+        }))
+        custom_codex = tmp_path / "custom-codex"
+        custom_codex.mkdir()
+        (custom_codex / "config.toml").write_text('[plugins."unitares-governance@unitares-governance"]\nenabled = true\n')
+        cfg_dir = tmp_path / "cfg_env"
+        cfg_dir.mkdir()
+        _fake_tools(cfg_dir, monkeypatch, {
+            "claude": "",
+            "codex": json.dumps([{
+                "name": "unitares",
+                "enabled": True,
+                "transport": {
+                    "type": "streamable_http",
+                    "url": f"http://localhost:{live_port}/mcp/",
+                    "http_headers": {"Authorization": "Bearer synthetic-codex-tok"},
+                },
+            }]),
+        })
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom_claude))
+        monkeypatch.setenv("CODEX_HOME", str(custom_codex))
+        cfg_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+        by_cfg = {c["host"]: c for c in cfg_report["clients"]}
+        assert by_cfg["claude"]["registration"] == "configured"
+        assert by_cfg["claude"]["trust"] == "trusted"
+        assert by_cfg["claude"]["auth"] == "configured"
+        assert by_cfg["codex"]["hooks_installed"] is True
+        assert by_cfg["codex"]["enforcement"] == "unknown"
     finally:
         live.shutdown()
         live.server_close()
+
+
+def test_inspect_lease_plane_supports_python_v1_health_and_auth_required(monkeypatch):
+    class PyLeaseHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path != "/v1/health":
+                self.send_response(404)
+                self.end_headers()
+                return
+            auth = self.headers.get("Authorization", "")
+            if auth == "Bearer unitares-local-lease-plane":
+                body = json.dumps({"ok": True, "status": "ok", "protocol_version": "v1.0"}).encode()
+                self.send_response(200)
+            else:
+                body = json.dumps({"ok": False, "error": "permission_denied", "protocol_version": "v1.0"}).encode()
+                self.send_response(401)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), PyLeaseHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("LEASE_PLANE_BASE_URL", f"http://127.0.0.1:{srv.server_port}")
+        monkeypatch.delenv("LEASE_PLANE_BEARER_TOKEN", raising=False)
+        assert local_install._inspect_lease_plane()["status"] == "ok"
+
+        monkeypatch.setenv("LEASE_PLANE_BEARER_TOKEN", "wrong-token")
+        assert local_install._inspect_lease_plane()["status"] == "auth_required"
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_bare_interactive_start_propagates_welcome_failure_and_keeps_unwelcomed(tmp_path, monkeypatch):
