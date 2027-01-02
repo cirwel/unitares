@@ -10963,3 +10963,246 @@ def test_render_body_shows_model_and_record_reviewed_strips_model_header(monkeyp
     )
     bad_body = rg.render_body(rec_bad, "FAILED", "No review completed.")
     assert " · model `" not in bad_body
+
+
+def test_concrete_model_major_extraction_and_anti_gaming():
+    key, head, base = "c" * 64, "a" * 40, "b" * 40
+
+    def _rec(reviewer: str, model: str = "") -> rg.Record:
+        return rg.Record(key, "CLEAN", 0, False, reviewer, model=model, head=head, base=base, scope="full")
+
+    # Distinct major generations normalize cleanly across recognized prefixes.
+    assert rg._concrete_model_major(_rec("grok-4.7")) == ("xai", 4)
+    assert rg._concrete_model_major(_rec("x-ai/grok-4.7")) == ("xai", 4)
+    assert rg._concrete_model_major(_rec("cursor:grok-4-fast-reasoning")) == ("xai", 4)
+    assert rg._concrete_model_major(_rec("grok-5-beta")) == ("xai", 5)
+    assert rg._concrete_model_major(_rec("grok-build", model="grok-5-beta")) == ("xai", 5)
+    assert rg._concrete_model_major(_rec("claude", model="claude-opus-4-8")) == ("anthropic", 4)
+    assert rg._concrete_model_major(_rec("claude", model="claude-opus-5-5")) == ("anthropic", 5)
+    assert rg._concrete_model_major(_rec("claude", model="claude-sonnet-5-5")) == ("anthropic", 5)
+    assert rg._concrete_model_major(_rec("claude", model="claude-fable-5-2")) == ("anthropic", 5)
+    assert rg._concrete_model_major(_rec("gpt-5.6-sol")) == ("openai", 5)
+    assert rg._concrete_model_major(_rec("gpt-6.3-astra")) == ("openai", 6)
+    assert rg._concrete_model_major(_rec("gpt-6.1-sol")) == ("openai", 6)
+    assert rg._concrete_model_major(_rec("antigravity", model="gemini-3-pro")) == ("google", 3)
+    assert rg._concrete_model_major(_rec("antigravity", model="gemini-4-neon-xhigh")) == ("google", 4)
+    assert rg._concrete_model_major(_rec("antigravity", model="gemini-4-carbon-high")) == ("google", 4)
+    assert rg._concrete_model_major(_rec("opencode/deepseek-v3.2")) == ("deepseek", 3)
+    assert rg._concrete_model_major(_rec("opencode/deepseek-v4.1-flash-free")) == ("deepseek", 4)
+    assert rg._concrete_model_major(_rec("z-ai/glm-4.7")) == ("zhipu", 4)
+    assert rg._concrete_model_major(_rec("z-ai/glm-5.3")) == ("zhipu", 5)
+    assert rg._concrete_model_major(_rec("z-ai/glm-5.3-flash")) == ("zhipu", 5)
+    assert rg._concrete_model_major(_rec("hosted:t3", model="muse-wonder-1.0")) == ("meta", 1)
+
+    # Anti-gaming: bare lane labels, placeholders, side-lines, local/Ollama, unknown prefixes fail closed.
+    for reviewer, model in (
+        ("codex", ""),
+        ("codex-native", ""),
+        ("claude", ""),
+        ("gemini-council", ""),
+        ("antigravity", "default"),
+        ("grok-code-fast-1", ""),
+        ("gpt-oss-120b", ""),
+        ("deepseek-r1", ""),
+        ("ollama/grok-5-beta", ""),
+        ("grok-5-latest", ""),
+        ("grok-5-reviewer", ""),
+        ("unknown-host/grok-5-beta", ""),
+        ("grok-4.7", "grok-5-beta"),  # conflicting model/reviewer
+    ):
+        assert rg._concrete_model_major(_rec(reviewer, model)) is None, (reviewer, model)
+
+
+def test_distinct_major_fallback_policy_and_ci_boundaries(monkeypatch):
+    key, head, base = "c" * 64, "a" * 40, "b" * 40
+    policy = json.loads(rg.POLICY_FILE.read_text())
+    assert policy.get("capability_distinct_major_fallback") is True
+    policy_json = json.dumps(policy)
+    monkeypatch.setattr(rg, "git", lambda *a: policy_json)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+
+    authors = {"anthropic", "openai", "google"}
+    unavail = {"deepseek": "quota", "meta": "auth", "zhipu": "quota"}
+    g4 = _comment(full_record(key, "CLEAN", 0, False, "grok-4.7", head=head, base=base))
+    g5_rec = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    g5_rec.unavailable_families = dict(unavail)
+    g5 = _comment(g5_rec)
+
+    # Happy path: non-sensitive capability PR with 2 distinct xai majors + full structured attestation.
+    pair = rg.distinct_major_pair_for([g4, g5], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True)
+    assert pair == ("xai", 4, 5)
+    conclusion, desc = rg.second_family_check(
+        "success", "clean (grok-5-beta)", [], {"xai"}, authors,
+        capability=True, distinct_major_pair=pair,
+    )
+    assert conclusion == "success"
+    assert "distinct-major fallback (xai gen 4+5" in desc
+    assert "waived" not in desc.lower()
+
+    # Missing or incomplete unavailability attestation fails closed.
+    g5_no_unavail = _comment(full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base))
+    assert rg.distinct_major_pair_for([g4, g5_no_unavail], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True) is None
+    g5_partial_rec = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    g5_partial_rec.unavailable_families = {"deepseek": "quota", "zhipu": "quota"}  # missing meta
+    assert rg.distinct_major_pair_for([g4, _comment(g5_partial_rec)], key, authors, "origin/master",
+                                      head, ["scripts/eval/runner.py"], capability=True) is None
+
+    # Invalid reason (budget/untried), duplicate attr, or self-family marked unavailable fails closed.
+    assert rg._parse_unavailable_families("deepseek:budget") is None
+    assert rg._parse_unavailable_families("deepseek:untried") is None
+    assert rg._parse_unavailable_families("deepseek:quota,deepseek:outage") is None
+    dup_body = g5["body"].replace("unavailable=", "unavailable=deepseek:quota unavailable=")
+    assert rg.parse_record(dup_body).unavailable_families == {}
+    g5_self_rec = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    g5_self_rec.unavailable_families = {**unavail, "xai": "quota"}
+    assert rg.distinct_major_pair_for([g4, _comment(g5_self_rec)], key, authors, "origin/master",
+                                      head, ["scripts/eval/runner.py"], capability=True) is None
+
+    # Same major generation variants NEVER pass.
+    g4_fast_rec = full_record(key, "CLEAN", 0, False, "cursor:grok-4-fast-reasoning", head=head, base=base)
+    g4_fast_rec.unavailable_families = dict(unavail)
+    assert rg.distinct_major_pair_for([g4, _comment(g4_fast_rec)], key, authors, "origin/master",
+                                      head, ["scripts/eval/runner.py"], capability=True) is None
+
+    # Excluded scopes: author family, unknown authors, non-capability, second_family_paths, WAIVER_NEVER (review.sh).
+    assert rg.distinct_major_pair_for([g4, g5], key, authors | {"xai"}, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True) is None
+    assert rg.distinct_major_pair_for([g4, g5], key, set(), "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True) is None
+    assert rg.distinct_major_pair_for([g4, g5], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=False) is None
+    assert rg.distinct_major_pair_for([g4, g5], key, authors, "origin/master", head,
+                                      ["scripts/dev/review_gate.py"], capability=True) is None
+    assert rg.distinct_major_pair_for([g4, g5], key, authors, "origin/master", head,
+                                      ["scripts/dev/review.sh"], capability=True) is None
+
+    # Carried record, stale head, or scope=fix follow-up gets no fallback credit.
+    stale_rec = full_record(key, "CLEAN", 0, False, "grok-5-beta", head="9" * 40, base=base)
+    stale_rec.unavailable_families = dict(unavail)
+    assert rg.distinct_major_pair_for([g4, _comment(stale_rec)], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True) is None
+    fix_rec = rg.Record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base, scope="fix",
+                        from_head="8" * 40, from_key="f" * 64, unavailable_families=dict(unavail))
+    assert rg.distinct_major_pair_for([g4], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True,
+                                      extra_records=(fix_rec,)) is None
+    carried_rec = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    carried_rec.original_key = "e" * 64
+    carried_rec.unavailable_families = dict(unavail)
+    assert rg.distinct_major_pair_for([g4], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True,
+                                      extra_records=(carried_rec,)) is None
+
+    # Disposed FINDINGS on current head retains its original unavailable attestation; undisposed blocks.
+    g5_find_rec = full_record(key, "FINDINGS", 1, False, "grok-5-beta", head=head, base=base)
+    g5_find_rec.unavailable_families = dict(unavail)
+    g5_find_rec.review_id = "rev-g5-find"
+    g5_find = _comment(g5_find_rec)
+    assert rg.distinct_major_pair_for([g4, g5_find], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True) is None
+    g5_disp_rec = rg.Record(key, "FINDINGS", 1, True, "grok-5-beta", head=head, base=base,
+                            scope="full", review_id="rev-g5-find")
+    g5_disp = _comment(g5_disp_rec, text="1. Fixed in follow-up commit.")
+    assert rg.distinct_major_pair_for([g4, g5_find, g5_disp], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True) == ("xai", 4, 5)
+
+    # Default-off when base review_policy.json omits flag or uses non-boolean truthy value.
+    policy_off = {k: v for k, v in policy.items() if k != "capability_distinct_major_fallback"}
+    monkeypatch.setattr(rg, "git", lambda *a: json.dumps(policy_off))
+    assert rg.distinct_major_pair_for([g4, g5], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True) is None
+    policy_str = {**policy_off, "capability_distinct_major_fallback": "true"}
+    monkeypatch.setattr(rg, "git", lambda *a: json.dumps(policy_str))
+    assert rg.distinct_major_pair_for([g4, g5], key, authors, "origin/master", head,
+                                      ["scripts/eval/runner.py"], capability=True) is None
+
+
+def test_record_cli_unavailable_family_flag_and_emit(repo, tmp_path, capsys):
+    _pushed(repo, tmp_path)
+    review_file = tmp_path / "review.txt"
+    review_file.write_text(
+        "Inspected all changed files, invariants, and targeted test outcomes in detail "
+        "without finding defects across screening, ledger, or recovery.\n\nVERDICT: CLEAN\n"
+    )
+    rc = rg.main([
+        "record", str(review_file),
+        "--independent", "--reviewer-name", "grok-5-beta", "--emit",
+        "--unavailable-family", "zhipu:quota",
+        "--unavailable-family", "deepseek:quota",
+        "--unavailable-family", "meta:auth",
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "unavailable=deepseek:quota,meta:auth,zhipu:quota" in out
+    parsed = rg.parse_record(out)
+    assert parsed is not None
+    assert parsed.unavailable_families == {"deepseek": "quota", "meta": "auth", "zhipu": "quota"}
+    assert rg.record_reviewed(parsed, out) is True
+
+    # Reject invalid reason, duplicate family, and --scope fix usage.
+    with pytest.raises(SystemExit, match="--unavailable-family"):
+        rg.main([
+            "record", str(review_file),
+            "--independent", "--reviewer-name", "grok-5-beta", "--emit",
+            "--unavailable-family", "deepseek:budget",
+        ])
+    with pytest.raises(SystemExit, match="--unavailable-family"):
+        rg.main([
+            "record", str(review_file),
+            "--independent", "--reviewer-name", "grok-5-beta", "--emit",
+            "--unavailable-family", "deepseek:quota",
+            "--unavailable-family", "deepseek:outage",
+        ])
+    with pytest.raises(SystemExit, match="--scope full"):
+        rg.main([
+            "record", str(review_file),
+            "--independent", "--reviewer-name", "grok-5-beta", "--emit",
+            "--scope", "fix", "--reviewed-from", "HEAD", "--fixes-only",
+            "--unavailable-family", "deepseek:quota",
+        ])
+
+
+def test_second_family_pass_accepts_just_recorded_distinct_major_pair(monkeypatch, capsys):
+    key, head, base = "c" * 64, "a" * 40, "b" * 40
+    policy = json.loads(rg.POLICY_FILE.read_text())
+    policy_json = json.dumps(policy)
+    authors = {"anthropic", "openai", "google"}
+    unavail = {"deepseek": "quota", "meta": "auth", "zhipu": "quota"}
+    g4 = _comment(full_record(key, "CLEAN", 0, False, "grok-4.7", head=head, base=base))
+    g5_rec = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    g5_rec.unavailable_families = dict(unavail)
+
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["scripts/eval/runner.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: policy["second_family_paths"])
+    monkeypatch.setattr(rg, "proposal_advisory", lambda *a: False)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [g4])
+    monkeypatch.setattr(rg, "read_native", lambda *a, **kw: rg.argparse.Namespace(
+        records=[], rounds=rg.CodexRounds(), carried={}))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: authors)
+    monkeypatch.setattr(rg, "pr_view", lambda *a: {
+        "headRefOid": head, "baseRefName": "master", "state": "OPEN",
+        "body": "Classification: capability\n",
+    })
+    monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+    monkeypatch.setattr(rg, "git", lambda *a: policy_json)
+
+    args = rg.argparse.Namespace(base="origin/master", _pr_body="Classification: capability\n", branch="claude/x")
+    # Lagged API (only g4 visible in comments), g5 just posted with full attestation -> exit 0!
+    assert rg.second_family_pass(
+        args, "cirwel/unitares", 3529, key, head, 0,
+        passed_family="xai", just_recorded=g5_rec,
+    ) == 0
+    assert "distinct-major fallback satisfied (xai gen 4+5" in capsys.readouterr().out
+
+    # Without attestation, second_family_pass returns NEEDS_SECOND_FAMILY (exit 3).
+    g5_no_att = full_record(key, "CLEAN", 0, False, "grok-5-beta", head=head, base=base)
+    monkeypatch.setattr(rg, "second_family_candidates", lambda *a, **kw: [])
+    monkeypatch.setattr(rg, "agy_family_lanes", lambda *a, **kw: [])
+    assert rg.second_family_pass(
+        args, "cirwel/unitares", 3529, key, head, 0,
+        passed_family="xai", just_recorded=g5_no_att,
+    ) == rg.NEEDS_SECOND_FAMILY
+    out = capsys.readouterr().out
+    assert "--unavailable-family deepseek:<quota|outage|auth|absent>" in out

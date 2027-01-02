@@ -810,6 +810,9 @@ class Record:
     unverified_model: bool = False  # parser flag: invalid, empty, duplicate, or conflicting reviewer/model evidence
 
     requested_model: str = ""  # incomplete Antigravity route only, never review evidence
+    # Structured non-author family unavailability attested on a full manual record
+    # for the capability-only distinct-major fallback (family -> quota|outage|auth|absent).
+    unavailable_families: dict[str, str] = field(default_factory=dict)
 
     # Keep native comment boundaries before the display text adds path and line.
     inline_bodies: tuple[str, ...] = ()
@@ -839,11 +842,13 @@ def render_marker(r: Record) -> str:
     if requested_model and r.verdict in {"FAILED", "FINDINGS"} and r.reviewer == "antigravity":
         model += f" requested_model={requested_model}"
     failure = " failure=provider" if r.provider_outage and r.verdict == "FAILED" else ""
+    unavailable = (f" unavailable={_format_unavailable_families(r.unavailable_families)}"
+                   if r.unavailable_families and r.scope == "full" else "")
     provenance = "".join(f" {name}={getattr(r, name)}" for name in
                          ("head", "base", "scope", "review_id", "from_head", "from_key")
                          if getattr(r, name))
     return (f"<!-- {MARKER} key={r.key} verdict={r.verdict} findings={r.findings} "
-            f"disposed={int(r.disposed)} reviewer={r.reviewer}{model}{provenance}{failure} -->")
+            f"disposed={int(r.disposed)} reviewer={r.reviewer}{model}{provenance}{unavailable}{failure} -->")
 
 
 def parse_record(body: str) -> Record | None:
@@ -871,6 +876,11 @@ def parse_record(body: str) -> Record | None:
             duplicate_attrs & {"model", "reviewer", "executedModel", "executed_model"}
         ),
     )
+    unavailable_families: dict[str, str] = {}
+    if "unavailable" in attrs and "unavailable" not in duplicate_attrs:
+        parsed_unavail = _parse_unavailable_families(attrs["unavailable"])
+        if parsed_unavail is not None:
+            unavailable_families = parsed_unavail
     try:
         return Record(
             key=attrs["key"],
@@ -881,6 +891,7 @@ def parse_record(body: str) -> Record | None:
             model=attrs.get("model", ""),
             requested_model=(attrs.get("requested_model", "") if attrs["verdict"] in {"FAILED", "FINDINGS"}
                              and attrs.get("reviewer") == "antigravity" else ""),
+            unavailable_families=unavailable_families,
             provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
             unverified_model=unverified_model,
             **{name: attrs.get(name, "legacy" if name == "scope" else "")
@@ -3028,6 +3039,226 @@ def with_local_muse_pair(families: set[str], comments: list[dict], key: str, aut
     return with_muse_pair(families, comments, key, authors, base, head, changed, capability)
 
 
+# --- capability-only distinct major-generation fallback -------------------
+#
+# When a non-sensitive capability PR has all other non-author families
+# unavailable (quota/outage/auth/absent), two independent full current-head
+# reviews from two distinct major model generations of the same non-author
+# family (e.g. grok-4.7 + grok-5-beta) can satisfy the second review slot,
+# gated on literal `capability_distinct_major_fallback: true` from trusted base
+# policy and an explicit structured unavailability attestation covering every
+# remaining non-author family. Never applies on `second_family_paths`,
+# `WAIVER_NEVER`, `waiver.never_waive`, unknown authorship, or non-capability PRs.
+
+_COUNTED_FAMILIES = frozenset(_FAMILY_TOKENS) | {"meta"}
+_UNAVAILABLE_REASONS = frozenset({"quota", "outage", "auth", "absent"})
+_RECOGNIZED_MODEL_PREFIXES = frozenset({
+    "x-ai", "xai", "openai", "anthropic", "google", "deepseek", "deepseek-ai",
+    "z-ai", "zai", "zhipu", "meta", "meta-llama", "opencode", "openrouter",
+    "cloudflare-ai-gateway", "nous", "cursor", "hosted", "t3", "cli",
+})
+_MAJOR_MODEL_PATTERNS: dict[str, re.Pattern[str]] = {
+    "xai": re.compile(r"grok-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*", re.ASCII),
+    "anthropic": re.compile(r"claude-(?:opus|sonnet|haiku|fable)-([1-9]\d?)(?:-[a-z0-9]+)*", re.ASCII),
+    "openai": re.compile(r"gpt-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "google": re.compile(r"gemini-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "deepseek": re.compile(r"deepseek-v([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "zhipu": re.compile(r"glm-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+    "meta": re.compile(r"muse-(?:wonder|spark|ember|glimmer)-([1-9]\d?)(?:\.[0-9]+)*(?:-[a-z0-9]+)*", re.ASCII),
+}
+_FORBIDDEN_MAJOR_TOKENS = _GROK_NON_MODEL_TOKENS | {"oss"}
+
+
+def _parse_unavailable_families(raw: str) -> dict[str, str] | None:
+    """Parse ``family:reason,...`` marker/CLI unavailability attestation, or None if invalid."""
+    text = (raw or "").strip()
+    if not text or not text.isascii():
+        return None
+    out: dict[str, str] = {}
+    for item in text.split(","):
+        if ":" not in item:
+            return None
+        fam, reason = item.split(":", 1)
+        fam = fam.strip().lower()
+        reason = reason.strip().lower()
+        if (not fam or not reason or fam not in _COUNTED_FAMILIES
+                or reason not in _UNAVAILABLE_REASONS or fam in out):
+            return None
+        out[fam] = reason
+    return out or None
+
+
+def _format_unavailable_families(mapping: dict[str, str]) -> str:
+    return ",".join(f"{fam}:{mapping[fam]}" for fam in sorted(mapping))
+
+
+def _concrete_model_major(rec: Record) -> tuple[str, int] | None:
+    """Extract ``(family, major_generation)`` from a record with verified model evidence.
+
+    Fails closed on bare lane labels (`codex`, `codex-native`, `claude`, `gemini`),
+    default/placeholder IDs (`antigravity` `model=default`), local/Ollama models,
+    non-mainline side lines (`grok-code-*`, `gpt-oss-*`, `deepseek-r1`), unknown
+    prefixes, or conflicting reviewer/model stamps.
+    """
+    family = record_family(rec)
+    if family is None or family not in _MAJOR_MODEL_PATTERNS:
+        return None
+    raw = (rec.model or "").strip() or (rec.reviewer or "").strip()
+    if not raw or not raw.isascii() or raw.startswith("-") or not REVIEWER_NAME_RE.fullmatch(raw):
+        return None
+    segments = re.split(r"[/:]", raw)
+    if not segments or len(segments) > 3 or any(not seg or seg.startswith("-") for seg in segments):
+        return None
+    prefixes, leaf = segments[:-1], segments[-1].lower()
+    if any(p.lower() not in _RECOGNIZED_MODEL_PREFIXES for p in prefixes):
+        return None
+    if any(part in _FORBIDDEN_MAJOR_TOKENS for part in re.split(r"[-.]", leaf)[1:]):
+        return None
+    if family == "xai" and not _concrete_grok_model(leaf):
+        return None
+    match = _MAJOR_MODEL_PATTERNS[family].fullmatch(leaf)
+    if not match:
+        return None
+    return family, int(match.group(1))
+
+
+def distinct_major_fallback_allowed(base: str, changed: list[str] | None,
+                                    capability: bool, authors: set[str]) -> bool:
+    """True when trusted base policy enables distinct-major fallback for this diff.
+
+    Reads ``git show {base}:scripts/dev/review_policy.json`` with no local fallback,
+    requires literal boolean ``capability_distinct_major_fallback: true``, and fails
+    closed if any changed path hits ``second_family_paths``, ``WAIVER_NEVER``, or
+    base ``waiver.never_waive``.
+    """
+    if not capability or not changed or not authors:
+        return False
+    try:
+        raw_policy = git("show", f"{base}:scripts/dev/review_policy.json")
+        policy = json.loads(raw_policy)
+    except (SystemExit, subprocess.SubprocessError, ValueError, OSError):
+        return False
+    if not isinstance(policy, dict) or policy.get("capability_distinct_major_fallback") is not True:
+        return False
+    globs = policy.get("second_family_paths")
+    if (not isinstance(globs, list) or not globs
+            or not all(isinstance(g, str) and g.strip() for g in globs)):
+        return False
+    never_waive = waiver_policy(raw_policy)["never_waive"]
+    if sensitive_paths(changed, globs) or sensitive_paths(changed, never_waive):
+        return False
+    return True
+
+
+def distinct_major_pair_for(
+    comments: list[dict],
+    key: str,
+    authors: set[str],
+    base: str,
+    head: str,
+    changed: list[str] | None,
+    capability: bool,
+    *,
+    extra_records: tuple[Record, ...] = (),
+) -> tuple[str, int, int] | None:
+    """Return ``(family, major_a, major_b)`` when two distinct major generations of one
+    non-author family passed current-head full reviews with structured unavailability
+    attestation for every remaining non-author family; else None."""
+    if not head or not distinct_major_fallback_allowed(base, changed, capability, authors):
+        return None
+    trusted: list[tuple[str, Record]] = []
+    seen_ids: set[tuple[str, bool, str]] = set()
+    for c in comments:
+        if not trusted_review_comment(c):
+            continue
+        rec = comment_record(c)
+        if rec is None:
+            continue
+        if rec.review_id:
+            seen_ids.add((rec.review_id, rec.disposed, rec.verdict))
+        trusted.append((c.get("body", ""), rec))
+    for rec in extra_records:
+        if rec is None:
+            continue
+        if rec.review_id and (rec.review_id, rec.disposed, rec.verdict) in seen_ids:
+            continue
+        trusted.append((rec.text or "", rec))
+
+    preceding_originals: list[Record] = []
+    open_originals: list[Record] = []
+    passing: list[Record] = []
+    for body, rec in trusted:
+        if rec.original_key or rec.key != key:
+            continue
+        if rec.verdict == "FINDINGS" and not rec.disposed:
+            if rec.full() and rec.head == head and _record_model_evidence_valid(rec):
+                preceding_originals.append(rec)
+                open_originals.append(rec)
+            continue
+        if rec.verdict == "FINDINGS" and rec.disposed:
+            matched = _match_disposed_original(rec, preceding_originals, open_originals)
+            if (matched is not None and matched.full() and matched.head == head
+                    and not matched.original_key and dispositions_complete(body, rec.findings)
+                    and _record_model_evidence_valid(rec)
+                    and _record_model_evidence_valid(matched)):
+                model_ok = (not rec.model
+                            or _disposition_models_equivalent(rec.reviewer, matched.model, rec.model))
+                if model_ok:
+                    open_originals[:] = [o for o in open_originals if o is not matched]
+                    passing.append(matched)
+            continue
+        if rec.verdict == "CLEAN" and not rec.disposed and rec.full() and rec.head == head:
+            if _record_model_evidence_valid(rec):
+                passing.append(rec)
+
+    open_majors = {mm for o in open_originals if (mm := _concrete_model_major(o)) is not None}
+    majors_by_family: dict[str, set[int]] = {}
+    attested_families: set[str] = set()
+    for rec in passing:
+        mm = _concrete_model_major(rec)
+        if mm is None or mm in open_majors:
+            continue
+        fam, major = mm
+        if fam in authors:
+            continue
+        majors_by_family.setdefault(fam, set()).add(major)
+        needed = _COUNTED_FAMILIES - set(authors) - {fam}
+        if (fam not in rec.unavailable_families
+                and needed <= set(rec.unavailable_families)):
+            attested_families.add(fam)
+
+    for fam in sorted(majors_by_family):
+        majors = sorted(majors_by_family[fam])
+        if len(majors) >= 2 and fam in attested_families:
+            return fam, majors[0], majors[1]
+    return None
+
+
+def distinct_major_pair_local(
+    comments: list[dict],
+    key: str,
+    authors: set[str],
+    base: str,
+    pr: int,
+    changed: list[str] | None,
+    capability: bool,
+    *,
+    extra_records: tuple[Record, ...] = (),
+) -> tuple[str, int, int] | None:
+    if not capability or not changed or not authors:
+        return None
+    try:
+        info = pr_view(pr)
+        head = info["headRefOid"]
+        if (info["state"] != "OPEN" or base != f"origin/{info['baseRefName']}"
+                or not is_capability_pr(info.get("body") or "") or diff_key(base, head) != key):
+            return None
+    except (SystemExit, subprocess.SubprocessError, OSError, KeyError, ValueError):
+        return None
+    return distinct_major_pair_for(comments, key, authors, base, head, changed, capability,
+                                   extra_records=extra_records)
+
+
 def key_review_coverage(
     comments: list[dict],
     key: str,
@@ -3162,7 +3393,8 @@ _META_ONLY_GUIDANCE = (
 
 def second_family_check(conclusion: str, desc: str, sensitive: list[str],
                         families: set[str], authors: set[str] = frozenset(),
-                        *, capability: bool = False, muse_eligible: bool = False) -> tuple[str, str]:
+                        *, capability: bool = False, muse_eligible: bool = False,
+                        distinct_major_pair: tuple[str, int, int] | None = None) -> tuple[str, str]:
     """Hold a passing check on a sensitive or capability diff until two independent families passed.
 
     Author families are excluded even when recorded on the PR, and unknown PR
@@ -3182,6 +3414,12 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     independent = independent_families(families, authors)
     if len(independent) >= 2:
         return conclusion, desc
+    if distinct_major_pair is not None and capability and not sensitive:
+        fam, major_a, major_b = distinct_major_pair
+        if authors and fam not in authors and fam in independent and major_a != major_b:
+            return (conclusion,
+                    f"{desc} · distinct-major fallback ({fam} gen {major_a}+{major_b}; "
+                    f"other non-author families unavailable)")
     if sensitive:
         more = f" (+{len(sensitive) - 1} more)" if len(sensitive) > 1 else ""
         subject = f"security-sensitive path {sensitive[0]}{more}"
@@ -5283,6 +5521,8 @@ def cmd_review(args) -> int:
                     }
                     cur_fams = passing_families(comments, key, snap_recs) if req_two_family else set()
                     paired = with_local_muse_pair(cur_fams, comments, key, req_auth, args.base, pr, changed, req_cap)
+                    major_pair = (distinct_major_pair_local(comments, key, req_auth, args.base, pr, changed, req_cap)
+                                  if req_cap and not req_sens else None)
                     ind_done_or_inflight = (comp_fams | paired | inflight_other) - req_auth
                     author_ok = (bool(req_auth) and req_fam not in req_auth) if req_two_family else (req_fam not in req_auth)
                     resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
@@ -5297,7 +5537,7 @@ def cmd_review(args) -> int:
                     )
                     if (req_fam and author_ok and resumable_allows and req_fam not in blocked_fams
                             and (reviewer == "antigravity" or reviewer not in blocked_revs)
-                            and len(ind_done_or_inflight) < 2 and not waived):
+                            and len(ind_done_or_inflight) < 2 and not waived and not major_pair):
                         existing = None
                         running_unrun_family = True
                     else:
@@ -5645,6 +5885,8 @@ def cmd_review(args) -> int:
                                     and family not in rounds.attempted_families
                                     and not waiver_reason_for(comments, key, changed, waiver_paths, families, args.base, head,
                                                               authors)
+                                    and not (pr_cap and not sensitive
+                                             and distinct_major_pair_local(comments, key, authors, args.base, pr, changed, pr_cap))
                                 )
                                 joining_cycle = rounds.can_join(head, key, budget_family) or missing_required_family
                                 if grant_id:
@@ -5834,7 +6076,8 @@ def agy_family_lanes(branch: str, families: set[str], authors: set[str],
 
 def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: int,
                        passed_by: str | None = None, auto: bool = True,
-                       passed_family: str | None = None) -> int:
+                       passed_family: str | None = None,
+                       just_recorded: Record | None = None) -> int:
     """After a passing review of a security-sensitive diff, say plainly when a
     second model family is still missing, and which reviews would supply it.
 
@@ -5895,6 +6138,15 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     families = with_local_muse_pair(families, comments, key, authors, base, pr, changed, capability)
     independent = independent_families(families, authors)
     if len(independent) >= 2:
+        return result
+    extra = (just_recorded,) if just_recorded is not None else ()
+    major_pair = (distinct_major_pair_local(comments, key, authors, base, pr, changed, capability,
+                                            extra_records=extra)
+                  if capability and not sensitive else None)
+    if major_pair:
+        fam, major_a, major_b = major_pair
+        print(f"[review] distinct-major fallback satisfied ({fam} gen {major_a}+{major_b}; "
+              "other non-author families unavailable)")
         return result
     waived = waiver_reason_for(comments, key, changed, waiver_paths, families, base, head, authors)
     if waived:
@@ -5959,6 +6211,14 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
                       + ", use ./scripts/dev/review.sh record FILE --independent "
                       "--reviewer-name <verified-model-id> with an ID that identifies the family. "
                       "Only hosted Muse uses --served-model")
+    if (capability and not sensitive and not candidates and not lanes and len(independent) == 1
+            and distinct_major_fallback_allowed(base, changed, capability, authors)):
+        only_fam = next(iter(independent))
+        needed = sorted(_COUNTED_FAMILIES - set(authors) - {only_fam})
+        flags = " ".join(f"--unavailable-family {f}:<quota|outage|auth|absent>" for f in needed)
+        next_step += (f". If all remaining non-author families ({', '.join(needed)}) are unavailable, "
+                      f"a second full review on HEAD from a distinct major {only_fam} generation may "
+                      f"be recorded with {flags}")
     subject_phrase = (f"{sensitive[0]} is security-sensitive"
                       if sensitive else "this PR is classified as capability")
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
@@ -6466,17 +6726,32 @@ def cmd_record(args) -> int:
         if args.reviewer_name not in _HOSTED_MUSE_HOSTS or _review_credit(args.reviewer_name, served) != "meta":
             raise SystemExit("review_gate: expected hosted:cli or hosted:t3 and an exact --served-model "
                              "from the completed turn. Supported IDs: " + ", ".join(sorted(_HOSTED_MUSE)))
+    raw_unavail = list(getattr(args, "unavailable_family", None) or [])
+    unavailable_families: dict[str, str] = {}
+    if raw_unavail:
+        if getattr(args, "scope", "full") != "full":
+            raise SystemExit("review_gate: --unavailable-family is only permitted on --scope full records")
+        parsed_unavail = _parse_unavailable_families(",".join(raw_unavail))
+        if parsed_unavail is None:
+            raise SystemExit(
+                "review_gate: --unavailable-family entries must be unique FAMILY:REASON pairs "
+                f"(families: {', '.join(sorted(_COUNTED_FAMILIES))}; "
+                f"reasons: {', '.join(sorted(_UNAVAILABLE_REASONS))})"
+            )
+        unavailable_families = parsed_unavail
     heading = (f"{verdict if verdict == 'CLEAN' else f'FINDINGS({n})'} "
                f"(recorded, reviewed by {args.reviewer_name})")
     if args.emit:
-        rec = Record(_resolve_offline(args), verdict, n, False, args.reviewer_name, model=served)
+        rec = Record(_resolve_offline(args), verdict, n, False, args.reviewer_name, model=served,
+                     unavailable_families=unavailable_families)
         stamp_record(rec, (getattr(args, "base", None) or DEFAULT_BASE), getattr(args, "scope", "full"), text, args)
         sys.stdout.write(render_body(rec, heading, text))
         print(f"[review] emitted, not posted: post the body above verbatim as a PR comment "
               f"({rec.status()[1]})", file=sys.stderr)
         return 0
     pr, repo, key, branch = resolved
-    rec = Record(key, verdict, n, False, args.reviewer_name, model=served)
+    rec = Record(key, verdict, n, False, args.reviewer_name, model=served,
+                 unavailable_families=unavailable_families)
     stamp_record(rec, args.base, getattr(args, "scope", "full"), text, args)
     if rec.scope == "fix" and not targeted_coverage_valid(repo, pr, rec, pr_comments(repo, pr)):
         print("[review] UNREVIEWED: no valid full source review; targeted receipt not posted")
@@ -6500,7 +6775,8 @@ def _after_manual_record(args, repo: str, pr: int, key: str, branch: str, rec: R
     if rec.scope == "fix":
         args.completed_followup = rec
     return second_family_pass(args, repo, pr, key, git("rev-parse", "HEAD").strip(), 0,
-                              passed_family=record_family(rec) if rec.full() else None)
+                              passed_family=record_family(rec) if rec.full() else None,
+                              just_recorded=rec if rec.full() or rec.disposed else None)
 
 
 def cmd_waive(args) -> int:
@@ -6575,8 +6851,8 @@ def cmd_dispose(args) -> int:
         raise SystemExit(f"review_gate: dispositions need a numbered entry for each of the "
                          f"{prior.findings} finding(s) — `1. <fixed in …|rebutted: why>` …")
     rec = Record(key, "FINDINGS", prior.findings, True, prior.reviewer, model=prior.model,
-                 head=prior.head, base=prior.base, scope=prior.scope, review_id=prior.review_id,
-                 from_head=prior.from_head, from_key=prior.from_key)
+                 text=text, head=prior.head, base=prior.base, scope=prior.scope,
+                 review_id=prior.review_id, from_head=prior.from_head, from_key=prior.from_key)
     post_record(pr, rec, f"dispositions for FINDINGS({prior.findings}) — {prior.url}", text)
     print(f"[review] {rec.status()[1]}")
     return _after_manual_record(args, repo, pr, key, branch, rec)
@@ -7046,10 +7322,13 @@ def cmd_sweep(args) -> int:
                 families = passing_families(comments, key, native.records)
                 families = with_muse_pair(families, comments, key, authored_by, f"origin/{base}",
                                           head, changed, capability)
+                major_pair = (distinct_major_pair_for(comments, key, authored_by, f"origin/{base}",
+                                                      head, changed, capability)
+                              if capability and not sensitive else None)
                 if not opening and DEPENDABOT_AUTHOR not in authored_by:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
-                elif len(independent := independent_families(families, authored_by)) < 2:
+                elif len(independent := independent_families(families, authored_by)) < 2 and not major_pair:
                     waived = waiver_reason_for(comments, key, changed, waiver_paths, families,
                                                f"origin/{base}", head, authored_by)
                     eligible = ([] if waived else second_family_candidates(
@@ -7307,8 +7586,10 @@ def cmd_ci(args) -> int:
                 print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
     families = with_muse_pair(families, comments, key, authors, f"origin/{base_ref}", head, changed, capability)
     muse = muse_reviewer_for(families, authors, f"origin/{base_ref}", changed, capability)
+    major_pair = (distinct_major_pair_for(comments, key, authors, f"origin/{base_ref}", head, changed, capability)
+                  if capability and not sensitive and len(independent_families(families, authors)) < 2 else None)
     held = second_family_check(conclusion, desc, sensitive, families, authors, capability=capability,
-                               muse_eligible=bool(muse))
+                               muse_eligible=bool(muse), distinct_major_pair=major_pair)
     if conclusion == "success" and held[0] != conclusion:
         target_paths = waiver_target_paths(changed, sensitive, capability)
         held = apply_waiver(
@@ -7379,6 +7660,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="attest the exact hosted Muse model reported for this independent review")
     rc.add_argument("--independent", action="store_true",
                     help="attest this is a separate review of the current diff, not the author's self-check")
+    rc.add_argument("--unavailable-family", action="append", default=[], metavar="FAMILY:REASON",
+                    help="attest an unavailable non-author family (quota|outage|auth|absent) for "
+                         "non-sensitive capability distinct-major fallback (repeatable, --scope full only)")
     # SUPPRESS keeps the top-level --base when this one is not given.
     rc.add_argument("--base", default=argparse.SUPPRESS,
                     help="base ref for --emit's key (default origin/master); must be the PR's base")

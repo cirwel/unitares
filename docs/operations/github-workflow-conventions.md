@@ -79,7 +79,8 @@ manual auto-merge arming.
     file, explicitly get a second non-author family's review, name both
     families in the PR body, then mark ready and add `approved-to-merge` after
     both reviews and CI pass.
-  - Without a second family available, wait for one or an operator
+  - Without a second family available, wait for one, use the non-sensitive
+    capability distinct-major fallback where permitted, or ask for an operator
     [waiver](#second-family-review). Scientific and governance-sensitive gates
     still apply.
 - **Unreviewed PRs & `review` check authority:** `review` is not a GitHub
@@ -701,6 +702,23 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     Local Meta credit requires a full pass on the current head and diff using the
     digest pinned by the target branch. Manual records, follow-ups and
     waivers cannot supply that credit.
+  - **Distinct non-author major-model fallback (capability-only):** When
+    `capability_distinct_major_fallback: true` is set in the target branch's
+    `review_policy.json`, a non-proposal `Classification: capability` PR whose
+    changed paths stay completely outside `second_family_paths`, `WAIVER_NEVER`,
+    and `waiver.never_waive` (with known authorship) may satisfy its second
+    review with a second independent full current-head review from a **distinct
+    major model generation** of the same non-author family (for example
+    `grok-4.7` + `grok-5-beta`, `gpt-5.*` + `gpt-6.*`, or `claude-opus-4-*` +
+    `claude-opus-5-*`) — **only** when every remaining non-author family is
+    unavailable and attested on the full record via repeatable
+    `--unavailable-family FAMILY:REASON` (`quota`, `outage`, `auth`, or
+    `absent`). Same-generation variants/tiers (`grok-4.7` +
+    `grok-4-fast-reasoning`, `claude-opus-5-5` + `claude-sonnet-5-5`,
+    `gpt-6.1-sol` + `gpt-6.3-astra`), non-mainline/placeholder IDs
+    (`grok-code-*`, `gpt-oss-*`, `deepseek-r1`, `default`), carried records, and
+    `scope=fix` follow-ups never earn fallback credit. `second_family_paths` and
+    gate files still require two distinct non-author families unconditionally.
   - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
     non-core hosted-lab families when recorded with a concrete eligible model
     ID (e.g. `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`).
