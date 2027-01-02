@@ -368,13 +368,16 @@ class TestSyncStateRecallEnvelope:
 
 
 class TestProgressiveSurfaceAndUpdateBriefs:
-    def test_progressive_surface_keeps_discovery_id_dropped_from_search_shared_memory(self):
+    def test_progressive_surface_exposes_discovery_id_while_dropping_pagination_fields(self):
         assert len(PROGRESSIVE_MODE_TOOLS) == 14
         schema_resp = json.loads(
             asyncio.run(handle_describe_tool({"tool_name": "search_shared_memory", "lite": False}))[0].text
         )
         props = schema_resp["tool"]["inputSchema"]["properties"]
-        assert {"discovery_id", "offset", "length"}.isdisjoint(props)
+        # Interface 3.18.0 re-admitted `discovery_id` on search_shared_memory for
+        # direct single-finding detail reads, while keeping pagination & write lures dropped.
+        assert "discovery_id" in props
+        assert {"offset", "length", "content", "summary", "superseded_by"}.isdisjoint(props)
 
     def test_update_finding_carries_clean_alias_specific_descriptions(self):
         from src.alias_schema import ALIAS_SCHEMA_PROPERTY_OVERRIDES
