@@ -722,18 +722,40 @@ def test_grok_sdk_override_supports_pypy_uppercase_python_and_custom_wrappers(mo
 
     pypy = tmp_path / "pypy3"
     upper = tmp_path / "Python3"
-    wrapper = tmp_path / "grok-sdk-wrapper"
-    for p in (pypy, upper, wrapper):
+    wrapper = tmp_path / "custom-sdk-wrapper"
+    grok_build = tmp_path / "grok-build"
+    for p in (pypy, upper, wrapper, grok_build):
         p.write_text("#!/bin/sh\n", encoding="utf-8")
         p.chmod(0o755)
 
-    assert ha._is_python_executable(str(pypy)) is True
-    assert ha._is_python_executable(str(upper)) is True
+    # Pure basename classification (no subprocess calls on the event loop).
+    assert ha._grok_uses_sdk(str(pypy)) is True
+    assert ha._grok_uses_sdk(str(upper)) is True
+    assert ha._grok_uses_sdk(str(wrapper)) is True
+    assert ha._grok_uses_sdk(str(grok_build)) is False
     assert gc.is_python_executable(str(pypy)) is True
     assert gc.is_python_executable(str(upper)) is True
 
-    monkeypatch.setattr(ha, "grok_sdk_available", lambda path=None, force=False: path == str(wrapper))
-    assert ha._grok_uses_sdk(str(wrapper)) is True
+    # Non-standalone overrides are probed at availability time (off event loop) and fail closed.
+    probed = []
+    monkeypatch.setattr(
+        ha,
+        "grok_sdk_available",
+        lambda path=None, force=False: (probed.append((path, force)) or False),
+    )
+    monkeypatch.setenv("UNITARES_GROK_CLI", str(wrapper))
+    assert ha._resolve_grok_python() is None
+    assert probed == [(str(wrapper), False)]
+
+    # Named standalone binary (grok-build) skips the SDK probe entirely.
+    probed.clear()
+    monkeypatch.setenv("UNITARES_GROK_CLI", str(grok_build))
+    assert ha._resolve_grok_python() == str(grok_build)
+    assert probed == []
+
+    # When the custom SDK wrapper passes the probe, _raw_spawn_spec sets HA_GROK_TRANSPORT=sdk
+    # without calling grok_sdk_available on the event loop.
+    monkeypatch.setattr(ha, "grok_sdk_available", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not probe on event loop")))
     spec = ha._raw_spawn_spec(
         "grok:host-adapter",
         ha._HOST_COMMANDS["grok:host-adapter"][1],

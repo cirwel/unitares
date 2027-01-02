@@ -403,33 +403,26 @@ def grok_sdk_available(python: Optional[str] = None, *, force: bool = False) -> 
     return available
 
 
-def _is_python_executable(path: str) -> bool:
-    """Whether ``path`` names a Python interpreter rather than a standalone CLI."""
+def _is_standalone_grok_name(path: str) -> bool:
+    """Whether ``path`` names a standalone ``grok`` CLI binary rather than a Python SDK interpreter."""
     base = os.path.basename(path).lower()
-    if base in ("python", "pypy"):
+    if base == "grok":
         return True
-    for prefix in ("python", "pypy"):
-        if base.startswith(prefix) and len(base) > len(prefix) and base[len(prefix)] in "0123456789.-_":
-            return True
-    return False
-
-
-def _grok_uses_sdk(path: str, *, retry_timeout: bool = False) -> bool:
-    """Whether ``path`` should run grok_cli_client via the Python cursor_sdk path.
-
-    Recognizes Python/PyPy interpreter basenames directly, treats a basename of
-    ``grok`` as the standalone CLI without probing, and probes custom-named
-    override executables (for example a venv wrapper script) with ``-I -c
-    'import cursor_sdk'`` so existing SDK overrides keep working.
-    """
-    if _is_python_executable(path):
-        return True
-    if os.path.basename(path).lower() == "grok":
-        return False
-    return grok_sdk_available(
-        path,
-        force=retry_timeout and grok_sdk_probe_timed_out(path),
+    return (
+        base.startswith(("grok-", "grok_", "grok."))
+        and "python" not in base
+        and "pypy" not in base
     )
+
+
+def _grok_uses_sdk(path: str) -> bool:
+    """Pure basename classification for Grok transport (no subprocess I/O).
+
+    ``_resolve_grok_python`` validates SDK importability off the event loop for
+    every non-standalone override before dispatch, so spawn-spec construction
+    never blocks the asyncio loop.
+    """
+    return not _is_standalone_grok_name(path)
 
 
 def _find_standalone_grok_cli(*, allow_path: bool = True) -> Optional[str]:
@@ -468,16 +461,17 @@ def _resolve_grok_python(*, retry_timeout: bool = False) -> Optional[str]:
         expanded = os.path.abspath(expanded)
         if not _is_executable(expanded):
             return None
-        if _is_python_executable(expanded):
-            if grok_sdk_available(
-                expanded,
-                force=retry_timeout and grok_sdk_probe_timed_out(expanded),
-            ):
-                return expanded
-            return None
-        # Either standalone `grok` CLI or a custom-named SDK wrapper script;
-        # _grok_uses_sdk distinguishes the two at dispatch time.
-        return expanded
+        if _is_standalone_grok_name(expanded):
+            return expanded
+        # Python interpreter or custom SDK wrapper: validate off the event loop
+        # here (with timeout retry) so unavailable wrappers fail closed before
+        # spawn and _raw_spawn_spec never blocks.
+        if grok_sdk_available(
+            expanded,
+            force=retry_timeout and grok_sdk_probe_timed_out(expanded),
+        ):
+            return expanded
+        return None
     profile_mode = orchestrator_profiles_enabled() and not direct_runner.runs_directly()
     standalone = _find_standalone_grok_cli(allow_path=not profile_mode)
     if standalone is not None:

@@ -300,15 +300,16 @@ def _python_imports_cursor_sdk(python: str) -> bool:
         return False
 
 
-def _is_python_executable(path: str) -> bool:
-    """Whether ``path`` names a Python interpreter rather than a standalone CLI."""
+def _is_standalone_grok_name(path: str) -> bool:
+    """Whether ``path`` names a standalone ``grok`` CLI binary rather than a Python SDK interpreter."""
     base = os.path.basename(path).lower()
-    if base in ("python", "pypy"):
+    if base == "grok":
         return True
-    for prefix in ("python", "pypy"):
-        if base.startswith(prefix) and len(base) > len(prefix) and base[len(prefix)] in "0123456789.-_":
-            return True
-    return False
+    return (
+        base.startswith(("grok-", "grok_", "grok."))
+        and "python" not in base
+        and "pypy" not in base
+    )
 
 
 def find_cli(name: str, override: str, home: str, *, hermes_home: str = "") -> str | None:
@@ -430,7 +431,7 @@ def grok_profile(*, repo_root: str, python: str, cli: str, user: str,
     # (preferred), or falls back to cursor_sdk when `cli` is a Python
     # interpreter or SDK wrapper (which may differ from the shared profile Python).
     # CURSOR_API_KEY / XAI_API_KEY are not inherited.
-    sdk_mode = _is_python_executable(cli) if use_sdk is None else use_sdk
+    sdk_mode = (not _is_standalone_grok_name(cli)) if use_sdk is None else use_sdk
     fixed: dict[str, str] = {"HA_GROK_TRANSPORT": "sdk" if sdk_mode else "cli"}
     if default_model:
         fixed["HA_DEFAULT_MODEL"] = default_model
@@ -924,15 +925,12 @@ def main(argv: list[str] | None = None) -> int:
         grok_path = os.path.abspath(grok_candidate)
         if not _executable(Path(grok_path)):
             found["grok"] = None
-        elif _is_python_executable(grok_path):
-            found["grok"] = grok_path if _python_imports_cursor_sdk(grok_path) else None
-            grok_use_sdk = True
-        elif os.path.basename(grok_path).lower() != "grok" and _python_imports_cursor_sdk(grok_path):
-            found["grok"] = grok_path
-            grok_use_sdk = True
-        else:
+        elif _is_standalone_grok_name(grok_path):
             found["grok"] = grok_path
             grok_use_sdk = False
+        else:
+            found["grok"] = grok_path if _python_imports_cursor_sdk(grok_path) else None
+            grok_use_sdk = True
     else:
         standalone_grok = find_cli("grok", "", account.pw_dir)
         if standalone_grok is not None:
