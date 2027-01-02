@@ -29,6 +29,10 @@ REQUIRED_PREFIXES = (
     "grok/",
     "agy/",
     "antigravity/",
+    "hermes/",
+    "muse/",
+    "opencode/",
+    "t3/",
 )
 REQUIRED_BODY_MARKERS = (
     "CURSOR_AGENT_PR_BODY_BEGIN",
@@ -49,6 +53,8 @@ def _relay_script() -> str:
 
 
 def test_both_workflows_cover_all_hosted_agent_prefixes_and_body_markers() -> None:
+    registry = REPO_ROOT / "scripts/dev/agent_branch_prefixes.txt"
+    assert set(REQUIRED_PREFIXES) == {prefix + "/" for prefix in registry.read_text().splitlines()}
     relay_wf = _load(RELAY_PATH)
     label_wf = _load(LABEL_PATH)
     relay_on = relay_wf[True] if True in relay_wf else relay_wf["on"]
@@ -100,6 +106,8 @@ def test_relay_never_interpolates_untrusted_pr_fields_into_shell() -> None:
         ("Model: gemini-4-neon-xhigh\n", "agent/gemini"),
         ("<!-- CURSOR_AGENT_PR_BODY_BEGIN -->\n\nModel: grok-4.7\n<!-- CURSOR_AGENT_PR_BODY_END -->\n", "agent/grok"),
         ("Model: zhipu/glm-5.3\n", "agent/glm"),
+        ("Model: opencode/deepseek-v4.1-flash-free\n", "agent/deepseek"),
+        ("Model: muse-wonder\n", "agent/muse"),
         ("Model: unavailable\n", ""),
         (None, ""),
     ],
@@ -137,6 +145,8 @@ def test_relay_jq_strips_queue_and_stale_family_labels(tmp_path: Path) -> None:
                     {"name": "ready-when-validated"},
                     {"name": "operator-armed"},
                     {"name": "agent/claude"},
+                    {"name": "agent/deepseek"},
+                    {"name": "agent/muse"},
                     {"name": "bug"},
                 ]
             }

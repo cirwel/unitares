@@ -1,7 +1,7 @@
 #!/bin/bash
 # UNITARES health watchdog with explicit optional external probes
 # Runs every 5 minutes via launchd. Logs failures to /tmp/unitares_health.log.
-# Exits silently on success — only writes when something is wrong.
+# Logs explicit skips as SKIP. A healthy run with no skips is silent.
 #
 # The governance-host probe roster is NOT maintained here. It comes from the
 # port registry in scripts/dev/ports_catalog.py, because a hand-kept list is how
@@ -11,7 +11,8 @@
 # surfaces.
 #
 # Add a service to PORTS with a `health` block and it is monitored from the next
-# run. Forget to, and tests/test_ports_catalog_health_coverage.py fails.
+# run unless the deployment lists its port in UNITARES_HEALTH_SKIP_PORTS.
+# Governance is always checked, including the database pool on success.
 
 LOG="${UNITARES_HEALTH_LOG:-/tmp/unitares_health.log}"
 MAX_LOG_LINES=500
@@ -63,7 +64,16 @@ fi
 if [ -n "$roster" ]; then
     while IFS=$'\t' read -r name url accepted role; do
         [ -n "$url" ] || continue
-        [ "$role" = "governance" ] && governance_listed=1
+        if [ "$role" = "governance" ]; then
+            governance_listed=1
+        elif [[ -n "${UNITARES_HEALTH_SKIP_PORTS:-}" && "$url" =~ ^https?://[^/]+:([0-9]+)/ ]]; then
+            # Match an entire numeric field. Never join digits across a space.
+            port_pattern="(^|,)[[:blank:]]*${BASH_REMATCH[1]}[[:blank:]]*(,|$)"
+            if [[ "$UNITARES_HEALTH_SKIP_PORTS" =~ $port_pattern ]]; then
+                # If the log is unwritable, keep monitoring the service.
+                echo "[$(ts)] SKIP $name ($url) via UNITARES_HEALTH_SKIP_PORTS" >> "$LOG" && continue
+            fi
+        fi
         if check "$name" "$url" "$accepted"; then
             # Keyed off the registry's role marker, never off a port literal.
             # Matching the port here would be the same hand-kept coupling this

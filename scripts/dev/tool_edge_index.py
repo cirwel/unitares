@@ -168,8 +168,6 @@ PINNED_TIMEOUT_VARIABLES = (
     # dialectic and its request / thesis delegates:
     # src/mcp_handlers/dialectic/handlers.py _synthetic_review_budget
     "UNITARES_DIALECTIC_REVIEW_BUDGET",
-    # call_model: src/mcp_handlers/support/model_inference.py _call_model_timeout
-    "UNITARES_CALL_MODEL_TIMEOUT",
 )
 
 

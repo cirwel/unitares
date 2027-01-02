@@ -63,6 +63,9 @@ def full_record(*args, **kwargs):
     return rg.Record(*args, **kwargs)
 
 
+_REAL_OPTIONAL_CLI_INSTALLED = rg.optional_cli_installed
+
+
 @pytest.fixture(autouse=True)
 def no_cloud_reads(monkeypatch, tmp_path):
     """Unit commands must not contact GitHub; native fixtures opt in explicitly."""
@@ -77,8 +80,9 @@ def no_cloud_reads(monkeypatch, tmp_path):
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
     # Pin the approved bounded policy; switch-off compatibility has its own tests.
     monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", True)
-    # Whether the agy CLI is installed must not change unit behaviour.
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p not in rg.OPTIONAL_CLI)
+    # Pin installed CLIs in unit tests (claude and codex installed, agy off) so
+    # host PATH differences do not change unrelated tests.
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "antigravity")
 
 
 
@@ -3946,6 +3950,80 @@ def test_automatic_candidates_require_available_cli(monkeypatch, installed):
     assert rg.reviewer_candidates("claude/x") == expected
 
 
+def test_optional_cli_installed_checks_path_for_all_local_providers(monkeypatch):
+    monkeypatch.setattr(rg, "optional_cli_installed", _REAL_OPTIONAL_CLI_INSTALLED)
+    present = {"codex", "agy"}
+    monkeypatch.setattr(rg.shutil, "which", lambda name: f"/usr/bin/{name}" if name in present else None)
+    assert rg.optional_cli_installed("codex") is True
+    assert rg.optional_cli_installed("antigravity") is True
+    assert rg.optional_cli_installed("claude") is False
+    assert rg.reviewer_candidates("codex/x") == ["antigravity", "codex"]
+    assert rg.second_family_candidates("codex/x", {"openai"}, [], "k") == ["antigravity"]
+
+
+def test_missing_claude_cli_skipped_in_sweep_and_second_family_advice_but_explicit_fails(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "claude")
+    assert "claude" not in rg.reviewer_candidates("codex/x")
+    assert "claude" not in rg.second_family_candidates("codex/x", {"openai"}, [], "k")
+
+    # Sweep skips uninstalled claude and falls through to installed codex.
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [{**_pr(3), "headRefName": "gemini/change"}])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "current_record", lambda *a: None)
+    monkeypatch.setattr(rg, "native_enabled", lambda: False)
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    ran = []
+    monkeypatch.setattr(
+        rg.subprocess,
+        "run",
+        lambda cmd, **kw: ran.append(kw["env"]["UNITARES_REVIEWER"]) or SimpleNamespace(returncode=0),
+    )
+    assert rg.cmd_sweep(
+        SimpleNamespace(reviewer=["claude", "codex"], quiet_minutes=0, dry_run=False, worktree=str(tmp_path / "wt"))
+    ) == 0
+    assert ran == ["codex"]
+
+    # Explicit --reviewer claude still attempts launch and surfaces startup failure + cooldown.
+    monkeypatch.setattr(rg.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("claude")))
+    text, note = rg.run_reviewer("claude", "prompt", tmp_path, 30)
+    assert "could not start claude" in note
+
+
+@pytest.mark.parametrize("native,disabled,expected", [
+    (True, {}, ["codex"]),
+    (False, {}, []),
+    (True, {"codex": "outage"}, []),
+])
+def test_sweep_missing_codex_cli_preserves_native_route_unless_disabled(
+    monkeypatch, tmp_path, native, disabled, expected
+):
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "codex")
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [{**_pr(3), "headRefName": "gemini/change"}])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "current_record", lambda *a: None)
+    monkeypatch.setattr(rg, "disabled_providers", lambda: disabled)
+    monkeypatch.setattr(rg, "native_enabled", lambda: native)
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    ran = []
+    monkeypatch.setattr(
+        rg.subprocess,
+        "run",
+        lambda cmd, **kw: ran.append(kw["env"]["UNITARES_REVIEWER"]) or SimpleNamespace(returncode=0),
+    )
+    assert rg.cmd_sweep(
+        SimpleNamespace(reviewer=["codex"], quiet_minutes=0, dry_run=False, worktree=str(tmp_path / "wt"))
+    ) == 0
+    assert ran == expected
+
+
 def test_installed_candidates_do_not_imply_a_fallback_order(monkeypatch):
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: None)
@@ -6062,6 +6140,71 @@ def test_full_rounds_deduplicate_receipts_and_exclude_failed_fix_dispositions():
     assert rg.codex_rounds(comments, [], []).count == 2
 
 
+@pytest.mark.parametrize("n, text, eligible", [
+    (1, "**[P3] Small omission**\nThe prompt omitted `[P0]/[P1]/[P2]/[P3]` examples.", True),
+    (2, "1. **[P2] First**\n2. [P3] Second\nNo line starts with a `[P0]` label.", True),
+    (1, "The finding mentions [P2] without a title.", False),
+    (2, "[P3] First\nUnclassified second refers to [P2].", False),
+    (2, "[P3] First\n> [P2] Quoted example\nSecond has no label.", False),
+    (2, "[P3] First\n~~~\n[P2] Code example\n~~~\nSecond has no label.", False),
+    (2, "[P3] First\n- > [P2] Quote\nSecond has no label.", False),
+    (1, "No title here.\n\n    [P2] Indented code", False),
+    (1, "No title here.\n\n\t[P3] Tab-indented code", False),
+    (1, "No title here.\n- ```\n  [P3] example\n  ```", False),
+    (1, "[P2] First\n[P3] Undeclared extra", False),
+    (1, "[P3] Minor\n[P1] Later blocker", False),
+    (1, "[P2] Ambiguous [P1] title", False),
+    (1, "[P3] Minor\nEscalated to [P1] after testing.", False),
+    (1, "[P3] Minor\nEscalated to `[P1]` after testing.", False),
+    (1, "[P2] Minor\nSeverity is `[P0]`.", False),
+    (1, "[P3] Minor\nPossible `[P0]/[P1]` issue.", False),
+    (1, "[P3] Minor\nOn re-reading, this should start with a `[P1]` label.", False),
+    (1, "[P3] Minor\nThis line starts with a `[P0]` badge.", False),
+    (1, "[P3] Minor\nNo example line starts with a `[P1]` label. Escalated to [P0].", False),
+    (1, "[P2] Minor\n2. `[P1]` unusual title", False),
+    (1, "[P0] Serious\nVerified `[P3]` example.", False),
+])
+def test_followup_severity_evidence(n, text, eligible):
+    source = full_record("old", "FINDINGS", n, False, "claude")
+    fix = full_record("new", "CLEAN", 0, False, "codex", scope="fix",
+                      from_head=source.head, from_key=source.key)
+    assert rg.fix_coverage_valid(fix, [_app_comment(source, text=text)]) is eligible
+
+
+@pytest.mark.parametrize("second, eligible", [
+    ("[P2] Second", True), ("Second mentions [P2] only in prose", False),
+    ("[P1] Serious", False), ("Unclassified\n[P2] Example", False),
+    ("[P3] Minor\nEscalated to `[P1]`.", False),
+    ("[P3] Minor\nThis should start with a `[P1]` label.", False),
+])
+def test_followup_requires_minor_title_per_native_comment(second, eligible):
+    head = "a" * 40
+    review, inline = _codex_review(1, head, "2026-10-13T20:00:00Z", findings=["P3", "P2"])
+    inline[0]["body"] += "\nNo example line starts with a `[P1]` label."
+    inline[1]["body"] = second
+    records = rg.native_records([], [review], inline, [], "old", head).records
+    fix = full_record("new", "CLEAN", 0, False, "claude", scope="fix",
+                      from_head=head, from_key="old")
+    assert rg.fix_coverage_valid(fix, [], records) is eligible
+
+
+@pytest.mark.parametrize("scope", ["full", "fix"])
+@pytest.mark.parametrize("text, eligible", [
+    ("[P2] Wording\nNo line starts with a `[P0]` label.", True),
+    ("Unclassified finding mentions [P2] in passing.", False),
+])
+def test_intermediate_review_checks_titles(scope, text, eligible, monkeypatch):
+    anchor = full_record("first", "CLEAN", 0, False, "claude")
+    middle = full_record("second", "FINDINGS", 1, False, "codex", head="c" * 40,
+                         scope=scope, from_head=anchor.head, from_key=anchor.key)
+    fix = full_record("last", "CLEAN", 0, False, "claude", head="d" * 40,
+                      scope="fix", from_head=anchor.head, from_key=anchor.key)
+    monkeypatch.setattr(rg, "_is_ancestor", lambda a, b: (a, b) in {
+        (anchor.head, middle.head), (middle.head, fix.head)})
+    comments = [_comment(anchor), _comment(middle, text=text)]
+    assert rg.fix_coverage_valid(fix, comments) is eligible
+
+
 @pytest.mark.parametrize('scope,source_severity,expected', [('full','P2',True), ('legacy','P2',False), ('full','P1',False)])
 def test_targeted_coverage_requires_full_minor_source(scope, source_severity, expected):
     source = full_record('old', 'FINDINGS', 1, False, 'codex', scope=scope)
@@ -6452,7 +6595,8 @@ def test_native_clean_receipt_after_unchanged_key_merge_uses_actual_source(carry
 
 
 def test_native_minor_findings_are_valid_targeted_source_but_not_current_full_family():
-    source=rg.Record('old','FINDINGS',1,False,'codex-native',text='1. a.py:1 [P2] bug\nTrigger input explanation.',head='a'*40,scope='full')
+    source=rg.Record('old','FINDINGS',1,False,'codex-native',text='1. a.py:1 [P2] bug\nTrigger input explanation.',head='a'*40,scope='full',
+                     inline_bodies=('[P2] bug\nTrigger input explanation.',))
     fix=full_record('new','CLEAN',0,False,'fix-verify:ollama:m',scope='fix',from_head='a'*40,from_key='old')
     assert not rg.fix_coverage_valid(fix,[])
     assert rg.fix_coverage_valid(fix,[],[source])
@@ -6463,7 +6607,8 @@ def test_native_minor_findings_are_valid_targeted_source_but_not_current_full_fa
 
 def test_native_targeted_verification_uses_real_source_before_spending(repo, monkeypatch):
     old=_git(repo,'rev-parse','HEAD');oldkey=rg.diff_key('master','HEAD')
-    source=rg.Record(oldkey,'FINDINGS',1,False,'codex-native',text='1. a.txt:1 [P2] bug',head=old,scope='full')
+    source=rg.Record(oldkey,'FINDINGS',1,False,'codex-native',text='1. a.txt:1 [P2] bug',head=old,scope='full',
+                     inline_bodies=('[P2] bug',))
     (repo/'a.txt').write_text('a fixed\n');_git(repo,'commit','-qam','fix');head=_git(repo,'rev-parse','HEAD')
     _git(repo,'config','review.verifier','ollama:m');monkeypatch.setattr(rg,'pr_comments',lambda *a:[])
     monkeypatch.setattr(rg,'read_native',lambda *a:rg.NativeReview([source]))

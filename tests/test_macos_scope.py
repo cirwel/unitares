@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -424,11 +425,72 @@ def _darwin_skip_nodeids() -> set[str]:
         ),
         (
             [("tests/test_uds_listener.py", "")],
-            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+            {"required": "true", "python_sidecars": "false", "server_package": "false", "dashboard_tests": "false"},
         ),
         (
             [("tests/test_macos_scope.py", "")],
-            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+            {"required": "true", "python_sidecars": "false", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        # Ops, dev, client, diagnostics scripts and unrelated tests skip sidecars and wheel
+        # smoke (still covered by smoke + all 8 test shards across 3.14/3.15).
+        (
+            [("scripts/ops/pr-babysitter.sh", ""), ("tests/test_pr_babysitter_queue.py", "")],
+            {"required": "false", "python_sidecars": "false", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("scripts/dev/review_gate.py", ""), ("scripts/client/check-skill-freshness.sh", ""), ("scripts/diagnostics/check_doc_drift.py", "")],
+            {"required": "false", "python_sidecars": "false", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        # Scripts and tests exercised by native-bootstrap, sdk-package, or mcp-newest keep
+        # python_sidecars=true while still skipping server_package (not packaged in setup.py).
+        (
+            [("scripts/dev/apply_migrations.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("scripts/dev/unitares_doctor.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("scripts/dev/ports_catalog.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("tests/vectors/effect_payload_canonical.json", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("scripts/ops/mcp_agent.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("scripts/ops/dialectic_canary.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("scripts/dev/calibration_harness/client_mcp.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("tests/test_mcp_dependency_canary.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        (
+            [("tests/helpers/metrics_producer.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "false", "dashboard_tests": "false"},
+        ),
+        # Install/CI harness scripts and root conftest stay fail-closed for both sidecars and wheel.
+        (
+            [("scripts/install/bootstrap_postgres.sh", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
+        (
+            [("scripts/ci/bootstrap_acceptance.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
+        (
+            [("conftest.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
         (
             [("scripts/unitares", "")],
@@ -451,10 +513,10 @@ def _darwin_skip_nodeids() -> set[str]:
             [(".github/workflows/tests.yml", "")],
             {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "true"},
         ),
-        # Dependency regression script edits skip macOS but force dashboard checks.
+        # Dependency regression script edits skip macOS/sidecars/wheel but force dashboard checks.
         (
             [("scripts/dev/check_dependency_regression.py", "")],
-            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "true"},
+            {"required": "false", "python_sidecars": "false", "server_package": "false", "dashboard_tests": "true"},
         ),
         # Renames count under both names: moving an allowlisted file out still runs macOS.
         (
@@ -668,3 +730,128 @@ def test_the_gate_accepts_skips_only_on_the_scope_decision():
     scope = JOBS["macos-scope"]
     assert scope["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert "github.event" not in _scope_script()
+
+
+def test_python_sidecar_and_server_package_scope_covers_runtime_closures(tmp_path):
+    """Sidecar and server-package isolation must never skip files those jobs read."""
+    # 1. Every injection call site checked by tests/test_mcp_dependency_canary.py
+    canary_src = (ROOT / "tests/test_mcp_dependency_canary.py").read_text(encoding="utf-8")
+    canary_tree = ast.parse(canary_src, filename="tests/test_mcp_dependency_canary.py")
+    injection_sites: tuple[str, ...] = ()
+    for node in canary_tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_INJECTION_CALL_SITES" for t in node.targets
+        ):
+            injection_sites = ast.literal_eval(node.value)
+            break
+    assert injection_sites, "could not parse _INJECTION_CALL_SITES from test_mcp_dependency_canary.py"
+
+    # 2. Full transitive import closure of mcp-newest pytest target files + conftests
+    mcp_targets = _pytest_targets(_pytest_step(JOBS, "mcp-newest"))
+    mcp_files = tuple(dict.fromkeys(t.split("::", 1)[0] for t in mcp_targets))
+    mcp_closure = _transitive_repo_imports_for_targets(("conftest.py", "tests/conftest.py", *mcp_files))
+    mcp_tests_and_scripts = sorted(
+        rel for rel in mcp_closure if rel.startswith(("tests/", "scripts/", "conftest"))
+    )
+    assert "tests/test_mcp_dependency_canary.py" in mcp_tests_and_scripts
+    assert "tests/helpers/metrics_producer.py" in mcp_tests_and_scripts
+
+    # 3. Every scripts/... file invoked by native-bootstrap acceptance plus runtime opens
+    # of scripts/dev/apply_migrations.py (catches sibling/importlib loads like unitares_doctor.py
+    # and ports_catalog.py) and agents/sdk/tests collection (catches tests/vectors/* fixtures).
+    bootstrap_scripts = set()
+    for rel_src in ("scripts/ci/bootstrap_acceptance.py", "scripts/install/bootstrap_postgres.sh"):
+        text = (ROOT / rel_src).read_text(encoding="utf-8")
+        bootstrap_scripts.update(re.findall(r"scripts/[A-Za-z0-9_./-]+\.(?:py|sh)", text))
+    assert "scripts/dev/apply_migrations.py" in bootstrap_scripts
+    assert "scripts/install/bootstrap_postgres.sh" in bootstrap_scripts
+
+    audit_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import json, pathlib, runpy, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+opened = set()
+
+def record(path_arg):
+    if not isinstance(path_arg, (str, bytes, pathlib.Path)):
+        return
+    try:
+        raw = path_arg.decode() if isinstance(path_arg, bytes) else str(path_arg)
+        p = pathlib.Path(raw).resolve()
+        rel = p.relative_to(root).as_posix()
+    except Exception:
+        return
+    if "/__pycache__/" in rel:
+        # Map __pycache__/foo.cpython-314.pyc back to its source .py file.
+        parts = pathlib.Path(rel).parts
+        idx = parts.index("__pycache__")
+        stem = parts[idx + 1].split(".", 1)[0] + ".py"
+        rel = pathlib.Path(*parts[:idx], stem).as_posix()
+    if rel.startswith(("scripts/", "tests/", "conftest")):
+        opened.add(rel)
+
+sys.addaudithook(lambda ev, args: record(args[0]) if ev == "open" and args else None)
+sys.path.insert(0, str(root / "scripts" / "dev"))
+sys.argv = [str(root / "scripts/dev/apply_migrations.py"), "--help"]
+try:
+    runpy.run_path(str(root / "scripts/dev/apply_migrations.py"), run_name="__main__")
+except SystemExit:
+    pass
+import pytest
+rc = pytest.main(["agents/sdk/tests", "--collect-only", "--noconftest", "-q", "-p", "no:cacheprovider"])
+if rc != 0:
+    sys.exit(rc)
+print(json.dumps(sorted(opened)))
+""",
+            str(ROOT),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    runtime_opened = set(json.loads(audit_probe.stdout.splitlines()[-1]))
+    assert "scripts/dev/unitares_doctor.py" in runtime_opened
+    assert "scripts/dev/ports_catalog.py" in runtime_opened
+    assert "tests/vectors/effect_payload_canonical.json" in runtime_opened
+
+    case_dir = tmp_path / "sidecars"
+    case_dir.mkdir()
+    for rel in sorted({*injection_sites, *mcp_tests_and_scripts, *bootstrap_scripts, *runtime_opened}):
+        outputs = _run_outputs(case_dir, files=[(rel, "")])
+        assert outputs["python_sidecars"] == "true", (
+            f"macos-scope erroneously skipped python_sidecars for {rel}"
+        )
+
+    # 4. Every tree packaged by setup.py must keep server_package=true
+    setup_tree = ast.parse((ROOT / "setup.py").read_text(encoding="utf-8"), filename="setup.py")
+    server_trees: tuple[str, ...] = ()
+    for node in setup_tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "SERVER_TREES" for t in node.targets
+        ):
+            server_trees = ast.literal_eval(node.value)
+            break
+    assert server_trees, "could not parse SERVER_TREES from setup.py"
+    wheel_samples = [
+        *(f"{tree}/sentinel.py" for tree in server_trees),
+        "unitares/cli.py",
+        "agents/sdk/src/unitares_sdk/workspace.py",
+        "agents/sdk/src/unitares_sdk/studies.py",
+        "agents/sdk/src/unitares_sdk/registry.py",
+        "agents/sdk/src/unitares_sdk/workspace_agent.py",
+        "setup.py",
+        "pyproject.toml",
+        "VERSION",
+        "constraints.txt",
+    ]
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+    for rel in wheel_samples:
+        outputs = _run_outputs(pkg_dir, files=[(rel, "")])
+        assert outputs["server_package"] == "true", (
+            f"macos-scope erroneously skipped server_package for {rel}"
+        )

@@ -202,6 +202,16 @@ def claim_confidence_source(confidence_metadata, agent_state, *, simulation: boo
     return "reported"
 
 
+def emit_or_stage_audit(monitor, callback) -> None:
+    """Execute an audit/shadow side effect immediately, or queue on a staged clone."""
+    if getattr(monitor, "_staged_update", False) is True:
+        pending = getattr(monitor, "_pending_staged_audit_callbacks", None)
+        if isinstance(pending, list):
+            pending.append(callback)
+            return
+    callback()
+
+
 class UNITARESMonitor:
     """
     UNITARES v1.0 Governance Monitor
@@ -331,6 +341,17 @@ class UNITARESMonitor:
         self._cold_start_confirmation_lineage_status: str = "unverified_monitor_origin"
         self._cold_start_confirmation_previous: Optional[Dict[str, Any]] = None
         self._simulation_active: bool = False
+        # P3 commit-before-monitor-mutation staging state. When True, this
+        # instance is an isolated clone whose updates are not published to
+        # global registries (_AGENT_PREDICTIONS, drift baseline LRU, tactical
+        # calibration, drift telemetry) or monitors[agent_id] until DB commit
+        # succeeds.
+        self._staged_update: bool = False
+        self._staged_baseline: Optional[Any] = None
+        self._pending_tactical_calibration: Optional[Dict[str, Any]] = None
+        self._pending_drift_telemetry: Optional[Dict[str, Any]] = None
+        self._staged_redis_handles: Optional[tuple] = None
+        self._needs_db_reconcile: bool = False
 
         # Tactical prediction registry: open (confidence, id) pairs awaiting an
         # outcome. Minted at check-in time, consumed when an outcome references
@@ -342,6 +363,8 @@ class UNITARESMonitor:
         )
         self._last_prediction_id: Optional[str] = None
         self._prediction_ttl_seconds: float = 3600.0  # orphan cleanup threshold
+        self._last_committed_state_id: Optional[int] = None
+        self._last_committed_checkpoint_id: Optional[str] = None
 
         # CIRS: Initialize oscillation detector / adaptive governor
         from config.governance_config import GovernanceConfig as GovConfig
@@ -485,6 +508,12 @@ class UNITARESMonitor:
                 from src.eisv_instrument import TRACK_STATE_KEY, restore_track
 
                 restore_track(self, data.pop(TRACK_STATE_KEY, None))
+                committed_sid = data.pop('last_committed_state_id', None)
+                if isinstance(committed_sid, int) and not isinstance(committed_sid, bool) and committed_sid > 0:
+                    self._last_committed_state_id = committed_sid
+                committed_cpid = data.pop('last_committed_checkpoint_id', None)
+                if isinstance(committed_cpid, str) and committed_cpid.strip():
+                    self._last_committed_checkpoint_id = committed_cpid.strip()
                 div_hist = data.pop('sensor_divergence_history', None)
                 if div_hist:
                     self._sensor_divergence_history = deque(
@@ -1129,6 +1158,160 @@ class UNITARESMonitor:
             latest_risk_fast_trip=latest_risk_fast_trip,
         )
     
+    def clone_for_staged_update(self) -> "UNITARESMonitor":
+        """Create an isolated deep copy for commit-before-monitor-mutation.
+
+        Generically strips transient unpicklable ``asyncio.Future`` / ``Task``
+        attributes and live Redis handles before deepcopying, attaches a private
+        copy of the governance_core drift baseline, and marks
+        ``_staged_update = True`` so ``process_update()`` never mutates global
+        registries (_AGENT_PREDICTIONS, drift baseline LRU, tactical calibration,
+        drift telemetry) before DB commit succeeds.
+        """
+        import asyncio as _asyncio
+        import copy
+        from governance_core.ethical_drift import AgentBaseline, peek_agent_baseline
+
+        saved_futures: dict[str, Any] = {}
+        for attr_name, attr_val in list(self.__dict__.items()):
+            if isinstance(attr_val, _asyncio.Future):
+                saved_futures[attr_name] = attr_val
+        cont_layer = getattr(self, "continuity_layer", None)
+        rest_mon = getattr(self, "restorative_monitor", None)
+        saved_cont_redis = getattr(cont_layer, "redis", None) if cont_layer is not None else None
+        saved_rest_redis = getattr(rest_mon, "redis", None) if rest_mon is not None else None
+        try:
+            for attr_name in saved_futures:
+                setattr(self, attr_name, None)
+            if cont_layer is not None and saved_cont_redis is not None:
+                cont_layer.redis = None
+            if rest_mon is not None and saved_rest_redis is not None:
+                rest_mon.redis = None
+            clone = copy.deepcopy(self)
+        finally:
+            for attr_name, attr_val in saved_futures.items():
+                setattr(self, attr_name, attr_val)
+            if cont_layer is not None and saved_cont_redis is not None:
+                cont_layer.redis = saved_cont_redis
+            if rest_mon is not None and saved_rest_redis is not None:
+                rest_mon.redis = saved_rest_redis
+
+        # Defer re-attaching live Redis handles until publish_staged_update so
+        # staged process_update() can never write to Redis prior to DB commit.
+        clone._staged_redis_handles = (
+            (saved_cont_redis, saved_rest_redis)
+            if (saved_cont_redis is not None or saved_rest_redis is not None)
+            else None
+        )
+        clone._staged_update = True
+        clone._pending_tactical_calibration = None
+        clone._pending_drift_telemetry = None
+        clone._pending_staged_audit_callbacks = []
+        clone._needs_db_reconcile = False
+        cached = peek_agent_baseline(self.agent_id)
+        clone._staged_baseline = (
+            copy.deepcopy(cached)
+            if cached is not None
+            else AgentBaseline(agent_id=self.agent_id)
+        )
+        return clone
+
+    def _emit_or_stage_audit(self, callback) -> None:
+        """Execute an audit/shadow side effect immediately, or queue until staged DB commit."""
+        emit_or_stage_audit(self, callback)
+
+    def reset_transient_update_caches(self) -> None:
+        """Clear all per-check-in transient caches before DB state reconciliation.
+
+        Prevents pre-crash attributes from an earlier check-in (e.g.
+        ``_last_governance_result``, ``_prev_confidence``, ``_prev_checkin_time``,
+        ``_last_drift_vector``) from leaking onto a monitor whose durable state
+        was advanced from PostgreSQL.
+        """
+        self.prev_parameters = None
+        self._last_sensor_divergence = None
+        self._last_continuity_metrics = None
+        self._last_restorative_status = None
+        self._last_drift_vector = None
+        self._last_surfaced_complexity_gap = None
+        self._last_behavioral_verdict = None
+        self._last_absolute_floor_observation = None
+        self._last_governance_result = None
+        self._pending_verification_shadow_row = None
+        self._cached_outcome_history = None
+        self._prev_verdict_action = None
+        self._prev_drift_norm = None
+        self._prev_confidence = None
+        self._prev_checkin_time = None
+        self._last_oscillation_state = None
+        self._gains_modulated = False
+        self._cold_start_confirmation_previous = None
+        self._last_basin_s_setpoint = None
+
+    def _reattach_staged_redis_handles(self) -> None:
+        """Restore live Redis handles detached by clone_for_staged_update()."""
+        redis_handles = getattr(self, "_staged_redis_handles", None)
+        self._staged_redis_handles = None
+        if isinstance(redis_handles, tuple) and len(redis_handles) == 2:
+            cont_redis, rest_redis = redis_handles
+            if getattr(self, "continuity_layer", None) is not None and cont_redis is not None:
+                self.continuity_layer.redis = cont_redis
+            if getattr(self, "restorative_monitor", None) is not None and rest_redis is not None:
+                self.restorative_monitor.redis = rest_redis
+
+    def publish_staged_update(self, *, suppress_calibration: bool = False) -> None:
+        """Promote a staged clone's deferred process-level mutations after DB commit."""
+        self._staged_update = False
+        self._reattach_staged_redis_handles()
+        staged_baseline = getattr(self, "_staged_baseline", None)
+        if staged_baseline is not None:
+            try:
+                from governance_core import set_agent_baseline
+                set_agent_baseline(self.agent_id, staged_baseline)
+            except Exception as exc:
+                logger.debug("Staged baseline promotion skipped for %s: %s", self.agent_id, exc)
+            self._staged_baseline = None
+        if isinstance(getattr(self, "_open_predictions", None), dict):
+            # Preserve any concurrent outcome_event consumed=True marks that
+            # landed on live _AGENT_PREDICTIONS while this check-in awaited DB.
+            from src.monitor_prediction import get_agent_predictions as _get_live_preds
+
+            live_preds = _get_live_preds(self.agent_id)
+            if isinstance(live_preds, dict) and live_preds is not self._open_predictions:
+                for pid, live_rec in list(live_preds.items()):
+                    if isinstance(live_rec, dict) and live_rec.get("consumed"):
+                        staged_rec = self._open_predictions.get(pid)
+                        if isinstance(staged_rec, dict):
+                            staged_rec["consumed"] = True
+            _bind_agent_predictions(
+                getattr(self, "agent_id", None),
+                self._open_predictions,
+                clear_if_empty=not self._open_predictions,
+            )
+        pending_drift = getattr(self, "_pending_drift_telemetry", None)
+        self._pending_drift_telemetry = None
+        if isinstance(pending_drift, dict):
+            try:
+                from src.drift_telemetry import record_drift
+                record_drift(**pending_drift)
+            except Exception as exc:
+                logger.debug("Staged drift telemetry flush skipped for %s: %s", self.agent_id, exc)
+        pending_cal = getattr(self, "_pending_tactical_calibration", None)
+        self._pending_tactical_calibration = None
+        if isinstance(pending_cal, dict) and not suppress_calibration:
+            try:
+                calibration_checker.record_tactical_decision(**pending_cal)
+            except Exception as exc:
+                logger.debug("Staged tactical calibration flush skipped for %s: %s", self.agent_id, exc)
+        pending_audits = getattr(self, "_pending_staged_audit_callbacks", None)
+        self._pending_staged_audit_callbacks = []
+        if isinstance(pending_audits, list):
+            for cb in pending_audits:
+                try:
+                    cb()
+                except Exception as exc:
+                    logger.debug("Staged audit callback skipped for %s: %s", self.agent_id, exc)
+
     def simulate_update(self, agent_state: Dict, confidence: Optional[float] = None) -> Dict:
         """
         Dry-run governance cycle: Returns decision without persisting state.
@@ -1643,13 +1826,16 @@ class UNITARESMonitor:
                 lambda1_skipped = True
                 self.state.lambda1_update_skips += 1
                 
-                # Log skip via audit logger
-                audit_logger.log_lambda1_skip(
+                # Log skip via audit logger (staged until DB commit if clone)
+                _l1_skip_kwargs = dict(
                     agent_id=self.agent_id,
                     confidence=confidence,
                     threshold=effective_conf_threshold,
                     update_count=self.state.update_count,
-                    reason=f"confidence {confidence:.3f} < threshold {effective_conf_threshold}"
+                    reason=f"confidence {confidence:.3f} < threshold {effective_conf_threshold}",
+                )
+                self._emit_or_stage_audit(
+                    lambda _kw=_l1_skip_kwargs: audit_logger.log_lambda1_skip(**_kw)
                 )
 
                 logger.debug(
@@ -1835,14 +2021,17 @@ class UNITARESMonitor:
             )
             if coherence_gate_shadow_enabled():
                 from src.audit_log import audit_logger as _audit
-                _coh_gate_record(_audit, getattr(self, "agent_id", "") or "unknown",
-                                 _coh_gate_eval(
-                                     behavioral=self._behavioral_state,
-                                     fleet_action=decision.get("action"),
-                                     coherence=self.state.coherence,
-                                     fleet_sub_action=decision.get("sub_action"),
-                                     fleet_nearest_edge=decision.get("nearest_edge"),
-                                 ))
+                _coh_payload = _coh_gate_eval(
+                    behavioral=self._behavioral_state,
+                    fleet_action=decision.get("action"),
+                    coherence=self.state.coherence,
+                    fleet_sub_action=decision.get("sub_action"),
+                    fleet_nearest_edge=decision.get("nearest_edge"),
+                )
+                _coh_agent = getattr(self, "agent_id", "") or "unknown"
+                self._emit_or_stage_audit(
+                    lambda _r=_coh_gate_record, _a=_audit, _id=_coh_agent, _p=_coh_payload: _r(_a, _id, _p)
+                )
         except Exception as exc:
             logger.debug(f"coherence gate shadow skipped: {exc}")
 
@@ -1859,15 +2048,15 @@ class UNITARESMonitor:
                     attach_live_decision as _vshadow_attach,
                     record as _vshadow_record,
                 )
-                _vshadow_record(
-                    audit_logger,
-                    getattr(self, "agent_id", "") or "unknown",
-                    _vshadow_attach(
-                        _vshadow_row,
-                        action=decision.get("action"),
-                        sub_action=decision.get("sub_action"),
-                        live_verdict=unitares_verdict,
-                    ),
+                _vshadow_attached = _vshadow_attach(
+                    _vshadow_row,
+                    action=decision.get("action"),
+                    sub_action=decision.get("sub_action"),
+                    live_verdict=unitares_verdict,
+                )
+                _vshadow_agent = getattr(self, "agent_id", "") or "unknown"
+                self._emit_or_stage_audit(
+                    lambda _r=_vshadow_record, _a=audit_logger, _id=_vshadow_agent, _row=_vshadow_attached: _r(_a, _id, _row)
                 )
             except Exception as exc:
                 logger.debug(f"verification floor shadow record skipped: {exc}")
@@ -1951,7 +2140,7 @@ class UNITARESMonitor:
             if statement_kept_from_estimator
             else {}
         )
-        audit_logger.log_auto_attest(
+        _auto_attest_kwargs = dict(
             agent_id=self.agent_id,
             confidence=float(self_confidence) if statement_kept_from_estimator else confidence,
             ci_passed=False,  # CI status not available in governance_monitor
@@ -1999,6 +2188,9 @@ class UNITARESMonitor:
                     'absolute_floor_observation': absolute_floor_observation,
                 },
             }
+        )
+        self._emit_or_stage_audit(
+            lambda _kw=_auto_attest_kwargs: audit_logger.log_auto_attest(**_kw)
         )
 
         # Track decision history for governance auditing
@@ -2048,10 +2240,13 @@ class UNITARESMonitor:
             and not self._simulation_active
         ):
             try:
-                audit_logger.log_cold_start_risk_confirmation_evaluated(
+                _csrc_kwargs = dict(
                     agent_id=self.agent_id,
                     risk_score=risk_score,
                     evaluation=cold_start_confirmation,
+                )
+                self._emit_or_stage_audit(
+                    lambda _kw=_csrc_kwargs: audit_logger.log_cold_start_risk_confirmation_evaluated(**_kw)
                 )
             except Exception:
                 logger.debug(
@@ -2079,10 +2274,13 @@ class UNITARESMonitor:
             and not self._simulation_active
         ):
             try:
-                audit_logger.log_cold_start_epistemic_deferred(
+                _cseg_kwargs = dict(
                     agent_id=self.agent_id,
                     risk_score=risk_score,
                     evaluation=cold_start_epistemic_gate,
+                )
+                self._emit_or_stage_audit(
+                    lambda _kw=_cseg_kwargs: audit_logger.log_cold_start_epistemic_deferred(**_kw)
                 )
             except Exception:
                 logger.debug(
@@ -2237,7 +2435,7 @@ class UNITARESMonitor:
                 f"gap-suppressed (was: {original_reason}); "
                 f"cycles_remaining={self._gap_recovery_cycles_remaining - 1}"
             )
-            audit_logger.log_attest_gap_suppressed(
+            _gap_supp_kwargs = dict(
                 agent_id=self.agent_id,
                 elapsed_seconds=elapsed_seconds,
                 risk_score=risk_score,
@@ -2248,6 +2446,10 @@ class UNITARESMonitor:
                 # suppression rate is measurable. Telemetry only.
                 original_action='pause',
                 original_sub_action=decision.get('sub_action'),
+            )
+            emit_or_stage_audit(
+                self,
+                lambda _kw=_gap_supp_kwargs: audit_logger.log_attest_gap_suppressed(**_kw),
             )
         self._gap_recovery_cycles_remaining -= 1
         return decision
@@ -2337,13 +2539,17 @@ class UNITARESMonitor:
             f"{config.WARMUP_STRUCTURAL_GRACE_CYCLES}"
         )
         try:
-            audit_logger.log_warmup_structural_suppressed(
+            _warmup_supp_kwargs = dict(
                 agent_id=self.agent_id,
                 sub_action=original_sub,
                 original_reason=original_reason,
                 process_cycle=self._process_local_updates,
                 coherence=self.state.coherence,
                 void=self.state.V,
+            )
+            emit_or_stage_audit(
+                self,
+                lambda _kw=_warmup_supp_kwargs: audit_logger.log_warmup_structural_suppressed(**_kw),
             )
         except Exception:
             logger.debug("warmup_structural_suppressed audit log skipped", exc_info=True)
@@ -2404,14 +2610,16 @@ class UNITARESMonitor:
         ``outcome_event`` is refused as PREDICTION_REUSE_CONFLICT while the
         check-in's real prediction expires unadvertised.
         """
-        _bind_agent_predictions(getattr(self, "agent_id", None), self._open_predictions)
+        if getattr(self, "_staged_update", False) is not True:
+            _bind_agent_predictions(getattr(self, "agent_id", None), self._open_predictions)
         pid = _register_prediction(
             self._open_predictions, confidence,
             decision_action=decision_action,
             prediction_ttl_seconds=self._prediction_ttl_seconds,
             checkpoint_id=checkpoint_id,
         )
-        _bind_agent_predictions(getattr(self, "agent_id", None), self._open_predictions)
+        if getattr(self, "_staged_update", False) is not True:
+            _bind_agent_predictions(getattr(self, "agent_id", None), self._open_predictions)
         if advertise:
             self._last_prediction_id = pid
         return pid
@@ -2437,7 +2645,7 @@ class UNITARESMonitor:
         """Drop prediction records older than ttl_seconds. Returns count removed."""
         ttl = float(ttl_seconds if ttl_seconds is not None else self._prediction_ttl_seconds)
         removed = _expire_predictions(self._open_predictions, ttl)
-        if not self._open_predictions:
+        if not self._open_predictions and getattr(self, "_staged_update", False) is not True:
             _bind_agent_predictions(
                 getattr(self, "agent_id", None),
                 self._open_predictions,

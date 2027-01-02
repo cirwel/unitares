@@ -30,7 +30,6 @@ ALIAS_SCHEMA_DROP = {
         "content",
         "summary",
         "details",
-        "discovery_id",
         "supersedes",
         "supersedes_id",
         "superseded_by",
@@ -272,6 +271,13 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
         "query": {
             "description": "Search text.",
         },
+        "discovery_id": {
+            "description": (
+                "Open one finding's full details by discovery_id (omit query). "
+                "Replaces a separate use_tool(tool_name='knowledge', arguments={'action': 'details', ...}) round trip."
+            ),
+            "brief": "Open one finding's full details by ID (omit query).",
+        },
         "response_mode": {
             "default": "lean",
             "description": (
@@ -289,13 +295,11 @@ ALIAS_SCHEMA_PROPERTY_OVERRIDES = {
             "description": (
                 "Inline details require response_mode='full'; imports are capped at 2 KiB. "
                 "Compact/lean search suppresses detail serialization upstream "
-                "and returns bounded previews; open one result with "
-                "use_tool(tool_name='knowledge', arguments={'action': 'details', "
-                "'discovery_id': '...'})."
+                "and returns bounded previews; open one result directly with "
+                "search_shared_memory(discovery_id='...')."
             ),
             "brief": (
-                "Inline details need response_mode='full'; else open one via "
-                "use_tool(tool_name='knowledge', arguments={'action': 'details', ...})."
+                "Inline details need response_mode='full'; else pass discovery_id."
             ),
         },
         # The router's text for these describes the store action (discovery_type

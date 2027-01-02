@@ -249,7 +249,7 @@ overlay header for one-time re-embedding). Search flags:
 |---|---|---|---|---|
 | Semantic search (`bge-m3` + hybrid) | Pure-NumPy MiniLM on (`UNITARES_EMBEDDING_RUNTIME=numpy`); `bge-m3` and hybrid RRF off | `docker-compose.full.yml` (`INSTALL_EMBEDDINGS=1`, unset `UNITARES_EMBEDDING_RUNTIME`, `UNITARES_EMBEDDING_MODEL=bge-m3`, `UNITARES_ENABLE_HYBRID=1`). Backfill prior findings with `scripts/migration/reembed_corpus.py --only-missing` | Pure-NumPy MiniLM still serves semantic search; `bge-m3` + hybrid adds multilingual vectors and RRF | `requirements/docker.txt`; `src/local_embedding_model.py`; `src/embeddings.py`; `src/storage/knowledge_graph_postgres.py` |
 | Model for `consult` and local reviewer | None | `UNITARES_MODEL_BASE_URL` + `UNITARES_MODEL_ID` ([Choose a model](02-install.md#choose-a-model-optional)) or `./scripts/unitares model` | `consult` returns `MODEL_NOT_CONFIGURED`; `request_review` waits for a peer or operator | `docker-compose.yml`; `UNITARES_MODEL_BASE_URL`, `UNITARES_MODEL_ID` |
-| CLI hosts (`consult(effort='thorough')`, `delegate_inference`) | Unavailable (no CLI tools or agent orchestrator in Compose) | Source install ([steps](../guides/CONSULT.md#turn-it-on)): run agent orchestrator, set `UNITARES_HOST_ADAPTER_ENABLED=1`, `AGENT_ORCHESTRATOR_BEARER_TOKEN`, and an authenticated Codex, Claude, Antigravity, Hermes or Muse CLI, or a Python that can import `cursor_sdk` for Grok | Calls fail as unconfigured (`list_inference_hosts` reports `extensions.agent_orchestrator`) | `src/mcp_handlers/support/inference_registry.py`; `UNITARES_HOST_ADAPTER_ENABLED` |
+| CLI hosts (`consult(effort='thorough')`, legacy `delegate_inference`) | Unavailable (no CLI tools or agent orchestrator in Compose) | Source install ([steps](../guides/CONSULT.md#turn-it-on)): run agent orchestrator, set `UNITARES_HOST_ADAPTER_ENABLED=1`, `AGENT_ORCHESTRATOR_BEARER_TOKEN`, and an authenticated Codex, Claude, Antigravity, Hermes, Muse, Grok (or `cursor_sdk` Python), or OpenCode CLI | Calls fail as unconfigured (`list_inference_hosts` reports `extensions.agent_orchestrator`) | `src/mcp_handlers/support/inference_registry.py`; `UNITARES_HOST_ADAPTER_ENABLED` |
 | Orchestrated / cross-family dialectic review | Off (in-process only) | `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1` + `AGENT_ORCHESTRATOR_URL` + `UNITARES_DIALECTIC_REVIEWER_HOST` (or `_HOSTS`) | Uses in-process reviewer or peers; dispatch failure falls back in-process | `src/mcp_handlers/dialectic/orchestrator_dispatch.py` (`orchestrated_review_enabled`); `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW` |
 | Lease-holder attestations (Ed25519) | On with published dev seed and issuer `unitares-local` | Set `UNITARES_LEASE_ATTESTATION_SIGNING_KEY`, `UNITARES_LEASE_ATTESTATION_ISSUER`, and `UNITARES_LEASE_TRUSTED_ISSUERS` ([§6.3](06-operating.md#63-security-posture)) | Published seed is loopback-only; anyone with `docker-compose.yml` can sign accepted attestations | `docker-compose.yml`; `docs/DEPLOYMENT_SECURITY.md`; `UNITARES_LEASE_ATTESTATION_SIGNING_KEY` |
 | Grounded E/I/S shadow | Off | `UNITARES_GROUNDING_SHADOW=1` | No `grounding_shadow` comparison audit events | `config/governance_config.py`; `UNITARES_GROUNDING_SHADOW` |
@@ -379,10 +379,9 @@ pass `--build` when enabling a model on an existing stack. Legacy
 were removed in v3.3.0 and are silently ignored — rename them in `.env` or your
 LaunchAgent plist (`./scripts/unitares model` updates `.env` only).
 
-**Where the prompt goes.** `consult` (and deprecated `call_model`, kept at
-least through 2026-12-02) default to `privacy='local'`; the in-process
-reviewer, check-in coaching, and knowledge synthesis are always local. Local
-classification checks the URL only, never DNS:
+**Where the prompt goes.** `consult` defaults to `privacy='local'`; the
+in-process reviewer, check-in coaching, and knowledge synthesis are always
+local. Local classification checks the URL only, never DNS:
 
 - **IPs:** loopback, RFC 1918 private ranges, or `UNITARES_TRUSTED_NETWORKS`
   (e.g. `100.64.0.0/10` for Tailscale or IPv6 ULA; on source installs this also
@@ -393,8 +392,7 @@ classification checks the URL only, never DNS:
 - **Override:** `UNITARES_MODEL_PRIVACY=local` or `external`.
 
 Non-local endpoints are refused before sending with `MODEL_ENDPOINT_NOT_LOCAL`.
-Pass `consult(privacy='cloud_allowed')` (or deprecated
-`call_model(privacy='auto')`) to permit external endpoints.
+Pass `consult(privacy='cloud_allowed')` to permit external endpoints.
 
 ---
 

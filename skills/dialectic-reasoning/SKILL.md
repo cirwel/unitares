@@ -125,14 +125,15 @@ use_tool({
 ```
 
 If a review came from **outside this server** (Codex, another model, a subagent
-council), record it with `action: "consult"` (no reviewer slot required; carries
+council), record it with `action: "record_external_verdict"` (legacy alias
+`"consult"` stays accepted; no reviewer slot required; carries
 **no authority**, never advances phase or refreshes liveness):
 
 ```json
 use_tool({
   "tool_name": "dialectic",
   "arguments": {
-    "action": "consult",
+    "action": "record_external_verdict",
     "session_id": "<session-id>",
     "reasoning": "<outside reviewer's argument; required>",
     "agrees": false,

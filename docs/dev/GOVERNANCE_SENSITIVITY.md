@@ -94,18 +94,39 @@ step stands between that review and the merge.
 
 - **Manifest** (machine-readable):
   [`scripts/dev/governance_sensitivity_manifest.tsv`](../../scripts/dev/governance_sensitivity_manifest.tsv)
-  — `path`, `symbol_regex`, `why` per entry. Symbol entries match only when
-  an added/removed diff line hits the regex; a `-` in the regex column flags
-  any change to the file (used for the anti-gaming test class, where
-  deletion or a skip mark is the concern).
+  — `path`, `symbol_regex`, `why` per entry. Symbol entries match when an
+  added/removed diff line hits the regex or (for Python identifier entries)
+  falls inside the AST declaration span (including function/method bodies and
+  multi-line assignments) of a listed symbol in either the merge-base or
+  `HEAD` version; a `-` in the regex column flags any change to the file
+  (used for the anti-gaming test class, where deletion or a skip mark is the
+  concern).
 - **Checker**:
   [`scripts/dev/check_governance_sensitivity.sh`](../../scripts/dev/check_governance_sensitivity.sh)
-  — `--diff <base>` lists touched entries; `--check` fails if a manifest
-  path no longer exists, so a refactor cannot silently detach a sensitive
-  file from the inventory.
+  — `--diff <base>` lists touched entries (using diff-line regex matching plus
+  Python AST declaration-span overlap so body edits inside listed functions,
+  methods, or multi-line tables trigger the advisory even when the symbol name
+  does not appear on the changed line; `scripts/ops/pr-babysitter.sh` applies
+  the same regex + Python AST span check over GitHub compare snapshots and
+  fails closed if a snapshot is unreadable or unparseable); `--check` fails if
+  a manifest path no longer exists or if a listed Python symbol no longer has a
+  single unconditional static AST declaration in that module (undecorated
+  top-level function/async function, top-level class with no decorator other
+  than `@dataclass`, top-level static constant/container or `TABLE[KEY]` lookup
+  into another manifest-anchored static `dict`, or unconditional top-level
+  `class` method — undecorated or `@staticmethod`/`@classmethod`/`@property` —
+  class attribute, or `__init__` `self.<attr>`). Like the label veto itself,
+  this is a syntactic refactor-drift convention among cooperating maintainers
+  (catching `#3169`-style extractions that leave a compatibility re-import
+  behind), not a runtime Python evaluator or adversarial sandbox: decorated
+  top-level functions (for example `@mcp_tool` handlers), conditional
+  (`if`/`try`/`with`/loop) declarations, and compatibility import/alias
+  re-exports fail `--check` by design, and runtime mutations (`dict.pop`,
+  `setattr`, `globals()`) are outside `--check`'s scope.
 - **CI**: `.github/workflows/governance-sensitivity.yml` — pull requests
   only; label + upserted comment. The diff advisory never fails the job; the
-  `--check` step does, when a manifest path has moved or been deleted.
+  `--check` step does, when a manifest path or statically declared symbol has
+  moved or been deleted.
 
 ## What is on the list, and why
 
@@ -115,11 +136,15 @@ step stands between that review and the merge.
 | `config/governance_config.py` | `GAP_RECOVERY_CYCLES`, `GAP_RECOVERY_ARM_SECONDS`, `DT_MAX` | The gap-suppress window. `GAP_RECOVERY_ARM_SECONDS` is the arming threshold itself; `DT_MAX` only seeds its default. The 2026-08-06 audit measured 195 of 218 recorded pauses (89.4%) downgraded once inter-check-in gaps crossed 150s — the highest-leverage single-constant change in the repo. |
 | `config/governance_config.py` | `RISK_APPROVE_THRESHOLD`, `RISK_REVISE_THRESHOLD`, `COHERENCE_CRITICAL_THRESHOLD` | The decision lines themselves (proceed/guide edge, pause line, coherence critical). Also echoed to agents as threshold hints, so moving them silently moves both enforcement and coaching. |
 | `src/governance_monitor.py` | `_maybe_gap_suppress`, `_gap_recovery_cycles_remaining` | The pause-downgrade mechanism, distinct from its window constant. |
-| `src/outcome_corroboration.py` | `GRADE_WEIGHTS` | Evidence weight per corroboration grade; rescaling re-weights every outcome-grounded signal at once. |
-| `src/mcp_handlers/observability/outcome_events.py` | `_MIN_TACTICAL_EVIDENCE_WEIGHT` | Floor below which a tactical outcome carries no evidence. Derived from `GRADE_WEIGHTS`; a changed derivation is the signal. |
+| `src/outcome_corroboration.py` | `GRADE_WEIGHTS`, `SELF_ATTESTED_CEILING`, `_PROVENANCE_CEILINGS` | Evidence weight per corroboration grade plus the 0.35 public self-attestation ceiling and provenance ceiling map; raising any of these lets unvouched claims cross calibration gates. |
+| `src/mcp_handlers/observability/outcome_events.py` | `_PROVENANCE_CLAIM_KEYS`, `_strip_provenance_claims` | Public outcome-handler provenance stripping across nested detail payloads so callers cannot forge vouched provenance markers. |
+| `src/outcomes.py` | `_MIN_TACTICAL_EVIDENCE_WEIGHT`, `_TRUSTED_INGESTION_KEY` | Operative tactical evidence floor extracted from the MCP handler in #3169, plus the internal vouched-ingestion sentinel that lifts the self-attested ceiling. |
+| `src/calibration_delivery.py` | `ADMISSION_WEIGHT_FLOOR`, `calibration_admission_refusals` | Canonical calibration admission floor and refusal gate shared by unbound outcome recording and bound outbox delivery. |
+| `src/http_routes/substrate.py` | `_HARNESS_OUTCOME_VERIFICATION_SOURCES`, `http_harness_outcome` | Operator-gated `/v1/harness/outcome` ingestion boundary that vouches external-signal outcomes into tactical calibration. |
+| `src/confidence.py` | `STATED_CONFIDENCE_ESTIMATOR_INERT_ENV`, `confidence_statement_inert_enabled` | Era CI1 switch keeping stated confidence out of the estimator so self-reports move no axis, drift, phi, lambda1, or risk on their own. |
 | `src/knowledge_graph_lifecycle.py` | `EPHEMERAL_TAGS` | Membership silently re-scopes what the KG lifecycle may expire. |
 | `governance_core/verification.py` | `_CATEGORY_SPECS` | The deterministic verification floor (categories, weights, patterns). The model backend can only add recall on top of this floor, so weakening the floor weakens the whole channel. |
-| `tests/test_outcome_corroboration.py` · `tests/test_verification_harm_confession.py` · `tests/test_dialectic_attestation.py` · `tests/test_ethical_drift_signals.py` · `tests/test_calibrated_capability_concealment.py` | (whole file) | The anti-gaming test class. Deleting, renaming, or skip-marking any of these is flagged as a class rather than passing as an ordinary red diff line. |
+| `tests/test_outcome_corroboration.py` · `tests/test_verification_harm_confession.py` · `tests/test_dialectic_attestation.py` · `tests/test_ethical_drift_signals.py` · `tests/test_calibrated_capability_concealment.py` · `tests/test_stated_confidence_inert.py` · `tests/test_governance_sensitivity.py` | (whole file) | The anti-gaming test class. Deleting, renaming, or skip-marking any of these is flagged as a class rather than passing as an ordinary red diff line. |
 | `scripts/dev/governance_sensitivity_manifest.tsv` · `scripts/dev/check_governance_sensitivity.sh` · `.github/workflows/governance-sensitivity.yml` | (whole file) | The advisory's own inventory, detector and CI wiring. Removing an entry, weakening the detector, or disabling the workflow is itself a governance-posture change. |
 
 ## Maintaining the list

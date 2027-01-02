@@ -193,7 +193,7 @@ async def test_mcp_default_mount_serves_progressive_surface_within_budget():
     payload = json.loads(introspection.content[0].text)
     assert payload["advertisement"]["mode"] == "progressive"
     assert payload["advertisement"]["direct_count"] == 14
-    assert payload["total_available"] == 53
+    assert payload["total_available"] == 51
 
 
 @pytest.mark.asyncio
@@ -202,7 +202,7 @@ async def test_mcp_full_routes_serve_complete_catalog_and_full_instructions(path
     expected_full_names = {
         tool.name for tool in get_public_tool_definitions("full")
     }
-    assert len(expected_full_names) == 53
+    assert len(expected_full_names) == 51
 
     async with _mounted_mcp_app() as app:
         async with _open_mcp_session(app, path) as session:
@@ -212,13 +212,13 @@ async def test_mcp_full_routes_serve_complete_catalog_and_full_instructions(path
             rich_res = await session.call_tool("list_tools", {"lite": False})
 
     names = {tool.name for tool in listed.tools}
-    assert len(listed.tools) == 53
+    assert len(listed.tools) == 51
     assert names == expected_full_names
     assert init.instructions == build_server_instructions("full")
 
     lite_payload = json.loads(lite_res.content[0].text)
     assert lite_payload["advertisement"]["mode"] == "full"
-    assert lite_payload["advertisement"]["direct_count"] == 53
+    assert lite_payload["advertisement"]["direct_count"] == 51
 
     rich_payload = json.loads(rich_res.content[0].text)
     assert rich_payload["not_advertised"]["mode"] == "full"
@@ -286,8 +286,8 @@ def test_identity_tool_mode_info_reflects_request_advertisement_mode():
     try:
         info = _build_tool_mode_info(verbose=True)
         assert info["current_mode"] == "full"
-        assert info["visible_tools"] == 53
-        assert info["total_tools"] == 53
+        assert info["visible_tools"] == 51
+        assert info["total_tools"] == 51
     finally:
         reset_request_advertisement_mode(token)
 
@@ -319,6 +319,16 @@ def test_mode_filtered_server_preserves_custom_and_explicit_instructions():
             .instructions
             == "explicit call override"
         )
+        # On MCP 2.x, custom server instructions must also survive server/discover.
+        custom_ll = lowlevel_server(custom_server)
+        custom_handlers = getattr(custom_ll, "_request_handlers", {})
+        if "server/discover" in custom_handlers:
+            import asyncio
+
+            entry = custom_handlers["server/discover"]
+            ctx = type("Ctx", (), {"protocol_version": "2026-07-28"})()
+            discovered = asyncio.run(entry.handler(ctx, None))
+            assert discovered.instructions == "custom test instructions"
     finally:
         reset_request_advertisement_mode(token)
 
@@ -432,7 +442,7 @@ async def test_auth_gate_parity_across_mcp_routes(monkeypatch):
         ) as authed_session:
             await authed_session.initialize()
             listed = await authed_session.list_tools()
-            assert len(listed.tools) == 53
+            assert len(listed.tools) == 51
 
 
 @pytest.mark.asyncio
@@ -501,7 +511,7 @@ async def test_concurrent_requests_isolate_advertisement_mode_contextvar():
             assert instructions == build_server_instructions("progressive")
             assert reported_mode == "progressive"
         else:
-            assert count == 53
+            assert count == 51
             assert instructions == build_server_instructions("full")
             assert reported_mode == "full"
 
@@ -583,7 +593,7 @@ async def test_wave3a_list_tools_on_beam_bypasses_beam_on_request_mode_override(
             assert len(beam_calls) == 1
             assert "served_by" not in full_payload
             assert full_payload["advertisement"]["mode"] == "full"
-            assert full_payload["advertisement"]["direct_count"] == 53
+            assert full_payload["advertisement"]["direct_count"] == 51
     finally:
         wave3a_routing.clear_routes()
         for name, url in prior_routes.items():
@@ -642,3 +652,61 @@ async def test_streamable_mcp_asgi_resets_advertisement_mode_in_same_task():
     finally:
         reset_request_advertisement_mode(outer_token)
     assert get_request_advertisement_mode() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "expected_mode"),
+    [
+        ("/mcp/", "progressive"),
+        ("/mcp/full/", "full"),
+        ("/mcp/full", "full"),
+        ("/mcp/?mode=full", "full"),
+    ],
+)
+async def test_mcp_modern_server_discover_returns_mode_aware_instructions(
+    path: str,
+    expected_mode: str,
+):
+    """MCP 2.x modern `server/discover` skips `create_initialization_options()`.
+
+    Without wrapping `server/discover`, `/mcp/full/` clients receive the static
+    process-default progressive instructions while `tools/list` serves all 53
+    tools.
+    """
+    ll = lowlevel_server(mcp_server.mcp)
+    handlers = getattr(ll, "_request_handlers", {})
+    if "server/discover" not in handlers:
+        pytest.skip("Installed mcp package does not expose server/discover")
+
+    httpx = mcp_httpx()
+    async with _mounted_mcp_app() as app:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=BASE_URL,
+            timeout=15,
+        ) as http_client:
+            resp = await http_client.post(
+                path,
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "MCP-Protocol-Version": "2026-07-28",
+                    "MCP-Method": "server/discover",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        }
+                    },
+                },
+            )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["result"]["instructions"] == build_server_instructions(expected_mode)
