@@ -255,6 +255,9 @@ _compose_config_json() {
             cmd+=(--env-file /dev/null)
         fi
     fi
+    if [ "$#" -gt 0 ]; then
+        cmd+=("$@")
+    fi
     cmd+=(config --format json)
     "${cmd[@]}" 2>/dev/null
 }
@@ -328,6 +331,157 @@ redis_container_running() {
     local state
     state=$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$REDIS_CONTAINER" 2>/dev/null || true)
     [ "$state" = "true" ]
+}
+
+redis_container_exists() {
+    # Exit codes:
+    #   0 = Redis container exists (running or stopped)
+    #   1 = Positively confirmed no such container
+    #   2 = Docker inspection error (caller MUST fail closed)
+    [ -n "$REDIS_CONTAINER" ] || return 1
+    local out rc=0
+    out=$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$REDIS_CONTAINER" 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        return 0
+    fi
+    case "$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')" in
+        *"no such object"*|*"no such container"*) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+redis_storage_present() {
+    # Inspect Compose `--profile redis` storage (named volumes + non-empty bind
+    # mounts) for the `redis` service.
+    # Exit codes:
+    #   0 = At least one configured Redis volume or non-empty bind mount exists
+    #   1 = Positively confirmed zero configured Redis volumes/non-empty bind mounts exist
+    #   2 = Compose or Docker volume inspection failed (caller MUST fail closed)
+    local project_dir="${COMPOSE_PROJECT_DIR:-}"
+    if [ -z "$project_dir" ]; then
+        local script_dir
+        script_dir="$(cd "$(dirname "$0")" && pwd)"
+        project_dir="$(cd "$script_dir/../.." && pwd)"
+    fi
+    local compose_json storage_lines=""
+    if ! compose_json=$(_compose_config_json --profile redis); then
+        return 2
+    fi
+    if ! storage_lines=$(
+        printf '%s' "$compose_json" | python3 -c '
+import json, os, sys
+
+root = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+services = data.get("services")
+if not isinstance(services, dict):
+    sys.exit(1)
+redis_svc = services.get("redis")
+if not isinstance(redis_svc, dict):
+    sys.exit(0)
+project = str(data.get("name") or os.path.basename(root) or "unitares").strip()
+top_vols = data.get("volumes") if isinstance(data.get("volumes"), dict) else {}
+seen = set()
+for item in (redis_svc.get("volumes") or []):
+    if isinstance(item, dict):
+        mtype = str(item.get("type") or "volume").strip().lower()
+        src = item.get("source")
+        if mtype == "tmpfs":
+            continue
+        elif mtype == "bind":
+            kind = "bind"
+        elif mtype == "volume":
+            kind = "volume"
+        else:
+            sys.exit(1)
+    elif isinstance(item, str):
+        src = item.split(":", 1)[0].strip()
+        if not src:
+            continue
+        kind = "bind" if (src.startswith("/") or src.startswith(".") or "/" in src) else "volume"
+    else:
+        continue
+    if not isinstance(src, str) or not src:
+        continue
+    if kind == "volume":
+        meta = top_vols.get(src)
+        if isinstance(meta, dict) and isinstance(meta.get("name"), str) and meta["name"].strip():
+            eff = meta["name"].strip()
+        else:
+            eff = f"{project}_{src}"
+        entry = f"volume:{eff}"
+    else:
+        eff = src if os.path.isabs(src) else os.path.normpath(os.path.join(root, src))
+        entry = f"bind:{eff}"
+    if entry not in seen:
+        seen.add(entry)
+        print(entry)
+' "$project_dir"
+    ); then
+        return 2
+    fi
+
+    local entry kind target vol_out vol_rc bind_rc
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        kind="${entry%%:*}"
+        target="${entry#*:}"
+        if [ "$kind" = "volume" ]; then
+            vol_rc=0
+            vol_out=$("$DOCKER_BIN" volume inspect "$target" 2>&1) || vol_rc=$?
+            if [ "$vol_rc" -eq 0 ]; then
+                return 0
+            fi
+            case "$(printf '%s' "$vol_out" | tr '[:upper:]' '[:lower:]')" in
+                *"no such volume"*) ;;
+                *) return 2 ;;
+            esac
+        elif [ "$kind" = "bind" ]; then
+            bind_rc=0
+            python3 -c '
+import os, sys
+target = sys.argv[1]
+if not os.path.exists(target):
+    sys.exit(1)
+real = os.path.realpath(target)
+if os.path.isdir(real):
+    sys.exit(0 if os.listdir(real) else 1)
+sys.exit(0)
+' "$target" || bind_rc=$?
+            if [ "$bind_rc" -eq 0 ]; then
+                return 0
+            elif [ "$bind_rc" -gt 1 ]; then
+                return 2
+            fi
+        fi
+    done <<< "$storage_lines"
+    return 1
+}
+
+pg_primary_reconciled() {
+    # Query PostgreSQL core.runtime_state for session_primary_mode.
+    # Exit codes:
+    #   0 = session_primary_mode == 'postgres_reconciled'
+    #   1 = table/row absent or different value (not reconciled)
+    #   2 = PostgreSQL query failed (caller MUST fail closed)
+    local out rc=0
+    out=$("$DOCKER_BIN" exec -i "$PG_CONTAINER" psql -U "$PG_USER" -d "$DATABASE" \
+        -v ON_ERROR_STOP=1 -Atqc \
+        "SELECT CASE WHEN to_regclass('core.runtime_state') IS NULL THEN 'absent' ELSE COALESCE((SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'), 'absent') END;" \
+        2>/dev/null) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        return 2
+    fi
+    out=$(printf '%s' "$out" | tr -d '[:space:]')
+    if [ "$out" = "postgres_reconciled" ]; then
+        return 0
+    fi
+    return 1
 }
 
 redis_cli() {
@@ -671,7 +825,34 @@ else
     elif [ "$redis_opt_rc" -ne 1 ]; then
         fail "could not inspect effective governance-mcp Redis configuration via 'docker compose config --format json'; refusing to skip Redis backup"
     else
-        log "Redis container '${REDIS_CONTAINER:-<unset>}' is not running; skipping optional Redis snapshot"
+        # Even when Redis is not opted in under the new defaults, a pre-cutover
+        # deployment can still have a stopped Redis container or populated
+        # redis-data volume/bind mount holding unmigrated sessions/OAuth state.
+        # Only skip optional Redis when legacy container+storage are positively
+        # absent OR PostgreSQL confirms session_primary_mode='postgres_reconciled'.
+        redis_exists_rc=0
+        redis_container_exists || redis_exists_rc=$?
+        if [ "$redis_exists_rc" -gt 1 ]; then
+            fail "could not inspect Redis container '${REDIS_CONTAINER:-<unset>}' state; refusing to skip Redis backup"
+        fi
+        redis_store_rc=0
+        redis_storage_present || redis_store_rc=$?
+        if [ "$redis_store_rc" -gt 1 ]; then
+            fail "could not inspect Compose Redis volume/bind storage; refusing to skip Redis backup"
+        fi
+        if [ "$redis_exists_rc" -eq 0 ] || [ "$redis_store_rc" -eq 0 ]; then
+            pg_rec_rc=0
+            pg_primary_reconciled || pg_rec_rc=$?
+            if [ "$pg_rec_rc" -eq 0 ]; then
+                log "Stopped Redis container or legacy Redis storage detected, but PostgreSQL core.runtime_state confirms session_primary_mode='postgres_reconciled'; skipping optional Redis snapshot"
+            elif [ "$pg_rec_rc" -eq 1 ]; then
+                fail "stopped Redis container or legacy Redis storage detected without PostgreSQL core.runtime_state session_primary_mode='postgres_reconciled'; migrate and retire legacy Redis state (e.g. './scripts/unitares update') or start Redis before running backup"
+            else
+                fail "could not verify PostgreSQL core.runtime_state reconciliation while stopped Redis container or legacy Redis storage exists; refusing to skip Redis backup"
+            fi
+        else
+            log "Redis container '${REDIS_CONTAINER:-<unset>}' and legacy Redis storage are absent; skipping optional Redis snapshot"
+        fi
     fi
 fi
 if ! dump_governance_data "$STAGE_DATA"; then

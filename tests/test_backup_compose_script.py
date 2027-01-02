@@ -30,6 +30,9 @@ if args[0] == "compose" and "config" in args and "--format" in args:
     if os.environ.get("FAKE_COMPOSE_CONFIG_FAIL") == "1":
         sys.stderr.write("compose config failed\\n")
         sys.exit(1)
+    if "--profile" in args and os.environ.get("FAKE_REDIS_STORAGE_CONFIG_FAIL") == "1":
+        sys.stderr.write("compose profile config failed\\n")
+        sys.exit(1)
     override_json = os.environ.get("FAKE_COMPOSE_CONFIG_JSON")
     if override_json:
         print(override_json)
@@ -60,12 +63,33 @@ if args[0] == "compose" and "config" in args and "--format" in args:
             resolved[k] = file_vars[k]
         else:
             resolved[k] = ""
-    print(json.dumps({{"services": {{"governance-mcp": {{"environment": resolved}}}}}}))
+    payload = {{"name": "unitares", "services": {{"governance-mcp": {{"environment": resolved}}}}}}
+    if "--profile" in args:
+        payload["services"]["redis"] = {{
+            "volumes": [{{"type": "volume", "source": "redis-data", "target": "/data"}}]
+        }}
+        payload["volumes"] = {{"redis-data": {{"name": "unitares_redis-data"}}}}
+    print(json.dumps(payload))
     sys.exit(0)
+
+if args[0] == "volume" and len(args) >= 3 and args[1] == "inspect":
+    vol_mode = os.environ.get("FAKE_REDIS_VOLUME_EXISTS", "0")
+    if vol_mode == "1":
+        print(json.dumps([{{"Name": args[2], "CreatedAt": "2026-12-27T01:00:00Z"}}]))
+        sys.exit(0)
+    if vol_mode == "err":
+        sys.stderr.write("Cannot connect to Docker daemon\\n")
+        sys.exit(1)
+    sys.stderr.write(f"Error: No such volume: {{args[2]}}\\n")
+    sys.exit(1)
 
 if args[0] == "inspect":
     running_mode = os.environ.get("FAKE_REDIS_RUNNING", "true")
     if running_mode == "missing":
+        sys.stderr.write("Error: No such object: unitares-redis\\n")
+        sys.exit(1)
+    if running_mode == "inspect_err":
+        sys.stderr.write("Cannot connect to Docker daemon\\n")
         sys.exit(1)
     print(running_mode)
     sys.exit(0)
@@ -80,6 +104,13 @@ if args[0] == "exec":
     container = args[idx]
     cmd = args[idx + 1 :]
     if cmd[0] == "pg_isready":
+        sys.exit(0)
+    if cmd[0] == "psql":
+        rec_mode = os.environ.get("FAKE_PG_RECONCILED", "0")
+        if rec_mode == "err":
+            sys.stderr.write("psql connection error\\n")
+            sys.exit(1)
+        print("postgres_reconciled" if rec_mode == "1" else "absent")
         sys.exit(0)
     if cmd[0] == "pg_dump":
         mode = os.environ.get("FAKE_PG_MODE", "ok")
@@ -193,6 +224,9 @@ def _run_backup(tmp_path: Path, extra_env: dict[str, str] | None = None) -> subp
         "COMPOSE_PROJECT_DIR",
         "FAKE_COMPOSE_CONFIG_FAIL",
         "FAKE_COMPOSE_CONFIG_JSON",
+        "FAKE_REDIS_STORAGE_CONFIG_FAIL",
+        "FAKE_REDIS_VOLUME_EXISTS",
+        "FAKE_PG_RECONCILED",
     ):
         env.pop(key, None)
     env["COMPOSE_ENV_FILE"] = str(tmp_path / "nonexistent.env")
@@ -530,13 +564,30 @@ def test_backup_compose_rejects_failing_sync_cmd_in_plaintext_mode(tmp_path: Pat
     assert _run_health(backup_dir).returncode != 0
 
 
-def test_backup_compose_skips_optional_redis_when_container_absent_or_stopped(tmp_path: Path):
-    """When Redis is not deployed (default opt-in compose stack), backup_compose.sh
-    must skip Redis cleanly and still emit a verified PG + data backup + 2-entry manifest."""
-    for mode in ("missing", "false"):
-        sub = tmp_path / f"no_redis_{mode}"
+def test_backup_compose_skips_optional_redis_when_container_absent_or_reconciled(tmp_path: Path):
+    """When Redis is not deployed (container + storage absent) OR stopped/lingering
+    storage has already been reconciled into PostgreSQL (session_primary_mode=
+    'postgres_reconciled'), backup_compose.sh skips Redis cleanly and emits a
+    verified PG + data backup + 2-entry manifest."""
+    for label, extra in (
+        ("absent_container_and_volume", {"FAKE_REDIS_RUNNING": "missing", "FAKE_REDIS_MODE": "err"}),
+        (
+            "stopped_container_reconciled",
+            {"FAKE_REDIS_RUNNING": "false", "FAKE_PG_RECONCILED": "1", "FAKE_REDIS_MODE": "err"},
+        ),
+        (
+            "lingering_volume_reconciled",
+            {
+                "FAKE_REDIS_RUNNING": "missing",
+                "FAKE_REDIS_VOLUME_EXISTS": "1",
+                "FAKE_PG_RECONCILED": "1",
+                "FAKE_REDIS_MODE": "err",
+            },
+        ),
+    ):
+        sub = tmp_path / label
         sub.mkdir()
-        res = _run_backup(sub, {"FAKE_REDIS_RUNNING": mode, "FAKE_REDIS_MODE": "err"})
+        res = _run_backup(sub, extra)
         assert res.returncode == 0, res.stderr
 
         backup_dir = sub / "backups"
@@ -591,6 +642,64 @@ out.write_bytes(b"AGE-ENCRYPTED:" + src.read_bytes())
     assert list(enc_dir.glob("redis_*")) == []
     assert len(list(enc_dir.glob("governance_data_*.tar.gz.age"))) == 1
     assert _run_health(enc_dir).returncode == 0
+
+
+def test_backup_compose_fails_closed_on_unreconciled_stopped_redis_or_legacy_storage(tmp_path: Path):
+    """Codex [P1] (7365f7f16): when Redis is not opted in under the new defaults
+    but a stopped Redis container or legacy redis-data volume/bind mount exists
+    WITHOUT PostgreSQL core.runtime_state session_primary_mode='postgres_reconciled'
+    (or when container/volume/PG inspection fails), backup_compose.sh MUST fail
+    closed rather than omitting unmigrated legacy Redis state from a status=ok backup."""
+    bind_dir = tmp_path / "legacy_redis_bind"
+    bind_dir.mkdir()
+    (bind_dir / "dump.rdb").write_bytes(b"REDIS0011")
+    bind_cfg = json.dumps(
+        {
+            "name": "unitares",
+            "services": {
+                "governance-mcp": {"environment": {"REDIS_URL": "", "REDIS_ENABLED": ""}},
+                "redis": {"volumes": [{"type": "bind", "source": str(bind_dir), "target": "/data"}]},
+            },
+            "volumes": {},
+        }
+    )
+
+    cases = (
+        ("stopped_unreconciled", {"FAKE_REDIS_RUNNING": "false", "FAKE_PG_RECONCILED": "0"}, "postgres_reconciled"),
+        (
+            "volume_unreconciled",
+            {"FAKE_REDIS_RUNNING": "missing", "FAKE_REDIS_VOLUME_EXISTS": "1", "FAKE_PG_RECONCILED": "0"},
+            "postgres_reconciled",
+        ),
+        (
+            "bind_unreconciled",
+            {"FAKE_REDIS_RUNNING": "missing", "FAKE_COMPOSE_CONFIG_JSON": bind_cfg, "FAKE_PG_RECONCILED": "0"},
+            "postgres_reconciled",
+        ),
+        (
+            "stopped_pg_query_err",
+            {"FAKE_REDIS_RUNNING": "false", "FAKE_PG_RECONCILED": "err"},
+            "could not verify PostgreSQL core.runtime_state",
+        ),
+        ("inspect_err", {"FAKE_REDIS_RUNNING": "inspect_err"}, "could not inspect Redis container"),
+        ("volume_inspect_err", {"FAKE_REDIS_RUNNING": "missing", "FAKE_REDIS_VOLUME_EXISTS": "err"}, "could not inspect Compose Redis volume/bind storage"),
+        (
+            "storage_cfg_err",
+            {"FAKE_REDIS_RUNNING": "missing", "FAKE_REDIS_STORAGE_CONFIG_FAIL": "1"},
+            "could not inspect Compose Redis volume/bind storage",
+        ),
+    )
+    for label, extra, expected_err in cases:
+        sub = tmp_path / label
+        sub.mkdir()
+        res = _run_backup(sub, extra)
+        assert res.returncode != 0, f"{label}: expected failure, got 0"
+        assert expected_err in res.stderr, f"{label}: stderr={res.stderr!r}"
+        backup_dir = sub / "backups"
+        assert list(backup_dir.glob("governance_*.sql.gz")) == []
+        status = json.loads((backup_dir / "last_backup_status.json").read_text())
+        assert status["status"] == "error"
+        assert _run_health(backup_dir).returncode != 0
 
 
 @pytest.mark.parametrize(
