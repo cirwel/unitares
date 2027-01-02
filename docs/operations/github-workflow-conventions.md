@@ -295,11 +295,20 @@ manual auto-merge arming.
 nor authorizes merge. `no-auto-review` suppresses automatic review even with
 `review-requested`.
 
-- **Shared host sweep:** Reviews quiet PRs and posts diff-bound records (one
-  provider attempt per tick). On explicitly requested sensitive diffs, a later
-  tick picks an eligible missing family from configured choices (subject to
-  cooldowns/retries). Open findings require author action before starting
-  another family; requests never grant waivers.
+- **Shared host sweep:** Reviews quiet PRs and posts diff-bound records. On
+  explicitly requested sensitive or capability diffs without a prior follow-up
+  anchor (and not taking the native Codex route), Round 1 dispatches up to two
+  eligible configured non-author families in parallel on the same PR so both
+  families' findings arrive together; any remaining missing family is picked up
+  on a later tick (subject to cooldowns/retries). Ordinary PRs, non-requested
+  PRs, and follow-up delta reviews stay single-provider per tick. Open findings
+  from earlier ticks still require author action before starting another family;
+  requests never grant waivers. After posting a completed review record,
+  `post_record` collapses superseded `<!-- unitares-review v1 ... -->` comments
+  from older diff keys as `OUTDATED` via best-effort GraphQL (preserving the
+  current key, carried base-merge equivalents, active `scope=fix` full-review
+  anchors, non-record comments, and full REST auditability; fail-open if GraphQL
+  is unavailable).
 - **Trusted driver isolation:** Scheduled hosts run `scripts/dev/review.sh sweep`
   from a clean checkout of trusted merged code, using a separate locked
   worktree only as PR context (PR code never replaces the driver). Reusable
@@ -446,8 +455,10 @@ one family into two.
   Drafts need `review-requested`; `no-auto-review` holds auto-review. Git
   common dir lock serializes sweep and author runs across worktrees. Stops
   after **3 failed attempts** per provider and diff (saved quota/access
-  cooldowns do not spend budget). One provider attempt per run; sweep never
-  fixes code, declares readiness, or merges.
+  cooldowns do not spend budget). One PR per run (single provider, or two
+  non-author families in parallel on Round 1 of a `review-requested`
+  sensitive/capability diff without a follow-up anchor); sweep never fixes code,
+  declares readiness, or merges.
 
 **Native Codex integration.** Optional route when selecting Codex with GitHub
 code review enabled (`git config review.native true`). Reference deployment:
@@ -463,9 +474,11 @@ off**, exhaustive review and credit overage off.
   absent or terminally unavailable. Existing requests are reused; expired
   requests are not reposted each sweep. `--reviewer` selects local provider
   without overlapping native; `--fresh` re-reviews clean evidence, never
-  bypasses open findings. Sweep uses `UNITARES_REVIEWER` on pass 1 (preserving
-  native when Codex) and explicit local provider + `--fresh` for required
-  second-family passes.
+  bypasses open findings. Sweep uses `UNITARES_REVIEWER` on single-provider
+  pass 1 (preserving native when Codex, including when local Codex is cooling
+  down), explicit local providers without `--fresh` for Round-1 parallel
+  two-family passes, and explicit local provider + `--fresh` for later-tick
+  required second-family passes.
 - Recognizes official Codex bot submitted reviews, explicit clean comments
   naming the commit, or a completed activity row naming that commit joined with
   a post-completion clean PR reaction (stale reactions rejected; abbreviated
@@ -580,7 +593,9 @@ UNITARES_REVIEWER=claude ./scripts/dev/ship.sh "fix: describe the change"
   `review.sh sweep --reviewer claude --reviewer antigravity --worktree PATH`
   (or all three: `--reviewer claude --reviewer codex --reviewer antigravity`)
   gives an ordered fallback list filtered by availability, cooldown, retry
-  budget, missing family, and author-family exclusion (1 attempt/tick).
+  budget, missing family, and author-family exclusion (1 PR/tick; up to 2
+  non-author families in parallel on Round 1 of a `review-requested`
+  sensitive/capability diff).
   - **Family.** Use the lab that produced the base model. Claude in `agy`
     counts as `anthropic`, Gemma as `google`, GPT-OSS as `openai` (even local),
     GLM as `zhipu`, Grok as `xai` and DeepSeek as `deepseek`. Muse and Llama

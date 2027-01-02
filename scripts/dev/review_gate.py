@@ -76,6 +76,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import errno
 import fnmatch
 import hashlib
@@ -92,6 +93,7 @@ import unicodedata
 import time
 import urllib.parse
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -4727,11 +4729,229 @@ def render_body(rec: Record, heading: str, text: str) -> str:
     return re.sub(r"@codex\b", "Codex", body, flags=re.I)
 
 
+_NODE_ID_RE = re.compile(r"^[A-Za-z0-9_=-]{4,128}$")
+_MINIMIZE_BATCH = 20
+_MINIMIZE_TIMEOUT_S = 15
+
+
+def _superseded_record_node_ids(comments: list[dict], active_key: str, *,
+                                equivalents: Sequence[tuple[str, str]] = (),
+                                active_rec: Record | None = None) -> list[str]:
+    """GraphQL node IDs of trusted `<!-- unitares-review v1 ... -->` comments
+    superseded by `active_key`.
+
+    Never selects comments on `active_key`, carried `base_merge_equivalents`
+    keys, active `followup_sources` full-review anchors (including intervening
+    full reviews in a native-anchored delta), untrusted comments, or
+    non-record comments (human discussion, handoffs, waivers, cycle grants,
+    native reviews, queue notices).
+    """
+    keep_keys: set[str] = {active_key} | {k for k, _ in equivalents if k}
+    keep_urls: set[str] = set()
+    active_fixes: list[Record] = []
+    if active_rec is not None and active_rec.scope == "fix":
+        active_fixes.append(active_rec)
+    for c in comments:
+        if not trusted_review_comment(c):
+            continue
+        parsed = parse_record(c.get("body") or "")
+        if parsed is None:
+            continue
+        orig_key = c.get("_review_original_key") or parsed.key
+        if (parsed.key in keep_keys or orig_key in keep_keys) and parsed.scope == "fix":
+            active_fixes.append(parsed)
+    for fix_rec in active_fixes:
+        if fix_rec.from_key:
+            keep_keys.add(fix_rec.from_key)
+        try:
+            anchors = followup_sources(fix_rec, comments)
+        except (subprocess.SubprocessError, SystemExit, OSError):
+            anchors = []
+        for src in anchors:
+            if src.key:
+                keep_keys.add(src.key)
+            if src.original_key:
+                keep_keys.add(src.original_key)
+            if src.url:
+                keep_urls.add(src.url)
+        # Preserve intervening full-review comments in the cumulative delta even
+        # when the primary anchor was a native Codex review (absent from comments).
+        if fix_rec.from_head and fix_rec.head:
+            for c in comments:
+                if not trusted_review_comment(c):
+                    continue
+                cand = comment_record(c)
+                if not (cand and cand.full() and cand.head):
+                    continue
+                try:
+                    if (_is_ancestor(fix_rec.from_head, cand.head)
+                            and _is_ancestor(cand.head, fix_rec.head)):
+                        if cand.key:
+                            keep_keys.add(cand.key)
+                        if cand.original_key:
+                            keep_keys.add(cand.original_key)
+                        if url := c.get("html_url"):
+                            keep_urls.add(url)
+                except (subprocess.SubprocessError, SystemExit, OSError):
+                    continue
+    out: list[str] = []
+    seen: set[str] = set()
+    for c in comments:
+        if not trusted_review_comment(c):
+            continue
+        parsed = parse_record(c.get("body") or "")
+        if parsed is None:
+            continue
+        orig_key = c.get("_review_original_key") or parsed.key
+        if parsed.key in keep_keys or orig_key in keep_keys:
+            continue
+        if (c.get("html_url") or "") in keep_urls:
+            continue
+        nid = c.get("node_id")
+        if not isinstance(nid, str) or not _NODE_ID_RE.fullmatch(nid) or nid in seen:
+            continue
+        seen.add(nid)
+        out.append(nid)
+    return out
+
+
+def _graphql_best_effort(query: str) -> dict:
+    """Run an inline GraphQL query/mutation with a bounded timeout and return its `data` dict.
+
+    GitHub GraphQL can return HTTP 200 with both partial `data` and `errors`
+    (which makes `gh api graphql` exit non-zero). Preserve usable partial `data`
+    and raise a concise error without dumping the full query string when no
+    usable `data` was returned.
+    """
+    proc = _launch(["gh", "api", "graphql", "-f", f"query={query}"],
+                   text=True, capture_output=True, check=False, timeout=_MINIMIZE_TIMEOUT_S)
+    data = None
+    if proc.stdout:
+        try:
+            parsed = json.loads(proc.stdout)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+            data = parsed["data"]
+    if data is not None:
+        return data
+    detail = (proc.stderr or f"gh api graphql exited {proc.returncode}").strip()
+    raise ValueError(detail[:200])
+
+
+def _minimize_comment_nodes(node_ids: Sequence[str]) -> int:
+    """Fold unminimized IssueComment nodes as OUTDATED via GraphQL (best-effort)."""
+    valid = [nid for nid in node_ids if isinstance(nid, str) and _NODE_ID_RE.fullmatch(nid)]
+    if not valid:
+        return 0
+    to_minimize: list[str] = []
+    for i in range(0, len(valid), 50):
+        batch = valid[i:i + 50]
+        ids_lit = ", ".join(f'"{nid}"' for nid in batch)
+        query = f"query {{ nodes(ids: [{ids_lit}]) {{ ... on IssueComment {{ id isMinimized }} }} }}"
+        data = _graphql_best_effort(query)
+        nodes = data.get("nodes") or []
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            if (isinstance(node, dict) and node.get("isMinimized") is False
+                    and isinstance(node.get("id"), str)
+                    and _NODE_ID_RE.fullmatch(node["id"])):
+                to_minimize.append(node["id"])
+    minimized = 0
+    for i in range(0, len(to_minimize), _MINIMIZE_BATCH):
+        batch = to_minimize[i:i + _MINIMIZE_BATCH]
+        clauses = " ".join(
+            f'm{j}: minimizeComment(input: {{subjectId: "{nid}", classifier: OUTDATED}}) '
+            f"{{ minimizedComment {{ isMinimized }} }}"
+            for j, nid in enumerate(batch)
+        )
+        mutation = f"mutation {{ {clauses} }}"
+        result = _graphql_best_effort(mutation)
+        minimized += sum(
+            1 for val in result.values()
+            if isinstance(val, dict)
+            and isinstance(val.get("minimizedComment"), dict)
+            and val["minimizedComment"].get("isMinimized") is True
+        )
+    return minimized
+
+
+_MINIMIZE_CONTEXT: contextvars.ContextVar[dict[int, tuple[str, list[dict] | None]] | None] = (
+    contextvars.ContextVar("review_gate_minimize_context", default=None)
+)
+
+
+@contextlib.contextmanager
+def _minimize_context(pr: int, comments: list[dict] | None, *, repo: str = ""):
+    prev_map = _MINIMIZE_CONTEXT.get()
+    next_map = dict(prev_map) if prev_map else {}
+    next_map[pr] = (repo, comments)
+    token = _MINIMIZE_CONTEXT.set(next_map)
+    try:
+        yield
+    finally:
+        _MINIMIZE_CONTEXT.reset(token)
+
+
+def minimize_superseded_records(pr: int, rec: Record, comments: list[dict] | None, *,
+                                repo: str = "",
+                                equivalents: Sequence[tuple[str, str]] | None = None) -> int:
+    """Best-effort collapse of superseded review records on `pr` as OUTDATED.
+
+    Fail-safe: skips minimization when carried equivalents cannot be verified
+    or when the live PR head has already moved past `rec.head`.
+    Fail-open: GraphQL permission or network errors (such as cloud sessions
+    where GraphQL returns 403) never fail record posting.
+    """
+    if rec.verdict == "FAILED" or not rec.key:
+        return 0
+    try:
+        if rec.head:
+            live = pr_view(pr)
+            if not isinstance(live, dict) or (live.get("headRefOid") or "") != rec.head:
+                return 0  # stale review must never minimize a newer head's active records
+        resolved_eq: Sequence[tuple[str, str]]
+        if equivalents is not None:
+            resolved_eq = equivalents
+        else:
+            carry = _CARRY.get((repo, pr)) if repo else None
+            if carry is not None and carry[0] == rec.key:
+                resolved_eq = carry[1]
+            elif rec.base and rec.head:
+                if changed_paths(rec.base, rec.head) is None:
+                    return 0  # fail safe: cannot verify carried equivalents
+                resolved_eq = base_merge_equivalents(rec.base, rec.head)
+            else:
+                return 0  # fail safe: neither carry context nor git endpoints available
+        if comments is None:
+            if not repo:
+                return 0
+            comments = pr_comments(repo, pr)
+        if not comments:
+            return 0
+        candidates = _superseded_record_node_ids(
+            comments, rec.key, equivalents=resolved_eq, active_rec=rec)
+        if not candidates:
+            return 0
+        return _minimize_comment_nodes(candidates)
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError,
+            AttributeError, GhUnavailable, SystemExit) as exc:
+        print(f"[review] note: skipped minimizing superseded review comments: {exc}",
+              file=sys.stderr)
+        return 0
+
+
 def post_record(pr: int, rec: Record, heading: str, text: str) -> None:
     require_open(pr)  # a local reviewer may have finished after the merge
     body = render_body(rec, heading, text)
     post_comment(pr, body)
     rec.text = body  # only a successfully posted body can bridge API read lag
+    ctx_map = _MINIMIZE_CONTEXT.get()
+    ctx = ctx_map.get(pr) if ctx_map else None
+    if ctx is not None:
+        ctx_repo, ctx_comments = ctx
+        minimize_superseded_records(pr, rec, ctx_comments, repo=ctx_repo)
 
 
 def _resolve_offline(args) -> str:
@@ -4777,8 +4997,13 @@ def _resolve(args) -> tuple[int, str, str, str]:
     # Key against the PR's own base, as CI does — not a fixed master.
     args.base = args.base or f"origin/{info['baseRefName']}"
     remote, _, branch = args.base.partition("/")
-    git("fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{args.base}",
-        check=False)
+    prefetched = os.environ.get("UNITARES_SWEEP_PREFETCHED", "")
+    skip_fetch = (
+        bool(prefetched) and prefetched == f"{args.base}:" + git("rev-parse", "--verify", f"refs/remotes/{args.base}", check=False).strip()
+    )
+    if not skip_fetch:
+        git("fetch", "--quiet", "--no-write-fetch-head", remote,
+            f"+refs/heads/{branch}:refs/remotes/{args.base}", check=False)
     head = git("rev-parse", "HEAD").strip()
     key = diff_key(args.base, head)
     pushed = info["headRefOid"]
@@ -4971,9 +5196,10 @@ def finish_record(repo: str, pr: int, key: str, head: str, rec: Record,
                        # or CI never re-runs and holds a two-family PR.
                        and r.reviewer == "codex-native" for c in comments)
         if not recorded:
-            post_record(pr, Record(key, "CLEAN", 0, False, "codex-native",
-                                   scope="full", head=rec.head),
-                        f"CLEAN — native review joined: {rec.url}", rec.text)
+            with _minimize_context(pr, comments, repo=repo):
+                post_record(pr, Record(key, "CLEAN", 0, False, "codex-native",
+                                       scope="full", head=rec.head),
+                            f"CLEAN — native review joined: {rec.url}", rec.text)
     # The receipt's network write can race a push too. Validate after it so
     # publishing evidence for an earlier diff cannot finish the current one.
     return completed_review_exit(repo, pr, key, head, result)
@@ -5283,8 +5509,9 @@ def cmd_review(args) -> int:
                     ind_done_or_inflight = (comp_fams | paired | inflight_other) - req_auth
                     author_ok = (bool(req_auth) and req_fam not in req_auth) if req_two_family else (req_fam not in req_auth)
                     resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
+                    parallel_peer = bool(getattr(args, "parallel_peer", False))
                     resumable_allows = (not resumable_only) or (
-                        req_two_family and existing.status()[0] == "success"
+                        req_two_family and (existing.status()[0] == "success" or parallel_peer)
                     )
                     waived = bool(
                         req_two_family and req_auth and waiver_reason_for(
@@ -5516,6 +5743,7 @@ def cmd_review(args) -> int:
                                 print("[review] UNREVIEWED: native review pending; join it before starting another reviewer")
                                 return UNREVIEWED
                         try:
+                            args._repo = repo
                             args._prior_comments = comments
                             args.failed_providers = {p for p in KNOWN_PROVIDERS
                                                      if failed_runs(comments, key, p) >= SWEEP_MAX_FAILED}
@@ -6135,11 +6363,13 @@ def capped_review(args, repo: str, pr: int, key: str, head: str, rounds: CodexRo
         if not cap_lock.held:
             print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} coordination lock; "
                   "publishing targeted fix verification anyway", file=sys.stderr, flush=True)
-        if not open_ and not targeted_coverage_valid(repo, pr, rec, pr_comments(repo, pr)):
+        current_comments = pr_comments(repo, pr)
+        if not open_ and not targeted_coverage_valid(repo, pr, rec, current_comments):
             print("[review] UNREVIEWED: prior full review lacks matching head/base/scope evidence; record a full review or escalate")
             return UNREVIEWED
-        post_record(pr, rec, f"{rec.verdict if not open_ else f'FINDINGS({len(open_)})'} "
-                    "(targeted fix verification)", "\n".join(lines))
+        with _minimize_context(pr, current_comments, repo=repo):
+            post_record(pr, rec, f"{rec.verdict if not open_ else f'FINDINGS({len(open_)})'} "
+                        "(targeted fix verification)", "\n".join(lines))
         print("\n".join(lines))
         return finish_record(repo, pr, key, head, rec, pr_comments(repo, pr))
 
@@ -6412,7 +6642,8 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
             args._pub_timed_out = True
             print(f"[review] WARNING: timed out waiting {POST_LOCK_TIMEOUT_S:.0f}s for pr-{pr} coordination lock; "
                   "posting completed review record anyway", file=sys.stderr, flush=True)
-        post_record(pr, rec, heading, text)
+        with _minimize_context(pr, None, repo=getattr(args, "_repo", "")):
+            post_record(pr, rec, heading, text)
         if getattr(args, "_keep_pub_lock", False) and pub_lock.held:
             args._pub_lock = pub_lock
             keep_pub = True
@@ -6475,10 +6706,12 @@ def cmd_record(args) -> int:
     pr, repo, key, branch = resolved
     rec = Record(key, verdict, n, False, args.reviewer_name, model=served)
     stamp_record(rec, args.base, getattr(args, "scope", "full"), text, args)
-    if rec.scope == "fix" and not targeted_coverage_valid(repo, pr, rec, pr_comments(repo, pr)):
+    comments = pr_comments(repo, pr) if rec.scope == "fix" else None
+    if rec.scope == "fix" and not targeted_coverage_valid(repo, pr, rec, comments or []):
         print("[review] UNREVIEWED: no valid full source review; targeted receipt not posted")
         return UNREVIEWED
-    post_record(pr, rec, heading, text)
+    with _minimize_context(pr, comments, repo=repo):
+        post_record(pr, rec, heading, text)
     print(f"[review] recorded: {rec.status()[1]}")
     return _after_manual_record(args, repo, pr, key, branch, rec)
 
@@ -6564,7 +6797,8 @@ def cmd_dispose(args) -> int:
         return _dispose_emit(args)
     pr, repo, key, branch = _resolve(args)
     require_agent_credential()
-    prior = current_record(repo, pr, key, git("rev-parse", "HEAD").strip(), pr_comments(repo, pr))
+    comments = pr_comments(repo, pr)
+    prior = current_record(repo, pr, key, git("rev-parse", "HEAD").strip(), comments)
     if prior is None or prior.verdict != "FINDINGS" or prior.disposed:
         raise SystemExit("review_gate: no open FINDINGS record for this diff to dispose")
     text = Path(args.file).read_text()
@@ -6574,7 +6808,8 @@ def cmd_dispose(args) -> int:
     rec = Record(key, "FINDINGS", prior.findings, True, prior.reviewer, model=prior.model,
                  head=prior.head, base=prior.base, scope=prior.scope, review_id=prior.review_id,
                  from_head=prior.from_head, from_key=prior.from_key)
-    post_record(pr, rec, f"dispositions for FINDINGS({prior.findings}) — {prior.url}", text)
+    with _minimize_context(pr, comments, repo=repo):
+        post_record(pr, rec, f"dispositions for FINDINGS({prior.findings}) — {prior.url}", text)
     print(f"[review] {rec.status()[1]}")
     return _after_manual_record(args, repo, pr, key, branch, rec)
 
@@ -6973,6 +7208,88 @@ def _skips_author_family(provider: str, authored_by: set[str]) -> bool:
     return provider_family(provider) in authored_by
 
 
+def _sweep_second_family(choices: list[str], branch: str, covered: set[str],
+                         authored_by: set[str], comments: list[dict],
+                         key: str) -> tuple[str | None, str | None]:
+    """Select one configured non-author reviewer covering a family not in `covered`."""
+    eligible = second_family_candidates(branch, covered, comments, key)
+    selected = next((p for p in choices if p in eligible
+                     and not _skips_author_family(p, authored_by)), None)
+    if selected:
+        return selected, None
+    lanes = ([] if "antigravity" not in choices else
+             agy_family_lanes(branch, covered, authored_by, comments, key))
+    if lanes:
+        return "antigravity", lanes[0]
+    return None, None
+
+
+def _stop_child_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, AttributeError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _kill_child_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_sweep_parallel(n: int, wt: Path, plan: list[tuple[str, str | None]],
+                        args, *, prefetched_base: str = "") -> list[tuple[str, int]]:
+    """Run two distinct-family sweep children concurrently against read-only `wt`."""
+    procs: list[tuple[str, subprocess.Popen]] = []
+    prev_term = None
+    try:
+        prev_term = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
+    except (OSError, ValueError):
+        prev_term = None
+    try:
+        for rev, lane in plan:
+            cmd = [sys.executable, str(Path(__file__).resolve()), "--pr", str(n), "review",
+                   "--budget-hold-exit", "--reviewer", rev,
+                   "--respect-provider-cooldown", "--parallel-peer"]
+            if lane:
+                cmd += ["--agy-model", lane]
+            elif rev == "antigravity" and getattr(args, "agy_model", None):
+                cmd += ["--agy-model", args.agy_model]
+            label = f"{rev} ({lane})" if lane else rev
+            child_env = {**os.environ, "UNITARES_REVIEWER": rev}
+            if prefetched_base:
+                child_env["UNITARES_SWEEP_PREFETCHED"] = prefetched_base
+            procs.append((label, subprocess.Popen(
+                cmd, cwd=wt, env=child_env, start_new_session=True)))
+        return [(label, proc.wait()) for label, proc in procs]
+    finally:
+        if prev_term is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_term)
+            except (OSError, ValueError):
+                pass
+        for _, proc in procs:
+            _stop_child_group(proc)
+        for _, proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _kill_child_group(proc)
+                    proc.wait()
+
+
 @_with_agy_model
 def cmd_sweep(args) -> int:
     """Review at most ONE PR per run: bounded cost, and launchd never overlaps
@@ -7028,9 +7345,10 @@ def cmd_sweep(args) -> int:
         except SystemExit as exc:
             print(f"[sweep] WARNING: native evidence unavailable: {exc}")
             continue  # cannot decide which findings remain open from partial evidence
-        # An explicit host request covers the required review cycle. Continue
-        # its missing family on a later tick, one provider attempt per tick.
-        # Ordinary ready PRs without the label keep the original single pass.
+        # An explicit host request covers the required review cycle. On a
+        # fresh two-family diff with two configured non-author families, Round
+        # 1 dispatches both in parallel; any remaining missing family is
+        # dispatched on a later tick. Ordinary ready PRs keep one pass.
         requested = any(label["name"] == "review-requested" for label in p.get("labels", []))
         if requested and rec is not None and rec.status()[0] == "success":
             changed = changed_paths(f"origin/{base}", head)
@@ -7049,24 +7367,17 @@ def cmd_sweep(args) -> int:
                 elif len(independent := independent_families(families, authored_by)) < 2:
                     waived = waiver_reason_for(comments, key, changed, waiver_paths, families,
                                                f"origin/{base}", head, authored_by)
-                    eligible = ([] if waived else second_family_candidates(
-                        p["headRefName"], independent, comments, key))
-                    selected = next((p for p in choices if p in eligible
-                                     and not _skips_author_family(p, authored_by)), None)
-                    lanes = ([] if waived or selected or "antigravity" not in choices else
-                             agy_family_lanes(p["headRefName"], independent, authored_by,
-                                              comments, key))
-                    if selected:
-                        reviewer = selected
-                        required_family = True
-                    elif lanes:
-                        reviewer, lane_model = "antigravity", lanes[0]
-                        required_family = True
-                    elif waived:
+                    if waived:
                         print(f"[sweep] PR #{n}: second family covered by operator waiver")
                     else:
-                        print(f"[sweep] PR #{n}: configured reviewers cannot supply the required family; "
-                              "coverage remains incomplete")
+                        sel_rev, sel_lane = _sweep_second_family(
+                            choices, p["headRefName"], independent, authored_by, comments, key)
+                        if sel_rev:
+                            reviewer, lane_model = sel_rev, sel_lane
+                            required_family = True
+                        else:
+                            print(f"[sweep] PR #{n}: configured reviewers cannot supply the required family; "
+                                  "coverage remains incomplete")
         if reviewer is None and rec is not None and not (rec.verdict == "FAILED" and rec.scope != "full-required" and any(
                 failed_runs(comments, key, provider) < SWEEP_MAX_FAILED
                 for provider in choices)):
@@ -7108,8 +7419,36 @@ def cmd_sweep(args) -> int:
             outside = " outside the author's family" if authored_by else ""
             print(f"[sweep] PR #{n}: configured reviewers{outside} unavailable; no review started")
             continue
-        via = f"{reviewer} ({lane_model})" if lane_model else reviewer
-        reason = f"needs required family via {via}" if required_family else f"needs review via {via}"
+        plan: list[tuple[str, str | None]] = [(reviewer, lane_model)]
+        native_route = bool(
+            reviewer == "codex" and native_enabled()
+            and not snapshot.unavailable_reason and not snapshot.completed
+            and not native_request_state(comments, f"<!-- {NATIVE_REQUEST} head={head} key={key} -->")[1]
+        )
+        if (not required_family and requested
+                and (opening or DEPENDABOT_AUTHOR in authored_by)
+                and not provider_cooldown(reviewer)
+                and not native_route
+                and not followup_candidate(f"origin/{base}", head, key, comments, snapshot.records)):
+            changed = changed_paths(f"origin/{base}", head)
+            sensitive = (["(changed paths unreadable)"] if changed is None else
+                         sensitive_paths(changed, base_policy_paths(f"origin/{base}"))
+                         if changed else [])
+            if (sensitive or capability) and not proposal_advisory(changed, f"origin/{base}"):
+                fam1 = (_review_credit("antigravity", lane_model) if lane_model
+                        else _provider_credit(reviewer))
+                if fam1 and fam1 not in authored_by:
+                    rev2, lane2 = _sweep_second_family(
+                        choices, p["headRefName"], {fam1}, authored_by, comments, key)
+                    fam2 = (_review_credit("antigravity", lane2) if lane2
+                            else (_provider_credit(rev2) if rev2 else None))
+                    if rev2 and fam2 and fam2 != fam1 and fam2 not in authored_by:
+                        plan.append((rev2, lane2))
+        via = " + ".join(f"{r} ({m})" if m else r for r, m in plan)
+        if len(plan) > 1:
+            reason = f"needs review via {via} (parallel)"
+        else:
+            reason = f"needs required family via {via}" if required_family else f"needs review via {via}"
         print(f"[sweep] PR #{n} ({p['headRefName']}) {reason} for {key[:12]}")
         candidates += 1
         if args.dry_run:
@@ -7119,6 +7458,24 @@ def cmd_sweep(args) -> int:
             _run(["git", "-C", str(wt), "checkout", "--quiet", "--detach", head])
         else:
             git("worktree", "add", "--quiet", "--detach", str(wt), head)
+        if len(plan) > 1:
+            base_oid = _CARRY_BASES.get((repo, n), "")
+            prefetched = f"origin/{base}:{base_oid}" if base_oid else ""
+            results = _run_sweep_parallel(n, wt, plan, args, prefetched_base=prefetched)
+            rcs = [rc for _, rc in results]
+            non_held = [rc for rc in rcs if rc not in (BUDGET_HELD, FOLLOWUP_HELD)]
+            if not non_held:
+                print(f"[sweep] PR #{n}: held by the review budget/follow-up guard; trying the next PR")
+                continue
+            if any(rc == 1 for rc in non_held):
+                return 1
+            if len(non_held) == len(rcs) and all(rc in (0, NEEDS_SECOND_FAMILY) for rc in non_held):
+                return 0
+            if any(rc in (0, NEEDS_SECOND_FAMILY) for rc in non_held):
+                summary = ", ".join(f"{label}=exit {rc}" for label, rc in results)
+                print(f"[sweep] PR #{n}: partial parallel review ({summary}); missing family will retry on a later tick")
+                return 0
+            return next((rc for rc in non_held if rc != 0), UNREVIEWED)
         command = [sys.executable, str(Path(__file__).resolve()), "--pr", str(n), "review",
                    "--budget-hold-exit"]
         if required_family:
@@ -7359,6 +7716,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     r.add_argument("--respect-provider-cooldown", action="store_true",
                    help="select a provider without overriding cooldown or exhausted retries (resumable delivery)")
+    r.add_argument("--parallel-peer", action="store_true", help=argparse.SUPPRESS)
     r.add_argument("--budget-hold-exit", action="store_true", help=argparse.SUPPRESS)
 
     rc = sub.add_parser("record", help="post an externally performed review")
