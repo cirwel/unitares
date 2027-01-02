@@ -719,20 +719,33 @@ async def checkpoint_receipt_only_response(ctx):
                         ),
                     }
             elif effective_status in ("pending", "started"):
+                pending_hint = (
+                    "Assessment delivery is pending and has not been claimed yet. "
+                    "Retry with the same idempotency_key now to claim and run assessment, "
+                    "or poll receipt_only=true with include_assessment_result=true."
+                    if effective_status == "pending"
+                    else (
+                        "Assessment is still in progress. Poll receipt_only=true with "
+                        "include_assessment_result=true again shortly, or retry with the "
+                        "same idempotency_key after lease_expires_at if stalled."
+                    )
+                )
                 assessment_result = {
                     "status": "pending",
                     "delivery_status": effective_status,
                     "checkpoint_id": receipt.checkpoint_id,
-                    "hint": (
-                        "Assessment is still in progress. Poll receipt_only=true with "
-                        "include_assessment_result=true again shortly, or retry with the "
-                        "same idempotency_key once the delivery lease expires if stalled."
-                    ),
+                    "hint": pending_hint,
                 }
                 custom_next_action = (
-                    "This check-in is recorded and its assessment is still pending. "
-                    "Poll again with receipt_only=true and include_assessment_result=true "
-                    "for the completed result; no synthetic verdict is supplied."
+                    "This check-in is recorded with a pending delivery. Retry with the "
+                    "same idempotency_key to claim assessment, or poll with receipt_only=true "
+                    "and include_assessment_result=true; no synthetic verdict is supplied."
+                    if effective_status == "pending"
+                    else (
+                        "This check-in is recorded and its assessment is still in progress. "
+                        "Poll again with receipt_only=true and include_assessment_result=true "
+                        "for the completed result; no synthetic verdict is supplied."
+                    )
                 )
             else:
                 assessment_result = {

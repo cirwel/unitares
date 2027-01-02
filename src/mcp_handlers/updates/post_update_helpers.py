@@ -681,12 +681,26 @@ def _ode_controller_snapshot(monitor) -> Optional[dict]:
                 snap[dst] = raw
         for dst, raw in (
             ("state_time", getattr(state, "time", None)),
+            ("ode_coherence", getattr(state, "coherence", None)),
             ("void_threshold_effective", getattr(state, "void_threshold_effective", None)),
             ("prev_drift_norm", getattr(monitor, "_prev_drift_norm", None)),
             ("prev_confidence", getattr(monitor, "_prev_confidence", None)),
         ):
             if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
                 snap[dst] = float(raw)
+        # Persist the exact Φ-derived risk, Continuity Energy, and Oscillation Index
+        # samples appended to monitor.state histories (distinct from resolved verdict
+        # risk_score persisted at top level under behavioral verdicts).
+        for dst, hist_attr in (
+            ("phi_risk", "risk_history"),
+            ("ce", "CE_history"),
+            ("oi", "oi_history"),
+        ):
+            hist = getattr(state, hist_attr, None)
+            if isinstance(hist, list) and hist:
+                val = hist[-1]
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                    snap[dst] = float(val)
         if isinstance(getattr(state, "void_active", None), bool):
             snap["void_active"] = bool(state.void_active)
         prev_action = getattr(monitor, "_prev_verdict_action", None)

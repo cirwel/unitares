@@ -831,9 +831,21 @@ async def test_receipt_only_include_assessment_result_contract_and_all_states(
     assert ar_pending["status"] == "pending"
     assert ar_pending["delivery_status"] == "started"
     assert ar_pending["checkpoint_id"] == cp_id
-    assert "hint" in ar_pending
+    assert "lease_expires_at" in ar_pending["hint"]
     for forbidden in ("verdict", "action", "risk_score", "E", "I", "S", "V", "prediction_id"):
         assert forbidden not in ar_pending
+
+    # Unclaimed 'pending' delivery gives an immediate-claim hint (not a non-existent lease hint).
+    db.deliveries[(cp_id, "eisv-sync-v1")]["status"] = "pending"
+    unclaimed_pending_lookup = await _submit(
+        harness, key="k-s74", text="Checking §7.4 lookup.",
+        receipt_only=True, include_assessment_result=True,
+    )
+    ar_unclaimed = unclaimed_pending_lookup["assessment_result"]
+    assert ar_unclaimed["status"] == "pending"
+    assert ar_unclaimed["delivery_status"] == "pending"
+    assert "now to claim" in ar_unclaimed["hint"]
+    assert "lease_expires_at" not in ar_unclaimed["hint"]
 
     # Failed delivery -> truthful status + hint, no synthetic verdict.
     db.deliveries[(cp_id, "eisv-sync-v1")]["status"] = "failed"
@@ -1144,17 +1156,19 @@ async def test_grok_p1_reconcile_restores_canonical_measurement_ode_values_not_b
         entropy=0.05,
         void=0.01,
         regime="EXPLORATION",
-        coherence=0.52,
+        coherence=0.88,  # Grounded coherence (distinct from ODE control feedback 0.49!)
         epistemic_class="agent_report",
         state_json={
             "E": 0.91,
             "verdict": "safe",
             "action": "proceed",
-            "risk_score": 0.12,
+            "risk_score": 0.09,  # Resolved behavioral risk (distinct from Φ risk 0.74!)
             "ode_controller": {
                 "eta1": 0.37,
                 "C1": 1.15,
                 "pi_integral": -0.22,
+                "ode_coherence": 0.49,
+                "phi_risk": 0.74,
                 "governor": {
                     "tau": 0.51,
                     "beta": 0.83,
@@ -1191,6 +1205,11 @@ async def test_grok_p1_reconcile_restores_canonical_measurement_ode_values_not_b
     assert restored.state.I_history[-1] == pytest.approx(0.73)
     assert restored.state.S_history[-1] == pytest.approx(0.29)
     assert restored.state.V_history[-1] == pytest.approx(-0.08)
+    # Codex Round-9 P1 + P2: restore ODE controller coherence (0.49, not grounded 0.88)
+    # and Φ risk (0.74, not resolved behavioral risk 0.09)!
+    assert restored.state.coherence == pytest.approx(0.49)
+    assert restored.state.coherence_history[-1] == pytest.approx(0.49)
+    assert restored.state.risk_history[-1] == pytest.approx(0.74)
     # Codex P1 #3 + Round-4 P1 #2: committed controller & adaptive governor state restored!
     assert restored.state.unitaires_theta.eta1 == pytest.approx(0.37)
     assert restored.state.unitaires_theta.C1 == pytest.approx(1.15)

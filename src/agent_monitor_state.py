@@ -583,13 +583,23 @@ def _apply_db_state_history(
     # Extract ODE coordinates uniformly across both current unitaires_state AND
     # rolling histories so continuity/history features never see a discontinuity
     # between primary behavioral columns and ODE diagnostic state.
+    def _row_ode_coherence(row_obj) -> float:
+        sj = getattr(row_obj, "state_json", None)
+        ctrl = sj.get("ode_controller") if isinstance(sj, dict) else None
+        raw = ctrl.get("ode_coherence") if isinstance(ctrl, dict) else None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val) and 0.0 <= val <= 1.0:
+                return val
+        return float(row_obj.coherence)
+
     ode_rows = [_extract_row_ode_axes(r) for r in chrono]
     lat_E, lat_I, lat_S, lat_V, used_exact_ode = ode_rows[-1]
     monitor.state.unitaires_state.E = lat_E
     monitor.state.unitaires_state.I = lat_I
     monitor.state.unitaires_state.S = lat_S
     monitor.state.unitaires_state.V = lat_V
-    monitor.state.coherence = float(latest.coherence)
+    monitor.state.coherence = _row_ode_coherence(latest)
     monitor.state.regime = str(latest.regime)
 
     # Restore committed ODE controller + adaptive governor state BEFORE rebuilding
@@ -691,7 +701,12 @@ def _apply_db_state_history(
 
     def _row_risk(row_obj) -> float:
         sj = getattr(row_obj, "state_json", None)
-        raw = sj.get("risk_score") if isinstance(sj, dict) else None
+        ctrl = sj.get("ode_controller") if isinstance(sj, dict) else None
+        # Prefer the exact Φ-derived risk sample recorded in ode_controller.phi_risk
+        # rather than resolved verdict risk_score (which can differ under behavioral verdicts).
+        raw = ctrl.get("phi_risk") if isinstance(ctrl, dict) else None
+        if raw is None and isinstance(sj, dict):
+            raw = sj.get("risk_score")
         if raw is None:
             raw = getattr(row_obj, "risk_score", None)
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
@@ -699,6 +714,14 @@ def _apply_db_state_history(
             if math.isfinite(val) and 0.0 <= val <= 1.0:
                 return val
         return 0.0
+
+    def _row_ctrl_float(row_obj, key: str) -> float | None:
+        sj = getattr(row_obj, "state_json", None)
+        ctrl = sj.get("ode_controller") if isinstance(sj, dict) else None
+        raw = ctrl.get(key) if isinstance(ctrl, dict) else None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+            return float(raw)
+        return None
 
     _compute_rho = getattr(monitor, "compute_update_coherence", None)
 
@@ -744,7 +767,7 @@ def _apply_db_state_history(
             monitor.state.S_history = (list(monitor.state.S_history) + [ax[2] for ax in _delta_ode])[-_hist_cap:]
             monitor.state.V_history = (list(monitor.state.V_history) + [ax[3] for ax in _delta_ode])[-_hist_cap:]
             monitor.state.coherence_history = (
-                list(monitor.state.coherence_history) + [float(r.coherence) for r in _delta_rows]
+                list(monitor.state.coherence_history) + [_row_ode_coherence(r) for r in _delta_rows]
             )[-_hist_cap:]
             monitor.state.regime_history = (
                 list(monitor.state.regime_history) + [str(r.regime) for r in _delta_rows]
@@ -769,6 +792,16 @@ def _apply_db_state_history(
             monitor.state.rho_history = (
                 list(getattr(monitor.state, "rho_history", []) or []) + _delta_rhos
             )[-_hist_cap:]
+            _delta_ce = [v for r in _delta_rows if (v := _row_ctrl_float(r, "ce")) is not None]
+            if _delta_ce:
+                monitor.state.CE_history = (
+                    list(getattr(monitor.state, "CE_history", []) or []) + _delta_ce
+                )[-_hist_cap:]
+            _delta_oi = [v for r in _delta_rows if (v := _row_ctrl_float(r, "oi")) is not None]
+            if _delta_oi:
+                monitor.state.oi_history = (
+                    list(getattr(monitor.state, "oi_history", []) or []) + _delta_oi
+                )[-_hist_cap:]
     else:
         _rebuilt_rhos: list[float] = []
         for _i, _ax in enumerate(ode_rows):
@@ -781,7 +814,7 @@ def _apply_db_state_history(
         monitor.state.I_history = [ax[1] for ax in ode_rows][-_hist_cap:]
         monitor.state.S_history = [ax[2] for ax in ode_rows][-_hist_cap:]
         monitor.state.V_history = [ax[3] for ax in ode_rows][-_hist_cap:]
-        monitor.state.coherence_history = [float(r.coherence) for r in chrono][-_hist_cap:]
+        monitor.state.coherence_history = [_row_ode_coherence(r) for r in chrono][-_hist_cap:]
         monitor.state.regime_history = [str(r.regime) for r in chrono][-_hist_cap:]
         monitor.state.decision_history = actions[-_hist_cap:]
         monitor.state.verdict_history = verdicts[-_hist_cap:]
@@ -789,6 +822,12 @@ def _apply_db_state_history(
         monitor.state.lambda1_history = [_row_lambda1(r) for r in chrono][-_hist_cap:]
         monitor.state.risk_history = [_row_risk(r) for r in chrono][-_hist_cap:]
         monitor.state.rho_history = _rebuilt_rhos[-_hist_cap:]
+        _rebuilt_ce = [v for r in chrono if (v := _row_ctrl_float(r, "ce")) is not None]
+        if _rebuilt_ce:
+            monitor.state.CE_history = _rebuilt_ce[-_hist_cap:]
+        _rebuilt_oi = [v for r in chrono if (v := _row_ctrl_float(r, "oi")) is not None]
+        if _rebuilt_oi:
+            monitor.state.oi_history = _rebuilt_oi[-_hist_cap:]
 
     # Restore previous-step ODE axes, 4D state velocity, and current_rho from
     # the recovered ODE trajectory so the next update scores ONLY its own step

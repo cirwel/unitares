@@ -121,9 +121,9 @@ New servers return `checkpoint` when neutral acceptance is known:
   yet; a check-in still being handled can be accepted afterwards. Add
   `include_assessment_result=true` on `receipt_only=true` to attach the
   persisted read-only `assessment_result` (`verdict`, `action`, `risk_score`,
-  `coherence`, `E`/`I`/`S`/`V`, `prediction_id`, `recorded_at`, `checkpoint_id`)
-  once completed, or a `pending` status without any synthetic verdict while the
-  delivery is still `pending` or `started`.
+  `coherence`, `E`/`I`/`S`/`V`, `regime`, `prediction_id`, `recorded_at`,
+  `checkpoint_id`, `state_id`) once completed, or a `pending` status without
+  any synthetic verdict while the delivery is still `pending` or `started`.
 - Acceptance `status: unconfirmed` may follow a committed record whose
   acknowledgement was lost; without an explicit key, another call can create a
   new record.
