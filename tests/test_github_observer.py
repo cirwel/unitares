@@ -2836,14 +2836,43 @@ def test_real_unitares_timeline_reader_http_auth_redirect_refusal_and_cli_flags(
         assert summary_err["timelines_failed"] == 1
 
         # 5. Without --check-claims the same failing server is never asked, so a
-        # Stage 1 deployment with no timeline credential stays clean.
+        # Stage 1 deployment with no timeline credential stays clean — and any
+        # previously persisted open claims stay untouched (no Stage 2 closure
+        # events emitted in either --dry-run or live mode while switched off).
         seen_requests.clear()
+        off_state = tmp_path / "off.sqlite3"
+        seed_store = obs.FingerprintStore(off_state)
+        pr_fixture = load("pr_open.json")
+        pr_repo_id = obs.repo_key(pr_fixture)
+        seed_key = f"{pr_repo_id}#{pr_fixture['number']}:claim:55"
+        seed_store.add(f"{seed_key}:open", "github.claim_checked")
+        seed_store.put_open_claim(
+            seed_key,
+            pr_repo_id,
+            int(pr_fixture["number"]),
+            55,
+            {
+                "repo_id": pr_repo_id,
+                "pr": int(pr_fixture["number"]),
+                "checkin_state_id": 55,
+                "agent_uuid": AGENT,
+                "claimed_at": "2026-11-14T00:05:00Z",
+                "claim_excerpt": "SHIP_IT_NOW",
+                "opened_at": "2026-11-14T00:10:00Z",
+                "opened_head_sha": "fe9a299e00000000000000000000000000000000",
+                "body_sha256": "deadbeef",
+                "body_had_claim": False,
+                "body_line_hashes": [],
+            },
+        )
+        seed_store.close()
+
         rc_off = obs.main(
             [
                 "--repo",
                 REPO,
                 "--state-path",
-                str(tmp_path / "off.sqlite3"),
+                str(off_state),
                 "--trusted-app",
                 f"{APP_ID}:{APP_ACTOR_ID}",
                 "--unitares-url",
@@ -2854,8 +2883,40 @@ def test_real_unitares_timeline_reader_http_auth_redirect_refusal_and_cli_flags(
         assert rc_off == 0
         assert seen_requests == []
         captured_off = capsys.readouterr()
-        assert len(captured_off.out.splitlines()) == 10
+        emitted_off = [json.loads(line) for line in captured_off.out.splitlines()]
+        assert len(emitted_off) == 10
+        assert [e for e in emitted_off if e["type"] == "github.claim_checked"] == []
         assert json.loads(captured_off.err)["timelines_failed"] == 0
+
+        live_written: list[dict] = []
+
+        class _CaptureLiveWriter:
+            def __init__(self, url, token):
+                self.url = url
+
+            def write(self, event):
+                live_written.append(event)
+                return "written"
+
+        monkeypatch.setenv("UNITARES_OPERATOR_TOKEN", "op-tok")
+        monkeypatch.setattr(obs, "UnitaresEventWriter", _CaptureLiveWriter)
+        rc_live_off = obs.main(
+            [
+                "--repo",
+                REPO,
+                "--state-path",
+                str(off_state),
+                "--trusted-app",
+                f"{APP_ID}:{APP_ACTOR_ID}",
+                "--unitares-url",
+                base_url,
+            ]
+        )
+        assert rc_live_off == 0
+        assert seen_requests == []
+        assert [e for e in live_written if e["type"] == "github.claim_checked"] == []
+        assert 55 in obs.read_only_open_claims(off_state).get((pr_repo_id, int(pr_fixture["number"])), {})
+        capsys.readouterr()
 
         # 6. A rejected read-only key is reported, never replaced by a write-capable token.
         TimelineServer.mode = "fallback"

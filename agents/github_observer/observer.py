@@ -1442,17 +1442,18 @@ def main(argv: list[str] | None = None) -> int:
 
     state_path = args.state_path or default_state_path()
     store: FingerprintStore | None = None
-    claim_store: ClaimStore
+    claim_store: ClaimStore | None = None
     try:
         if args.dry_run:
             known = read_only_fingerprints(state_path)
             seen_fn = known.__contains__
             mark_fn = lambda fingerprint, event_type: None
             writer: Writer = DryRunWriter(sys.stdout)
-            claim_store = MemoryClaimStore(
-                read_only_open_claims(state_path),
-                read_only_settled_claims(state_path),
-            )
+            if args.check_claims:
+                claim_store = MemoryClaimStore(
+                    read_only_open_claims(state_path),
+                    read_only_settled_claims(state_path),
+                )
             outcomes: OutcomeQueue | None = (
                 OutcomeQueue(
                     MemoryPendingStore(known, read_only_pending(state_path)),
@@ -1466,7 +1467,8 @@ def main(argv: list[str] | None = None) -> int:
             seen_fn = store.has
             mark_fn = store.add
             writer = UnitaresEventWriter(unitares_url, operator_token or "")
-            claim_store = store
+            if args.check_claims:
+                claim_store = store
             outcomes = (
                 OutcomeQueue(
                     store,
