@@ -3091,11 +3091,11 @@ def key_review_coverage(
 
 
 _UNKNOWN_AUTHORS_GUIDANCE = (
-    "no classified Model signature or claude/codex/gemini branch prefix, "
+    "no classified Model signature or codex/claude/gemini branch prefix, "
     "or commit provenance could not be read; "
-    "if written by Anthropic, OpenAI, or Google, record its Model in the PR "
-    "provenance signature; unattributable authorship cannot pass this check or a "
-    "waiver"
+    "record its Model in the PR provenance signature; "
+    "grok/ and other unlisted prefixes name no author family; "
+    "unattributable authorship cannot pass this check or a waiver"
 )
 
 

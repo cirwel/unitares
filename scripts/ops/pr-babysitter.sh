@@ -344,6 +344,32 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
         esac ;;
     esac
   fi
+  local model="" labels_json="[]" family=""
+  # -n: without it jq reads stdin, and empty stdin yields no Model line.
+  model=$(jq -nr --argjson pr "$pr_json" "$OBSERVATION_LINES"'
+    ($pr | plain_lines) as $plain
+    | ([$plain[] | capture("^Model:[ \\t]*(?<v>[^\\r\\n]*?)[ \\t]*$"; "i") | .v] | last // "")
+  ' 2>/dev/null) || model=""
+  labels_json=$(jq -c '[.labels[]?.name]' <<<"$pr_json" 2>/dev/null) || labels_json="[]"
+  if command -v python3 >/dev/null 2>&1; then
+    family=$(python3 "$SCRIPT_DIR/queue_author_family.py" "$model" --labels-json "$labels_json" 2>/dev/null) || family=""
+  fi
+  if [ -z "$family" ]; then
+    # python3 missing or the helper failed: keep the previous three-family rule.
+    family=$(jq -nr --arg model "$model" --argjson labels "$labels_json" '
+      if ($model | test("^claude"; "i")) then "anthropic"
+      elif ($model | test("^(gpt|o[134](-|$)|codex)"; "i")) then "openai"
+      elif ($model | test("^gemini"; "i")) then "google"
+      elif any($labels[]; . == "agent/claude") then "anthropic"
+      elif any($labels[]; . == "agent/gpt") then "openai"
+      elif any($labels[]; . == "agent/gemini") then "google"
+      else "unclassified" end
+    ' 2>/dev/null) || family="unclassified"
+  fi
+  case "$family" in
+    anthropic|openai|google|zhipu|xai|deepseek|meta|unclassified) ;;
+    *) family="unclassified" ;;
+  esac
   jq -nc \
     --arg observed_at "$(date -u +%FT%TZ)" \
     --arg repo "$REPO" \
@@ -353,6 +379,7 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
     --arg reason_key "$reason_key" \
     --arg detail "$detail" \
     --arg last_act "$last_act" \
+    --arg family "$family" \
     --argjson adoptable "$adoptable" \
     --argjson second_family_path "$second_family_json" \
     --argjson pr "$pr_json" \
@@ -362,13 +389,6 @@ record_observation() {  # <pr-json> <stage> <category> <reason-key> <detail> [la
     | ([$plain[] | capture("^UNITARES agent:[ \\t]*(?<v>[0-9A-Fa-f-]{36})[ \\t]*$"; "i") | .v | ascii_downcase]
        | last // "") as $uuid
     | [($pr.labels // [])[] | .name] as $labels
-    | (if ($model | test("^claude"; "i")) then "anthropic"
-       elif ($model | test("^(gpt|o[134](-|$)|codex)"; "i")) then "openai"
-       elif ($model | test("^gemini"; "i")) then "google"
-       elif any($labels[]; . == "agent/claude") then "anthropic"
-       elif any($labels[]; . == "agent/gpt") then "openai"
-       elif any($labels[]; . == "agent/gemini") then "google"
-       else "unclassified" end) as $family
     | {
         schema: "unitares.pr_queue_observation.v1",
         observed_at: $observed_at,

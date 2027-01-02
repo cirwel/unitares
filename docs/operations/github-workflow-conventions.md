@@ -339,8 +339,9 @@ opens PRs nor presses merge, these are agent acts.
   `ready-when-validated`, and `operator-armed` (must be earned on the new PR).
 - The relay adds a filter label (`agent/claude`, `agent/gpt`, `agent/gemini`,
   `agent/grok`, or `agent/glm`) from the last `Model:` line — a GitHub filter,
-  not verified provenance (queue telemetry classifies `anthropic`, `openai`,
-  `google`; `agent/grok` and `agent/glm` log `unclassified`).
+  not verified provenance. Queue telemetry classifies every counted author
+  family from the Model signature, then from the matching agent label.
+  `grok/` names no family.
 - The relayed body notes the operator-login origin; keep pushing to the same
   branch and do follow-ups on the new PR number. `relay-hold` keeps a PR in
   place; a failed relay reopens the original with `relay-hold`.
