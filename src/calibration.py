@@ -591,12 +591,18 @@ class CalibrationChecker:
         numeric ``0.75`` stand-in.
 
         Additive freshness diagnostics (``recent_*``, ``stale_*``,
-        ``untimestamped_*``, ``recent_only_*``, ``freshness_mixed``) partition
-        pair counts at **bin granularity** (``freshness_granularity =
-        "bin_last_observed_at"``), because ``_record_agent_bin`` stores one
-        ``last_observed_at`` timestamp per confidence bin rather than individual
-        pair timestamps. Cross-bin staleness mixing is surfaced directly; a new
-        observation landing in an existing bin refreshes that bin's timestamp.
+        ``untimestamped_*``, ``invalid_timestamp_*``, ``recent_only_*``,
+        ``freshness_mixed``) partition populated bins and pair counts at **bin
+        granularity** (``freshness_granularity = "bin_last_observed_at"``),
+        because ``_record_agent_bin`` stores one ``last_observed_at`` timestamp
+        per confidence bin rather than individual pair timestamps. Absent
+        (``None``) timestamps count under ``untimestamped_*``; malformed,
+        timezone-naive, or future (``last_observed_at > now``, e.g. clock skew)
+        timestamps cannot certify freshness (matching
+        ``compute_agent_calibration_candidate``) and count under
+        ``invalid_timestamp_*``. Cross-bin staleness or uncertified-timestamp
+        mixing is surfaced directly via ``freshness_mixed``; a new observation
+        landing in an existing bin refreshes that bin's timestamp.
         """
         if not math.isfinite(max_staleness_days) or max_staleness_days < 0:
             raise ValueError('max_staleness_days must be finite and nonnegative')
@@ -631,9 +637,11 @@ class CalibrationChecker:
             'recent_bin_count': 0,
             'stale_bin_count': 0,
             'untimestamped_bin_count': 0,
+            'invalid_timestamp_bin_count': 0,
             'recent_n_pairs': 0,
             'stale_n_pairs': 0,
             'untimestamped_n_pairs': 0,
+            'invalid_timestamp_n_pairs': 0,
             'recent_only_calibration_error': None,
             'recent_only_value': None,
             'freshness_mixed': False,
@@ -651,9 +659,11 @@ class CalibrationChecker:
         recent_bin_count = 0
         stale_bin_count = 0
         untimestamped_bin_count = 0
+        invalid_timestamp_bin_count = 0
         recent_n_pairs = 0
         stale_n_pairs = 0
         untimestamped_n_pairs = 0
+        invalid_timestamp_n_pairs = 0
         newest = None
         for key, stats in bins.items():
             try:
@@ -668,29 +678,36 @@ class CalibrationChecker:
                 result['excluded_bins'][key] = 'invalid_statistics'
                 continue
 
-            bin_age: Optional[float] = None
+            bin_freshness = 'untimestamped'
             timestamp = stats.get('last_observed_at')
             if timestamp is not None:
                 try:
-                    observed = datetime.fromisoformat(str(timestamp).replace('Z', '+00:00'))
+                    if not isinstance(timestamp, str):
+                        raise TypeError('timestamp must be a string')
+                    observed = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
                     if observed.tzinfo is None or observed.utcoffset() is None:
                         raise ValueError('timestamp has no timezone')
                     observed = observed.astimezone(timezone.utc)
                     age = (now - observed).total_seconds() / 86400.0
-                    if age >= 0:
+                    if age < 0:
+                        bin_freshness = 'invalid_timestamp'
+                    else:
                         newest = max(newest, observed) if newest is not None else observed
-                        bin_age = age
+                        bin_freshness = 'recent' if age <= max_staleness_days else 'stale'
                 except (AttributeError, TypeError, ValueError, OverflowError):
-                    pass
+                    bin_freshness = 'invalid_timestamp'
 
             gap = abs(expected - actual)
             weighted_gap_sum += count * gap
             total_pairs += count
             populated_bins += 1
-            if bin_age is None:
+            if bin_freshness == 'untimestamped':
                 untimestamped_bin_count += 1
                 untimestamped_n_pairs += count
-            elif bin_age <= max_staleness_days:
+            elif bin_freshness == 'invalid_timestamp':
+                invalid_timestamp_bin_count += 1
+                invalid_timestamp_n_pairs += count
+            elif bin_freshness == 'recent':
                 recent_bin_count += 1
                 recent_n_pairs += count
                 recent_weighted_gap_sum += count * gap
@@ -701,9 +718,11 @@ class CalibrationChecker:
         result['recent_bin_count'] = recent_bin_count
         result['stale_bin_count'] = stale_bin_count
         result['untimestamped_bin_count'] = untimestamped_bin_count
+        result['invalid_timestamp_bin_count'] = invalid_timestamp_bin_count
         result['recent_n_pairs'] = recent_n_pairs
         result['stale_n_pairs'] = stale_n_pairs
         result['untimestamped_n_pairs'] = untimestamped_n_pairs
+        result['invalid_timestamp_n_pairs'] = invalid_timestamp_n_pairs
         if recent_n_pairs > 0:
             recent_err = max(0.0, min(1.0, recent_weighted_gap_sum / recent_n_pairs))
             result['recent_only_calibration_error'] = recent_err
@@ -717,7 +736,11 @@ class CalibrationChecker:
             )
         result['freshness_mixed'] = bool(
             result['freshness_status'] == 'recent'
-            and (stale_n_pairs > 0 or untimestamped_n_pairs > 0)
+            and (
+                stale_n_pairs > 0
+                or untimestamped_n_pairs > 0
+                or invalid_timestamp_n_pairs > 0
+            )
         )
 
         if total_pairs > 0:

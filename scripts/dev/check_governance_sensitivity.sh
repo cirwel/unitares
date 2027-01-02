@@ -8,15 +8,28 @@
 #                    every listed Python symbol has an unconditional static AST
 #                    declaration in that module (not missing, conditional, or
 #                    left behind as a compatibility import/alias re-export after
-#                    a refactor like #3169). This is a syntactic authoring-form
-#                    convention for cooperating maintainers, not a runtime
-#                    Python interpreter or adversarial sandbox: definitions
-#                    wrapped in if/try/with/loops fail by design, and runtime
-#                    mutations (dict.pop, setattr, globals()) are out of scope.
+#                    a refactor like #3169). Accepted Python forms: undecorated
+#                    top-level functions/async functions, top-level classes
+#                    (undecorated or `@dataclass`), top-level static
+#                    literal/container/arithmetic assignments or `TABLE[KEY]`
+#                    lookups into another manifest-anchored static `dict`, and
+#                    unconditional top-level class methods (undecorated or
+#                    `@staticmethod`/`@classmethod`/`@property`), class
+#                    attributes, or `__init__` `self.<attr>` assignments. This
+#                    is a syntactic authoring-form convention for cooperating
+#                    maintainers, not a runtime Python interpreter or
+#                    adversarial sandbox: decorated top-level functions (e.g.
+#                    `@mcp_tool` handlers) and definitions wrapped in
+#                    if/try/with/loops fail by design, and runtime mutations
+#                    (dict.pop, setattr, globals()) are out of scope.
 #   --diff <base>    list manifest entries touched by the diff base...HEAD.
 #                    Whole-file entries (symbol_regex `-`) match on any
-#                    change to the file; symbol entries match only when an
-#                    added/removed line hits the regex. Prints one line per
+#                    change to the file; symbol entries match when an
+#                    added/removed line hits the regex OR (for Python files
+#                    with identifier entries) when an added/removed line falls
+#                    inside the AST declaration span (including function/method
+#                    bodies and multi-line assignments) of a listed symbol in
+#                    either the merge-base or HEAD version. Prints one line per
 #                    hit: path<TAB>why. Exit 0 always — this is an advisory,
 #                    not a gate: a gate that fights the maintainer gets
 #                    routed around, which reproduces the problem one layer up.
@@ -24,10 +37,6 @@ set -euo pipefail
 
 ROOT="${GOVERNANCE_SENSITIVITY_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MANIFEST="${GOVERNANCE_SENSITIVITY_MANIFEST:-$ROOT/scripts/dev/governance_sensitivity_manifest.tsv}"
-
-manifest_rows() {
-    grep -v '^#' "$MANIFEST" | grep -v '^[[:space:]]*$'
-}
 
 case "${1:-}" in
 --check)
@@ -770,16 +779,238 @@ PY
     ;;
 --diff)
     base="${2:?usage: $0 --diff <base-ref>}"
-    changed="$(git -C "$ROOT" diff --name-only "$base"...HEAD)"
-    while IFS=$'\t' read -r path symbol why; do
-        printf '%s\n' "$changed" | grep -qxF "$path" || continue
-        if [ "$symbol" = "-" ]; then
-            printf '%s\t%s\n' "$path" "$why"
-        elif git -C "$ROOT" diff -U0 "$base"...HEAD -- "$path" \
-                | grep -E '^[+-][^+-]' | grep -Eq "$symbol"; then
-            printf '%s\t%s\n' "$path" "$why"
-        fi
-    done < <(manifest_rows)
+    python3 - "$ROOT" "$MANIFEST" "$base" <<'PY'
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+root = Path(sys.argv[1])
+manifest = Path(sys.argv[2])
+base = sys.argv[3]
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _git_text(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "core.quotepath=false", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=check,
+    )
+
+
+def _git_bytes(*args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "core.quotepath=false", *args],
+        capture_output=True,
+        check=False,
+    )
+
+
+def _parse_patch(patch: str) -> tuple[list[str], list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return (changed_line_bodies, old_ranges, new_ranges) for a -U0 unified diff."""
+    changed_lines: list[str] = []
+    old_ranges: list[tuple[int, int]] = []
+    new_ranges: list[tuple[int, int]] = []
+    old_rem = 0
+    new_rem = 0
+
+    def start_hunk(m: re.Match[str]) -> tuple[int, int]:
+        old_start = int(m.group(1))
+        old_count = int(m.group(2)) if m.group(2) is not None else 1
+        new_start = int(m.group(3))
+        new_count = int(m.group(4)) if m.group(4) is not None else 1
+        if old_count > 0:
+            old_ranges.append((old_start, old_start + old_count - 1))
+        if new_count > 0:
+            new_ranges.append((new_start, new_start + new_count - 1))
+        return old_count, new_count
+
+    for line in patch.splitlines():
+        if old_rem == 0 and new_rem == 0:
+            m = HUNK_RE.match(line)
+            if m:
+                old_rem, new_rem = start_hunk(m)
+            continue
+        if line.startswith("\\"):
+            continue
+        if line.startswith("-"):
+            changed_lines.append(line[1:])
+            old_rem = max(0, old_rem - 1)
+        elif line.startswith("+"):
+            changed_lines.append(line[1:])
+            new_rem = max(0, new_rem - 1)
+        elif line.startswith(" "):
+            old_rem = max(0, old_rem - 1)
+            new_rem = max(0, new_rem - 1)
+        else:
+            old_rem = 0
+            new_rem = 0
+            m = HUNK_RE.match(line)
+            if m:
+                old_rem, new_rem = start_hunk(m)
+    return changed_lines, old_ranges, new_ranges
+
+
+def _target_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_target_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.update(_target_names(target.value))
+    return names
+
+
+def _node_span(node: ast.stmt) -> tuple[int, int]:
+    decs = getattr(node, "decorator_list", ())
+    start = min([node.lineno] + [d.lineno for d in decs])
+    end = node.end_lineno if node.end_lineno is not None else node.lineno
+    return (start, end)
+
+
+def _declaration_spans(tree: ast.Module, syms: set[str]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name in syms:
+                spans.append(_node_span(stmt))
+        elif isinstance(stmt, ast.ClassDef):
+            if stmt.name in syms:
+                spans.append(_node_span(stmt))
+            for cstmt in stmt.body:
+                if isinstance(cstmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if cstmt.name in syms:
+                        spans.append(_node_span(cstmt))
+                    if isinstance(cstmt, ast.FunctionDef) and cstmt.name == "__init__":
+                        params = list(cstmt.args.posonlyargs) + list(cstmt.args.args)
+                        if params:
+                            recv = params[0].arg
+                            for istmt in cstmt.body:
+                                attr_name: str | None = None
+                                if (
+                                    isinstance(istmt, ast.Assign)
+                                    and len(istmt.targets) == 1
+                                    and isinstance(istmt.targets[0], ast.Attribute)
+                                    and isinstance(istmt.targets[0].value, ast.Name)
+                                    and istmt.targets[0].value.id == recv
+                                ):
+                                    attr_name = istmt.targets[0].attr
+                                elif (
+                                    isinstance(istmt, ast.AnnAssign)
+                                    and isinstance(istmt.target, ast.Attribute)
+                                    and isinstance(istmt.target.value, ast.Name)
+                                    and istmt.target.value.id == recv
+                                ):
+                                    attr_name = istmt.target.attr
+                                if attr_name in syms:
+                                    spans.append(_node_span(istmt))
+                elif isinstance(cstmt, ast.Assign):
+                    if any(_target_names(t) & syms for t in cstmt.targets):
+                        spans.append(_node_span(cstmt))
+                elif isinstance(cstmt, ast.AnnAssign):
+                    if _target_names(cstmt.target) & syms:
+                        spans.append(_node_span(cstmt))
+        elif isinstance(stmt, ast.Assign):
+            if any(_target_names(t) & syms for t in stmt.targets):
+                spans.append(_node_span(stmt))
+        elif isinstance(stmt, ast.AnnAssign):
+            if _target_names(stmt.target) & syms:
+                spans.append(_node_span(stmt))
+    return spans
+
+
+def _ranges_overlap(ranges_a: list[tuple[int, int]], ranges_b: list[tuple[int, int]]) -> bool:
+    for a_start, a_end in ranges_a:
+        for b_start, b_end in ranges_b:
+            if a_start <= b_end and b_start <= a_end:
+                return True
+    return False
+
+
+mb_proc = _git_text("merge-base", base, "HEAD")
+old_rev = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else base
+
+changed_proc = _git_text("diff", "--name-only", "--no-renames", "--no-ext-diff", old_rev, "HEAD")
+if changed_proc.returncode != 0:
+    if changed_proc.stderr:
+        sys.stderr.write(changed_proc.stderr)
+    sys.exit(changed_proc.returncode)
+changed_paths = {line for line in changed_proc.stdout.splitlines() if line}
+if not changed_paths or not manifest.is_file():
+    sys.exit(0)
+
+patch_cache: dict[str, tuple[list[str], list[tuple[int, int]], list[tuple[int, int]]]] = {}
+ast_cache: dict[tuple[str, str], ast.Module | None] = {}
+
+
+def _get_patch(rel_path: str) -> tuple[list[str], list[tuple[int, int]], list[tuple[int, int]]]:
+    if rel_path not in patch_cache:
+        p = _git_text("diff", "-U0", "--no-renames", "--no-ext-diff", old_rev, "HEAD", "--", rel_path)
+        patch_cache[rel_path] = _parse_patch(p.stdout) if p.returncode == 0 else ([], [], [])
+    return patch_cache[rel_path]
+
+
+def _get_ast(rev: str, rel_path: str) -> ast.Module | None:
+    key = (rev, rel_path)
+    if key not in ast_cache:
+        res = _git_bytes("show", f"{rev}:{rel_path}")
+        tree: ast.Module | None = None
+        if res.returncode == 0:
+            try:
+                tree = ast.parse(res.stdout, filename=f"{rev}:{rel_path}")
+            except (SyntaxError, ValueError):
+                tree = None
+        ast_cache[key] = tree
+    return ast_cache[key]
+
+
+for raw in manifest.read_text(encoding="utf-8").splitlines():
+    if not raw.strip() or raw.startswith("#"):
+        continue
+    parts = raw.split("\t")
+    if len(parts) < 3:
+        continue
+    rel_path, symbol, why = parts[0], parts[1], "\t".join(parts[2:])
+    if rel_path not in changed_paths:
+        continue
+    if symbol == "-":
+        print(f"{rel_path}\t{why}")
+        continue
+
+    changed_lines, old_ranges, new_ranges = _get_patch(rel_path)
+    matched = False
+    try:
+        sym_re = re.compile(symbol)
+    except re.error:
+        sym_re = None
+    if sym_re is not None and any(sym_re.search(line) for line in changed_lines):
+        matched = True
+
+    if not matched and rel_path.endswith(".py"):
+        syms = {s for s in symbol.split("|") if IDENT_RE.match(s)}
+        if syms:
+            if old_ranges:
+                old_tree = _get_ast(old_rev, rel_path)
+                if old_tree is not None and _ranges_overlap(old_ranges, _declaration_spans(old_tree, syms)):
+                    matched = True
+            if not matched and new_ranges:
+                new_tree = _get_ast("HEAD", rel_path)
+                if new_tree is not None and _ranges_overlap(new_ranges, _declaration_spans(new_tree, syms)):
+                    matched = True
+
+    if matched:
+        print(f"{rel_path}\t{why}")
+PY
     ;;
 *)
     echo "usage: $0 --check | --diff <base-ref>" >&2

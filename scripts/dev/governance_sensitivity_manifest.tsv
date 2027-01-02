@@ -2,10 +2,13 @@
 # One entry per line: path<TAB>symbol_regex<TAB>why
 # - path: repo-relative file. A diff touching the file is a candidate.
 # - symbol_regex: extended regex matched against the diff's added/removed
-#   lines for that file. A literal `-` marks the whole file as sensitive
-#   (used for the anti-gaming test class, where deletion or skipping is the
-#   concern). Never leave the field empty: bash `read` with tab IFS
-#   collapses consecutive tabs, which would shift the columns.
+#   lines for that file; for Python files with identifier entries, `--diff`
+#   also flags added/removed lines inside the AST declaration span (including
+#   function/method bodies and multi-line assignments) of a listed symbol in
+#   either the merge-base or HEAD version. A literal `-` marks the whole file
+#   as sensitive (used for the anti-gaming test class, where deletion or
+#   skipping is the concern). Never leave the field empty: bash `read` with tab
+#   IFS collapses consecutive tabs, which would shift the columns.
 # - why: one line, shown in the advisory comment.
 # Consumed by scripts/dev/check_governance_sensitivity.sh; documented in
 # docs/dev/GOVERNANCE_SENSITIVITY.md. Keep the three in sync — the checker's

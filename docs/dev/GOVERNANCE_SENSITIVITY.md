@@ -94,23 +94,33 @@ step stands between that review and the merge.
 
 - **Manifest** (machine-readable):
   [`scripts/dev/governance_sensitivity_manifest.tsv`](../../scripts/dev/governance_sensitivity_manifest.tsv)
-  — `path`, `symbol_regex`, `why` per entry. Symbol entries match only when
-  an added/removed diff line hits the regex; a `-` in the regex column flags
-  any change to the file (used for the anti-gaming test class, where
-  deletion or a skip mark is the concern).
+  — `path`, `symbol_regex`, `why` per entry. Symbol entries match when an
+  added/removed diff line hits the regex or (for Python identifier entries)
+  falls inside the AST declaration span (including function/method bodies and
+  multi-line assignments) of a listed symbol in either the merge-base or
+  `HEAD` version; a `-` in the regex column flags any change to the file
+  (used for the anti-gaming test class, where deletion or a skip mark is the
+  concern).
 - **Checker**:
   [`scripts/dev/check_governance_sensitivity.sh`](../../scripts/dev/check_governance_sensitivity.sh)
-  — `--diff <base>` lists touched entries; `--check` fails if a manifest
-  path no longer exists or if a listed Python symbol no longer has a single
-  unconditional static AST declaration in that module (top-level callable/class,
-  top-level static constant/container or `TABLE[KEY]` lookup into another
-  manifest-anchored static `dict`, or unconditional top-level `class`
-  method/attribute/`__init__` `self.<attr>`). Like the label veto itself, this
-  is a syntactic refactor-drift convention among cooperating maintainers
+  — `--diff <base>` lists touched entries (using diff-line regex matching plus
+  Python AST declaration-span overlap so body edits inside listed functions,
+  methods, or multi-line tables trigger the advisory even when the symbol name
+  does not appear on the changed line); `--check` fails if a manifest path no
+  longer exists or if a listed Python symbol no longer has a single
+  unconditional static AST declaration in that module (undecorated top-level
+  function/async function, top-level class with no decorator other than
+  `@dataclass`, top-level static constant/container or `TABLE[KEY]` lookup
+  into another manifest-anchored static `dict`, or unconditional top-level
+  `class` method — undecorated or `@staticmethod`/`@classmethod`/`@property` —
+  class attribute, or `__init__` `self.<attr>`). Like the label veto itself,
+  this is a syntactic refactor-drift convention among cooperating maintainers
   (catching `#3169`-style extractions that leave a compatibility re-import
-  behind), not a runtime Python evaluator or adversarial sandbox: conditional
-  (`if`/`try`/`with`/loop) declarations fail by design, and runtime mutations
-  (`dict.pop`, `setattr`, `globals()`) are outside `--check`'s scope.
+  behind), not a runtime Python evaluator or adversarial sandbox: decorated
+  top-level functions (for example `@mcp_tool` handlers), conditional
+  (`if`/`try`/`with`/loop) declarations, and compatibility import/alias
+  re-exports fail `--check` by design, and runtime mutations (`dict.pop`,
+  `setattr`, `globals()`) are outside `--check`'s scope.
 - **CI**: `.github/workflows/governance-sensitivity.yml` — pull requests
   only; label + upserted comment. The diff advisory never fails the job; the
   `--check` step does, when a manifest path or statically declared symbol has

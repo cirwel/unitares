@@ -230,11 +230,13 @@ def test_check_verifies_anchored_static_dict_lookups_and_rejects_unanchored_or_s
     )
     res_missing = _run_checker("--check", root=tmp_path, manifest=missing_key)
     assert res_missing.returncode == 1
+    assert "symbol 'MISSING_KEY_FLOOR' is not statically declared in src/bad_key_consumer.py" in res_missing.stderr
+    assert "WEIGHTS" not in res_missing.stderr
 
+    # Keep WEIGHTS itself statically valid so failure isolates STALE_FLOOR's rebound key.
     (src_dir / "rebound_key_table.py").write_text(
-        "LOW = 'low'\n"
+        "WEIGHTS = {'low': 0.2, 'high': 0.8}\n"
         "HIGH = 'high'\n"
-        "WEIGHTS = {LOW: 0.2, HIGH: 0.8}\n"
         "HIGH = 'missing'\n",
         encoding="utf-8",
     )
@@ -251,6 +253,8 @@ def test_check_verifies_anchored_static_dict_lookups_and_rejects_unanchored_or_s
     )
     res_rebound = _run_checker("--check", root=tmp_path, manifest=rebound_key)
     assert res_rebound.returncode == 1
+    assert "symbol 'STALE_FLOOR' is not statically declared in src/rebound_key_consumer.py" in res_rebound.stderr
+    assert "WEIGHTS" not in res_rebound.stderr
 
 
 def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
@@ -284,3 +288,98 @@ def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
     res2 = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
     assert res2.returncode == 0
     assert "gates.py\tadmission floor" in res2.stdout
+
+
+def test_diff_mode_flags_python_function_method_and_table_body_edits(tmp_path: Path) -> None:
+    """Body edits inside manifest functions, methods, and multi-line tables trigger --diff without repeating the symbol name."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+
+    module = tmp_path / "delivery.py"
+    base_source = (
+        "GRADE_WEIGHTS = {\n"
+        "    'self_attested': 0.35,\n"
+        "    'tool_observed': 0.65,\n"
+        "}\n"
+        "\n"
+        "def unrelated_top() -> int:\n"
+        "    return 1\n"
+        "\n"
+        "def admission_refusals(weight: float) -> list[str]:\n"
+        "    reasons: list[str] = []\n"
+        "    if weight < 0.65:\n"
+        "        reasons.append('below_floor')\n"
+        "    return reasons\n"
+        "\n"
+        "async def http_harness_outcome(authorized: bool) -> bool:\n"
+        "    if not authorized:\n"
+        "        return False\n"
+        "    return True\n"
+        "\n"
+        "class Monitor:\n"
+        "    def unrelated_method(self) -> int:\n"
+        "        return 0\n"
+        "\n"
+        "    def _maybe_gap_suppress(self, gap: float) -> bool:\n"
+        "        return gap > 150.0\n"
+    )
+    module.write_text(base_source, encoding="utf-8")
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "delivery.py\tGRADE_WEIGHTS\tweight table\n"
+        "delivery.py\tadmission_refusals\trefusal gate\n"
+        "delivery.py\thttp_harness_outcome\tingestion boundary\n"
+        "delivery.py\t_maybe_gap_suppress\tpause downgrade\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=tmp_path, check=True)
+
+    # 1. Unrelated function and method edits must NOT flag any manifest entry.
+    module.write_text(
+        base_source.replace("return 1", "return 2").replace("return 0", "return 9"),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "commit", "-qam", "unrelated edits"], cwd=tmp_path, check=True)
+    res_unrelated = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
+    assert res_unrelated.returncode == 0
+    assert res_unrelated.stdout.strip() == ""
+
+    # 2. Deleting a refusal condition inside admission_refusals (no symbol name on changed lines) MUST flag only that entry.
+    cur = module.read_text(encoding="utf-8")
+    module.write_text(
+        cur.replace("    if weight < 0.65:\n        reasons.append('below_floor')\n", ""),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "commit", "-qam", "drop refusal condition"], cwd=tmp_path, check=True)
+    res_fn_del = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
+    assert res_fn_del.returncode == 0
+    assert res_fn_del.stdout.splitlines() == ["delivery.py\trefusal gate"]
+
+    # 3. Adding/modifying lines inside async def http_harness_outcome MUST flag only ingestion boundary.
+    cur = module.read_text(encoding="utf-8")
+    module.write_text(
+        cur.replace("    if not authorized:\n        return False\n", "    _ = authorized\n"),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "commit", "-qam", "drop auth check"], cwd=tmp_path, check=True)
+    res_async = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
+    assert res_async.returncode == 0
+    assert res_async.stdout.splitlines() == ["delivery.py\tingestion boundary"]
+
+    # 4. Editing a value line inside multi-line GRADE_WEIGHTS MUST flag only weight table.
+    cur = module.read_text(encoding="utf-8")
+    module.write_text(cur.replace("'self_attested': 0.35", "'self_attested': 0.90"), encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "raise self_attested weight"], cwd=tmp_path, check=True)
+    res_table = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
+    assert res_table.returncode == 0
+    assert res_table.stdout.splitlines() == ["delivery.py\tweight table"]
+
+    # 5. Editing inside class method _maybe_gap_suppress MUST flag only pause downgrade.
+    cur = module.read_text(encoding="utf-8")
+    module.write_text(cur.replace("return gap > 150.0", "return gap > 15.0"), encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "lower gap threshold"], cwd=tmp_path, check=True)
+    res_method = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
+    assert res_method.returncode == 0
+    assert res_method.stdout.splitlines() == ["delivery.py\tpause downgrade"]

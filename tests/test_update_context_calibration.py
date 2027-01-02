@@ -219,6 +219,8 @@ def test_agent_tactical_calibration_channel_surfaces_freshness_laundering_across
     assert channel["stale_n_pairs"] == 10
     assert channel["untimestamped_bin_count"] == 1
     assert channel["untimestamped_n_pairs"] == 4
+    assert channel["invalid_timestamp_bin_count"] == 0
+    assert channel["invalid_timestamp_n_pairs"] == 0
     assert channel["recent_only_calibration_error"] == pytest.approx(0.75)
     assert channel["recent_only_value"] == pytest.approx(0.25)
 
@@ -268,3 +270,82 @@ def test_agent_tactical_calibration_channel_documents_same_bin_timestamp_granula
     assert channel["recent_bin_count"] == 1
     assert channel["recent_n_pairs"] == 2
     assert channel["stale_bin_count"] == 0
+    assert channel["invalid_timestamp_bin_count"] == 0
+    assert channel["invalid_timestamp_n_pairs"] == 0
+
+
+def test_agent_tactical_calibration_channel_separates_future_and_invalid_timestamps():
+    """Future (clock-skew), naive, or malformed timestamps cannot certify recency and are not misclassified as untimestamped."""
+    from datetime import timedelta
+
+    checker = CalibrationChecker()
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+    future_ts = now + timedelta(minutes=5)
+
+    with patch.object(checker, "save_state"):
+        for _ in range(3):
+            checker.record_tactical_decision(
+                0.85, "proceed", True, signal_source="tests",
+                include_in_aggregate=True, agent_id="agent-skew", observed_at=future_ts,
+            )
+
+    future_only = checker.compute_agent_tactical_calibration_channel(
+        "agent-skew", now=now, max_staleness_days=30.0
+    )
+    assert future_only["evidence_status"] == "available"
+    assert future_only["n_verified_pairs"] == 3
+    assert future_only["populated_bin_count"] == 1
+    assert future_only["freshness_status"] == "unknown"
+    assert future_only["newest_pair_at"] is None
+    assert future_only["age_days"] is None
+    assert future_only["freshness_mixed"] is False
+    assert future_only["recent_bin_count"] == 0
+    assert future_only["recent_n_pairs"] == 0
+    assert future_only["stale_bin_count"] == 0
+    assert future_only["stale_n_pairs"] == 0
+    assert future_only["untimestamped_bin_count"] == 0
+    assert future_only["untimestamped_n_pairs"] == 0
+    assert future_only["invalid_timestamp_bin_count"] == 1
+    assert future_only["invalid_timestamp_n_pairs"] == 3
+    assert future_only["recent_only_calibration_error"] is None
+    assert future_only["recent_only_value"] is None
+
+    # Add a naive timestamp bin, a malformed timestamp bin, and one certified recent bin.
+    checker.tactical_bins_by_agent["agent-skew"]["0.5-0.7"] = {
+        "count": 2,
+        "predicted_correct": 2,
+        "actual_correct": 2.0,
+        "confidence_sum": 1.2,
+        "last_observed_at": "2026-12-29T12:00:00",  # naive
+    }
+    checker.tactical_bins_by_agent["agent-skew"]["0.0-0.5"] = {
+        "count": 1,
+        "predicted_correct": 0,
+        "actual_correct": 0.0,
+        "confidence_sum": 0.3,
+        "last_observed_at": "not-a-timestamp",
+    }
+    with patch.object(checker, "save_state"):
+        checker.record_tactical_decision(
+            0.75, "proceed", False, signal_source="tests",
+            include_in_aggregate=True, agent_id="agent-skew", observed_at=now,
+        )
+
+    mixed = checker.compute_agent_tactical_calibration_channel(
+        "agent-skew", now=now, max_staleness_days=30.0
+    )
+    assert mixed["freshness_status"] == "recent"
+    assert mixed["freshness_mixed"] is True
+    assert mixed["populated_bin_count"] == 4
+    assert mixed["n_verified_pairs"] == 7
+    assert mixed["recent_bin_count"] == 1
+    assert mixed["recent_n_pairs"] == 1
+    assert mixed["stale_bin_count"] == 0
+    assert mixed["stale_n_pairs"] == 0
+    assert mixed["untimestamped_bin_count"] == 0
+    assert mixed["untimestamped_n_pairs"] == 0
+    assert mixed["invalid_timestamp_bin_count"] == 3
+    assert mixed["invalid_timestamp_n_pairs"] == 6
+    # recent_only_* must reflect only the certified recent bin (0.75 vs 0.0 -> gap 0.75).
+    assert mixed["recent_only_calibration_error"] == pytest.approx(0.75)
+    assert mixed["recent_only_value"] == pytest.approx(0.25)
