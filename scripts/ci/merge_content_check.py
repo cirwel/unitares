@@ -46,12 +46,22 @@ newest push is chosen by created_at across all matches, not by array
 position. The feed also lags (GitHub documents 30s–6h), and retains only
 ~300 events (≈1.6 days at 2026-08 traffic). A clean pass therefore
 reports "no contradiction found", never "verified" — a lagging feed can
-hide the final push. A stale entry from this PR's own lifetime is an
-older push, which the head contains, so lag alone does not fabricate a
-false alarm; a stale entry from an earlier PR on the same branch name is
-not contained, which is why the lifetime filter above exists. The weekly
-stranded-work audit remains the backstop. Unverifiable cases report as
-DEGRADED — never as silence.
+hide the final push. On a fast-forward branch, a stale entry from this
+PR's own lifetime is an older push contained in the head, so lag alone
+does not fabricate a false alarm. After a rebase/force-push, however, a
+stale pre-rebase PushEvent is no longer an ancestor of the merged head
+(`compare` returns `diverged`), which previously fired false-alarm
+findings (#3588, #3672, #3800, #3876). When `compare` returns `diverged`,
+the guard therefore checks the PR's timeline for a strictly later
+pre-merge `head_ref_force_pushed` whose commit IS contained in the
+merged head; if proven, the stale pre-rebase entry is reported as
+DEGRADED ("content-unverified") rather than CONTENT MISSING. Any
+ambiguity (timeline failure/truncation, unparseable timestamp, missing
+commit_id, or an uncontained newest force-push) fails closed on
+suppression and keeps the alarm. A stale entry from an earlier PR on the
+same branch name is not contained either, which is why the lifetime
+filter above exists. The weekly stranded-work audit remains the backstop.
+Unverifiable cases report as DEGRADED — never as silence.
 
 Env (set by .github/workflows/merge-content-check.yml):
   GITHUB_REPOSITORY  owner/name
@@ -65,6 +75,7 @@ Env (set by .github/workflows/merge-content-check.yml):
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -80,6 +91,8 @@ from merge_loss_common import (
 GUARD = "merge-content-check"
 EVENT_PAGES = 3  # 100 events/page; the API retains ~300 either way
 PR_COMMIT_PAGES = 3  # the PR commits endpoint returns at most 250
+TIMELINE_PAGES = 30  # safety cap; hitting it fails closed (no suppression)
+_SHA40 = re.compile(r"^[0-9a-fA-F]{40}$")
 
 GhError = (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError)
 
@@ -161,6 +174,90 @@ def lifetime_push(
         return None, ignored, None
     created_at, head = max(owned)
     return (head, created_at), ignored, None
+
+
+def superseded_by_force_push(
+    repo: str,
+    pr_number: str,
+    head_sha: str,
+    last_push: str,
+    pushed_at: str,
+    merged_at: str,
+) -> tuple[str, str] | None:
+    """Return (fp_sha, fp_at) if a later pre-merge force-push superseded `last_push`.
+
+    Called only when `compare/{head_sha}...{last_push}` returned `diverged`.
+    Fails closed on every ambiguity so a genuine #1610 loss is never silenced:
+    - requires timezone-aware `pushed_at` and `merged_at`,
+    - reads the complete PR timeline (hitting TIMELINE_PAGES fails closed),
+    - aborts if any `head_ref_force_pushed` event has an unparseable timestamp,
+    - picks the newest pre-merge `head_ref_force_pushed` by `(fp_ts, index)`
+      BEFORE checking `commit_id` (so a newer unmerged or null-commit force-push
+      cannot be skipped in favor of an earlier contained one),
+    - requires `fp_ts > pushed_ts`, a 40-hex `commit_id` distinct from
+      `last_push` (guards against ±1–2s PushEvent/timeline clock skew on the
+      same push), and containment of `commit_id` in `head_sha`.
+    """
+    pushed_ts = _parse_ts(pushed_at)
+    merged_ts = _parse_ts(merged_at)
+    if (
+        pushed_ts is None
+        or merged_ts is None
+        or pushed_ts.tzinfo is None
+        or merged_ts.tzinfo is None
+    ):
+        return None
+
+    best: tuple[datetime, int, str, str | None] | None = None
+    idx = 0
+    try:
+        for page in range(1, TIMELINE_PAGES + 1):
+            events = gh_json(
+                "api", f"repos/{repo}/issues/{pr_number}/timeline?per_page=100&page={page}"
+            )
+            if not isinstance(events, list):
+                return None
+            for event in events:
+                idx += 1
+                if not isinstance(event, dict) or event.get("event") != "head_ref_force_pushed":
+                    continue
+                created_at = event.get("created_at")
+                fp_ts = _parse_ts(created_at if isinstance(created_at, str) else None)
+                if fp_ts is None or fp_ts.tzinfo is None:
+                    return None
+                if fp_ts > merged_ts:
+                    continue
+                commit_id = event.get("commit_id")
+                fp_sha = (
+                    commit_id
+                    if isinstance(commit_id, str) and _SHA40.fullmatch(commit_id)
+                    else None
+                )
+                if best is None or (fp_ts, idx) > (best[0], best[1]):
+                    best = (fp_ts, idx, created_at, fp_sha)
+            if len(events) < 100:
+                break
+        else:
+            return None
+    except GhError:
+        return None
+
+    if best is None:
+        return None
+    fp_ts, _, fp_at, fp_sha = best
+    if fp_ts <= pushed_ts or fp_sha is None or fp_sha == last_push:
+        return None
+
+    if fp_sha == head_sha:
+        return fp_sha, fp_at
+
+    try:
+        fp_cmp = gh_json("api", f"repos/{repo}/compare/{head_sha}...{fp_sha}")
+    except GhError:
+        return None
+    if isinstance(fp_cmp, dict) and fp_cmp.get("status") in ("identical", "behind"):
+        return fp_sha, fp_at
+    return None
 
 
 def route_post_merge_push(repo: str, pr_number: str, branch: str, last_push: str, pushed_at: str) -> int:
@@ -262,6 +359,20 @@ def main() -> int:
             f"this PR's lifetime (`{last_push[:9]}`, {status}) — no contradiction found (events feed can lag; evidence, not proof)."
         )
         return 0
+
+    if status == "diverged":
+        superseded = superseded_by_force_push(
+            repo, pr_number, head_sha, last_push, pushed_at, merged_at
+        )
+        if superseded is not None:
+            fp_sha, fp_at = superseded
+            return degraded(
+                GUARD,
+                f"newest recorded push to `{branch}` (`{last_push[:9]}` at {pushed_at}) "
+                f"predates force-push `{fp_sha[:9]}` ({fp_at}) on PR #{pr_number}, which "
+                f"is contained in merged head `{head_sha[:9]}` — events feed lagged across "
+                f"a history rewrite; merge of PR #{pr_number} is content-unverified",
+            )
 
     # ahead / diverged: the last push carries commits the merge does not.
     commits = cmp.get("commits", [])

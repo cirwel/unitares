@@ -55,10 +55,14 @@ case "$*" in
   "api repos/"*"/compare/"*)
     [ -f "$d/compare.fail" ] && exit 1
     request="$*"
-    anchor="${request##*/compare/}"
-    anchor="${anchor%%...*}"
+    spec="${request##*/compare/}"
+    anchor="${spec%%...*}"
+    target="${spec#*...}"
+    [ -f "$d/compare_${anchor}...${target}.fail" ] && exit 1
     [ -f "$d/compare_${anchor}.fail" ] && exit 1
-    if [ -f "$d/compare_${anchor}.json" ]; then
+    if [ -f "$d/compare_${anchor}...${target}.json" ]; then
+      cat "$d/compare_${anchor}...${target}.json"
+    elif [ -f "$d/compare_${anchor}.json" ]; then
       cat "$d/compare_${anchor}.json"
     else
       cat "$d/compare.json" 2>/dev/null || exit 1
@@ -75,8 +79,11 @@ case "$*" in
   "api repos/"*"/timeline?per_page=100&page="*)
     n=$(printf '%s' "$*" | sed -E 's|.*/issues/([0-9]+)/timeline.*|\\1|')
     p=$(printf '%s' "$*" | sed -E 's|.*page=([0-9]+).*|\\1|')
+    ([ -f "$d/timeline.fail" ] || [ -f "$d/timeline_$n.fail" ]) && exit 1
     if [ -f "$d/timeline_repeat_$n" ]; then
       cat "$d/timeline_$n.json"
+    elif [ -f "$d/timeline_${n}_page${p}.json" ]; then
+      cat "$d/timeline_${n}_page${p}.json"
     elif [ "$p" = "1" ]; then
       cat "$d/timeline_$n.json" 2>/dev/null || echo "[]"
     else
@@ -705,6 +712,262 @@ def test_content_check_workflow_passes_pr_created_at():
     assert any(
         env.get("PR_CREATED_AT") == "${{ github.event.pull_request.created_at }}" for env in step_envs
     )
+
+
+def _force_push_event(commit_id: str | None, created_at: str) -> dict:
+    return {
+        "event": "head_ref_force_pushed",
+        "commit_id": commit_id,
+        "created_at": created_at,
+    }
+
+
+def test_content_check_degrades_when_diverged_push_superseded_by_merged_force_push(guard_env):
+    # The #3588 shape: /events lagged behind a rebase force-push whose tip IS
+    # the merged head, leaving the pre-rebase PushEvent as newest. Must report
+    # DEGRADED (content-unverified), not file a false-alarm ci-finding issue.
+    env, data, summary = guard_env
+    head = "c" * 40
+    pre_rebase = "a" * 40
+    (data / "events_page1.json").write_text(json.dumps(
+        [_push_event("claude/rebased", pre_rebase, "2026-12-22T01:08:14Z")]
+    ))
+    (data / f"compare_{head}...{pre_rebase}.json").write_text(json.dumps({
+        "status": "diverged",
+        "html_url": "cmp",
+        "commits": [{"sha": pre_rebase, "commit": {"message": "pre-rebase commit"}}],
+    }))
+    (data / "timeline_3587.json").write_text(json.dumps([
+        _force_push_event(head, "2026-12-22T01:42:06Z"),
+    ]))
+    proc = run_guard(
+        "merge_content_check.py", env,
+        PR_NUMBER=3587, HEAD_BRANCH="claude/rebased", HEAD_SHA=head,
+        PR_CREATED_AT="2026-12-22T00:00:00Z", MERGED_AT="2026-12-22T02:00:19Z",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log = calls(data)
+    assert "issue create" not in log
+    assert f"compare/{head}...{head}" not in log  # exact head match skips 2nd compare
+    text = summary.read_text()
+    assert "DEGRADED" in text
+    assert "content-unverified" in text
+    assert "::warning::" in proc.stdout
+
+
+def test_content_check_degrades_when_diverged_push_superseded_by_ancestor_force_push(guard_env):
+    # The #3876 / #3800 / #3672 shape: multiple force-pushes occurred after the
+    # stale pre-rebase PushEvent, followed by normal commits to `head`. The
+    # newest pre-merge force-push is an ancestor (`behind`) of `head`.
+    env, data, summary = guard_env
+    head = "c" * 40
+    pre_rebase = "a" * 40
+    fp_older = "1" * 40
+    fp_newest = "2" * 40
+    (data / "events_page1.json").write_text(json.dumps(
+        [_push_event("grok/rebased", pre_rebase, "2027-01-01T06:56:32Z")]
+    ))
+    (data / f"compare_{head}...{pre_rebase}.json").write_text(json.dumps({
+        "status": "diverged",
+        "html_url": "cmp",
+        "commits": [{"sha": pre_rebase, "commit": {"message": "pre-rebase commit"}}],
+    }))
+    (data / f"compare_{head}...{fp_newest}.json").write_text(json.dumps({
+        "status": "behind",
+        "commits": [],
+    }))
+    # Put older force-push AFTER newer in array to verify timestamp ordering.
+    (data / "timeline_3869_page1.json").write_text(json.dumps(
+        [{"event": "commented", "created_at": "2027-01-01T06:57:00Z"}] * 99
+        + [_force_push_event(fp_newest, "2027-01-01T07:45:13Z")]
+    ))
+    (data / "timeline_3869_page2.json").write_text(json.dumps([
+        _force_push_event(fp_older, "2027-01-01T06:58:15Z"),
+    ]))
+    proc = run_guard(
+        "merge_content_check.py", env,
+        PR_NUMBER=3869, HEAD_BRANCH="grok/rebased", HEAD_SHA=head,
+        PR_CREATED_AT="2027-01-01T05:34:24Z", MERGED_AT="2027-01-01T08:10:40Z",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log = calls(data)
+    assert "issue create" not in log
+    assert f"compare/{head}...{fp_newest}" in log
+    assert f"compare/{head}...{fp_older}" not in log
+    text = summary.read_text()
+    assert "DEGRADED" in text
+    assert "content-unverified" in text
+
+
+def test_content_check_still_fires_when_diverged_push_is_dropped_force_push_with_skew(guard_env):
+    # Live GitHub skew: timeline `head_ref_force_pushed.created_at` can be 1-2s
+    # AFTER `PushEvent.created_at` for the same push. When that force-push was
+    # itself dropped (not merged), `fp_sha == last_push` must still fire.
+    env, data, summary = guard_env
+    head = "c" * 40
+    dropped_fp = "d" * 40
+    (data / "events_page1.json").write_text(json.dumps(
+        [_push_event("claude/dropped-fp", dropped_fp, "2027-01-01T07:04:46Z")]
+    ))
+    (data / f"compare_{head}...{dropped_fp}.json").write_text(json.dumps({
+        "status": "diverged",
+        "html_url": "cmp",
+        "commits": [{"sha": dropped_fp, "commit": {"message": "dropped force-push"}}],
+    }))
+    (data / "timeline_70.json").write_text(json.dumps([
+        _force_push_event(dropped_fp, "2027-01-01T07:04:47Z"),  # +1s skew
+    ]))
+    proc = run_guard(
+        "merge_content_check.py", env,
+        PR_NUMBER=70, HEAD_BRANCH="claude/dropped-fp", HEAD_SHA=head,
+        PR_CREATED_AT="2027-01-01T06:00:00Z", MERGED_AT="2027-01-01T08:00:00Z",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "issue create" in calls(data)
+    assert "CONTENT MISSING" in summary.read_text()
+
+
+def test_content_check_still_fires_when_newest_force_push_is_not_contained(guard_env):
+    # Two force-pushes F1 (contained in head) and F2 (dropped, diverged). The
+    # check must evaluate ONLY the newest pre-merge force-push F2 and NOT fall
+    # back to F1 to silence the alarm.
+    env, data, summary = guard_env
+    head = "c" * 40
+    stale_pre = "a" * 40
+    fp_contained = "1" * 40
+    fp_dropped = "2" * 40
+    (data / "events_page1.json").write_text(json.dumps(
+        [_push_event("claude/two-fp", stale_pre, "2027-01-01T06:00:00Z")]
+    ))
+    (data / f"compare_{head}...{stale_pre}.json").write_text(json.dumps({
+        "status": "diverged",
+        "html_url": "cmp",
+        "commits": [{"sha": stale_pre, "commit": {"message": "stale"}}],
+    }))
+    (data / f"compare_{head}...{fp_contained}.json").write_text(json.dumps({
+        "status": "behind", "commits": [],
+    }))
+    (data / f"compare_{head}...{fp_dropped}.json").write_text(json.dumps({
+        "status": "diverged", "commits": [{"sha": fp_dropped}],
+    }))
+    (data / "timeline_71.json").write_text(json.dumps([
+        _force_push_event(fp_contained, "2027-01-01T06:30:00Z"),
+        _force_push_event(fp_dropped, "2027-01-01T07:30:00Z"),
+    ]))
+    proc = run_guard(
+        "merge_content_check.py", env,
+        PR_NUMBER=71, HEAD_BRANCH="claude/two-fp", HEAD_SHA=head,
+        PR_CREATED_AT="2027-01-01T05:00:00Z", MERGED_AT="2027-01-01T08:00:00Z",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "issue create" in calls(data)
+    assert "CONTENT MISSING" in summary.read_text()
+
+
+def test_content_check_still_fires_when_newest_force_push_has_null_commit_id(guard_env):
+    # A newer force-push with null commit_id must NOT be filtered out before
+    # selecting the newest event; otherwise an older contained force-push would
+    # wrongly suppress the alarm.
+    env, data, summary = guard_env
+    head = "c" * 40
+    stale_pre = "a" * 40
+    (data / "events_page1.json").write_text(json.dumps(
+        [_push_event("claude/null-fp", stale_pre, "2027-01-01T06:00:00Z")]
+    ))
+    (data / f"compare_{head}...{stale_pre}.json").write_text(json.dumps({
+        "status": "diverged",
+        "html_url": "cmp",
+        "commits": [{"sha": stale_pre, "commit": {"message": "stale"}}],
+    }))
+    (data / "timeline_72.json").write_text(json.dumps([
+        _force_push_event(head, "2027-01-01T06:30:00Z"),
+        _force_push_event(None, "2027-01-01T07:30:00Z"),
+    ]))
+    proc = run_guard(
+        "merge_content_check.py", env,
+        PR_NUMBER=72, HEAD_BRANCH="claude/null-fp", HEAD_SHA=head,
+        PR_CREATED_AT="2027-01-01T05:00:00Z", MERGED_AT="2027-01-01T08:00:00Z",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "issue create" in calls(data)
+    assert "CONTENT MISSING" in summary.read_text()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["timeline_fail", "timeline_truncated", "unparseable_fp_ts", "post_merge_fp_only", "missing_merged_at"],
+)
+def test_content_check_force_push_suppression_fails_closed(guard_env, case):
+    env, data, summary = guard_env
+    head = "c" * 40
+    stale_pre = "a" * 40
+    (data / "events_page1.json").write_text(json.dumps(
+        [_push_event("claude/fail-closed", stale_pre, "2027-01-01T06:00:00Z")]
+    ))
+    (data / f"compare_{head}...{stale_pre}.json").write_text(json.dumps({
+        "status": "diverged",
+        "html_url": "cmp",
+        "commits": [{"sha": stale_pre, "commit": {"message": "stale"}}],
+    }))
+    merged_at = "2027-01-01T08:00:00Z"
+    if case == "timeline_fail":
+        (data / "timeline_73.fail").touch()
+    elif case == "timeline_truncated":
+        full_page = [{"event": "commented", "created_at": "2027-01-01T06:10:00Z"}] * 99
+        full_page.append(_force_push_event(head, "2027-01-01T07:00:00Z"))
+        (data / "timeline_73.json").write_text(json.dumps(full_page))
+        (data / "timeline_repeat_73").touch()
+    elif case == "unparseable_fp_ts":
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(head, "2027-01-01T07:00:00Z"),
+            _force_push_event("9" * 40, "not-a-timestamp"),
+        ]))
+    elif case == "post_merge_fp_only":
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(head, "2027-01-01T08:05:00Z"),  # after merge
+        ]))
+    elif case == "missing_merged_at":
+        merged_at = ""
+        (data / "timeline_73.json").write_text(json.dumps([
+            _force_push_event(head, "2027-01-01T07:00:00Z"),
+        ]))
+
+    proc = run_guard(
+        "merge_content_check.py", env,
+        PR_NUMBER=73, HEAD_BRANCH="claude/fail-closed", HEAD_SHA=head,
+        PR_CREATED_AT="2027-01-01T05:00:00Z", MERGED_AT=merged_at,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "issue create" in calls(data)
+    assert "CONTENT MISSING" in summary.read_text()
+
+
+def test_content_check_ahead_status_never_suppressed_by_force_push(guard_env):
+    # `ahead` means head_sha IS an ancestor of last_push — strictly newer work
+    # was dropped, so the force-push check must not run at all.
+    env, data, summary = guard_env
+    head = "c" * 40
+    dropped = "f" * 40
+    (data / "events_page1.json").write_text(json.dumps(
+        [_push_event("claude/ahead", dropped, "2027-01-01T06:00:00Z")]
+    ))
+    (data / f"compare_{head}...{dropped}.json").write_text(json.dumps({
+        "status": "ahead",
+        "html_url": "cmp",
+        "commits": [{"sha": dropped, "commit": {"message": "dropped commit"}}],
+    }))
+    (data / "timeline_74.json").write_text(json.dumps([
+        _force_push_event(head, "2027-01-01T07:00:00Z"),
+    ]))
+    proc = run_guard(
+        "merge_content_check.py", env,
+        PR_NUMBER=74, HEAD_BRANCH="claude/ahead", HEAD_SHA=head,
+        PR_CREATED_AT="2027-01-01T05:00:00Z", MERGED_AT="2027-01-01T08:00:00Z",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "timeline" not in calls(data)
+    assert "issue create" in calls(data)
+    assert "CONTENT MISSING" in summary.read_text()
 
 
 # --- automerge_disarm_detector ----------------------------------------------
