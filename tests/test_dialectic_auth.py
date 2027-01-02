@@ -152,10 +152,11 @@ class TestCanonicalization:
         data = _payload(error)
         assert data["success"] is False
         recovery = data.get("recovery") or {}
-        # onboard() must not be offered as a route out: it mints a NEW identity,
-        # which cannot help a caller who is already registered.
+        # start_session() must not be offered as a route out: it mints a NEW
+        # identity, which cannot help a caller who is already registered.
         assert "onboard" not in recovery.get("related_tools", [])
-        assert "do not call onboard" in recovery.get("action", "").lower()
+        assert "start_session" not in recovery.get("related_tools", [])
+        assert "do not call start_session" in recovery.get("action", "").lower()
 
     @pytest.mark.asyncio
     async def test_no_agent_id_uses_require_registered_agent(self):

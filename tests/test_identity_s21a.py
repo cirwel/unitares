@@ -754,8 +754,8 @@ class TestStrictIdentityRequiredFlag:
             "Typed-refusal must carry status='identity_required' so callers "
             "can structurally distinguish it from a success or error."
         )
-        assert "onboard()" in payload["hint"], (
-            "Typed-refusal must hint at the next action (onboard call)."
+        assert "start_session()" in payload["hint"], (
+            "Typed-refusal must hint at the next action (start_session call)."
         )
         # Auto-mint branch must still exist for non-strict mode (default).
         assert 'spawn_reason="dispatch_auto_mint"' in retry_window, (
