@@ -66,11 +66,15 @@
 # overlaps on second_family_paths). Any other
 # commit or diff change is stale
 # until the label is removed and re-added, which pins afresh. A label is pinned only if
-# the script sees it within PR_QUEUE_PIN_WINDOW_MIN of going on; an older one
-# with no pin (the script was down, or its state lost) must be removed and re-added. The
+# the script sees it within PR_QUEUE_PIN_WINDOW_MIN of going on. An older one
+# with no pin (the script was down, or its state lost) is pinned late only when
+# GitHub's own record shows this head was already the PR's head before the
+# label and nothing has moved it since (late_pin_proof); otherwise it must be
+# removed and re-added. The
 # residual gap: a commit made before the label but pushed before the script
 # first sees it (normally the next tick, never beyond that window) is pinned
-# as approved.
+# as approved. A late pin does not have that gap, since the review gate must
+# have seen the head before the label.
 #
 # Threat model. The pin catches honest mistakes: an agent pushing a follow-up
 # after the PR was approved, or a stale branch changing under the label.
@@ -160,6 +164,8 @@ STALL_WARN_MIN="${PR_QUEUE_STALL_WARN_MIN:-90}"
 OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_OPAQUE_BLOCK_GRACE_MIN:-90}"
 DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN:-15}"
 PIN_WINDOW_MIN="${PR_QUEUE_PIN_WINDOW_MIN:-15}"
+# Oldest label (minutes) that may still be pinned late on proof; 0 turns it off.
+LATE_PIN_MAX_MIN="${PR_QUEUE_LATE_PIN_MAX_MIN:-10080}"
 CLEAN_MERGE_MAX_HOPS="${PR_QUEUE_CLEAN_MERGE_MAX_HOPS:-8}"
 MERGE_PROOF_TIMEOUT_SEC="${PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC:-45}"
 MERGE_PROOF_TICK_BUDGET_SEC="${PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC:-90}"
@@ -491,6 +497,9 @@ command -v jq >/dev/null || { log "jq not found; nothing done"; exit 1; }
 DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
+esac
+case "$LATE_PIN_MAX_MIN" in
+  ''|0?*|*[!0-9]*) log "PR_QUEUE_LATE_PIN_MAX_MIN must be a whole number of minutes (0 turns late pinning off); nothing done"; exit 1 ;;
 esac
 case "$CLEAN_MERGE_MAX_HOPS" in
   ''|0|0?*|*[!0-9]*) log "PR_QUEUE_CLEAN_MERGE_MAX_HOPS must be a positive whole number; nothing done"; exit 1 ;;
@@ -873,6 +882,9 @@ review_check_runs() {
 # head carrying only other PRs' runs has no `review` for this PR: MISSING,
 # which the queue waits on.
 review_runs_unreadable=" "
+# "<pr> <started_at>" per PR: when GitHub first stamped this PR's own tagged
+# `review` run on its current head. Kept for late_pin_proof, at no extra read.
+review_first_seen=""
 for n in $(q -r --arg r "$READY_LABEL" '.[] | select((.isDraft | not) or labelled($r))
              | select(any(.statusCheckRollup[]?; (.name // .context) == "review")) | .number' <<<"$prs"); do
   head=$(jq -r --argjson n "$n" '.[] | select(.number == $n) | .headRefOid' <<<"$prs")
@@ -902,6 +914,12 @@ for n in $(q -r --arg r "$READY_LABEL" '.[] | select((.isDraft | not) or labelle
       end' <<<"$runs") \
     || { log "#$n review runs on ${head:0:8} could not be parsed; its rollup is read as reported"; continue; }
   [ "$mine" = "null" ] && continue
+  seen=$(jq -r --arg id "unitares-review:$n:$head" --arg head "$head" '
+    [.check_runs[]
+     | select(.external_id == $id and .head_sha == $head and .app.slug? == "github-actions")
+     | (.started_at // "") | strings
+     | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$"))] | min // empty' <<<"$runs" 2>/dev/null) || seen=""
+  [ -z "$seen" ] || review_first_seen+="$n $seen"$'\n'
   prs=$(jq --argjson n "$n" --argjson m "$mine" \
     'map(if .number == $n then .statusCheckRollup = ([.statusCheckRollup[] | select((.name // .context) != "review")] + $m) else . end)' \
     <<<"$prs") || { log "#$n review runs could not be applied; nothing done"; exit 1; }
@@ -999,12 +1017,21 @@ subject_key() {  # <subject> [signature] -> whitespace-free value for the arm jo
 # a base-update merge (GitHub's updater, `gh pr update-branch`), and when was
 # the last substantive activity (excluding babysitter notices and automated
 # retry/review-request label chatter)?
-# Prints tagged lines: `L <ts>`, `C <ts>`, and `A <ts>`.
+# Prints tagged lines: `L <ts>`, `C <ts>`, and `A <ts>`, plus `M <ts>` for any
+# event that can change what a label covers and `R <ts> <new head>` for one
+# that can take the head backwards (both read only by late_pin_proof).
 approval_times() {
   # --paginate without --jq prints one JSON array per page; jq reads the stream.
   gh api --paginate "repos/$REPO/issues/$1/timeline" 2>/dev/null | jq -r \
     --arg l "$LABEL" --arg r "$RETRIED_LABEL" --arg q "$REVIEW_REQUEST_LABEL" '
     .[] | (
+      (if .event == "committed" then "M \(.committer.date // "unknown")"
+       elif ((.event // "") | tostring | test("^(head_ref_(force_pushed|deleted|restored)|base_ref_changed|base_ref_force_pushed|automatic_base_change_(succeeded|failed)|convert_to_draft|closed|reopened)$"))
+       then "M \(.created_at // "unknown")",
+         (if (.event | startswith("head_ref_"))
+          then "R \(.created_at // "unknown") \(if .event == "head_ref_force_pushed" then (.commit_id // "unknown") else "unknown" end)"
+          else empty end)
+       else empty end),
       if .event == "labeled" and .label.name == $l and (.created_at // "") != "" then
         "L \(.created_at)", "A \(.created_at)"
       elif .event == "committed"
@@ -1059,6 +1086,45 @@ pin() {  # <pr> <sha> <labelled-at> <fingerprint> [provenance]
   [ "$DRY_RUN" = "1" ] && return 0
   mkdir -p "$(dirname "$STATE_FILE")" && echo "$1 $2 $3 $4${5:+ $5}" >>"$STATE_FILE"
 }
+# A label first seen after its pin window (the host slept, or ticks died) used
+# to lapse, although its head had usually not moved. Nobody renews those
+# labels once the owner's session has ended (2027-01-02: five PRs at once).
+# GitHub's own record can still say which head the label covered:
+#   - the review gate tagged a check run `unitares-review:<pr>:<head>` before
+#     the label went on, so this exact commit was this PR's head by then
+#     (GitHub stamps the time; post_check updates the run in place and keeps
+#     it; a commit date, which the author controls, is never the proof);
+#   - since the label there has been no commit (base updates included), force
+#     push, branch deletion or restore, retarget, return to draft, close or
+#     reopen. Leaving a head and coming back to it takes one of those;
+#   - the head was not rewound between that sighting and the label. Otherwise
+#     a plain fast-forward back onto it after the label would leave no event
+#     (its commit date is older). The gate may post up to its 5-minute job
+#     timeout after reading the head, so the check starts 10 minutes early.
+# It reuses what the tick already read and never touches the label, so an
+# operator's veto (removing it) cannot be undone. Anything missing or
+# ambiguous leaves the label lapsed, as before.
+# Returns 0 with proof, 1 without, 2 when the check runs could not be read.
+late_pin_proof() {  # <pr-json> <pr> <labelled-at> <age-min> <approval_times output>
+  local n="$2" at="$3" seen head
+  [ "$LATE_PIN_MAX_MIN" -gt 0 ] && [ "$4" -le "$LATE_PIN_MAX_MIN" ] || return 1
+  jq -e '.isCrossRepository == false' <<<"$1" >/dev/null 2>&1 || return 1
+  ! operator_only "$1" >/dev/null || return 1
+  # Same-second events are ambiguous and count as after the label.
+  jq -eRn --arg at "$at" '
+    def ts: test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$");
+    ($at | ts) and all(inputs | select(startswith("M ")) | .[2:]; ts and . < $at)' \
+    <<<"$5" >/dev/null 2>&1 || return 1
+  case "$review_runs_unreadable" in *" $n "*) return 2 ;; esac
+  seen=$(awk -v n="$n" '$1 == n { print $2; exit }' <<<"$review_first_seen")
+  [ -n "$seen" ] && [[ "$seen" < "$at" ]] || return 1
+  head=$(jq -r '.headRefOid // ""' <<<"$1") || return 1
+  jq -eRn --arg seen "$seen" --arg head "$head" '
+    (($seen | fromdateiso8601) - 600 | todateiso8601) as $from
+    | all(inputs | select(startswith("R ")) | split(" "); .[1] < $from or .[2] == $head)' \
+    <<<"$5" >/dev/null 2>&1
+}
+
 MERGE_PROOF_NEG_FILE="$STATE_FILE.merge-proof-neg"
 merge_proof_spent_sec=0
 merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
@@ -2135,7 +2201,18 @@ while read -r pr; do
   fi
   if [ -z "$pinned_line" ]; then
     age=$(minutes_since "$declared_at")
+    late_rc=1
     if [ "$age" -gt "$PIN_WINDOW_MIN" ]; then
+      late_rc=0
+      late_pin_proof "$pr" "$n" "$declared_at" "$age" "$times" || late_rc=$?
+      if [ "$late_rc" -eq 2 ]; then
+        log "#$n review runs on ${head:0:8} unreadable; cannot tell whether its declaration can be pinned late; retried next tick"
+        record_observation "$pr" declared automation_broken declared-unreadable "review runs unreadable for late pin" "$declared_last_act"
+        continue
+      fi
+      [ "$late_rc" -ne 0 ] || log "#$n declaration at $declared_at first seen ${age}m late; ${head:0:8} was its head before then and has not moved; pinning it"
+    fi
+    if [ "$age" -gt "$PIN_WINDOW_MIN" ] && [ "$late_rc" -ne 0 ]; then
       log "#$n declaration at $declared_at was never pinned and is ${age}m old; remove and re-add $READY_LABEL"
       notify "$n" declared-unpinned "$head" "not promoted: the \`$READY_LABEL\` label went on at $declared_at, more than ${PIN_WINDOW_MIN} minutes before the queue saw it, so it no longer says which head was declared. It needs renewing: remove the label, then add it (AGENTS.md says who may)."
       record_observation "$pr" declared needs_owner declared-unpinned "not promoted: $READY_LABEL unpinned after ${PIN_WINDOW_MIN}m; renew label" "$declared_last_act"
@@ -2804,11 +2881,23 @@ while read -r pr; do
     fi
   fi
   if [ -z "$pinned_line" ]; then
-    # Pin only a label the script sees soon after it went on. An older label
-    # with no pin (the script was down, or its state was lost) no longer says
-    # what was approved.
+    # Pin a label the script sees soon after it went on. An older label with
+    # no pin (the script was down, or its state was lost) no longer says what
+    # was approved, unless late_pin_proof shows which head it covered.
     age=$(minutes_since "$labelled_at")
+    late_rc=1
     if [ "$age" -gt "$PIN_WINDOW_MIN" ]; then
+      late_rc=0
+      late_pin_proof "$pr" "$n" "$labelled_at" "$age" "$times" || late_rc=$?
+      if [ "$late_rc" -eq 2 ]; then
+        log "#$n review runs on ${head:0:8} unreadable; cannot tell whether its approval can be pinned late; retried next tick"
+        mark_evaluated "$n"
+        record_observation "$pr" queued automation_broken required-unreadable "review runs unreadable for late pin" "$last_act"
+        continue
+      fi
+      [ "$late_rc" -ne 0 ] || log "#$n approval at $labelled_at first seen ${age}m late; ${head:0:8} was its head before then and has not moved; pinning it"
+    fi
+    if [ "$age" -gt "$PIN_WINDOW_MIN" ] && [ "$late_rc" -ne 0 ]; then
       log "#$n approval at $labelled_at was never pinned and is ${age}m old; remove and re-add $LABEL to approve its head"
       notify "$n" unpinned "$head" "skipped: the \`$LABEL\` label went on at $labelled_at, more than ${PIN_WINDOW_MIN} minutes before the queue saw it, so it no longer says which head was approved. It needs renewing: remove the label, then add it (AGENTS.md says who may)."
       mark_evaluated "$n"

@@ -3528,6 +3528,117 @@ def test_an_old_declaration_nobody_pinned_must_be_renewed(tmp_path: Path) -> Non
     assert "was never pinned" in out
 
 
+def _seen_by_gate(tmp_path: Path, min_ago: float | None, *, pr: int = 1, head: str = "sha1",
+                  app: str = "github-actions", run_head: str | None = None) -> None:
+    """The review gate's tagged check run for <pr> on <head>, first posted <min_ago>."""
+    d = tmp_path / "gh"
+    d.mkdir(exist_ok=True)
+    run = {"name": "review", "external_id": f"unitares-review:{pr}:{head}", "head_sha": run_head or head,
+           "app": {"slug": app}, "status": "completed", "conclusion": "success",
+           "output": {"title": "clean (codex, antigravity)"}}
+    if min_ago is not None:
+        run["started_at"] = run["completed_at"] = _iso(min_ago)
+    (d / f"checkruns_{head}.json").write_text(json.dumps({"check_runs": [run]}))
+
+
+def test_a_late_label_is_pinned_when_its_head_provably_predates_it(tmp_path: Path) -> None:
+    # The queue was down for an hour; GitHub saw this head on this PR before the label.
+    _seen_by_gate(tmp_path, 90)
+    timeline = [*_timeline(60, 120), {"event": "ready_for_review", "created_at": _iso(61)}]
+    calls, out = _run(tmp_path, [_pr(1)], timelines={1: timeline})
+    assert calls == [_arm(1)]
+    assert "first seen 60m late" in out
+    assert _state(tmp_path).split()[:2] == ["1", "sha1"]
+    # The pin is an ordinary one: a later change is stale.
+    calls, out = _run(tmp_path, [_pr(1, head="sha9")], timelines={1: timeline})
+    assert calls == [] and "changed since its approval" in out
+
+
+def test_a_late_declaration_is_pinned_and_promoted_on_the_same_proof(tmp_path: Path) -> None:
+    _seen_by_gate(tmp_path, 80)
+    calls, out = _run(tmp_path, [_declared()], timelines={1: _declaration(declared_min_ago=60, pushed_min_ago=90)})
+    assert calls == PROMOTE
+    assert "first seen 60m late" in out
+    assert _state(tmp_path, ".declared").split()[:2] == ["1", "sha1"]
+    assert _state(tmp_path).split()[:2] == ["1", "sha1"]
+
+
+@pytest.mark.parametrize("event", [
+    "head_ref_force_pushed", "head_ref_restored", "base_ref_changed",
+    "automatic_base_change_succeeded", "convert_to_draft", "reopened",
+])
+def test_a_late_label_lapses_when_the_pr_moved_after_it(tmp_path: Path, event: str) -> None:
+    _seen_by_gate(tmp_path, 90)
+    calls, out = _run(tmp_path, [_pr(1)], timelines={1: [*_timeline(60, 120), {"event": event, "created_at": _iso(30)}]})
+    assert calls == [] and "was never pinned" in out
+    assert _state(tmp_path) == ""
+
+
+def test_a_late_label_ignores_moves_before_it_but_not_ambiguous_ones(tmp_path: Path) -> None:
+    _seen_by_gate(tmp_path, 90)
+    timeline = _timeline(60, 120)
+    same_second = {"event": "head_ref_force_pushed", "created_at": timeline[-1]["created_at"]}
+    for extra in (same_second, {"event": "base_ref_changed"}):
+        calls, out = _run(tmp_path, [_pr(1)], timelines={1: [*timeline, extra]})
+        assert calls == [] and "was never pinned" in out
+    # A base update after the label, too, leaves it lapsed.
+    calls, out = _run(tmp_path, [_pr(1)], timelines={1: _timeline(60, 120, updater_min_ago=30)})
+    assert calls == [] and "was never pinned" in out
+    calls, _ = _run(tmp_path, [_pr(1)], timelines={1: [*timeline, {"event": "base_ref_changed", "created_at": _iso(100)}]})
+    assert calls == [_arm(1)]
+
+
+def test_a_late_label_lapses_when_its_head_was_rewound_before_it(tmp_path: Path) -> None:
+    # Seen at sha1, force-pushed back to an ancestor, labelled, then fast-forwarded to sha1.
+    _seen_by_gate(tmp_path, 90)
+    timeline = _timeline(60, 120)
+    for ago in (75, 93):  # after the sighting, and while the gate may have been running
+        back = {"event": "head_ref_force_pushed", "created_at": _iso(ago), "commit_id": "sha0"}
+        calls, out = _run(tmp_path, [_pr(1)], timelines={1: [*timeline, back]})
+        assert calls == [] and "was never pinned" in out
+    # The force push that put sha1 there, and an older rewrite, are no obstacle.
+    onto = {"event": "head_ref_force_pushed", "created_at": _iso(91), "commit_id": "sha1"}
+    older = {"event": "head_ref_force_pushed", "created_at": _iso(200), "commit_id": "sha0"}
+    calls, _ = _run(tmp_path, [_pr(1)], timelines={1: [*timeline, onto, older]})
+    assert calls == [_arm(1)]
+
+
+@pytest.mark.parametrize("seen", [
+    {"min_ago": 50},                          # first seen after the label
+    {"min_ago": None},                        # no server time
+    {"min_ago": 90, "app": "someone-else"},   # not written by Actions
+    {"min_ago": 90, "run_head": "sha2"},
+    {"min_ago": 90, "pr": 2},                 # another PR on the same commit
+])
+def test_a_late_label_lapses_without_proof_for_this_pr_and_head(tmp_path: Path, seen: dict) -> None:
+    _seen_by_gate(tmp_path, **seen)
+    calls, out = _run(tmp_path, [_pr(1)], timelines={1: _timeline(60, 120)})
+    assert calls == [] and "was never pinned" in out
+    assert _state(tmp_path) == ""
+
+
+@pytest.mark.parametrize("limit", ["0", "30"])
+def test_late_pinning_can_be_bounded_or_turned_off(tmp_path: Path, limit: str) -> None:
+    _seen_by_gate(tmp_path, 90)
+    calls, out = _run(tmp_path, [_pr(1)], timelines={1: _timeline(60, 120)}, PR_QUEUE_LATE_PIN_MAX_MIN=limit)
+    assert calls == [] and "was never pinned" in out
+
+
+def test_late_pinning_skips_forks_and_retries_unreadable_proof(tmp_path: Path) -> None:
+    _seen_by_gate(tmp_path, 90)
+    calls, out = _run(tmp_path, [_pr(1, fork=True)], timelines={1: _timeline(60, 120)})
+    assert calls == [] and "was never pinned" in out
+    (tmp_path / "gh" / "checkruns_sha1.fail").write_text("")
+    calls, out = _run(tmp_path, [_pr(1)], timelines={1: _timeline(60, 120)})
+    assert calls == [] and "retried next tick" in out and "was never pinned" not in out
+    calls, out = _run(tmp_path, [_declared()], timelines={1: _declaration(declared_min_ago=60, pushed_min_ago=90)})
+    assert calls == [] and "retried next tick" in out and "was never pinned" not in out
+    (tmp_path / "gh" / "checkruns_sha1.fail").unlink()
+    calls, _ = _run(tmp_path, [_pr(1)], timelines={1: _timeline(60, 120)})
+    assert calls == [_arm(1)]
+    _run(tmp_path, [_pr(1)], expect_rc=1, PR_QUEUE_LATE_PIN_MAX_MIN="soon")
+
+
 def _review_cap_check(tmp_path: Path, body: str, *, sha: str = "sha1", pr_num: int = 1,
                       capability: bool = True, conclusion: str = "success",
                       title: str = "clean (codex, antigravity)") -> None:

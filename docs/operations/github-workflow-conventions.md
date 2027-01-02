@@ -975,7 +975,12 @@ update-branch loop (`unitares-governance-plugin` uses manual
   operator merge).
   - Within **15 minutes**, the queue pins head + diff fingerprint
     (`master...<SHA>` added/removed lines or blob SHA) and arms with
-    `--match-head-commit`.
+    `--match-head-commit`. A label first seen later (up to
+    `PR_QUEUE_LATE_PIN_MAX_MIN`, default 7 days, `0` off) is pinned only on a
+    same-repo, non-operator-only PR whose own tagged `review` check on the
+    current head predates the label, with no commit (base updates included),
+    force push, branch restore, retarget, return to draft, close or reopen
+    since, and no rewind off that head between the check and the label.
   - Clean base updates preserve approval: directly on GitHub base update when
     fingerprint matches (`auth_path` still requires passing `review` on
     `second_family_paths`), or across a stacked-parent landing (already
@@ -988,8 +993,8 @@ update-branch loop (`unitares-governance-plugin` uses manual
     clean-merge proof.
   - Renew `approved-to-merge` (remove, then add) after: retargeting a stacked
     PR onto `master` >15m after labelling, any follow-up push, manual conflict
-    resolution, or an unpinned label >15m old. Pinning catches honest
-    mutations, not hostile shared-credential actors.
+    resolution, or an unpinned label >15m old without that proof. Pinning
+    catches honest mutations, not hostile shared-credential actors.
 - **Governance-sensitive PRs:** PRs labelled `governance-sensitive` or matching
   `docs/dev/GOVERNANCE_SENSITIVITY.md` are armed once their diff touches
   `second_family_paths` and `review` passes on current head (two families).
@@ -1094,9 +1099,10 @@ update-branch loop (`unitares-governance-plugin` uses manual
 - **Pinning:** Pins head + diff fingerprint in its own state file; post-label
   commits, unverified diff changes (without
   `scripts/ops/verify_clean_base_merge.py` proof), or labels first seen
-  unpinned more than 15 minutes after application lapse until renewed (once
-  pinned, a declaration remains eligible across long CI or review waits; pushes
-  fixing findings need a fresh declaration).
+  unpinned more than 15 minutes after application lapse until renewed unless
+  the late-pin proof above holds (once pinned, a declaration remains eligible
+  across long CI or review waits; pushes fixing findings need a fresh
+  declaration).
 - **Preflight & `review-requested`:** Adds `review-requested` when no passing
   review exists (including `action_required` for a missing family) and neither
   `review-requested` nor `no-auto-review` is set — deferred until preflight
