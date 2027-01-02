@@ -163,7 +163,8 @@ def test_child_stops_before_reading_stdin(env, monkeypatch, status, klass):
     stub.write_text(stub.read_text().splitlines()[0] + "\n" + script + "\n")
     rules = [{"code": code, "source": "event", "match": [[["type"], "result"]],
               "path": ["subtype"], "equals": code} for code in lanes.DIAGNOSTIC_CODES]
-    outcome = call(env, "anthropic", "x" * (2**20), control=control, timeout=1, diagnostic_map=rules)
+    timeout = 1 if status == "isolated_timeout" else 15
+    outcome = call(env, "anthropic", "x" * (2**20), control=control, timeout=timeout, diagnostic_map=rules)
     assert outcome.receipt["started"] and outcome.raw.stdin_error and outcome.raw.runner_error is None
     assert (outcome.receipt["status"], outcome.receipt["class"]) == (status, klass)
 

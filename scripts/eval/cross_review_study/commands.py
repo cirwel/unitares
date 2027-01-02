@@ -661,8 +661,42 @@ def verify_screen(private: Path) -> dict[str, Any]:
                  "selection"):
         entry = manifest[name]
         path = private / entry["path"]
-        if inventory_entry(path, entry["path"]) != entry:
+        if not path.is_file() or inventory_entry(path, entry["path"]) != entry:
             raise StudyError(f"screening output {name} changed after screen", path=path)
+    candidates = manifest.get("candidates")
+    if not isinstance(candidates, dict):
+        raise StudyError("screen manifest lacks candidate inventory",
+                         path=private / "inputs/screen-manifest.json")
+    candidates_root = (private / "candidates").resolve()
+    selection = load_json_file(private / "inputs/selection-v0.json")
+    expected_aids = {aid for fam in selection["lists"] for aid in selection["lists"][fam]}
+    for aid in sorted(expected_aids):
+        for name in ("material.txt", "reviewer-message.txt", "dossier.txt",
+                     "dossier-sections.json", "joins.json", "candidate.json"):
+            rel = f"candidates/{aid}/{name}"
+            if rel not in candidates:
+                raise StudyError(f"screen manifest missing candidate commitment {rel}",
+                                 path=private / "inputs/screen-manifest.json")
+    for rel, entry in sorted(candidates.items()):
+        path = private / rel
+        if (not isinstance(entry, Mapping) or entry.get("path") != rel
+                or not path.resolve().is_relative_to(candidates_root)
+                or not path.is_file() or inventory_entry(path, rel) != entry):
+            raise StudyError(f"screened candidate file {rel} changed after screen", path=path)
+    for row in load_jsonl_file(private / "inputs/frame-v0.jsonl"):
+        if row.get("stage") != "screened":
+            continue
+        aid = row["artifact_id"]
+        for name, entry in sorted(row.get("source_inventory", {}).items()):
+            rel = entry.get("path", "") if isinstance(entry, Mapping) else ""
+            path = private / rel
+            if (not rel or not path.resolve().is_relative_to(candidates_root)
+                    or not path.is_file() or inventory_entry(path, rel) != entry):
+                raise StudyError(f"screened source_inventory entry {rel or name} changed after screen",
+                                 path=path)
+        review_path = private / "candidates" / aid / "reviewer-message.txt"
+        if not review_path.is_file() or sha256_bytes(review_path.read_bytes()) != row.get("packet_sha256"):
+            raise StudyError(f"screened packet_sha256 for {aid} changed after screen", path=review_path)
     if matcher_sha256(load_json_file(private / "inputs/matcher-v0.json")) != manifest["matcher_sha256"]:
         raise StudyError("matcher differs from the frozen matcher", path=private / "inputs/matcher-v0.json")
     from scripts.eval.cross_review_study.screening import check_pinned_parser
@@ -1764,10 +1798,17 @@ class Runner:
         message = (directory / "reviewer-message.txt").read_text(encoding="utf-8")
         material = (directory / "material.txt").read_text(encoding="utf-8")
         integrity = []
-        if reviewer_message(material) != message:
+        frozen_material = self.enrollment["private_inventory"][f"candidates/{artifact}/material.txt"]
+        if sha256_text(material) != frozen_material["sha256"]:
             integrity.append("packet_mismatch")
+        else:
+            try:
+                if reviewer_message(material) != message:
+                    integrity.append("packet_mismatch")
+            except StudyError:
+                integrity.append("packet_mismatch")
         frozen = self.enrollment["private_inventory"][f"candidates/{artifact}/reviewer-message.txt"]
-        if sha256_text(message) != frozen["sha256"]:
+        if sha256_text(message) != frozen["sha256"] and "packet_mismatch" not in integrity:
             integrity.append("packet_mismatch")
         return message, integrity
 
@@ -1775,12 +1816,21 @@ class Runner:
         blinding = load_json_file(self.private / "blinding" / f"{artifact}.json")
         material = (self.private / "candidates" / artifact / "material.txt").read_text(encoding="utf-8")
         key_doc = load_json_file(self.private / "keys" / f"{artifact}.json")
+        card = mat.card_text(key_doc["card"])
         integrity = []
-        if sha256_text(mat.card_text(key_doc["card"])) != load_json_file(
+        frozen_material = self.enrollment["private_inventory"][f"candidates/{artifact}/material.txt"]
+        if sha256_text(material) != frozen_material["sha256"]:
+            integrity.append("packet_mismatch")
+        if sha256_text(card) != load_json_file(
                 self.enrollment_path.parent / "keys" / f"{artifact}.json")["card_sha256"]:
             integrity.append("integrity_failure")
-        return judge_message(material, mat.card_text(key_doc["card"]),
-                             blinding["blinded_findings"][family]), integrity
+        try:
+            rendered = judge_message(material, card, blinding["blinded_findings"][family])
+        except StudyError:
+            if not integrity:
+                raise
+            rendered = material
+        return rendered, integrity
 
     # -- waves -------------------------------------------------------------------
 

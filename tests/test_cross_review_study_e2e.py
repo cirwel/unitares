@@ -1069,6 +1069,43 @@ def test_replay_integrity_nondispatch(study, monkeypatch, code):
     assert any(c["status"] == code and not c["started"] for c in load_jsonl_file(study.out / "calls-v0.jsonl"))
 
 
+@pytest.mark.parametrize("filename", ["material.txt", "reviewer-message.txt", "dossier.txt", "candidate.json"])
+def test_verify_screen_refuses_mutated_candidate_files(study, filename):
+    assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
+                      "--config", str(study.config), "--private", str(study.private)) == 0
+    selection = load_json_file(study.private / "inputs/selection-v0.json")
+    aid = next(aid for fam in selection["lists"] for aid in selection["lists"][fam])
+    target = study.private / "candidates" / aid / filename
+    target.write_bytes(target.read_bytes() + b"\n")
+    with pytest.raises(StudyError, match="changed after screen"):
+        commands.verify_screen(study.private)
+
+
+def test_judge_message_detects_mutated_material_after_enrollment(study, monkeypatch):
+    study.prepare()
+    aid = load_json_file(study.out / "enrollment-v0.json")["artifacts"][0]
+    material_path = study.private / "candidates" / aid / "material.txt"
+    original_bytes = material_path.read_bytes()
+    original_judge = commands.Runner.judge_message
+
+    def mutate_before_judge(self, artifact, family):
+        if artifact == aid:
+            material_path.write_bytes(original_bytes + b"\nN99 | +mutated")
+        return original_judge(self, artifact, family)
+
+    monkeypatch.setattr(commands.Runner, "judge_message", mutate_before_judge)
+    assert study.run() == 0
+    terminals = CallStore(study.private / "score").terminals()
+    assert any(c["role"] == "judge" and c["status"] == "packet_mismatch" and not c["started"]
+               for c in terminals)
+    # Even if the transient mutation is reverted before report, the recorded breach invalidates the cohort.
+    material_path.write_bytes(original_bytes)
+    assert study.report() in (2, 3)
+    assert study.result()["invalid"]
+    assert any(c["role"] == "judge" and c["status"] == "packet_mismatch" and not c["started"]
+               for c in load_jsonl_file(study.out / "calls-v0.jsonl"))
+
+
 @pytest.mark.parametrize("cut", ["raw_auth", "terminal", "closure", "charge"])
 def test_resume_across_worker_and_closure_writes(study, cut):
     study.prepare()

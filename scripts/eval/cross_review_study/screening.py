@@ -968,11 +968,17 @@ def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: P
     check_id_collisions(id_derivations(
         [(r["intro_pr"], r["fix_pr"]) for r in ledger if r["intro_pr"] is not None],
         [(c["intro_pr"], c["fix_pr"]) for c in candidates]), path=inputs)
+    candidate_inventory: dict[str, Any] = {}
     for result in pending:
-        directory = private_subdir(private, "candidates", result.candidate["artifact_id"])
+        aid = result.candidate["artifact_id"]
+        directory = private_subdir(private, "candidates", aid)
         for name, data in result.files.items():
             (directory / name).write_bytes(data)
+            rel = f"candidates/{aid}/{name}"
+            candidate_inventory[rel] = inventory_entry(directory / name, rel)
         write_json_file(directory / "candidate.json", result.candidate)
+        rel = f"candidates/{aid}/candidate.json"
+        candidate_inventory[rel] = inventory_entry(directory / "candidate.json", rel)
     lists = selection_lists(candidates)
     positions = {aid: rank for fam in lists for rank, aid in enumerate(lists[fam], start=1)}
     for row in ledger:
@@ -992,6 +998,7 @@ def screen(*, repo: str, archive_dir: str, config: Mapping[str, Any], private: P
         "source_metadata": inventory_entry(inputs / "source-metadata-v0.jsonl",
                                            "inputs/source-metadata-v0.jsonl"),
         "selection": inventory_entry(inputs / "selection-v0.json", "inputs/selection-v0.json"),
+        "candidates": candidate_inventory,
         "detection_parser": parser,
         "counts": {"in_window": len(frame.in_window), "numbered": len(frame.numbered),
                    "source_units": len(frame.units), "fixes": len(fixes),
