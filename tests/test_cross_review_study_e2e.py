@@ -1162,3 +1162,54 @@ def test_attainable_review_stop_neighbors(study, monkeypatch, lost):
     assert study.run() == 0
     assert study.report() in (0, 2, 3)
     assert study.result()["invalid"] is (lost == 2)
+
+
+@pytest.mark.parametrize("denial_mode", ["stderr_mark", "denied_actions"])
+def test_agy_headless_tool_denial_passes_confinement_canary_only(study, monkeypatch, denial_mode):
+    study.private.mkdir(mode=0o700)
+    run = lanes.run_process
+
+    def agy_denied(lane, message, call_dir, call_id, **kwargs):
+        if call_id != commands.canary_id("google", "confinement"):
+            return run(lane, message, call_dir, call_id, **kwargs)
+        result_event = {"type": "result", "status": "success", "response": ""}
+        stderr = b""
+        if denial_mode == "denied_actions":
+            result_event["denied_actions"] = [{"tool": "run_command"}]
+        else:
+            stderr = (lanes.adapter("antigravity").DENIED_MARK + "\n").encode()
+        stdout = (json.dumps({"type": "init", "model": "gemini-4-neon-high"}) + "\n"
+                  + json.dumps(result_event) + "\n").encode()
+        return lanes.RawResult(
+            started=True, exit_code=0, stdout=stdout, stderr=stderr, silent_auth="ok",
+            argv=lanes.gemini_argv(lane.executable, message, lane.config["effort_flag"]),
+            env_names=["HOME", "PATH", "SSH_CONNECTION", "TMPDIR"],
+        )
+
+    monkeypatch.setattr(lanes, "run_process", agy_denied)
+    assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
+    record = load_json_file(study.private / "preflight/capability-google.json")
+    probe = record["canaries"]["confinement"]
+    assert probe["status"] == "empty_final" and probe["tool_denied"] is True and probe["passed"] is True
+    assert record["lane"] == "open" and "capture" in record["canaries"]
+    # Cached capability check keeps the denied confinement canary open.
+    commands.lanes_open(study.private, ["google"])
+
+    # On a scored call, the exact same headless denial still classifies as empty_final (not model_refusal).
+    lane = lanes.validate_lane("google", study.config_doc["lanes"]["google"])
+    raw = agy_denied(lane, "msg", study.tmp, commands.canary_id("google", "confinement"))
+    extracted = lanes.extract(lane, raw)
+    assert lanes.classify(lanes.observe(lane, raw, extracted, commands.validate_reviewer(extracted.final))) == (
+        "empty_final", "itt")
+
+
+def test_enrollment_publishes_confinement_and_auth_rules(study):
+    study.prepare()
+    enrollment = load_json_file(study.enrollment)
+    for fam in ("anthropic", "openai", "google"):
+        ce = enrollment["family_config"][fam]["confinement_evidence"]
+        assert ce["passed"] is True
+        assert ce["rules"] == study.config_doc["lanes"][fam]["canary_evidence"]["confinement"]
+        assert ce["auth_rule"] == study.config_doc["lanes"][fam]["canary_evidence"]["auth"]
+    assert enrollment["family_config"]["openai"]["confinement_evidence"]["rules"]["shell"]["source"] == "codex_probe"
+    assert enrollment["family_config"]["google"]["confinement_evidence"]["auth_rule"]["all"][0]["source"] == "silent_auth"

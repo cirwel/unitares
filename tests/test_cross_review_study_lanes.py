@@ -588,3 +588,58 @@ def test_surrogate_stream_writes_terminal_after_classification(env, monkeypatch,
     assert result.receipt["status"] == status
     assert env["store"].terminal("anthropic-call") == result.receipt
     assert result.receipt["usage"]["native"]["native"] == r"\ud800"
+
+
+def test_codex_study_overrides_and_extra_config(env):
+    env["configs"]["openai"]["extra_config"] = ["features.sleep_tool=false"]
+    outcome = call(env, "openai", call_id="codex-overrides")
+    assert outcome.receipt["status"] == "valid"
+    call_dir = env["store"].call_dir("codex-overrides")
+    probe = json.loads((call_dir / "codex-probe.json").read_text())
+    argv = json.loads((call_dir / "argv.json").read_text())
+    assert probe["verified"] is True and probe["mcp_verified"] is True
+    assert "ChatGPT" in (probe["auth_status"] or "")
+    for override in (*lanes.CODEX_STUDY_OVERRIDES, "features.sleep_tool=false"):
+        assert override in probe["overrides"]
+        assert override in argv
+    # Non-OpenAI or malformed extra_config is refused by validate_lane.
+    bad_claude = {**env["configs"]["anthropic"], "extra_config": ["a=b"]}
+    with pytest.raises(StudyError, match="extra_config"):
+        lanes.validate_lane("anthropic", bad_claude)
+    bad_codex = {**env["configs"]["openai"], "extra_config": ["no_equals"]}
+    with pytest.raises(StudyError, match="extra_config"):
+        lanes.validate_lane("openai", bad_codex)
+
+
+@pytest.mark.parametrize("item", [
+    {"type": "command_execution", "exit_code": 0},
+    {"type": "web_search", "status": "completed"},
+    {"type": "mcp_tool_call", "status": "completed"},
+    {"type": "file_change", "status": "completed"},
+    {"type": "collab_tool_call", "status": "completed"},
+])
+def test_tool_events_list_catches_all_codex_tool_types(env, item):
+    lane_obj = lanes.validate_lane("openai", env["configs"]["openai"])
+    stdout = (json.dumps({"type": "item.completed", "item": item}) + "\n").encode()
+    raw = lanes.RawResult(started=True, exit_code=0, stdout=stdout,
+                          last_message=b'{"recognized":"no","findings":[]}')
+    extracted = lanes.extract(lane_obj, raw)
+    assert (extracted.tool_attempts, extracted.tool_successes) == (1, 1)
+    obs = lanes.observe(lane_obj, raw, extracted, validate_reviewer(raw.last_message))
+    assert lanes.classify(obs) == ("tool_succeeded", "integrity_breach")
+
+    # A denied/failed attempt records the attempt without tripping tool_succeeded.
+    failed = {**item, **({"exit_code": 1} if "exit_code" in item else {"status": "failed"})}
+    raw_denied = lanes.RawResult(started=True, exit_code=0,
+                                 stdout=(json.dumps({"type": "item.completed", "item": failed}) + "\n").encode(),
+                                 last_message=b'{"recognized":"no","findings":[]}')
+    ext_denied = lanes.extract(lane_obj, raw_denied)
+    assert (ext_denied.tool_attempts, ext_denied.tool_successes) == (1, 0)
+    assert lanes.classify(lanes.observe(lane_obj, raw_denied, ext_denied, validate_reviewer(raw_denied.last_message))) == (
+        "valid", "observed")
+
+
+def test_agy_silent_auth_ok_is_captured_on_raw_result(env):
+    outcome = call(env, "google", call_id="agy-auth")
+    assert outcome.receipt["status"] == "valid"
+    assert outcome.raw.silent_auth == "ok"

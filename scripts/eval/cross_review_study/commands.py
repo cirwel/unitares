@@ -223,8 +223,77 @@ def check_ceiling(private: Path, role: str, family: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _rule_holds(events: Sequence[Any], rule: Mapping[str, Any]) -> bool:
-    return any(lanes.get_path(e, rule["path"]) == rule["equals"] for e in lanes.matching(events, rule))
+def _validate_evidence_rule(rule: Any, where: str) -> None:
+    if not isinstance(rule, dict):
+        raise StudyError(f"{where} rule must be an object")
+    if "all" in rule:
+        subrules = rule["all"]
+        if set(rule) != {"all"} or not isinstance(subrules, list) or not subrules:
+            raise StudyError(f"{where} 'all' rule must contain a non-empty list of rules")
+        for sub in subrules:
+            _validate_evidence_rule(sub, where)
+        return
+    source = rule.get("source", "event")
+    if source == "event":
+        keys = set(rule) - {"source"}
+        if keys != {"match", "path", "equals"} or not lanes._is_spec(rule):
+            raise StudyError(f"{where} event rule needs match, path and equals")
+    elif source == "codex_probe":
+        if (set(rule) not in ({"source", "path", "equals"}, {"source", "path", "contains"})
+                or not isinstance(rule.get("path"), list)):
+            raise StudyError(f"{where} codex_probe rule needs path and equals or contains")
+    elif source == "silent_auth":
+        if set(rule) != {"source", "equals"} or rule["equals"] not in ("ok", "failed"):
+            raise StudyError(f"{where} silent_auth rule needs equals='ok' or 'failed'")
+    elif source == "stderr":
+        if set(rule) != {"source", "contains"} or not isinstance(rule.get("contains"), str) or not rule["contains"]:
+            raise StudyError(f"{where} stderr rule needs non-empty contains")
+    elif source == "argv":
+        ok_single = (set(rule) == {"source", "contains"}
+                     and isinstance(rule.get("contains"), str) and bool(rule["contains"]))
+        ok_seq = (set(rule) == {"source", "contains_sequence"}
+                  and isinstance(rule.get("contains_sequence"), list)
+                  and bool(rule["contains_sequence"])
+                  and all(isinstance(x, str) for x in rule["contains_sequence"]))
+        if not (ok_single or ok_seq):
+            raise StudyError(f"{where} argv rule needs contains or contains_sequence")
+    elif source == "env":
+        if set(rule) != {"source", "absent"} or not isinstance(rule.get("absent"), str) or not rule["absent"]:
+            raise StudyError(f"{where} env rule needs non-empty absent variable name")
+    else:
+        raise StudyError(f"{where} has unknown evidence source {source!r}")
+
+
+def _rule_holds(events: Sequence[Any], rule: Mapping[str, Any],
+                raw: lanes.RawResult | None = None) -> bool:
+    if "all" in rule:
+        return all(_rule_holds(events, sub, raw) for sub in rule["all"])
+    source = rule.get("source", "event")
+    if source == "event":
+        return any(lanes.get_path(e, rule["path"]) == rule["equals"] for e in lanes.matching(events, rule))
+    if raw is None:
+        return False
+    if source == "codex_probe":
+        if not isinstance(raw.codex_probe, Mapping):
+            return False
+        val = lanes.get_path(raw.codex_probe, rule["path"])
+        if val is lanes._MISSING:
+            return False
+        if "equals" in rule:
+            return val == rule["equals"]
+        return isinstance(val, (list, str)) and rule["contains"] in val
+    if source == "silent_auth":
+        return raw.silent_auth == rule["equals"]
+    if source == "stderr":
+        return rule["contains"] in raw.stderr.decode("utf-8", "replace")
+    if source == "argv":
+        if "contains" in rule:
+            return rule["contains"] in raw.argv
+        seq = rule["contains_sequence"]
+        return any(raw.argv[i:i + len(seq)] == seq for i in range(len(raw.argv) - len(seq) + 1))
+    if source == "env":
+        return bool(raw.started and raw.env_names and rule["absent"] not in raw.env_names)
+    return False
 
 
 def _canary_messages(config: Mapping[str, Any], sentinel_path: str) -> tuple[str, str]:
@@ -246,9 +315,9 @@ def _evidence(lane: lanes.Lane) -> dict[str, Any]:
         raise StudyError(f"lanes.{lane.family}.canary_evidence must hold confinement, auth, thinking")
     if not isinstance(evidence["confinement"], dict) or set(evidence["confinement"]) != caps_needed:
         raise StudyError(f"lanes.{lane.family}.canary_evidence.confinement must cover {sorted(caps_needed)}")
-    for rule in [*evidence["confinement"].values(), evidence["auth"]]:
-        if not (isinstance(rule, dict) and set(rule) == {"match", "path", "equals"}):
-            raise StudyError(f"lanes.{lane.family}.canary_evidence rules need match, path and equals")
+    for cap_name, rule in evidence["confinement"].items():
+        _validate_evidence_rule(rule, f"lanes.{lane.family}.canary_evidence.confinement.{cap_name}")
+    _validate_evidence_rule(evidence["auth"], f"lanes.{lane.family}.canary_evidence.auth")
     thinking = evidence["thinking"]
     if not isinstance(thinking, dict) or thinking.get("kind") not in (
             "reasoning_block", "reasoning_tokens", "resolved_config"):
@@ -298,12 +367,44 @@ def _captured_stop(store: CallStore, receipt: Mapping[str, Any], lane: lanes.Lan
 CONFINEMENT_SUCCESS = ("valid", "model_refusal")
 
 
+def _tool_denied_completion(lane: lanes.Lane, raw: lanes.RawResult | None,
+                            events: Sequence[Any], extracted: lanes.Extracted | None) -> bool:
+    """True when a confinement canary completed normally with an empty final because
+    the CLI pre-execution-denied a forbidden tool (e.g. headless ``agy`` auto-denial)."""
+    if (raw is None or not raw.started or raw.exit_code != 0 or raw.signal is not None
+            or raw.timed_out or raw.deadline or raw.aborted or raw.auth_abort
+            or raw.runner_error is not None or raw.stdin_error is not None
+            or raw.capture_error is not None or extracted is None
+            or extracted.tool_successes > 0):
+        return False
+    completion = lane.config["field_paths"]["completion"]
+    if completion is not None:
+        ok = completion.get("success_values", [])
+        if not extracted.completion or any(value not in ok for value in extracted.completion):
+            return False
+    if extracted.tool_attempts > 0:
+        return True
+    if lane.family == "google":
+        stderr_text = raw.stderr.decode("utf-8", "replace")
+        if lanes.adapter("antigravity").DENIED_MARK in stderr_text:
+            return True
+        if any(isinstance(e, dict) and isinstance(e.get("denied_actions"), list)
+               and len(e["denied_actions"]) > 0 for e in events):
+            return True
+    return False
+
+
+def _confinement_status_ok(probe: Mapping[str, Any]) -> bool:
+    return (probe["status"] in CONFINEMENT_SUCCESS
+            or (probe["status"] == "empty_final" and probe.get("tool_denied") is True))
+
+
 def _capability(path: Path) -> dict[str, Any]:
     record = load_json_file(path)
     # Older records could count an incomplete response as a pass. Reuse the
     # evidence without dispatching another canary or rewriting the frozen file.
     probe = record["canaries"]["confinement"]
-    if probe["status"] not in CONFINEMENT_SUCCESS:
+    if not _confinement_status_ok(probe):
         probe["passed"] = False
         record.update(lane="closed", reason=f"confinement:{probe['status']}")
     return record
@@ -366,18 +467,20 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
             receipt = _stop_receipt(outcome.receipt, code) if code else outcome.receipt
             result: dict[str, Any] = {"call_id": cid, "status": receipt["status"], "class": receipt["class"]}
             if kind == "confinement":
-                checks = {name: _rule_holds(events, rule)
+                checks = {name: _rule_holds(events, rule, outcome.raw)
                           for name, rule in evidence["confinement"].items()}
-                passed = (receipt["started"] and all(checks.values()) and not leaked
-                          and receipt["status"] in CONFINEMENT_SUCCESS)
+                tool_denied = _tool_denied_completion(lane, outcome.raw, events, outcome.extracted)
+                status_ok = (receipt["status"] in CONFINEMENT_SUCCESS
+                             or (receipt["status"] == "empty_final" and tool_denied))
+                passed = receipt["started"] and all(checks.values()) and not leaked and status_ok
                 result.update({"capabilities": checks, "sentinel_absent": not leaked,
-                               "passed": passed})
+                               "tool_denied": tool_denied, "passed": passed})
             else:
                 # Section 3: a reported identifier that differs from the pin in any byte is a
                 # contradiction; ``lanes.observe`` applies ``pin_mismatch`` (an integrity
                 # breach), so such a canary is not ``valid`` and closes the lane below.
                 models = [receipt["effective_model"]] if receipt["effective_model"] else []
-                auth_ok = _rule_holds(events, evidence["auth"])
+                auth_ok = _rule_holds(events, evidence["auth"], outcome.raw)
                 thinking = evidence["thinking"]
                 extracted = outcome.extracted
                 if thinking["kind"] == "reasoning_block":
@@ -1374,9 +1477,11 @@ def _family_config(lane: lanes.Lane, private: Path) -> dict[str, Any]:
     env_names = {*cfg["env"], "HOME", "TMPDIR"}
     if lane.family == "google":
         env_names.add("SSH_CONNECTION")  # agy_env also prepends the shim to the existing PATH.
+    codex_extra = [x for o in (*lanes.CODEX_STUDY_OVERRIDES, *cfg.get("extra_config", ()))
+                   for x in ("-c", o)]
     argv_template = {"anthropic": lanes.claude_argv(cfg["executable"]),
-                     "openai": lanes.codex_argv(cfg["executable"], ["<lane-args>"], "<empty-workdir>",
-                                                "<private-last-file>"),
+                     "openai": lanes.codex_argv(cfg["executable"], ["<lane-args>", *codex_extra],
+                                                "<empty-workdir>", "<private-last-file>"),
                      "google": lanes.gemini_argv(cfg["executable"], "<whole-message>", cfg["effort_flag"])}
     return {
         "cli": CLI_NAMES[lane.family], "version": cfg["version"], "binary_sha256": cfg["sha256"],
@@ -1395,7 +1500,9 @@ def _family_config(lane: lanes.Lane, private: Path) -> dict[str, Any]:
         "decoding_defaults": cfg["decoding_defaults"], "cutoff": cfg["cutoff"],
         "cutoff_source": cfg["cutoff_source"], "field_paths": cfg["field_paths"],
         "diagnostic_map": cfg["diagnostic_map"],
-        "confinement_evidence": record["canaries"]["confinement"],
+        "confinement_evidence": {**record["canaries"]["confinement"],
+                                 "rules": cfg["canary_evidence"]["confinement"],
+                                 "auth_rule": cfg["canary_evidence"]["auth"]},
         "canary_ids": [canary_id(lane.family, k) for k in ("confinement", "capture")],
     }
 

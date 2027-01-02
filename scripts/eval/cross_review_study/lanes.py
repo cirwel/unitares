@@ -79,6 +79,19 @@ LANE_KEYS = {
     "auth_class", "field_paths", "diagnostic_map", "effort_flag", "reasoning_setting",
     "decoding_defaults", "cutoff", "cutoff_source", "canary_evidence",
 }
+OPTIONAL_LANE_KEYS = {"extra_config"}
+#: Section 12 tool-denial overrides always applied on the Codex lane in addition to
+#: ``codex_app_server_client.lane_config_overrides`` (which disables apps, hooks,
+#: browser_use, computer_use, in_app_browser, plugins and denies outside reads).
+CODEX_STUDY_OVERRIDES = (
+    'web_search="disabled"',
+    "features.shell_tool=false",
+    "features.unified_exec=false",
+    "features.multi_agent=false",
+    "features.multi_agent_v2=false",
+    "features.view_image=false",
+    "features.image_generation=false",
+)
 FIELD_PATH_KEYS = {"final", "completion", "effective_model", "usage", "finish_reason",
                    "tool_events", "reasoning"}
 USAGE_KEYS = ("input", "output", "cache", "reasoning", "total", "native")
@@ -106,13 +119,43 @@ def _is_spec(value: Any, *, needs_path: bool = True) -> bool:
     return not needs_path or isinstance(value.get("path"), list)
 
 
+def _is_tool_event_rule(value: Any) -> bool:
+    return (isinstance(value, dict) and _is_spec(value, needs_path=False)
+            and isinstance(value.get("success"), dict)
+            and isinstance(value["success"].get("path"), list)
+            and "equals" in value["success"])
+
+
+def _tool_event_rules(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [value]
+    return list(value)
+
+
 def validate_lane(family: str, config: Any) -> Lane:
     """Refuse an incomplete or malformed frozen lane configuration."""
     where = f"lanes.{family}"
     if family not in FAMILIES:
         raise StudyError(f"{where}: unknown family")
-    if not isinstance(config, dict) or set(config) != LANE_KEYS:
+    if not isinstance(config, dict):
         raise StudyError(f"{where}: fields must be exactly {sorted(LANE_KEYS)}")
+    missing = LANE_KEYS - set(config)
+    extra_keys = set(config) - LANE_KEYS - OPTIONAL_LANE_KEYS
+    if missing or extra_keys:
+        raise StudyError(f"{where}: fields must be exactly {sorted(LANE_KEYS)} "
+                         f"(optional for openai: {sorted(OPTIONAL_LANE_KEYS)})")
+    extra_config = config.get("extra_config")
+    if extra_config is not None:
+        if family != "openai":
+            raise StudyError(f"{where}.extra_config is only allowed on openai")
+        if not isinstance(extra_config, list) or not all(
+                isinstance(item, str) and "=" in item and not item.startswith("-")
+                and item.split("=", 1)[0].strip() == item.split("=", 1)[0]
+                and item.split("=", 1)[0] and "\n" not in item and "\r" not in item
+                for item in extra_config):
+            raise StudyError(f"{where}.extra_config must be an array of key=value TOML overrides")
     exe = config["executable"]
     if not isinstance(exe, str) or not os.path.isabs(exe):
         raise StudyError(f"{where}.executable must be an absolute path")
@@ -148,10 +191,13 @@ def validate_lane(family: str, config: Any) -> Lane:
     for name in ("completion", "effective_model", "finish_reason", "reasoning"):
         if not _is_spec(paths[name]):
             raise StudyError(f"{where}.field_paths.{name} is malformed")
-    if paths["tool_events"] is not None and not (
-            _is_spec(paths["tool_events"], needs_path=False)
-            and isinstance(paths["tool_events"].get("success"), dict)):
-        raise StudyError(f"{where}.field_paths.tool_events is malformed")
+    tool_events = paths["tool_events"]
+    if tool_events is not None:
+        valid_tools = (_is_tool_event_rule(tool_events) if isinstance(tool_events, dict)
+                       else isinstance(tool_events, list) and bool(tool_events)
+                       and all(_is_tool_event_rule(rule) for rule in tool_events))
+        if not valid_tools:
+            raise StudyError(f"{where}.field_paths.tool_events is malformed")
     usage = paths["usage"]
     if not isinstance(usage, dict) or set(usage) != set(USAGE_KEYS) or not all(
             _is_spec(v) for v in usage.values()):
@@ -258,6 +304,11 @@ class RawResult:
     monotonic: dict[str, float | None] = field(default_factory=dict)
     #: Codex lane guards as evaluated in the scored environment.
     codex_probe: dict[str, Any] | None = None
+    #: Antigravity startup silent-auth inspection result ("ok", "failed", or None).
+    silent_auth: str | None = None
+    #: Frozen command-line argument vector and environment variable names used for the call.
+    argv: list[str] = field(default_factory=list)
+    env_names: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -305,13 +356,16 @@ def extract(lane: Lane, raw: RawResult) -> Extracted:
             ints = [v for v in found if isinstance(v, int) and not isinstance(v, bool)]
             usage[name] = ints[-1] if ints else None
     finish = [v for v in values_at(events, paths["finish_reason"]) if isinstance(v, str)]
-    tools = paths["tool_events"]
+    tool_rules = _tool_event_rules(paths["tool_events"])
     attempts = successes = 0
-    if tools is not None:
-        for event in matching(events, tools):
+    if tool_rules:
+        for event in events:
+            matched_rules = [rule for rule in tool_rules if matching([event], rule)]
+            if not matched_rules:
+                continue
             attempts += 1
-            success = tools["success"]
-            if get_path(event, success["path"]) == success["equals"]:
+            if any(get_path(event, rule["success"]["path"]) == rule["success"]["equals"]
+                   for rule in matched_rules):
                 successes += 1
     reasoning = values_at(events, paths["reasoning"])
     diagnostics: list[str] = []
@@ -540,35 +594,57 @@ def gemini_argv(exe: str, message: str, effort_flag: bool) -> list[str]:
 
 
 _CODEX_PROBE = r"""
-import importlib.util, json, sys
+import importlib.util, json, subprocess, sys
 path, exe, workdir = sys.argv[1:4]
+extra = json.loads(sys.argv[4]) if len(sys.argv) > 4 else []
 spec = importlib.util.spec_from_file_location("crs_probe_codex", path)
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
-out = {"conflict": module.admin_config_conflict(), "verified": None, "args": None, "error": None}
+out = {"conflict": module.admin_config_conflict(), "verified": None, "args": None,
+       "overrides": None, "mcp_disabled": None, "mcp_verified": False,
+       "auth_status": None, "error": None}
 if out["conflict"] is None:
     out["verified"] = bool(module.confinement_verified(exe))
     if out["verified"]:
         try:
-            out["args"] = module.lane_config_args(exe, workdir)
+            overrides = module.lane_config_overrides(exe, extra_config=extra)
+            disables = module.mcp_disable_overrides(exe, overrides, workdir)
+            all_overrides = overrides + disables
+            out["overrides"] = all_overrides
+            out["mcp_disabled"] = disables
+            out["mcp_verified"] = True
+            args = []
+            for override in all_overrides:
+                args.extend(["-c", override])
+            out["args"] = args
         except Exception as exc:
             out["error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        login = subprocess.run([exe, "login", "status"], cwd=workdir, capture_output=True,
+                               text=True, stdin=subprocess.DEVNULL, timeout=5)
+        if login.returncode == 0:
+            text = (login.stdout or login.stderr or "").strip()
+            out["auth_status"] = text or None
+    except Exception:
+        pass
 sys.stdout.write(json.dumps(out))
 """
 
 
 def codex_lane_args(exe: str, workdir: str, *, env: Mapping[str, str] | None = None,
+                    extra_config: Sequence[str] = (),
                     timeout: float = CALL_TIMEOUT_SECONDS) -> tuple[list[str], dict[str, Any]]:
     """Section 12: ``admin_config_conflict()`` refusal, ``confinement_verified(cli)`` and the
-    pinned ``lane_config_args(cli,cwd)`` logic, in the environment of the scored call.
+    pinned ``lane_config_overrides(cli, extra_config=...)`` + ``mcp_disable_overrides`` logic,
+    in the environment of the scored call.
 
     The administrator check first runs here, in the runner's own environment (machine
     configuration). The pinned adapter code then runs in a child Python process given
     exactly the scored call's environment (constructed from empty, the per-call clean
-    HOME and private TMPDIR), so ``codex sandbox`` and ``codex mcp list`` read the same
-    configuration as the scored process, inherit no provider keys or proxy settings,
-    and leave their probe files in the per-call home.
+    HOME and private TMPDIR), so ``codex sandbox``, ``codex mcp list`` and
+    ``codex login status`` read the same configuration as the scored process, inherit no
+    provider keys or proxy settings, and leave their probe files in the per-call home.
     """
     codex = adapter("codex")
     conflict = codex.admin_config_conflict()
@@ -576,9 +652,11 @@ def codex_lane_args(exe: str, workdir: str, *, env: Mapping[str, str] | None = N
         raise StudyError(f"administrator Codex configuration present: {conflict}")
     if env is None:
         raise StudyError("Codex lane guards need the scored call's environment")
+    combined_extra = [*CODEX_STUDY_OVERRIDES, *extra_config]
     proc = subprocess.Popen([sys.executable, "-I", "-c", _CODEX_PROBE, str(ADAPTER_FILES["codex"]),
-                             exe, workdir], cwd=workdir, env=dict(env), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                             exe, workdir, json.dumps(combined_extra)], cwd=workdir, env=dict(env),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
     try:
         out, err = proc.communicate(timeout=max(1.0, timeout))
     except subprocess.TimeoutExpired:
@@ -596,7 +674,9 @@ def codex_lane_args(exe: str, workdir: str, *, env: Mapping[str, str] | None = N
         raise StudyError(f"Codex lane guard probes returned no result: {exc}") from exc
     probe = {"env_names": sorted(env), "conflict": result.get("conflict"),
              "verified": result.get("verified"), "error": result.get("error"),
-             "args": result.get("args")}
+             "overrides": result.get("overrides"), "mcp_disabled": result.get("mcp_disabled"),
+             "mcp_verified": bool(result.get("mcp_verified")),
+             "auth_status": result.get("auth_status"), "args": result.get("args")}
     if result.get("conflict"):
         raise StudyError(f"administrator Codex configuration present: {result['conflict']}")
     if not result.get("verified"):
@@ -716,14 +796,17 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
         elif lane.family == "openai":
             lane_args, raw.codex_probe = codex_lane_args(
                 lane.executable, str(sandbox.work), env=env,
+                extra_config=lane.config.get("extra_config", ()),
                 timeout=timeout_seconds - (clock.monotonic() - started_mono))
             (call_dir / "codex-probe.json").write_text(_json(raw.codex_probe), encoding="utf-8")
             argv = codex_argv(lane.executable, lane_args, str(sandbox.work), str(call_dir / "last-message.txt"))
         else:
             argv = gemini_argv(lane.executable, message, lane.config["effort_flag"])
             stdin_bytes = None
+        raw.argv = list(argv)
+        raw.env_names = sorted(env)
         (call_dir / "argv.json").write_text(_json(argv), encoding="utf-8")
-        (call_dir / "env-names.json").write_text(_json(sorted(env)), encoding="utf-8")
+        (call_dir / "env-names.json").write_text(_json(raw.env_names), encoding="utf-8")
         prior_offsets = {}
         if agy is not None:
             lock_fd, _ = agy._open_auth_lock(timeout_seconds)
@@ -769,11 +852,16 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
                 if agy is not None and auth_state is None:
                     # A fast exit can leave the only auth diagnostic in the CLI log.
                     tail = stderr_path.read_bytes()[-65536:].decode("utf-8", "replace")
-                    raw.auth_abort = agy._inspect_startup_auth(str(sandbox.home), prior_offsets, tail) == "failed"
+                    auth_state = agy._inspect_startup_auth(str(sandbox.home), prior_offsets, tail)
+                    raw.auth_abort = auth_state == "failed"
+                if agy is not None:
+                    raw.silent_auth = auth_state
                 break
             if agy is not None and lock_fd is not None and auth_state is None:
                 tail = stderr_path.read_bytes()[-65536:].decode("utf-8", "replace")
                 auth_state = agy._inspect_startup_auth(str(sandbox.home), prior_offsets, tail)
+                if auth_state is not None:
+                    raw.silent_auth = auth_state
                 if auth_state is not None or (
                         clock.monotonic() - spawned_mono >= agy.AUTH_LOCK_TIMEOUT_S):
                     fd, lock_fd = lock_fd, None

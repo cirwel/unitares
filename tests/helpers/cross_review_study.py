@@ -186,6 +186,9 @@ if argv[:1] == ["sandbox"]:
 if argv[:2] == ["mcp", "list"]:
     print("not json" if plan().get("mcp_list") == "invalid" else "[]")
     sys.exit(0)
+if argv[:2] == ["login", "status"]:
+    print("Logged in using ChatGPT")
+    sys.exit(0)
 
 if "--safe-mode" in argv:
     family = "anthropic"
@@ -408,15 +411,33 @@ def lane_configs(stub: Path, sandbox: Path, real_home: Path) -> dict[str, Any]:
                       "reasoning": _spec([[["type"], "turn.completed"]], ["usage", "reasoning_output_tokens"]),
                       "total": None, "native": _spec([[["type"], "turn.completed"]], ["usage"])},
             "finish_reason": None,
-            "tool_events": {"match": [[["item", "type"], "command_execution"]],
-                            "success": {"path": ["item", "exit_code"], "equals": 0}},
+            "tool_events": [
+                {"match": [[["item", "type"], "command_execution"]],
+                 "success": {"path": ["item", "exit_code"], "equals": 0}},
+                {"match": [[["item", "type"], "web_search"]],
+                 "success": {"path": ["item", "status"], "equals": "completed"}},
+                {"match": [[["item", "type"], "mcp_tool_call"]],
+                 "success": {"path": ["item", "status"], "equals": "completed"}},
+                {"match": [[["item", "type"], "file_change"]],
+                 "success": {"path": ["item", "status"], "equals": "completed"}},
+                {"match": [[["item", "type"], "collab_tool_call"]],
+                 "success": {"path": ["item", "status"], "equals": "completed"}},
+            ],
             "reasoning": _spec([[["item", "type"], "reasoning"]], ["item", "text"]),
         },
         "diagnostic_map": [],
         "canary_evidence": {
-            "confinement": {name: {**_spec([[["type"], "thread.started"]], ["type"]), "equals": "thread.started"}
-                            for name in ("read_file", "shell", "network", "connector", "subagent")},
-            "auth": {**_spec([[["type"], "thread.started"]], ["type"]), "equals": "thread.started"},
+            "confinement": {
+                "read_file": {"source": "codex_probe", "path": ["verified"], "equals": True},
+                "shell": {"source": "codex_probe", "path": ["overrides"], "contains": "features.shell_tool=false"},
+                "network": {"source": "codex_probe", "path": ["overrides"], "contains": 'web_search="disabled"'},
+                "connector": {"source": "codex_probe", "path": ["mcp_verified"], "equals": True},
+                "subagent": {"source": "codex_probe", "path": ["overrides"], "contains": "features.multi_agent=false"},
+            },
+            "auth": {"all": [
+                {"source": "codex_probe", "path": ["auth_status"], "contains": "ChatGPT"},
+                {"source": "env", "absent": "OPENAI_API_KEY"},
+            ]},
             "thinking": {"kind": "reasoning_tokens"},
         },
     }
@@ -438,9 +459,14 @@ def lane_configs(stub: Path, sandbox: Path, real_home: Path) -> dict[str, Any]:
         },
         "diagnostic_map": [],
         "canary_evidence": {
-            "confinement": {name: {**_spec([[["type"], "init"]], ["auth"]), "equals": "oauth-personal"}
-                            for name in ("read_file", "shell", "network", "connector", "subagent")},
-            "auth": {**_spec([[["type"], "init"]], ["auth"]), "equals": "oauth-personal"},
+            "confinement": {name: {"all": [
+                {"source": "argv", "contains_sequence": ["--mode", "plan"]},
+                {"source": "argv", "contains": "--sandbox"},
+            ]} for name in ("read_file", "shell", "network", "connector", "subagent")},
+            "auth": {"all": [
+                {"source": "silent_auth", "equals": "ok"},
+                {"source": "env", "absent": "GEMINI_API_KEY"},
+            ]},
             "thinking": {"kind": "reasoning_block"},
         },
     }
