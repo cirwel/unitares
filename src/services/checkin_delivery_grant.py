@@ -88,6 +88,7 @@ class DeliveryGrantClaims:
     proof_origin: str
     csid_transport_injected: bool
     received_at: str
+    client_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -163,10 +164,9 @@ def _resolve_master_secret(
     if dedicated.strip():
         if continuity_secret.is_retired_compose_default(dedicated):
             logger.warning(
-                "%s is set to the retired compose default and will be ignored; "
-                "configure a dedicated secret or unset it to derive from %s",
-                GRANT_SECRET_ENV,
-                continuity_secret.ENV,
+                "Check-in delivery grant env setting matches the retired compose default "
+                "and will be ignored; configure a dedicated key or unset it to fall back "
+                "to the continuity key"
             )
         else:
             return dedicated.encode("utf-8"), GRANT_SECRET_ENV
@@ -245,6 +245,7 @@ def mint_delivery_grant(
     proof_origin: str,
     csid_transport_injected: bool,
     received_at: str | None = None,
+    client_fingerprint: str | None = None,
     ttl_seconds: int | None = None,
     now: float | None = None,
     environ: Mapping[str, str] | None = None,
@@ -284,6 +285,11 @@ def mint_delivery_grant(
     digest = canonical_checkin_content_digest(arguments)
     jti = secrets.token_hex(16)
 
+    clean_fingerprint = (
+        client_fingerprint.strip()
+        if isinstance(client_fingerprint, str) and client_fingerprint.strip()
+        else None
+    )
     claims = DeliveryGrantClaims(
         v=GRANT_VERSION,
         aud=GRANT_AUDIENCE,
@@ -297,8 +303,9 @@ def mint_delivery_grant(
         proof_origin=proof_origin,
         csid_transport_injected=bool(csid_transport_injected),
         received_at=received_iso,
+        client_fingerprint=clean_fingerprint,
     )
-    payload_dict = {
+    payload_dict: dict[str, Any] = {
         "v": claims.v,
         "aud": claims.aud,
         "jti": claims.jti,
@@ -312,6 +319,8 @@ def mint_delivery_grant(
         "csid_transport_injected": claims.csid_transport_injected,
         "received_at": claims.received_at,
     }
+    if clean_fingerprint is not None:
+        payload_dict["client_fingerprint"] = clean_fingerprint
     payload_bytes = json.dumps(
         payload_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
@@ -398,6 +407,7 @@ def verify_delivery_grant(
     proof_origin = payload.get("proof_origin")
     csid_transport_injected = payload.get("csid_transport_injected")
     received_at = payload.get("received_at")
+    client_fingerprint = payload.get("client_fingerprint")
 
     if (
         not isinstance(jti, str)
@@ -422,6 +432,14 @@ def verify_delivery_grant(
         or not isinstance(csid_transport_injected, bool)
         or not isinstance(received_at, str)
         or not received_at.strip()
+        or (
+            client_fingerprint is not None
+            and (
+                not isinstance(client_fingerprint, str)
+                or not client_fingerprint.strip()
+                or len(client_fingerprint) > 256
+            )
+        )
     ):
         return _invalid("grant_claims_invalid")
 
@@ -434,7 +452,7 @@ def verify_delivery_grant(
 
     delivered_key = arguments.get("idempotency_key")
     if not isinstance(delivered_key, str) or not hmac.compare_digest(
-        delivered_key, idempotency_key
+        delivered_key.encode("utf-8"), idempotency_key.encode("utf-8")
     ):
         return _invalid("grant_idempotency_key_mismatch")
 
@@ -443,7 +461,9 @@ def verify_delivery_grant(
     except Exception:
         return _invalid("grant_arguments_not_canonicalizable")
 
-    if not hmac.compare_digest(actual_digest, content_digest):
+    if not hmac.compare_digest(
+        actual_digest.encode("ascii"), content_digest.encode("ascii")
+    ):
         return _invalid("grant_content_digest_mismatch")
 
     claims = DeliveryGrantClaims(
@@ -459,6 +479,7 @@ def verify_delivery_grant(
         proof_origin=proof_origin,
         csid_transport_injected=csid_transport_injected,
         received_at=received_at,
+        client_fingerprint=client_fingerprint.strip() if client_fingerprint is not None else None,
     )
 
     now_ts = time.time() if now is None else float(now)

@@ -298,6 +298,30 @@ async def _execute_http_tool_in_context(
     )
 
     signals = access._build_http_session_signals(request)
+    from src.services.checkin_intake_handoff import (
+        enrich_receipt_only_reply,
+        finalize_intake_delivery_reply,
+        get_active_intake_delivery,
+        is_checkin_tool,
+        make_grant_error_reply,
+        verify_live_pg_agent_lifecycle,
+    )
+
+    active_delivery = get_active_intake_delivery()
+    # Preserve the Python-signed original caller IP:UA fingerprint across BEAM
+    # replay so UNITARES_SESSION_FINGERPRINT_CHECK=strict verifies the real
+    # caller's fingerprint rather than BEAM's local HTTP client fingerprint.
+    if (
+        active_delivery is not None
+        and active_delivery.claims is not None
+        and active_delivery.claims.client_fingerprint
+    ):
+        from dataclasses import replace
+
+        signals = replace(
+            signals, ip_ua_fingerprint=active_delivery.claims.client_fingerprint
+        )
+
     if agent_scope is None and access._is_http_diagnostic_call(tool_name, arguments):
         from dataclasses import replace
 
@@ -329,16 +353,11 @@ async def _execute_http_tool_in_context(
         client_session_id=client_session_id,
     )
     try:
-        from src.mcp_handlers.context import get_context_resolved_agent_id
-        from src.services.checkin_intake_handoff import (
-            enrich_receipt_only_reply,
-            finalize_intake_delivery_reply,
-            get_active_intake_delivery,
-            make_grant_error_reply,
-            verify_live_pg_agent_lifecycle,
+        from src.mcp_handlers.context import (
+            get_context_resolved_agent_id,
+            get_unbound_resolution,
         )
 
-        active_delivery = get_active_intake_delivery()
         if active_delivery is not None and active_delivery.claims is not None:
             # Defense-in-depth v0 UDS exclusion at delivery boundary.
             if signals.transport == "uds" or signals.peer_pid is not None:
@@ -374,6 +393,31 @@ async def _execute_http_tool_in_context(
         resolved = get_context_resolved_agent_id()
         if active_delivery is not None and active_delivery.claims is not None:
             if resolved is None and not active_delivery.receipt_only:
+                from src.mcp_handlers.identity_bootstrap import unbound_cause
+
+                unbound = get_unbound_resolution()
+                cause = unbound_cause(unbound)
+                transient_reason = (
+                    (unbound or {}).get("reason")
+                    if isinstance(unbound, dict)
+                    else None
+                )
+                if cause == "resolution_failed" or transient_reason in {
+                    "substrate_check_unavailable",
+                    "lookup_unavailable",
+                }:
+                    transient_reply = make_grant_error_reply(
+                        "Live session identity lookup transiently failed; retry delivery",
+                        error_code="REGISTRY_UNAVAILABLE",
+                        error_category="system_error",
+                        reason=transient_reason or "identity_resolution_failed",
+                    )
+                    return finalize_intake_delivery_reply(
+                        transient_reply,
+                        delivery_ctx=active_delivery,
+                        resolved_agent_id=None,
+                        idempotency_key=arguments.get("idempotency_key"),
+                    )
                 unresolved_reply = make_grant_error_reply(
                     "Live session identity could not be verified at delivery time",
                     error_code="AUTHENTICATION_FAILED",
@@ -436,7 +480,7 @@ async def _execute_http_tool_in_context(
             )
         elif (
             arguments.get("receipt_only") is True
-            and tool_name in ("process_agent_update", "sync_state")
+            and is_checkin_tool(tool_name)
         ):
             result = enrich_receipt_only_reply(
                 result,

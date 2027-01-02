@@ -354,5 +354,42 @@ def test_verify_rejects_oversized_ttl_and_retired_compose_secret(caplog, monkeyp
             )
             is None
         )
-    assert GRANT_SECRET_ENV in caplog.text
+    assert "retired compose default" in caplog.text
     assert "retired-default" not in caplog.text
+
+
+def test_unicode_idempotency_key_and_client_fingerprint_roundtrip():
+    env = _env()
+    args = {
+        "response_text": "Unicode key check-in",
+        "complexity": 0.4,
+        "idempotency_key": "café-键-🔑",
+    }
+    token, minted = mint_delivery_grant(
+        agent_uuid="uuid-unicode-1",
+        queue_key="uuid-unicode-1",
+        idempotency_key="café-键-🔑",
+        arguments=args,
+        proof_origin="session_cache",
+        csid_transport_injected=False,
+        client_fingerprint="10.0.0.5:abcdef",
+        now=1_800_000_000.0,
+        environ=env,
+    )
+    assert minted.client_fingerprint == "10.0.0.5:abcdef"
+
+    verified = verify_delivery_grant(
+        token, arguments=args, now=1_800_000_010.0, environ=env
+    )
+    assert verified.ok is True
+    assert verified.claims == minted
+
+    mismatch = verify_delivery_grant(
+        token,
+        arguments={**args, "idempotency_key": "café-other"},
+        now=1_800_000_010.0,
+        environ=env,
+    )
+    assert not mismatch.ok
+    assert mismatch.error_code == "INVALID_DELIVERY_GRANT"
+    assert mismatch.reason == "grant_idempotency_key_mismatch"

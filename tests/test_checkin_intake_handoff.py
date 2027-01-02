@@ -1135,3 +1135,120 @@ def test_rest_http_call_tool_rejects_untrusted_delivery_grant_and_validates_auth
     assert exp_res["error_code"] == "DELIVERY_GRANT_EXPIRED"
     assert exp_res["error_category"] == "authorization_error"
 
+    # 6. Signed client_fingerprint in grant is restored on SessionSignals before
+    #    _resolve_http_bound_agent (supports UNITARES_SESSION_FINGERPRINT_CHECK=strict).
+    seen_fingerprints: list[str | None] = []
+
+    async def _capturing_resolve(tool_name, arguments, signals):
+        seen_fingerprints.append(signals.ip_ua_fingerprint)
+        update_context_agent_id("uuid-real-1")
+
+    monkeypatch.setattr(access, "_resolve_http_bound_agent", _capturing_resolve)
+    fp_grant, _ = mint_delivery_grant(
+        agent_uuid="uuid-real-1",
+        queue_key="uuid-real-1",
+        idempotency_key="k-rest-1",
+        arguments=args,
+        proof_origin="session_cache",
+        csid_transport_injected=False,
+        client_fingerprint="192.168.1.42:9a8b7c",
+    )
+    r_fp = client.post(
+        "/v1/tools/call",
+        headers={
+            INTERNAL_INTAKE_HEADER: "1",
+            INTERNAL_INTAKE_BEARER_HEADER: "beam-internal-secret",
+        },
+        json={"name": "process_agent_update", "arguments": {**args, "delivery_grant": fp_grant}},
+    )
+    assert r_fp.status_code == 200
+    assert seen_fingerprints == ["192.168.1.42:9a8b7c"]
+
+    # 7. Transient pg_lookup_exception when resolving identity during delivery returns
+    #    retryable REGISTRY_UNAVAILABLE instead of terminal AUTHENTICATION_FAILED.
+    from src.mcp_handlers.context import set_unbound_resolution
+
+    async def _transient_unbound_resolve(tool_name, arguments, signals):
+        set_unbound_resolution(
+            {
+                "error": "session_resolve_miss",
+                "reason": "pg_lookup_exception",
+                "caller_sent_session_id": True,
+            }
+        )
+
+    monkeypatch.setattr(access, "_resolve_http_bound_agent", _transient_unbound_resolve)
+    r_transient = client.post(
+        "/v1/tools/call",
+        headers={
+            INTERNAL_INTAKE_HEADER: "1",
+            INTERNAL_INTAKE_BEARER_HEADER: "beam-internal-secret",
+        },
+        json={"name": "process_agent_update", "arguments": {**args, "delivery_grant": fp_grant}},
+    )
+    assert r_transient.status_code == 200
+    transient_res = r_transient.json()["result"]
+    assert transient_res["error_code"] == "REGISTRY_UNAVAILABLE"
+    assert is_terminal_delivery_reply(transient_res) is False
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_key_conflicting_content_never_cross_resolves_and_409_wins(
+    monkeypatch,
+):
+    """Regression for Codex P1: waiters key on (agent_uuid, idempotency_key, content_digest)
+    and HTTP 409 key_conflict takes precedence over any waiter state."""
+    env = _base_env(deadline_ms=2000)
+
+    async def _hit(_csid: str):
+        return "uuid-conflict-1"
+
+    monkeypatch.setattr(handoff, "_lookup_session_cache_without_pg", _hit)
+    loop = asyncio.get_running_loop()
+
+    first_args = {
+        "response_text": "content A",
+        "complexity": 0.3,
+        "client_session_id": "agent-c1",
+        "idempotency_key": "shared-k",
+    }
+    first_grant, first_claims = mint_delivery_grant(
+        agent_uuid="uuid-conflict-1",
+        queue_key="uuid-conflict-1",
+        idempotency_key="shared-k",
+        arguments=first_args,
+        proof_origin="session_cache",
+        csid_transport_injected=False,
+        environ=env,
+    )
+
+    def _submit_conflict(**kwargs):
+        # While conflicting content B is submitting, content A finishes delivery!
+        delivery_ctx = IntakeDeliveryContext(claims=first_claims, receipt_only=False)
+        loop.call_soon_threadsafe(
+            lambda: finalize_intake_delivery_reply(
+                _ok_reply("cp-content-A"),
+                delivery_ctx=delivery_ctx,
+                resolved_agent_id="uuid-conflict-1",
+                idempotency_key="shared-k",
+                environ=env,
+            )
+        )
+        return 409, {"ok": False, "error": "key_conflict"}, None
+
+    res_b = await maybe_handoff_checkin(
+        tool_name="process_agent_update",
+        arguments={
+            "response_text": "content B DIFFERENT",
+            "complexity": 0.9,
+            "client_session_id": "agent-c1",
+            "idempotency_key": "shared-k",
+        },
+        direct_execute=lambda: asyncio.sleep(0, result=_ok_reply("should-not-run")),
+        submit_fn=_submit_conflict,
+        environ=env,
+    )
+    body_b = json.loads(res_b[0].text)
+    assert body_b["error_code"] == "CHECKPOINT_KEY_CONFLICT"
+    assert body_b.get("checkpoint") is None
+

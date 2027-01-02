@@ -52,14 +52,13 @@ import json
 import os
 import secrets
 import time
-from typing import Any, Awaitable, Callable, Mapping, MutableMapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, MutableMapping
 from urllib.parse import urlsplit
 
 from mcp.types import TextContent
 
 from src.logging_utils import get_logger
 from src.services.checkin_delivery_grant import (
-    DELIVERY_GRANT_FIELD,
     DeliveryGrantClaims,
     DeliveryGrantConfigError,
     contains_delivery_grant,
@@ -151,13 +150,11 @@ def _rate_limited_warning(msg: str, *args: Any) -> None:
         logger.warning(msg, *args)
 
 
-def _is_checkin_tool(tool_name: str) -> bool:
-    try:
-        from src.mcp_handlers.tool_stability import resolve_tool_alias
+def is_checkin_tool(tool_name: str) -> bool:
+    """Whether ``tool_name`` resolves to the canonical check-in tool."""
+    from src.mcp_handlers.tool_stability import resolve_tool_alias
 
-        return resolve_tool_alias(tool_name)[0] == "process_agent_update"
-    except Exception:
-        return tool_name in {"process_agent_update", "sync_state"}
+    return resolve_tool_alias(tool_name)[0] == "process_agent_update"
 
 
 # ---------------------------------------------------------------------------
@@ -216,9 +213,9 @@ class DeliveryWaiterRegistry:
     """Coordinates ingress callers waiting up to 5 s for BEAM callback delivery.
 
     Registered BEFORE ``POST /v1/checkin-intake/submit`` so a fast BEAM callback
-    cannot race ahead of waiter registration. Multiple concurrent callers sharing
-    ``(agent_uuid, idempotency_key)`` share the same delivery without triggering
-    duplicate execution.
+    cannot race ahead of waiter registration. Keyed by
+    ``(agent_uuid, idempotency_key, content_digest)`` so concurrent requests with
+    the same key but conflicting content NEVER cross-resolve each other's waiters.
     """
 
     def __init__(
@@ -228,24 +225,30 @@ class DeliveryWaiterRegistry:
         completed_ttl_s: float = 900.0,
         early_result_ttl_s: float = 30.0,
     ) -> None:
-        self._waiters: dict[tuple[str, str], list[asyncio.Future[Any]]] = {}
-        self._early_results: OrderedDict[tuple[str, str], tuple[Any, float]] = OrderedDict()
+        self._waiters: dict[tuple[str, str, str], list[asyncio.Future[Any]]] = {}
+        self._early_results: OrderedDict[tuple[str, str, str], tuple[Any, float]] = OrderedDict()
         self._timings: OrderedDict[tuple[str, str], DeliveryTiming] = OrderedDict()
         self._max_completed = max_completed
         self._completed_ttl_s = completed_ttl_s
         self._early_result_ttl_s = early_result_ttl_s
 
-    def register(self, agent_uuid: str, idempotency_key: str) -> asyncio.Future[Any]:
-        key = (agent_uuid, idempotency_key)
+    def register(
+        self, agent_uuid: str, idempotency_key: str, content_digest: str
+    ) -> asyncio.Future[Any]:
+        key = (agent_uuid, idempotency_key, content_digest)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         self._waiters.setdefault(key, []).append(fut)
         return fut
 
     def unregister(
-        self, agent_uuid: str, idempotency_key: str, fut: asyncio.Future[Any]
+        self,
+        agent_uuid: str,
+        idempotency_key: str,
+        content_digest: str,
+        fut: asyncio.Future[Any],
     ) -> None:
-        key = (agent_uuid, idempotency_key)
+        key = (agent_uuid, idempotency_key, content_digest)
         waiters = self._waiters.get(key)
         if not waiters:
             return
@@ -256,9 +259,11 @@ class DeliveryWaiterRegistry:
         if not waiters:
             self._waiters.pop(key, None)
 
-    def complete(self, agent_uuid: str, idempotency_key: str, result: Any) -> int:
-        """Resolve all waiting callers for ``(agent_uuid, idempotency_key)`` with TextContent."""
-        key = (agent_uuid, idempotency_key)
+    def complete(
+        self, agent_uuid: str, idempotency_key: str, content_digest: str, result: Any
+    ) -> int:
+        """Resolve all waiting callers for ``(agent_uuid, idempotency_key, content_digest)``."""
+        key = (agent_uuid, idempotency_key, content_digest)
         normalized = _normalize_waiter_result(result)
         now = time.monotonic()
         self._early_results[key] = (normalized, now)
@@ -272,9 +277,11 @@ class DeliveryWaiterRegistry:
                 delivered += 1
         return delivered
 
-    def get_recent_result(self, agent_uuid: str, idempotency_key: str) -> Any | None:
-        """Return a recently completed terminal result (closes complete->settle race)."""
-        key = (agent_uuid, idempotency_key)
+    def get_recent_result(
+        self, agent_uuid: str, idempotency_key: str, content_digest: str
+    ) -> Any | None:
+        """Return a recently completed terminal result for exact content match."""
+        key = (agent_uuid, idempotency_key, content_digest)
         entry = self._early_results.get(key)
         if entry is None:
             return None
@@ -430,7 +437,7 @@ def prepare_authenticated_intake_delivery(
     Returns ``(delivery_ctx, None)`` to continue through live PG identity and
     check-in execution, or ``(None, error_reply)`` to refuse fail-closed.
     """
-    if not _is_checkin_tool(tool_name):
+    if not is_checkin_tool(tool_name):
         strip_delivery_grant(arguments)
         return None, make_grant_error_reply(
             "Internal check-in intake delivery is only valid for process_agent_update",
@@ -490,6 +497,7 @@ def prepare_authenticated_intake_delivery(
             _registry.complete(
                 verification.claims.agent_uuid,
                 verification.claims.idempotency_key,
+                verification.claims.content_digest,
                 err_reply,
             )
         return None, err_reply
@@ -514,7 +522,12 @@ def prepare_authenticated_intake_delivery(
             reason="substrate_resident_excluded",
         )
         if not receipt_only:
-            _registry.complete(claims.agent_uuid, claims.idempotency_key, err_reply)
+            _registry.complete(
+                claims.agent_uuid,
+                claims.idempotency_key,
+                claims.content_digest,
+                err_reply,
+            )
         return None, err_reply
 
     return IntakeDeliveryContext(claims=claims, receipt_only=receipt_only), None
@@ -819,7 +832,12 @@ def finalize_intake_delivery_reply(
                 )
 
     if is_terminal_delivery_reply(annotated):
-        _registry.complete(claims.agent_uuid, claims.idempotency_key, annotated)
+        _registry.complete(
+            claims.agent_uuid,
+            claims.idempotency_key,
+            claims.content_digest,
+            annotated,
+        )
 
     return annotated
 
@@ -1209,7 +1227,7 @@ async def maybe_handoff_checkin(
         not handoff_enabled(environ)
         or _active_delivery.get() is not None
         or _in_handoff.get()
-        or not _is_checkin_tool(tool_name)
+        or not is_checkin_tool(tool_name)
         or "kwargs" in arguments
         or arguments.get("receipt_only") is True
     ):
@@ -1255,7 +1273,7 @@ async def maybe_handoff_checkin(
     received_at = datetime.now(timezone.utc).isoformat()
 
     try:
-        delivery_grant, _claims = mint_delivery_grant(
+        delivery_grant, claims = mint_delivery_grant(
             agent_uuid=agent_uuid,
             queue_key=agent_uuid,
             idempotency_key=effective_key,
@@ -1263,6 +1281,9 @@ async def maybe_handoff_checkin(
             proof_origin=proof_origin,
             csid_transport_injected=csid_transport_injected,
             received_at=received_at,
+            client_fingerprint=(
+                getattr(signals, "ip_ua_fingerprint", None) if signals is not None else None
+            ),
             environ=environ,
         )
     except DeliveryGrantConfigError as exc:
@@ -1275,11 +1296,12 @@ async def maybe_handoff_checkin(
         logger.debug("checkin intake handoff grant mint failed (%s); using direct path", exc)
         return await direct_execute()
 
+    content_digest = claims.content_digest
     deadline_ms = handoff_deadline_ms(environ)
     deadline_s = deadline_ms / 1000.0
     started = time.monotonic()
 
-    waiter = _registry.register(agent_uuid, effective_key)
+    waiter = _registry.register(agent_uuid, effective_key, content_digest)
     handoff_token = _in_handoff.set(True)
     try:
         status, body, err = await asyncio.to_thread(
@@ -1291,22 +1313,22 @@ async def maybe_handoff_checkin(
             environ=environ,
         )
 
-        # If BEAM already delivered back while submit was returning (even if the
-        # submit response read timed out), return the completed result directly!
-        if waiter.done() and not waiter.cancelled():
-            return await _maybe_wrap_sync_state_reply(
-                tool_name, handoff_args, waiter.result()
-            )
-
-        # Key conflict while an earlier check-in for this key is held in BEAM:
-        # refuse honestly instead of racing directly into PG and stealing the key.
+        # Explicit content conflict MUST take precedence over any waiter state
+        # so a concurrent conflicting submission never inherits another report's reply.
         if status == 409 and isinstance(body, dict) and body.get("error") == "key_conflict":
-            _registry.unregister(agent_uuid, effective_key, waiter)
+            _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
             return make_grant_error_reply(
                 "This idempotency key is already bound to different submitted check-in content.",
                 error_code="CHECKPOINT_KEY_CONFLICT",
                 error_category="validation_error",
                 reason="checkpoint_key_conflict",
+            )
+
+        # If BEAM already delivered this exact content back while submit was returning
+        # (even if the submit response read timed out), return the completed result directly!
+        if waiter.done() and not waiter.cancelled():
+            return await _maybe_wrap_sync_state_reply(
+                tool_name, handoff_args, waiter.result()
             )
 
         # Require BEAM's durable 202 sync ack BEFORE returning any pending receipt.
@@ -1317,7 +1339,7 @@ async def maybe_handoff_checkin(
             or not isinstance(body.get("intake_id"), str)
             or not body["intake_id"]
         ):
-            _registry.unregister(agent_uuid, effective_key, waiter)
+            _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
             # On any ambiguous failure (transport error, 5xx including
             # 503 intake_unavailable, or malformed 202), keep the fixed key so
             # PG deduplicates if BEAM actually wrote the record to disk_log.
@@ -1338,14 +1360,14 @@ async def maybe_handoff_checkin(
         # Duplicate key already settled (or just completed in Python before BEAM's
         # Journal.settle finished): return immediately without waiting 5 s.
         if body.get("duplicate") is True:
-            recent = _registry.get_recent_result(agent_uuid, effective_key)
+            recent = _registry.get_recent_result(agent_uuid, effective_key, content_digest)
             if recent is not None:
-                _registry.unregister(agent_uuid, effective_key, waiter)
+                _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
                 return await _maybe_wrap_sync_state_reply(
                     tool_name, handoff_args, recent
                 )
             if body.get("already_settled") is True:
-                _registry.unregister(agent_uuid, effective_key, waiter)
+                _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
                 arguments["idempotency_key"] = effective_key
                 return await direct_execute()
 
@@ -1379,5 +1401,5 @@ async def maybe_handoff_checkin(
                 deadline_ms=deadline_ms,
             )
     finally:
-        _registry.unregister(agent_uuid, effective_key, waiter)
+        _registry.unregister(agent_uuid, effective_key, content_digest, waiter)
         _in_handoff.reset(handoff_token)
