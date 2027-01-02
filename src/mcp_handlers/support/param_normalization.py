@@ -214,6 +214,10 @@ def normalize_compact_search_details(arguments: Dict[str, Any]) -> Normalization
     # the schema agents actually saw.
     if not arguments.get("response_mode"):
         arguments["response_mode"] = "lean"
+    if isinstance(arguments.get("discovery_id"), str) and arguments["discovery_id"].strip():
+        # Single-finding detail lookup returns details directly; do not force
+        # include_details=False or report a misleading normalization.
+        return {}
     if response_mode == "full":
         return {}
 
