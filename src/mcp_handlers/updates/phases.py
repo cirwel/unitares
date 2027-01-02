@@ -1684,6 +1684,7 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
                 assessor=ASSESSOR,
                 claim=claim,
                 base_monitor=base_monitor,
+                staged_slot=_staged_publish_slot,
             )
             if not committed:
                 raise CheckpointBoundaryStop(
@@ -1737,6 +1738,7 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
                 await commit_auto_save(
                     recovery_reclaim=False,
                     advance_instrument=False,
+                    precommitted_effects=_staged_publish_slot.get("precommitted_effects"),
                 )
         ctx._state_committed_in_lock = True
     else:
@@ -1976,6 +1978,7 @@ async def _atomic_commit_checkpoint_assessment(
     assessor: str,
     claim: Any,
     base_monitor: Any,
+    staged_slot: Optional[dict[str, Any]] = None,
 ) -> bool:
     """Single-transaction fenced commit of state row + advertised prediction + delivery completion.
 
@@ -2002,6 +2005,9 @@ async def _atomic_commit_checkpoint_assessment(
         else {}
     )
     minted_pid, prediction_payload = _extract_advertised_prediction_payload(ctx)
+    tx_effects = (staged_slot or {}).get("tx_effects") if isinstance(staged_slot, dict) else None
+    pause_effect = tx_effects.get("pause_effect") if isinstance(tx_effects, dict) else None
+    update_count_effect = tx_effects.get("update_count_effect") if isinstance(tx_effects, dict) else None
     ctx.state_persistence = StatePersistenceReceipt()
     try:
         commit_res = await agent_storage.commit_checkpoint_assessment(
@@ -2032,6 +2038,8 @@ async def _atomic_commit_checkpoint_assessment(
             stated_confidence=_stated_confidence_snapshot(monitor),
             report_excerpt=report_excerpt,
             prediction=prediction_payload,
+            pause_effect=pause_effect,
+            update_count_effect=update_count_effect,
         )
     except Exception as exc:
         if _is_transient_db_error(exc):
@@ -2073,6 +2081,8 @@ async def _atomic_commit_checkpoint_assessment(
         if isinstance(state_id, int) and not isinstance(state_id, bool):
             monitor._last_committed_state_id = state_id
         monitor._last_committed_checkpoint_id = str(checkpoint_id)
+    if isinstance(staged_slot, dict):
+        staged_slot["precommitted_effects"] = commit_res
     ctx.checkpoint_assessment_status = "completed"
     canonical_pid = commit_res.get("prediction_id")
     if canonical_pid and canonical_pid != minted_pid:

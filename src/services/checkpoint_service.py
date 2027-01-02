@@ -124,12 +124,15 @@ class CheckpointAssessmentReconciled(ValueError):
     """Internal signal: a reclaimed delivery already had core.agent_state and was reconciled."""
 
 
-class CheckpointAssessmentCommitError(Exception):
+class CheckpointAssessmentCommitError(ValueError):
     """Transient DB failure/timeout during the durable commit barrier.
 
-    Distinct from deterministic assessment logic errors: the delivery stays
-    ``started`` (not marked ``failed``) so lease-expired reclaim can reconcile
-    or retry cleanly, and live ``monitors[agent_id]`` remains unmutated.
+    Inherits from ValueError (matching CheckpointBoundaryStop and
+    CheckpointAssessmentReconciled) so execute_locked_update re-raises it
+    unwrapped to update_workflow_service instead of wrapping it into a generic
+    Exception that would mark the delivery permanently failed. The delivery
+    stays ``started`` for lease-expired reclaim and live ``monitors[agent_id]``
+    remains unmutated.
     """
 
 

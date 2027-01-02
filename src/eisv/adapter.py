@@ -79,19 +79,24 @@ async def assess_eisv(request: EisvRequest) -> EisvAssessment:
         monitor = await loop.run_in_executor(None, get_or_create_monitor, request.agent_id)
         monitor._needs_db_reconcile = False
     await hydrate_from_db_if_fresh(monitor, request.agent_id)
+    if (
+        getattr(monitor, "_needs_startup_db_sync", False) is True
+        and getattr(monitor.state, "update_count", 0) > 0
+    ):
+        # Cold-loaded snapshot may lag PostgreSQL if a previous process crashed
+        # after an atomic checkpoint commit and before writing the JSON file.
+        # Clear _needs_startup_db_sync only after PostgreSQL confirms sync.
+        reconciled_ok = await reconcile_monitor_from_db(
+            request.agent_id, only_if_stale=True,
+        )
+        if reconciled_ok:
+            monitor = await loop.run_in_executor(
+                None, get_or_create_monitor, request.agent_id,
+            )
+            monitor._needs_startup_db_sync = False
     if getattr(monitor, "_needs_hydration", False) is True:
         try:
             if getattr(monitor.state, "update_count", 0) > 0:
-                # If the process crashed after an atomic DB commit completed
-                # before the disk JSON snapshot was saved, catch the cold
-                # snapshot up from PostgreSQL before stepping ODE/EMA again.
-                reconciled_ok = await reconcile_monitor_from_db(
-                    request.agent_id, only_if_stale=True,
-                )
-                if reconciled_ok:
-                    monitor = await loop.run_in_executor(
-                        None, get_or_create_monitor, request.agent_id,
-                    )
                 await hydrate_resolved_authority_if_missing(monitor, request.agent_id)
         finally:
             monitor._needs_hydration = False

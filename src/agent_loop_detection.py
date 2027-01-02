@@ -604,6 +604,58 @@ def _auto_dialectic_recovery_enabled() -> bool:
     return os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
 
 
+def _prepare_atomic_auto_save_tx_effects(
+    agent_id: str,
+    result: dict,
+    policy_actuation_authorized: bool,
+) -> dict[str, Any]:
+    """Build durable pause + update-count payloads without mutating live metadata.
+
+    Passed into ``commit_checkpoint_assessment`` so durable pause actuation
+    (under ``enforce``) and ``total_updates`` commit atomically inside the same
+    PostgreSQL transaction as ``core.agent_state`` and delivery ``'completed'``.
+    """
+    decision_action = result.get("decision", {}).get("action", "unknown")
+    now = datetime.now(timezone.utc).isoformat()
+    meta = agent_metadata.get(agent_id)
+    if meta is not None:
+        max_recent = int(getattr(meta, "MAX_RECENT_UPDATES", 50) or 50)
+        recent_ts = (list(getattr(meta, "recent_update_timestamps", []) or []) + [now])[-max_recent:]
+        recent_dec = (list(getattr(meta, "recent_decisions", []) or []) + [decision_action])[-max_recent:]
+    else:
+        recent_ts = [now]
+        recent_dec = [decision_action]
+
+    tx_effects: dict[str, Any] = {
+        "now": now,
+        "decision_action": decision_action,
+        "update_count_effect": {
+            "agent_id": agent_id,
+            "extra_metadata": {
+                "recent_update_timestamps": recent_ts,
+                "recent_decisions": recent_dec,
+            },
+        },
+        "pause_effect": None,
+        "actuation_id": None,
+    }
+    if policy_actuation_authorized and decision_action == "pause" and meta is not None:
+        decision_reason = result.get("decision", {}).get("reason", "Circuit breaker triggered")
+        actuation_id = str(uuid4())
+        tx_effects["actuation_id"] = actuation_id
+        tx_effects["pause_effect"] = {
+            "agent_id": agent_id,
+            "pause_token": now,
+            "lifecycle_event": {
+                "event": "paused",
+                "timestamp": now,
+                "reason": decision_reason,
+                "actuation_id": actuation_id,
+            },
+        }
+    return tx_effects
+
+
 async def _apply_auto_save_effects(
     *,
     agent_id: str,
@@ -613,37 +665,48 @@ async def _apply_auto_save_effects(
     loop: asyncio.AbstractEventLoop,
     recovery_reclaim: bool = False,
     advance_instrument: bool = True,
+    precommitted_effects: Optional[dict[str, Any]] = None,
+    prepared_tx_effects: Optional[dict[str, Any]] = None,
 ) -> None:
     """Persist metadata accounting, circuit-breaker actuation, and monitor snapshot."""
-    decision_action = result.get('decision', {}).get('action', 'unknown')
-    now = datetime.now(timezone.utc).isoformat()
+    decision_action = (
+        (prepared_tx_effects or {}).get("decision_action")
+        or result.get('decision', {}).get('action', 'unknown')
+    )
+    now = (prepared_tx_effects or {}).get("now") or datetime.now(timezone.utc).isoformat()
 
     meta = agent_metadata.get(agent_id)
     if meta is not None:
         meta.last_update = now
         meta.add_recent_update(now, decision_action)
 
-    # Atomically increment total_updates in PostgreSQL
-    _t_persist = time.perf_counter()
-    try:
-        from src import agent_storage
-        db = agent_storage.get_db()
-        new_count = await db.increment_update_count(agent_id, extra_metadata={
-            "recent_update_timestamps": meta.recent_update_timestamps if meta else [now],
-            "recent_decisions": meta.recent_decisions if meta else [decision_action],
-        })
-        _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
+    # Atomically increment total_updates in PostgreSQL (reuse precommitted value
+    # if commit_checkpoint_assessment already committed it in the same tx).
+    pre_total = (precommitted_effects or {}).get("total_updates")
+    if isinstance(pre_total, int) and not isinstance(pre_total, bool):
         if meta is not None:
-            meta.total_updates = new_count
-    except Exception as e:
-        # Record the failed-persist sample under a distinct key so the
-        # success-path series (`ode.persist_ms`) reflects only successful
-        # writes, while operators can still tell "failure" from "never
-        # fired" in perf_monitor snapshots.
-        _perf_record_ms("ode.persist_failed_ms", (time.perf_counter() - _t_persist) * 1000.0)
-        logger.warning(f"Failed to increment update count for {agent_id[:8]}...: {e}")
-        if meta is not None:
-            meta.total_updates += 1
+            meta.total_updates = pre_total
+    else:
+        _t_persist = time.perf_counter()
+        try:
+            from src import agent_storage
+            db = agent_storage.get_db()
+            new_count = await db.increment_update_count(agent_id, extra_metadata={
+                "recent_update_timestamps": meta.recent_update_timestamps if meta else [now],
+                "recent_decisions": meta.recent_decisions if meta else [decision_action],
+            })
+            _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
+            if meta is not None:
+                meta.total_updates = new_count
+        except Exception as e:
+            # Record the failed-persist sample under a distinct key so the
+            # success-path series (`ode.persist_ms`) reflects only successful
+            # writes, while operators can still tell "failure" from "never
+            # fired" in perf_monitor snapshots.
+            _perf_record_ms("ode.persist_failed_ms", (time.perf_counter() - _t_persist) * 1000.0)
+            logger.warning(f"Failed to increment update count for {agent_id[:8]}...: {e}")
+            if meta is not None:
+                meta.total_updates += 1
 
     # Enforce pause decisions (circuit breaker)
     if (
@@ -652,24 +715,31 @@ async def _apply_auto_save_effects(
         and meta is not None
     ):
         decision_reason = result.get('decision', {}).get('reason', 'Circuit breaker triggered')
-        actuation_id = str(uuid4())
-        pause_event = {
-            "event": "paused",
-            "timestamp": now,
-            "reason": decision_reason,
-            "actuation_id": actuation_id,
-        }
+        actuation_id = (prepared_tx_effects or {}).get("actuation_id") or str(uuid4())
+        pause_event = (
+            ((prepared_tx_effects or {}).get("pause_effect") or {}).get("lifecycle_event")
+            or {
+                "event": "paused",
+                "timestamp": now,
+                "reason": decision_reason,
+                "actuation_id": actuation_id,
+            }
+        )
         durable_pause_applied = False
         reused_pause_generation = False
         cache_pause_token = now
         pause_persistence_error = None
         try:
-            from src import agent_storage
-            pause_result = await agent_storage.pause_agent_with_token(
-                agent_id,
-                pause_token=now,
-                lifecycle_event=pause_event,
-            )
+            pre_pause = (precommitted_effects or {}).get("pause_result")
+            if isinstance(pre_pause, dict):
+                pause_result = pre_pause
+            else:
+                from src import agent_storage
+                pause_result = await agent_storage.pause_agent_with_token(
+                    agent_id,
+                    pause_token=now,
+                    lifecycle_event=pause_event,
+                )
             durable_pause_applied = bool(pause_result.get("applied"))
             if not durable_pause_applied:
                 pause_persistence_error = (
@@ -817,12 +887,20 @@ async def execute_admitted_update_async(
 
     if auto_save:
         if isinstance(staged_slot, dict) and staged_slot.get("staged_monitor") is not None:
-            # Defer monitor snapshot save and metadata mutation until durable DB
-            # commit (core.agent_state + finish_checkpoint_assessment) succeeds.
+            # Prepare durable pause + update-count payloads so atomic checkpoint
+            # commit persists them inside the SAME transaction as core.agent_state
+            # and delivery completion, while deferring in-memory metadata mutation
+            # and disk snapshot save until commit succeeds.
+            prepared_tx_effects = _prepare_atomic_auto_save_tx_effects(
+                agent_id, result, policy_actuation_authorized,
+            )
+            staged_slot["tx_effects"] = prepared_tx_effects
+
             async def _commit_auto_save(
                 *,
                 recovery_reclaim: bool = False,
                 advance_instrument: bool = True,
+                precommitted_effects: Optional[dict[str, Any]] = None,
             ) -> None:
                 await _apply_auto_save_effects(
                     agent_id=agent_id,
@@ -832,6 +910,8 @@ async def execute_admitted_update_async(
                     loop=loop,
                     recovery_reclaim=recovery_reclaim,
                     advance_instrument=advance_instrument,
+                    precommitted_effects=precommitted_effects,
+                    prepared_tx_effects=prepared_tx_effects,
                 )
 
             staged_slot["commit_auto_save"] = _commit_auto_save

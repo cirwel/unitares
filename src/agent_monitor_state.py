@@ -491,6 +491,49 @@ async def hydrate_stated_confidence_if_missing(
             setattr(monitor, task_attr, None)
 
 
+def _extract_row_ode_axes(row) -> tuple[float, float, float, float, bool]:
+    """Extract (E, I, S, V, used_exact_ode) from a persisted AgentStateRecord.
+
+    Prefers canonical ``state_json.eisv_telemetry.measurement.ode.values`` (with
+    flat ``measurement.ode`` accepted as legacy fallback) so ODE state AND its
+    rolling histories stay in the ODE coordinate system rather than mixing in
+    behavioral primary columns.
+    """
+    sj = getattr(row, "state_json", None) or {}
+    ode_container = (
+        ((sj.get("eisv_telemetry") or {}).get("measurement") or {}).get("ode")
+        if isinstance(sj, dict)
+        else None
+    )
+    ode_block = (
+        ode_container.get("values")
+        if isinstance(ode_container, dict) and isinstance(ode_container.get("values"), dict)
+        else ode_container
+    )
+    if (
+        isinstance(ode_block, dict)
+        and all(
+            isinstance(ode_block.get(k), (int, float))
+            and not isinstance(ode_block.get(k), bool)
+            for k in ("E", "I", "S", "V")
+        )
+    ):
+        return (
+            float(ode_block["E"]),
+            float(ode_block["I"]),
+            float(ode_block["S"]),
+            float(ode_block["V"]),
+            True,
+        )
+    return (
+        float(row.energy),
+        float(row.integrity),
+        float(row.entropy),
+        float(row.void),
+        False,
+    )
+
+
 def _apply_db_state_history(
     monitor: UNITARESMonitor,
     rows: list,
@@ -505,6 +548,8 @@ def _apply_db_state_history(
     ODE measurements (``eisv_telemetry.measurement.ode.values``), False when seeded
     from primary EISV columns (in which case callers mark hydration).
     """
+    from datetime import datetime as _datetime
+
     chrono = list(reversed(rows))
     latest = chrono[-1]
     latest_sj = getattr(latest, "state_json", None) or {}
@@ -514,48 +559,35 @@ def _apply_db_state_history(
     # JSON-snapshot-loss restart or P3 crash reconciliation.
     _restore_resolved_authority(monitor, latest_sj)
 
-    # Prefer stored ODE coordinates when present in eisv_telemetry so
-    # reconciliation does not seed ODE state from behavioral primary values.
-    # Canonical telemetry stores axes at measurement.ode.values (with flat
-    # measurement.ode accepted as legacy fallback).
-    ode_container = (
-        ((latest_sj.get("eisv_telemetry") or {}).get("measurement") or {}).get("ode")
-        if isinstance(latest_sj, dict)
-        else None
-    )
-    ode_block = (
-        ode_container.get("values")
-        if isinstance(ode_container, dict) and isinstance(ode_container.get("values"), dict)
-        else ode_container
-    )
-    used_exact_ode = (
-        isinstance(ode_block, dict)
-        and all(
-            isinstance(ode_block.get(k), (int, float))
-            and not isinstance(ode_block.get(k), bool)
-            for k in ("E", "I", "S", "V")
-        )
-    )
-    if used_exact_ode:
-        monitor.state.unitaires_state.E = float(ode_block["E"])
-        monitor.state.unitaires_state.I = float(ode_block["I"])
-        monitor.state.unitaires_state.S = float(ode_block["S"])
-        monitor.state.unitaires_state.V = float(ode_block["V"])
-    else:
-        monitor.state.unitaires_state.E = float(latest.energy)
-        monitor.state.unitaires_state.I = float(latest.integrity)
-        monitor.state.unitaires_state.S = float(latest.entropy)
-        monitor.state.unitaires_state.V = float(latest.void)
+    # Extract ODE coordinates uniformly across both current unitaires_state AND
+    # rolling histories so continuity/history features never see a discontinuity
+    # between primary behavioral columns and ODE diagnostic state.
+    ode_rows = [_extract_row_ode_axes(r) for r in chrono]
+    lat_E, lat_I, lat_S, lat_V, used_exact_ode = ode_rows[-1]
+    monitor.state.unitaires_state.E = lat_E
+    monitor.state.unitaires_state.I = lat_I
+    monitor.state.unitaires_state.S = lat_S
+    monitor.state.unitaires_state.V = lat_V
     monitor.state.coherence = float(latest.coherence)
     monitor.state.regime = str(latest.regime)
 
     # Rolling histories (capped at what we fetched; monitor trims itself on next update)
-    monitor.state.E_history = [float(r.energy) for r in chrono]
-    monitor.state.I_history = [float(r.integrity) for r in chrono]
-    monitor.state.S_history = [float(r.entropy) for r in chrono]
-    monitor.state.V_history = [float(r.void) for r in chrono]
+    monitor.state.E_history = [ax[0] for ax in ode_rows]
+    monitor.state.I_history = [ax[1] for ax in ode_rows]
+    monitor.state.S_history = [ax[2] for ax in ode_rows]
+    monitor.state.V_history = [ax[3] for ax in ode_rows]
     monitor.state.coherence_history = [float(r.coherence) for r in chrono]
     monitor.state.regime_history = [str(r.regime) for r in chrono]
+
+    # Advance monitor.last_update to the recovered row's timestamp in the same
+    # naive-local clock domain that GovernanceMonitor.process_update reads via
+    # datetime.now(), so the next check-in integrates only the elapsed time since
+    # the recovered update rather than double-integrating the pre-recovery gap.
+    rec_at = getattr(latest, "recorded_at", None)
+    if isinstance(rec_at, _datetime):
+        if rec_at.tzinfo is not None:
+            rec_at = rec_at.astimezone().replace(tzinfo=None)
+        monitor.last_update = rec_at
 
     from src.agent_storage import extract_actions_verdicts
     actions, verdicts = extract_actions_verdicts(chrono)
@@ -725,6 +757,7 @@ async def reconcile_monitor_from_db(
             reconciled._last_committed_checkpoint_id = str(checkpoint_id)
         reconciled._needs_hydration = False
         reconciled._needs_db_reconcile = False
+        reconciled._needs_startup_db_sync = False
         reconciled._cold_start_confirmation_lineage_status = "db_reconciled"
         if not used_exact_ode or existing is None:
             from src.eisv_instrument import mark_hydrated

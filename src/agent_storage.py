@@ -741,8 +741,10 @@ async def commit_checkpoint_assessment(
     report_excerpt: Optional[str] = None,
     stated_confidence: Optional[Mapping[str, Any]] = None,
     prediction: Optional[Mapping[str, Any]] = None,
+    pause_effect: Optional[Mapping[str, Any]] = None,
+    update_count_effect: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Atomically commit state row, optional advertised prediction, and fenced delivery completion."""
+    """Atomically commit state row, optional advertised prediction, pause/update-count accounting, and fenced delivery completion."""
     await _ensure_db_ready()
     db = get_db()
     identity = await db.get_identity(agent_id)
@@ -767,12 +769,12 @@ async def commit_checkpoint_assessment(
         report_excerpt=report_excerpt,
         stated_confidence=stated_confidence,
     )
-    return await db.commit_checkpoint_assessment(
-        checkpoint_id=checkpoint_id,
-        assessor=assessor,
-        claim_token=claim_token,
-        expected_generation=expected_generation,
-        state_row={
+    commit_kwargs: Dict[str, Any] = {
+        "checkpoint_id": checkpoint_id,
+        "assessor": assessor,
+        "claim_token": claim_token,
+        "expected_generation": expected_generation,
+        "state_row": {
             "identity_id": identity.identity_id,
             "entropy": S,
             "integrity": I,
@@ -783,8 +785,13 @@ async def commit_checkpoint_assessment(
             "risk_score": risk_score,
             "epistemic_class": epistemic_class,
         },
-        prediction=dict(prediction) if prediction is not None else None,
-    )
+        "prediction": dict(prediction) if prediction is not None else None,
+    }
+    if pause_effect is not None:
+        commit_kwargs["pause_effect"] = dict(pause_effect)
+    if update_count_effect is not None:
+        commit_kwargs["update_count_effect"] = dict(update_count_effect)
+    return await db.commit_checkpoint_assessment(**commit_kwargs)
 
 
 async def record_agent_state(

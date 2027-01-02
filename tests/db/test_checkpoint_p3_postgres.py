@@ -668,3 +668,136 @@ async def test_postgres_p3_keyless_stalled_predecessor_retires_after_lease_expir
     assert commit3["fenced"] is False
     assert isinstance(commit3["state_id"], int)
     assert await backend.count_agent_states(identity_id, exclude_synthetic=True) == 2
+
+    # 3. Grok P1 #1: Abandoned 'pending' predecessor (blocked by earlier 'started', then
+    # aged past 90 s with NULL claim_token/started_at) MUST retire cleanly without
+    # violating migration 081's CHECK constraint!
+    cp4 = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key=None,
+        request_payload=b'{"step":"started-blocker-for-pending"}',
+        report_excerpt="started blocker",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    c4 = await backend.claim_checkpoint_assessment(
+        checkpoint_id=cp4.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert c4.claimed is True
+    cp5 = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key=None,
+        request_payload=b'{"step":"blocked-pending-abandoned"}',
+        report_excerpt="blocked pending",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    b5 = await backend.claim_checkpoint_assessment(
+        checkpoint_id=cp5.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=90.0,
+    )
+    assert b5.claimed is False and b5.blocked_by_predecessor_seq == cp4.seq
+    assert await backend.get_checkpoint_assessment_status(
+        checkpoint_id=cp5.checkpoint_id, assessor="eisv-sync-v1",
+    ) == "pending"
+
+    # Expire cp4's lease and let cp5's immutable recorded_at age past a short
+    # lease_seconds window (0.05s) so BOTH 'started' cp4 AND 'pending' cp5
+    # (NULL claim_token/started_at) must be retired cleanly under 081's CHECK!
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE assessment.checkpoint_deliveries "
+            "SET lease_expires_at = clock_timestamp() - interval '10 seconds' "
+            "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(cp4.checkpoint_id),
+        )
+    await asyncio.sleep(0.08)
+
+    cp6 = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key="k-pg-cp6-pause",
+        request_payload=b'{"step":"after-pending-retired-with-pause"}',
+        report_excerpt="after pending retired",
+        provenance=prov,
+        attempt_id=str(uuid.uuid4()),
+    )
+    c6 = await backend.claim_checkpoint_assessment(
+        checkpoint_id=cp6.checkpoint_id, assessor="eisv-sync-v1", lease_seconds=0.05,
+    )
+    assert c6.claimed is True
+    assert await backend.get_checkpoint_assessment_status(
+        checkpoint_id=cp4.checkpoint_id, assessor="eisv-sync-v1",
+    ) == "failed"
+    assert await backend.get_checkpoint_assessment_status(
+        checkpoint_id=cp5.checkpoint_id, assessor="eisv-sync-v1",
+    ) == "failed"
+
+    # 4. Grok P1 #2: commit_checkpoint_assessment atomically commits durable pause +
+    # total_updates alongside core.agent_state + delivery='completed' (and writes 0
+    # mutations to core.agents/core.identities when fenced)!
+    pause_token = "2027-01-02T11:30:00+00:00"
+    fenced_pause = await backend.commit_checkpoint_assessment(
+        checkpoint_id=cp6.checkpoint_id,
+        assessor="eisv-sync-v1",
+        claim_token=str(uuid.uuid4()),  # wrong token -> fenced!
+        expected_generation=c6.attempt_generation,
+        state_row={
+            "identity_id": identity_id,
+            "entropy": 0.9,
+            "integrity": 0.2,
+            "void": 0.5,
+            "regime": "DIVERGENCE",
+            "coherence": 0.3,
+            "state_json": {"E": 0.2, "verdict": "high-risk", "action": "pause"},
+            "risk_score": 0.95,
+            "epistemic_class": "agent_report",
+        },
+        pause_effect={
+            "agent_id": agent,
+            "pause_token": pause_token,
+            "lifecycle_event": {"event": "paused", "timestamp": pause_token, "reason": "fenced test"},
+        },
+        update_count_effect={"agent_id": agent, "extra_metadata": {"recent_decisions": ["pause"]}},
+    )
+    assert fenced_pause["fenced"] is True
+    async with backend.acquire() as conn:
+        assert await conn.fetchval("SELECT status FROM core.agents WHERE id = $1", agent) == "active"
+
+    committed_pause = await backend.commit_checkpoint_assessment(
+        checkpoint_id=cp6.checkpoint_id,
+        assessor="eisv-sync-v1",
+        claim_token=c6.claim_token,
+        expected_generation=c6.attempt_generation,
+        state_row={
+            "identity_id": identity_id,
+            "entropy": 0.9,
+            "integrity": 0.2,
+            "void": 0.5,
+            "regime": "DIVERGENCE",
+            "coherence": 0.3,
+            "state_json": {"E": 0.2, "verdict": "high-risk", "action": "pause"},
+            "risk_score": 0.95,
+            "epistemic_class": "agent_report",
+        },
+        pause_effect={
+            "agent_id": agent,
+            "pause_token": pause_token,
+            "lifecycle_event": {"event": "paused", "timestamp": pause_token, "reason": "atomic enforce pause"},
+        },
+        update_count_effect={"agent_id": agent, "extra_metadata": {"recent_decisions": ["pause"]}},
+    )
+    assert committed_pause["committed"] is True
+    assert committed_pause["fenced"] is False
+    assert committed_pause["pause_result"]["applied"] is True
+    assert committed_pause["total_updates"] == 1
+    async with backend.acquire() as conn:
+        assert await conn.fetchval("SELECT status FROM core.agents WHERE id = $1", agent) == "paused"
+        assert await conn.fetchval("SELECT status FROM core.identities WHERE agent_id = $1", agent) == "paused"
+        assert await conn.fetchval(
+            "SELECT (metadata->>'total_updates')::int FROM core.identities WHERE agent_id = $1", agent,
+        ) == 1
+        assert await conn.fetchval(
+            "SELECT metadata->>'paused_at' FROM core.identities WHERE agent_id = $1", agent,
+        ) == pause_token

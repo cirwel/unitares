@@ -347,11 +347,14 @@ class CheckpointMixin:
                             if callable(find_existing_state)
                             else None
                         )
+                        retire_token = uuid.uuid4()
                         if pred_state_id is not None:
                             await conn.execute(
                                 """
                                 UPDATE assessment.checkpoint_deliveries
                                 SET status = 'completed',
+                                    claim_token = COALESCE(claim_token, $3),
+                                    started_at = COALESCE(started_at, clock_timestamp()),
                                     finished_at = clock_timestamp()
                                 WHERE checkpoint_id = $1
                                   AND assessor = $2
@@ -359,6 +362,7 @@ class CheckpointMixin:
                                 """,
                                 pred_cp,
                                 assessor,
+                                retire_token,
                             )
                             reconciled_predecessor_state = True
                         else:
@@ -366,6 +370,8 @@ class CheckpointMixin:
                                 """
                                 UPDATE assessment.checkpoint_deliveries
                                 SET status = 'failed',
+                                    claim_token = COALESCE(claim_token, $3),
+                                    started_at = COALESCE(started_at, clock_timestamp()),
                                     finished_at = clock_timestamp()
                                 WHERE checkpoint_id = $1
                                   AND assessor = $2
@@ -373,6 +379,7 @@ class CheckpointMixin:
                                 """,
                                 pred_cp,
                                 assessor,
+                                retire_token,
                             )
 
                     predecessor_seq = await conn.fetchval(
@@ -498,13 +505,15 @@ class CheckpointMixin:
         expected_generation: int,
         state_row: dict[str, Any],
         prediction: dict[str, Any] | None = None,
+        pause_effect: dict[str, Any] | None = None,
+        update_count_effect: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Atomically fence and commit state row, optional advertised prediction, and delivery completion.
+        """Atomically fence and commit state row, optional advertised prediction, pause/update-count accounting, and delivery completion.
 
         Locks ``assessment.checkpoint_deliveries`` under ``(checkpoint_id, assessor)``
         FIRST; if ``claim_token``, ``attempt_generation``, or ``status='started'``
-        do not match, returns ``fenced=True`` without touching ``core.agent_state``
-        or ``core.tactical_predictions``.
+        do not match, returns ``fenced=True`` without touching ``core.agents``,
+        ``core.identities``, ``core.agent_state``, or ``core.tactical_predictions``.
         """
         if type(expected_generation) is not int or expected_generation < 1:
             raise ValueError("expected_generation must be a positive integer")
@@ -512,6 +521,8 @@ class CheckpointMixin:
         assessor = checked_assessor(assessor)
         insert_state = getattr(self, "insert_agent_state_in_tx", None)
         find_state = getattr(self, "find_agent_state_id_for_checkpoint", None)
+        pause_in_tx = getattr(self, "pause_agent_with_token_in_tx", None)
+        inc_count_in_tx = getattr(self, "increment_update_count_in_tx", None)
         if not callable(insert_state):
             raise RuntimeError("commit_checkpoint_assessment requires StateMixin.insert_agent_state_in_tx")
 
@@ -556,6 +567,25 @@ class CheckpointMixin:
                     }
                 if not (token_matches and gen_matches and delivery["status"] == "started"):
                     return {"committed": False, "fenced": True, "state_id": None, "prediction_id": None}
+
+                # Acquire lifecycle locks (core.agents -> core.identities) BEFORE
+                # core.agent_state INSERT takes an FK key-share lock on identities,
+                # matching accept_checkpoint's deadlock-free lock order.
+                pause_result: dict[str, Any] | None = None
+                if isinstance(pause_effect, dict) and callable(pause_in_tx):
+                    pause_result = await pause_in_tx(
+                        conn,
+                        str(pause_effect["agent_id"]),
+                        pause_token=str(pause_effect["pause_token"]),
+                        lifecycle_event=dict(pause_effect["lifecycle_event"]),
+                    )
+                total_updates: int | None = None
+                if isinstance(update_count_effect, dict) and callable(inc_count_in_tx):
+                    total_updates = await inc_count_in_tx(
+                        conn,
+                        str(update_count_effect["agent_id"]),
+                        extra_metadata=update_count_effect.get("extra_metadata"),
+                    )
 
                 state_id = await insert_state(
                     conn,
@@ -649,6 +679,8 @@ class CheckpointMixin:
                     "fenced": False,
                     "state_id": int(state_id) if state_id is not None else None,
                     "prediction_id": canonical_pid,
+                    "pause_result": pause_result,
+                    "total_updates": total_updates,
                 }
 
     async def finish_checkpoint_assessment(

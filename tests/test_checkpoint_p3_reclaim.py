@@ -935,47 +935,76 @@ async def test_codex_p1_completed_atomic_commit_heals_stale_monitor_on_replay_an
     assert harness.monitors[agent_id]._last_committed_state_id == 102
     assert harness.monitors[agent_id]._last_committed_checkpoint_id == cp2_id
 
-    # Path B: cold snapshot load with _needs_hydration=True (caller skips replay and sends check-in #3)
+    # Path B: REAL cold reload via get_or_create_monitor with resolved_risk &
+    # resolved_verdict populated (so _needs_hydration is False, _needs_startup_db_sync is True!)
     # catches monitor up from DB (1 -> 2) BEFORE stepping check-in #3 (2 -> 3)!
-    stale_cold = pre_crash_mon.clone_for_staged_update()
-    stale_cold._staged_update = False
-    stale_cold._needs_hydration = True
-    harness.monitors[agent_id] = stale_cold
+    from src import agent_lifecycle as _agent_lifecycle
+    from src.agent_monitor_state import monitors as _live_monitors
+
+    stale_disk_state = pre_crash_mon.state
+    pre_crash_mon._last_resolved_risk = 0.15
+    pre_crash_mon._last_resolved_verdict = "safe"
+
+    def _fake_load_state(_aid):
+        return stale_disk_state
+
+    def _fake_init_monitor(aid):
+        m = pre_crash_mon.clone_for_staged_update()
+        m._staged_update = False
+        m._last_resolved_risk = 0.15
+        m._last_resolved_verdict = "safe"
+        return m
+
     monkeypatch.undo()
-    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id, monitor=stale_cold)
+    _live_monitors.pop(agent_id, None)
+    monkeypatch.setattr("src.agent_lifecycle.UNITARESMonitor", _fake_init_monitor)
+    monkeypatch.setattr("src.agent_lifecycle.load_monitor_state", _fake_load_state)
+    monkeypatch.setattr("src.agent_lifecycle.get_or_create_metadata", lambda _aid: harness.meta)
+    harness.meta.total_updates = 1
+    reloaded = _agent_lifecycle.get_or_create_monitor(agent_id)
+    assert reloaded._needs_hydration is False
+    assert reloaded._needs_startup_db_sync is True
+    _live_monitors.pop(agent_id, None)
+    monkeypatch.undo()
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id, monitor=reloaded)
     third = await _submit(harness, key="k-c3", text="Check-in three.")
     assert third["success"] is True
     assert harness.monitors[agent_id].state.update_count == 3
     assert harness.monitors[agent_id]._last_committed_state_id == 103
+    assert harness.monitors[agent_id]._needs_startup_db_sync is False
 
 
 @pytest.mark.asyncio
 async def test_codex_p1_failed_reconcile_preserves_flag_and_blocks_stale_assessment(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Codex P1 #2: when _needs_db_reconcile=True and DB read fails, assess_eisv preserves the flag and refuses to advance stale state."""
-    from src.eisv.adapter import EisvRequest, assess_eisv
-    from src.services.checkpoint_service import CheckpointAssessmentCommitError
-
+    """Codex P1 #2: when _needs_db_reconcile=True and DB read fails inside the full workflow, delivery stays 'started' (NOT 'failed'), _needs_db_reconcile stays True, and same-key retry reclaims cleanly once DB recovers."""
+    db = _P3InMemoryDB()
     agent_id = f"agent-reconcile-fail-{uuid4().hex[:6]}"
     mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
     mon.state.update_count = 5
     mon._needs_db_reconcile = True
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id, monitor=mon)
 
-    monkeypatch.setattr("src.agent_lifecycle.get_or_create_monitor", lambda _aid: mon)
-    monkeypatch.setattr(
-        "src.agent_monitor_state.reconcile_monitor_from_db",
-        AsyncMock(return_value=False),
-    )
-
-    with pytest.raises(CheckpointAssessmentCommitError):
-        await assess_eisv(EisvRequest(
-            agent_id=agent_id,
-            agent_state={"response_text": "must not advance stale state", "complexity": 0.5},
-            confidence=0.8,
-        ))
+    # DB read fails during reconciliation -> must NOT wrap into generic Exception / 'failed'!
+    fail_reconcile = AsyncMock(return_value=False)
+    monkeypatch.setattr("src.agent_monitor_state.reconcile_monitor_from_db", fail_reconcile)
+    res = await _submit(harness, key="k-rec-fail", text="Must wait for DB reconcile.")
+    assert res["success"] is False
+    assert res["error_code"] == "CHECKPOINT_ASSESSMENT_UNCONFIRMED"
+    cp_id = db.checkpoints[0].checkpoint_id
+    assert db.deliveries[(cp_id, "eisv-sync-v1")]["status"] == "started"
     assert mon._needs_db_reconcile is True
     assert mon.state.update_count == 5
+
+    # Once DB recovers and lease expires, same-key retry reconciles and completes cleanly!
+    monkeypatch.setattr("src.agent_monitor_state.reconcile_monitor_from_db", AsyncMock(return_value=True))
+    db.advance_clock(95.0)
+    recovered = await _submit(harness, key="k-rec-fail", text="Must wait for DB reconcile.")
+    assert recovered["success"] is True
+    assert db.deliveries[(cp_id, "eisv-sync-v1")]["status"] == "completed"
+    assert harness.monitors[agent_id].state.update_count == 6
+    assert harness.monitors[agent_id]._needs_db_reconcile is False
 
 
 @pytest.mark.asyncio
@@ -1030,11 +1059,15 @@ async def test_grok_p1_reconcile_restores_canonical_measurement_ode_values_not_b
     agent_id = f"agent-ode-values-{uuid4().hex[:6]}"
     # Primary columns hold behavioral EISV (0.91, 0.92, 0.05, 0.01), while canonical
     # eisv_telemetry.measurement.ode.values holds distinct ODE axes (0.61, 0.73, 0.29, -0.08).
+    from datetime import timedelta as _td
+    recovered_at = datetime.now(timezone.utc) - _td(seconds=30)
+    stale_at = (recovered_at - _td(seconds=120)).astimezone().replace(tzinfo=None)
+
     rec = AgentStateRecord(
         state_id=12,
         identity_id=db.identity_id,
         agent_id=agent_id,
-        recorded_at=datetime.now(timezone.utc),
+        recorded_at=recovered_at,
         energy=0.91,
         integrity=0.92,
         entropy=0.05,
@@ -1056,17 +1089,29 @@ async def test_grok_p1_reconcile_restores_canonical_measurement_ode_values_not_b
         },
     )
     db.all_states.append(rec)
-    monitors_dict: dict[str, UNITARESMonitor] = {}
+    stale_mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+    stale_mon.last_update = stale_at
+    monitors_dict: dict[str, UNITARESMonitor] = {agent_id: stale_mon}
     monkeypatch.setattr("src.db.get_db", lambda: db)
     monkeypatch.setattr("src.agent_monitor_state.save_monitor_state_async", AsyncMock())
 
     ok = await reconcile_monitor_from_db(agent_id, monitors_dict=monitors_dict)
     assert ok is True
     restored = monitors_dict[agent_id]
+    # Grok P1 #1 + P2 #3: BOTH current unitaires_state AND rolling ODE histories use measurement.ode.values!
     assert restored.state.unitaires_state.E == pytest.approx(0.61)
     assert restored.state.unitaires_state.I == pytest.approx(0.73)
     assert restored.state.unitaires_state.S == pytest.approx(0.29)
     assert restored.state.unitaires_state.V == pytest.approx(-0.08)
+    assert restored.state.E_history[-1] == pytest.approx(0.61)
+    assert restored.state.I_history[-1] == pytest.approx(0.73)
+    assert restored.state.S_history[-1] == pytest.approx(0.29)
+    assert restored.state.V_history[-1] == pytest.approx(-0.08)
+    # Codex P1 #3: monitor.last_update advances to recovered_at (naive local), not stale snapshot clock!
+    expected_local = recovered_at.astimezone().replace(tzinfo=None)
+    assert restored.last_update.tzinfo is None
+    assert abs((restored.last_update - expected_local).total_seconds()) < 1.0
+    assert restored.last_update > stale_at
 
 
 def test_grok_p2_staged_clone_defers_live_audit_writes_until_publish(monkeypatch: pytest.MonkeyPatch):
