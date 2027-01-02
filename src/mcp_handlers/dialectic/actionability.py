@@ -16,8 +16,8 @@ from datetime import datetime, timezone
 
 from .wait_assessment import assess_wait, suggests_facilitation
 from src.dialectic_protocol import (
-    AUTOMATED_RECOVERY_TRIGGER_SOURCES,
-    AutomatedTrigger,
+    AUTOMATED_RECOVERY_TRIGGER_SOURCES as AUTOMATED_RECOVERY_TRIGGER_SOURCES,
+    AutomatedTrigger as AutomatedTrigger,
     NON_PROTOCOL_PHASES,
     SYSTEM_RECOVERY_ACTOR_ID,
     DialecticSession,

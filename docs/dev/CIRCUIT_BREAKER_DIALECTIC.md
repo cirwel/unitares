@@ -29,7 +29,7 @@ For produced-vs-delivered pause provenance against `audit.events`, use `scripts/
 
 Dialectic recovery is a structured review process:
 
-1. **Thesis** — paused agent explains what happened and proposes recovery conditions
+1. **Thesis** — paused agent explains what happened and proposes recovery conditions (except server-initiated circuit-breaker LLM auto-recovery, where the server submits the initial thesis attributed to `agent_id="system"` with structured `thesis_provenance` rather than impersonating the paused agent; peer auto-recovery opens in `thesis` phase for the paused agent to submit its own thesis)
 2. **Antithesis** — counterargument challenging the proposal or highlighting risks
 3. **Synthesis** — resolution merging both perspectives: approve, revise, or keep paused
 
@@ -57,8 +57,12 @@ The LLM-assisted path has no declared caller parameter. The request handler
 reads `reviewer_mode` (`auto` | `self` | `llm`, default `auto`), but neither
 `dialectic` nor `request_review` declares it in its schema. Server-internal
 callers pass it straight to the handler: auto-recovery for a paused agent
-(`_auto_initiate_dialectic_recovery` in `src/agent_loop_detection.py`) sends
-`llm` when no peer reviewer is available. On `/mcp/` the transport drops the
+(`_auto_initiate_dialectic_recovery` in `src/agent_loop_detection.py`) authorizes
+via an in-process `AutomatedTrigger` in an isolated context (never reading
+plaintext `meta.api_key` or borrowing caller bindings, and failing closed under
+enforced BEAM dialectic identity binding), sending `llm` when no peer reviewer
+is available and attributing server-authored theses, audit events, and
+knowledge-graph discoveries to `system`. On `/mcp/` the transport drops the
 undeclared argument before dispatch, so a request there always runs the default
 `auto` reviewer selection; REST and stdio currently pass undeclared keys
 through to the handler, which is not a supported contract.

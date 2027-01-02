@@ -1690,10 +1690,20 @@ class TestCouncilHardeningAndWireVerification:
         prompt = build_review_prompt(thesis)
         assert "not authored by paused agent" in prompt.lower() or "did not author this thesis" in prompt.lower()
 
-        # ...and rejects unverified "system" thesis on a manual session!
+        # ...and rejects unverified "system" thesis on a manual session or missing/mismatched pause_token!
         forged_record = {**valid_record, "trigger_source": "manual"}
         with pytest.raises(SessionNotReviewable):
             thesis_from_session("sess-auto-1", forged_record)
+
+        missing_tok_evidence = {
+            **evidence,
+            AUTO_RECOVERY_INITIATION_STATE_KEY: build_auto_recovery_initiation(
+                "circuit_breaker", PAUSED_UUID, pause_token=None
+            ),
+        }
+        missing_tok_record = {**valid_record, "paused_agent_state": missing_tok_evidence}
+        with pytest.raises(SessionNotReviewable):
+            thesis_from_session("sess-auto-1", missing_tok_record)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("transport", ["mcp", "rest"])

@@ -371,7 +371,11 @@ def _is_verified_system_recovery_thesis(
         return False
     init_token = auto_init.get("pause_token")
     prov_token = prov.get("pause_token")
-    if init_token and prov_token and init_token != prov_token:
+    if (
+        not (isinstance(init_token, str) and init_token.strip())
+        or not (isinstance(prov_token, str) and prov_token.strip())
+        or init_token != prov_token
+    ):
         return False
     return True
 

@@ -251,6 +251,7 @@ async def _handle_request_dialectic_review(
     *,
     llm_assisted_fn: Any = None,
     submit_thesis_fn: Any = None,
+    _in_isolated_auto_context: bool = False,
 ) -> Sequence[TextContent]:
     """
     Create a dialectic review session.
@@ -260,12 +261,12 @@ async def _handle_request_dialectic_review(
     fields; the friendly ``request_review`` alias does this by default.
     """
     auto_trigger_source = automated_recovery_trigger_source(arguments)
-    if auto_trigger_source:
-        coro = _handle_request_dialectic_review_impl(
+    if auto_trigger_source and not _in_isolated_auto_context:
+        coro = _handle_request_dialectic_review(
             arguments,
-            auto_trigger_source=auto_trigger_source,
             llm_assisted_fn=llm_assisted_fn,
             submit_thesis_fn=submit_thesis_fn,
+            _in_isolated_auto_context=True,
         )
         try:
             task = contextvars.Context().run(
@@ -276,21 +277,6 @@ async def _handle_request_dialectic_review(
             raise
         return await task
 
-    return await _handle_request_dialectic_review_impl(
-        arguments,
-        auto_trigger_source=None,
-        llm_assisted_fn=llm_assisted_fn,
-        submit_thesis_fn=submit_thesis_fn,
-    )
-
-
-async def _handle_request_dialectic_review_impl(
-    arguments: Dict[str, Any],
-    *,
-    auto_trigger_source: Any = None,
-    llm_assisted_fn: Any = None,
-    submit_thesis_fn: Any = None,
-) -> Sequence[TextContent]:
     requested_agent_id = str(arguments.get("agent_id") or "").strip()
     if auto_trigger_source and not requested_agent_id:
         return [error_response(
@@ -461,7 +447,7 @@ async def _handle_request_dialectic_review_impl(
         llm_args = {
             "root_cause": str(arguments.get("root_cause") or reason).strip(),
             "proposed_conditions": _as_string_list(
-                _read_proposed_conditions(arguments)
+                arguments.get("proposed_conditions")
             ),
             "reasoning": str(arguments.get("reasoning") or ""),
             # #1414: forward the AUTHORITATIVE UUID. `require_registered_agent`

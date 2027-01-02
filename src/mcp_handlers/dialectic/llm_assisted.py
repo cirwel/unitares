@@ -77,7 +77,6 @@ from .resolution_helpers import (
     _commit_converged_resolution,
     _commit_terminal_resolution,
     _emit_dialectic_event,
-    _read_proposed_conditions,
     _recorded_trigger_source,
     _requested_reviewed_work_authorship,
     _resolve_dialectic_agent_id,
@@ -733,7 +732,11 @@ async def _thesis_recorded_after_facilitation_refused(
     return success_response(result)
 
 
-async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[TextContent]:
+async def _handle_llm_assisted_dialectic(
+    arguments: Dict[str, Any],
+    *,
+    _in_isolated_auto_context: bool = False,
+) -> Sequence[TextContent]:
     """
     Run LLM-assisted dialectic recovery when no peer reviewer is available.
 
@@ -755,10 +758,10 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
         Complete dialectic result with antithesis, synthesis, and recommendation
     """
     auto_trigger_source = automated_recovery_trigger_source(arguments)
-    if auto_trigger_source:
-        coro = _handle_llm_assisted_dialectic_impl(
+    if auto_trigger_source and not _in_isolated_auto_context:
+        coro = _handle_llm_assisted_dialectic(
             arguments,
-            auto_trigger_source=auto_trigger_source,
+            _in_isolated_auto_context=True,
         )
         try:
             task = contextvars.Context().run(
@@ -769,17 +772,6 @@ async def _handle_llm_assisted_dialectic(arguments: Dict[str, Any]) -> Sequence[
             raise
         return await task
 
-    return await _handle_llm_assisted_dialectic_impl(
-        arguments,
-        auto_trigger_source=None,
-    )
-
-
-async def _handle_llm_assisted_dialectic_impl(
-    arguments: Dict[str, Any],
-    *,
-    auto_trigger_source: Optional[str] = None,
-) -> Sequence[TextContent]:
     # Import LLM delegation functions
     from ..support.llm_delegation import (
         is_llm_available,
@@ -913,7 +905,7 @@ async def _handle_llm_assisted_dialectic_impl(
     # Normalize & validate thesis components BEFORE LLM inference or PG writes
     # so DialecticSession.submit_thesis cannot fail after pg_create_session commits.
     root_cause = str(arguments.get("root_cause") or "").strip()
-    proposed_conditions = _as_string_list(_read_proposed_conditions(arguments))
+    proposed_conditions = _as_string_list(arguments.get("proposed_conditions"))
     reasoning = str(arguments.get("reasoning") or "")
 
     if not root_cause:
