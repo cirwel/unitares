@@ -118,14 +118,25 @@ New servers return `checkpoint` when neutral acceptance is known:
 - To ask without retrying, send the same key and content with
   `receipt_only=true`. It records nothing and answers even when a pause or
   cooldown would refuse the retry. `CHECKPOINT_NOT_FOUND` means not committed
-  yet; a check-in still being handled can be accepted afterwards.
+  yet; a check-in still being handled can be accepted afterwards. Add
+  `include_assessment_result=true` on `receipt_only=true` to attach the
+  persisted read-only `assessment_result` (`verdict`, `action`, `risk_score`,
+  `coherence`, `E`/`I`/`S`/`V`, `prediction_id`, `recorded_at`, `checkpoint_id`)
+  once completed, or a `pending` status without any synthetic verdict while the
+  delivery is still `pending` or `started`.
 - Acceptance `status: unconfirmed` may follow a committed record whose
   acknowledgement was lost; without an explicit key, another call can create a
   new record.
-- `checkpoint.assessment.status` reports execution: `completed` means execution
-  returned (not atomic durability of every effect); `failed` may have partial
-  effects; a crash can leave `started` ambiguous. Keyed retries never restart
-  these deliveries, including ones that never started.
+- `checkpoint.assessment.status` reports execution: `completed` means the
+  assessment state row and delivery completion committed (monitor state is
+  published only after durable DB commit succeeds); `failed` is terminal and
+  never auto-retried; `started` carries a fenced `attempt_generation` and
+  `lease_expires_at` (>90 s default). An active `started` delivery is never
+  reclaimed; once its lease expires, a keyed retry reclaims it with a bumped
+  `attempt_generation` (reconciling without re-stepping ODE/EMA if
+  `core.agent_state` already committed, or running once with duplicate side
+  effects suppressed). Later checkpoints cannot overtake unresolved `pending` or
+  `started` predecessors (`CHECKPOINT_PREDECESSOR_PENDING`).
 - On a server with no assessor (`assessor: "none"`, the opt-in core profile)
   the status is `not_requested`, or `not_repeated` on a keyed replay, and no
   `state_persistence` receipt follows: no assessment row is written.

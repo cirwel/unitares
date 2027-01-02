@@ -485,6 +485,54 @@ def _rewrap_behavioral_verdict(result: dict, decision: dict) -> None:
 rewrap_behavioral_verdict = _rewrap_behavioral_verdict
 
 
+def _prepare_health_and_dialectic_for_commit(ctx: UpdateContext) -> None:
+    """Compute health status, metrics_dict, and post-ODE dialectic escalation in memory.
+
+    Pure/in-memory preparation that runs before the durable ``core.agent_state``
+    commit barrier so the persisted state row carries the final post-escalation
+    decision and health status without performing external baseline/profile
+    writes prior to commit confirmation.
+    """
+    mcp_server = ctx.mcp_server
+    ctx.metrics_dict = ctx.result.get('metrics', {})
+    ctx.risk_score = ctx.metrics_dict.get('risk_score', None)
+    ctx.coherence = ctx.metrics_dict.get('coherence', None)
+    void_active = ctx.metrics_dict.get('void_active', False)
+
+    try:
+        if ctx.meta and getattr(ctx.meta, 'dialectic_conditions', None):
+            from ..dialectic.enforcement import enforce_post_ode_conditions
+            decision = ctx.result.get('decision', {})
+            escalated_decision, condition_warnings = enforce_post_ode_conditions(
+                ctx.meta.dialectic_conditions, ctx.metrics_dict, decision
+            )
+            if escalated_decision is not decision:
+                ctx.result['decision'] = escalated_decision
+                ctx.result['dialectic_escalation'] = True
+                _rewrap_behavioral_verdict(ctx.result, escalated_decision)
+            ctx.warnings.extend(condition_warnings)
+    except Exception as e:
+        logger.debug(f"Dialectic condition enforcement skipped: {e}")
+
+    try:
+        ctx.health_status, ctx.health_message = mcp_server.health_checker.get_health_status(
+            risk_score=ctx.risk_score,
+            coherence=ctx.coherence,
+            void_active=void_active,
+        )
+    except Exception as e:
+        logger.debug(f"Health status check failed: {e}")
+
+    if 'metrics' not in ctx.result:
+        ctx.result['metrics'] = {}
+    _hs = getattr(ctx.health_status, 'value', 'unknown') if ctx.health_status else 'unknown'
+    ctx.result['metrics']['health_status'] = _hs
+    ctx.result['metrics']['health_message'] = ctx.health_message or ""
+    # Defer mutating live ctx.meta.health_status until post-commit so a failed
+    # or fenced DB commit never leaves agent_metadata mutated.
+    ctx._health_prepared = True
+
+
 async def _post_update_health_and_baselines(ctx: UpdateContext) -> None:
     mcp_server = ctx.mcp_server
     agent_id = ctx.agent_id
@@ -495,11 +543,17 @@ async def _post_update_health_and_baselines(ctx: UpdateContext) -> None:
     except Exception as e:
         logger.debug(f"Heartbeat write skipped: {e}")
 
-    # Health status
-    ctx.metrics_dict = ctx.result.get('metrics', {})
-    ctx.risk_score = ctx.metrics_dict.get('risk_score', None)
-    ctx.coherence = ctx.metrics_dict.get('coherence', None)
-    void_active = ctx.metrics_dict.get('void_active', False)
+    if not getattr(ctx, "_health_prepared", False):
+        _prepare_health_and_dialectic_for_commit(ctx)
+
+    if ctx.meta:
+        _hs = (ctx.result.get("metrics") or {}).get("health_status") or (
+            getattr(ctx.health_status, "value", "unknown") if ctx.health_status else "unknown"
+        )
+        ctx.meta.health_status = _hs
+
+    if getattr(ctx, "recovery_reclaim", False):
+        return
 
     # Record current signals into per-agent behavioral baseline (post-ODE)
     try:
@@ -563,40 +617,6 @@ async def _post_update_health_and_baselines(ctx: UpdateContext) -> None:
     except Exception as e:
         logger.debug(f"Agent profile update skipped for {agent_id}: {e}")
 
-    # Post-ODE: enforce risk targets and retire stored, unprovenanced coherence targets.
-    try:
-        if ctx.meta and getattr(ctx.meta, 'dialectic_conditions', None):
-            from ..dialectic.enforcement import enforce_post_ode_conditions
-            decision = ctx.result.get('decision', {})
-            escalated_decision, condition_warnings = enforce_post_ode_conditions(
-                ctx.meta.dialectic_conditions, ctx.metrics_dict, decision
-            )
-            if escalated_decision is not decision:
-                ctx.result['decision'] = escalated_decision
-                ctx.result['dialectic_escalation'] = True
-                _rewrap_behavioral_verdict(ctx.result, escalated_decision)
-            ctx.warnings.extend(condition_warnings)
-    except Exception as e:
-        logger.debug(f"Dialectic condition enforcement skipped: {e}")
-
-    try:
-        ctx.health_status, ctx.health_message = mcp_server.health_checker.get_health_status(
-            risk_score=ctx.risk_score,
-            coherence=ctx.coherence,
-            void_active=void_active
-        )
-    except Exception as e:
-        logger.debug(f"Health status check failed: {e}")
-
-    if 'metrics' not in ctx.result:
-        ctx.result['metrics'] = {}
-    _hs = getattr(ctx.health_status, 'value', 'unknown') if ctx.health_status else 'unknown'
-    ctx.result['metrics']['health_status'] = _hs
-    ctx.result['metrics']['health_message'] = ctx.health_message or ""
-
-    if ctx.meta:
-        ctx.meta.health_status = _hs
-
 def _eisv_instrument_stamp(monitor) -> Optional[dict]:
     """The row's instrument stamp; ``None`` (row persists unstamped) on any failure."""
     if monitor is None:
@@ -605,24 +625,17 @@ def _eisv_instrument_stamp(monitor) -> Optional[dict]:
 
     return stamp(monitor)
 
-async def _post_update_record_state(ctx: UpdateContext) -> bool:
+def _build_state_record_envelopes(
+    ctx: UpdateContext, *, deferred_meta_increment: bool = False,
+) -> tuple[Optional[dict], Optional[dict]]:
+    """Build (behavioral_snapshot, eisv_telemetry) for core.agent_state persistence."""
     agent_id = ctx.agent_id
-    mcp_server = ctx.mcp_server
     monitor = ctx.monitor
-    # Snapshot the behavioral baseline so the DB row carries it (survives a
-    # JSON-snapshot loss + DB-hydrate restart). Fail-open: a serialization
-    # error must never break the state record. (Fleet starvation fix 2026-06-03.)
     try:
         behavioral_snapshot = (
             monitor._behavioral_state.to_dict_for_persistence()
             if monitor is not None else None
         )
-        # Tag the snapshot with the source its observations came from. The
-        # row-level `sensor_eisv_source` records what was SUBMITTED; this
-        # records what the verdict-authoritative estimator actually CONSUMED.
-        # For an embodied agent under UNITARES_SENSOR_COUPLING=behavioral_only
-        # those differ in implication: the physical sensor is cut from the ODE
-        # spring but still feeds behavioral state, and nothing said so.
         if behavioral_snapshot is not None and monitor is not None:
             obs_source = getattr(monitor, "_behavioral_obs_source", None)
             if obs_source:
@@ -630,9 +643,6 @@ async def _post_update_record_state(ctx: UpdateContext) -> bool:
     except Exception:
         behavioral_snapshot = None
 
-    # Assemble a versioned, append-only provenance envelope.  This is a pure
-    # serialization step: it reads values already computed by the monitor and
-    # never feeds back into measurement, policy, or enforcement.
     eisv_telemetry = None
     try:
         from src.eisv_telemetry import build_eisv_telemetry_envelope
@@ -643,10 +653,6 @@ async def _post_update_record_state(ctx: UpdateContext) -> bool:
             ).items()
             if isinstance(candidate, dict)
         }
-        # Observe the legacy C(V) dependency in trajectory identity without
-        # changing the signature, similarity, trust tier, or risk policy.  This
-        # runs at the append-only state boundary so every eligible check-in can
-        # be replayed before any live identity migration is considered.
         try:
             from src.behavioral_trajectory import (
                 compute_legacy_coherence_identity_shadow,
@@ -656,10 +662,10 @@ async def _post_update_record_state(ctx: UpdateContext) -> bool:
             lifetime_updates = getattr(state, "update_count", 0) if state else 0
             if ctx.meta and hasattr(ctx.meta, "total_updates"):
                 try:
-                    lifetime_updates = max(
-                        int(lifetime_updates or 0),
-                        int(ctx.meta.total_updates or 0),
+                    meta_total = int(ctx.meta.total_updates or 0) + (
+                        1 if deferred_meta_increment else 0
                     )
+                    lifetime_updates = max(int(lifetime_updates or 0), meta_total)
                 except (TypeError, ValueError):
                     lifetime_updates = int(lifetime_updates or 0)
             coherence_history = list(
@@ -725,8 +731,6 @@ async def _post_update_record_state(ctx: UpdateContext) -> bool:
             observed_at=ctx.result.get("timestamp"),
             self_report=_self_report_record(ctx),
         )
-        # Full response mode can expose the same record that was persisted;
-        # compact/mirror modes continue to omit it through response_formatter.
         ctx.result["eisv_telemetry"] = eisv_telemetry
     except Exception as exc:
         logger.warning(
@@ -734,7 +738,11 @@ async def _post_update_record_state(ctx: UpdateContext) -> bool:
             (agent_id or "")[:8],
             exc,
         )
+    return behavioral_snapshot, eisv_telemetry
 
+
+async def _post_update_record_state(ctx: UpdateContext) -> bool:
+    behavioral_snapshot, eisv_telemetry = _build_state_record_envelopes(ctx)
 
     from .phases import _persist_agent_state_row
 

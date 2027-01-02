@@ -1498,3 +1498,12 @@ Tool-surface hygiene and ergonomics wave:
 - **Verified-equivalent wrapper deprecations:** `get_workspace_health` (`admin(action="workspace_health")`), `get_thresholds` (`config(action="get")`), and `set_thresholds` (`config(action="set")`) are deprecated (earliest removal `2027-03-01`) while remaining callable and advertised on `/mcp/full/`. `operator_resume_agent` and `leave_note` remain undeprecated.
 
 Compatibility: fully additive and backwards-compatible for 3.x clients; nothing is removed or renamed. Input schema digests move for `dialectic` and `search_shared_memory` (plus `surface_sha256`); clients pinning schema hashes should re-pin.
+
+## 3.19.0 (2027-01-02)
+
+Adds opt-in `include_assessment_result` (`bool`, default `false`) on `process_agent_update` and `sync_state` (for `receipt_only=true` lookups) and implements Stage 2 P3 idempotent checkpoint assessment and fenced lease-expired delivery reclaim:
+
+- **`receipt_only=true, include_assessment_result=true`:** When the delivery is `completed`, attaches a read-only `assessment_result` (`verdict`, `action`, `risk_score`, `coherence`, `E`, `I`, `S`, `V`, `regime`, `prediction_id`, `recorded_at`, `checkpoint_id`, `state_id`) read from `core.agent_state` + advertised `core.tactical_predictions`. When the delivery is `pending` or `started`, returns pending status and a hint with no synthetic verdict. Leaving `include_assessment_result=false` (default) preserves the existing P1 contract verbatim.
+- **P3 fenced reclaim & commit-before-monitor-mutation (migration 095):** Links `core.agent_state.checkpoint_id` (partial unique), enforces unique advertised/per-index tactical predictions per checkpoint, adds `attempt_generation` fencing + `lease_expires_at` (>90 s default) on `assessment.checkpoint_deliveries`, prevents later checkpoints from overtaking unresolved `pending`/`started` predecessors (`CHECKPOINT_PREDECESSOR_PENDING`), evaluates ODE/EMA on an isolated staged monitor clone published only after durable DB commit succeeds, and reconciles post-state-commit crashes without re-stepping ODE/EMA or repeating non-idempotent side effects.
+
+Compatibility: fully additive and backwards-compatible for 3.x clients; default `receipt_only` and normal check-in behavior are unchanged. Input schema digests move for `process_agent_update` and `sync_state` (plus `surface_sha256`); clients pinning schema hashes should re-pin.

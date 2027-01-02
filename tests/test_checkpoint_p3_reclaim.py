@@ -1,0 +1,894 @@
+"""Stage 2 PR 2 unit & workflow tests: P3 idempotent reclaim, commit-before-monitor-mutation, and §7.4 result lookup."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+from mcp.types import TextContent
+import pytest
+
+from governance_core.ethical_drift import peek_agent_baseline
+from src import agent_lifecycle, agent_loop_detection as ald, agent_monitor_state
+from src import monitor_prediction as mp
+from src.checkpoints import (
+    CheckpointAssessmentClaim,
+    CheckpointConflict,
+    CheckpointReceipt,
+    checkpoint_digests,
+)
+from src.db.base import AgentStateRecord
+from src.governance_monitor import UNITARESMonitor
+from src.interface_contract import LIFECYCLE_SUCCESS_REQUIRED_FIELDS
+from src.mcp_handlers.middleware.envelope_step import apply_experience_envelope
+from src.mcp_handlers.schemas.core import ProcessAgentUpdateParams
+from src.mcp_handlers.updates.context import UpdateContext
+from src.services.update_workflow_service import run_process_update_workflow
+from tests.helpers import make_agent_meta, make_mock_server, parse_result
+
+
+class _DummyLock:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class _P3InMemoryDB:
+    """In-memory simulation of P3 Postgres tables (checkpoints, deliveries, agent_state, tactical_predictions)."""
+
+    def __init__(self, *, identity_id: int = 77):
+        self.identity_id = identity_id
+        self.now = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)
+        self.bindings: dict[tuple[int, str], tuple[str, CheckpointReceipt]] = {}
+        self.checkpoints: list[CheckpointReceipt] = []
+        self.deliveries: dict[tuple[str, str], dict] = {}
+        self.agent_states: dict[str, AgentStateRecord] = {}  # keyed by checkpoint_id
+        self.all_states: list[AgentStateRecord] = []
+        self.predictions: list[dict] = []
+        self.outcome_events: list[dict] = []
+        self._next_state_id = 100
+
+        # Fault-injection hooks
+        self.record_state_hook = None
+        self.finish_hook = None
+
+    def advance_clock(self, seconds: float) -> None:
+        self.now = self.now + timedelta(seconds=seconds)
+
+    async def get_identity(self, agent_id: str):
+        return SimpleNamespace(identity_id=self.identity_id, agent_id=agent_id, metadata={})
+
+    async def load_agent_baseline(self, agent_id: str):
+        return None
+
+    async def save_agent_baseline(self, baseline: dict):
+        return None
+
+    async def update_identity_metadata(self, agent_id: str, metadata: dict, merge: bool = True):
+        return True
+
+    async def increment_update_count(self, agent_id: str, extra_metadata=None):
+        return len(self.all_states)
+
+    async def record_outcome_event(self, **kwargs):
+        oid = f"outcome-{len(self.outcome_events) + 1}"
+        self.outcome_events.append(dict(kwargs))
+        return oid
+
+    async def accept_checkpoint(self, *, agent_id, identity_id, idempotency_key, request_payload, attempt_id, **_kw):
+        key = idempotency_key or str(uuid4())
+        key_digest, digest = checkpoint_digests(b"s" * 32, key, request_payload)
+        binding = (identity_id, key_digest)
+        if binding in self.bindings:
+            prior_digest, receipt = self.bindings[binding]
+            if digest != prior_digest:
+                raise CheckpointConflict(receipt.checkpoint_id)
+            return replace(receipt, replayed=True)
+        receipt = CheckpointReceipt(
+            checkpoint_id=str(uuid4()),
+            identity_id=identity_id,
+            seq=len(self.checkpoints) + 1,
+            prev_checkpoint_id=self.checkpoints[-1].checkpoint_id if self.checkpoints else None,
+            recorded_at=self.now,
+            accepted_attempt_id=attempt_id,
+            replayed=False,
+            retry_safe=idempotency_key is not None,
+        )
+        self.bindings[binding] = (digest, receipt)
+        self.checkpoints.append(receipt)
+        return receipt
+
+    async def lookup_checkpoint(self, *, agent_id, identity_id, idempotency_key, request_payload):
+        key_digest, digest = checkpoint_digests(b"s" * 32, idempotency_key, request_payload)
+        if (identity_id, key_digest) not in self.bindings:
+            return None
+        prior_digest, receipt = self.bindings[(identity_id, key_digest)]
+        if digest != prior_digest:
+            raise CheckpointConflict(receipt.checkpoint_id)
+        return replace(receipt, replayed=True)
+
+    async def get_checkpoint_assessment_status(self, *, checkpoint_id, assessor):
+        row = self.deliveries.get((checkpoint_id, assessor))
+        return None if row is None else row["status"]
+
+    async def get_checkpoint_delivery(self, *, checkpoint_id, assessor, lease_seconds=90.0):
+        row = self.deliveries.get((checkpoint_id, assessor))
+        if row is None:
+            return None
+        lease_exp = row["lease_expires_at"]
+        expired = row["status"] == "started" and (
+            (lease_exp is not None and lease_exp < self.now)
+            or (lease_exp is None and row["started_at"] is not None and row["started_at"] < self.now - timedelta(seconds=lease_seconds))
+        )
+        return {
+            "checkpoint_id": checkpoint_id,
+            "assessor": assessor,
+            "status": row["status"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "attempt_generation": row["attempt_generation"],
+            "lease_expires_at": lease_exp,
+            "lease_expired": expired,
+        }
+
+    def _predecessor_seq(self, checkpoint_id: str, assessor: str) -> int | None:
+        target = next((cp for cp in self.checkpoints if cp.checkpoint_id == checkpoint_id), None)
+        if target is None:
+            return None
+        unresolved = [
+            cp.seq
+            for cp in self.checkpoints
+            if cp.identity_id == target.identity_id
+            and cp.seq < target.seq
+            and (self.deliveries.get((cp.checkpoint_id, assessor)) or {}).get("status") in ("pending", "started")
+        ]
+        return min(unresolved) if unresolved else None
+
+    async def claim_checkpoint_assessment(
+        self, *, checkpoint_id, assessor, lease_seconds=90.0, allow_reclaim=False,
+    ) -> CheckpointAssessmentClaim:
+        key = (checkpoint_id, assessor)
+        row = self.deliveries.setdefault(
+            key,
+            {
+                "status": "pending",
+                "claim_token": None,
+                "started_at": None,
+                "finished_at": None,
+                "attempt_generation": 1,
+                "lease_expires_at": None,
+            },
+        )
+        lease_exp = row["lease_expires_at"]
+        lease_expired = row["status"] == "started" and (
+            (lease_exp is not None and lease_exp < self.now)
+            or (lease_exp is None and row["started_at"] is not None and row["started_at"] < self.now - timedelta(seconds=lease_seconds))
+        )
+        can_pending = row["status"] == "pending"
+        can_reclaim = bool(allow_reclaim) and row["status"] == "started" and lease_expired
+        if can_pending or can_reclaim:
+            pred_seq = self._predecessor_seq(checkpoint_id, assessor)
+            if pred_seq is not None:
+                return CheckpointAssessmentClaim(
+                    checkpoint_id, assessor, row["status"], None, False,
+                    attempt_generation=row["attempt_generation"],
+                    lease_expires_at=lease_exp,
+                    blocked_by_predecessor_seq=pred_seq,
+                )
+        if can_pending:
+            existing = self.agent_states.get(checkpoint_id)
+            token = str(uuid4())
+            row.update(
+                status="started",
+                claim_token=token,
+                started_at=self.now,
+                finished_at=None,
+                attempt_generation=1,
+                lease_expires_at=self.now + timedelta(seconds=lease_seconds),
+            )
+            return CheckpointAssessmentClaim(
+                checkpoint_id, assessor, "started", token, True,
+                attempt_generation=1,
+                lease_expires_at=row["lease_expires_at"],
+                reclaimed=False,
+                existing_state_id=existing.state_id if existing else None,
+            )
+        if can_reclaim:
+            existing = self.agent_states.get(checkpoint_id)
+            token = str(uuid4())
+            row.update(
+                status="started",
+                claim_token=token,
+                started_at=self.now,
+                finished_at=None,
+                attempt_generation=row["attempt_generation"] + 1,
+                lease_expires_at=self.now + timedelta(seconds=lease_seconds),
+            )
+            return CheckpointAssessmentClaim(
+                checkpoint_id, assessor, "started", token, True,
+                attempt_generation=row["attempt_generation"],
+                lease_expires_at=row["lease_expires_at"],
+                reclaimed=True,
+                existing_state_id=existing.state_id if existing else None,
+            )
+        return CheckpointAssessmentClaim(
+            checkpoint_id, assessor, row["status"], None, False,
+            attempt_generation=row["attempt_generation"],
+            lease_expires_at=lease_exp,
+        )
+
+    async def finish_checkpoint_assessment(
+        self, *, checkpoint_id, assessor, claim_token, status, expected_generation=None,
+    ) -> bool:
+        if self.finish_hook is not None:
+            hook_res = await self.finish_hook(
+                checkpoint_id=checkpoint_id,
+                assessor=assessor,
+                claim_token=claim_token,
+                status=status,
+                expected_generation=expected_generation,
+            )
+            if hook_res is not None:
+                return hook_res
+        row = self.deliveries.get((checkpoint_id, assessor))
+        if row is None:
+            return False
+        gen_ok = expected_generation is None or row["attempt_generation"] == expected_generation
+        if row["claim_token"] == claim_token and gen_ok and row["status"] == "started":
+            row["status"] = status
+            row["finished_at"] = self.now
+            return True
+        return row["claim_token"] == claim_token and gen_ok and row["status"] == status
+
+    async def record_agent_state_from_storage(self, agent_id: str, **kwargs) -> int:
+        if self.record_state_hook is not None:
+            await self.record_state_hook(agent_id=agent_id, **kwargs)
+        cp_id = kwargs.get("checkpoint_id")
+        if cp_id and cp_id in self.agent_states:
+            return self.agent_states[cp_id].state_id
+        self._next_state_id += 1
+        sj = {
+            "E": float(kwargs["E"]),
+            "health_status": kwargs.get("health_status", "healthy"),
+            "risk_score": kwargs.get("risk_score"),
+            "verdict": kwargs.get("verdict"),
+            "action": kwargs.get("action"),
+            "behavioral_eisv": kwargs.get("behavioral_eisv"),
+            "eisv_instrument": kwargs.get("eisv_instrument"),
+            "eisv_telemetry": kwargs.get("eisv_telemetry"),
+        }
+        rec = AgentStateRecord(
+            state_id=self._next_state_id,
+            identity_id=self.identity_id,
+            agent_id=agent_id,
+            recorded_at=self.now,
+            energy=float(kwargs["E"]),
+            entropy=float(kwargs["S"]),
+            integrity=float(kwargs["I"]),
+            void=float(kwargs["V"]),
+            regime=str(kwargs["regime"]),
+            coherence=float(kwargs["coherence"]),
+            epistemic_class=kwargs.get("epistemic_class"),
+            state_json=sj,
+        )
+        self.all_states.append(rec)
+        if cp_id:
+            self.agent_states[cp_id] = rec
+        return rec.state_id
+
+    async def get_agent_state_by_checkpoint_id(self, *, identity_id: int, checkpoint_id: str, agent_id: str = ""):
+        if identity_id != self.identity_id:
+            return None
+        return self.agent_states.get(checkpoint_id)
+
+    async def get_agent_state_history(self, identity_id: int, limit: int = 50, exclude_synthetic: bool = False):
+        if identity_id != self.identity_id:
+            return []
+        return list(reversed(self.all_states[-limit:]))
+
+    async def record_tactical_prediction(
+        self, *, prediction_id, agent_id, confidence, decision_action=None,
+        checkpoint_id=None, prediction_role="advertised", evidence_row_index=None, **_kw,
+    ) -> bool:
+        if checkpoint_id and prediction_role == "advertised":
+            if any(
+                p["checkpoint_id"] == checkpoint_id and p["prediction_role"] == "advertised"
+                for p in self.predictions
+            ):
+                return True
+        self.predictions.append({
+            "prediction_id": prediction_id,
+            "agent_id": agent_id,
+            "checkpoint_id": checkpoint_id,
+            "prediction_role": prediction_role,
+            "evidence_row_index": evidence_row_index,
+            "confidence": float(confidence),
+            "decision_action": decision_action,
+        })
+        return True
+
+    async def get_checkpoint_advertised_prediction(self, *, agent_id: str, checkpoint_id: str):
+        for p in self.predictions:
+            if p["agent_id"] == agent_id and p["checkpoint_id"] == checkpoint_id and p["prediction_role"] == "advertised":
+                return dict(p)
+        return None
+
+
+def _build_real_monitor_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    db: _P3InMemoryDB,
+    *,
+    agent_id: str = "agent-p3-real-monitor",
+    monitor: UNITARESMonitor | None = None,
+):
+    mon = monitor if monitor is not None else UNITARESMonitor(agent_id=agent_id, load_state=False)
+    meta = make_agent_meta(status="active", total_updates=0, purpose="testing", active_session_key="sess-p3")
+    meta.api_key = "test-api-key"
+    meta.health_status = "unknown"
+    meta.recent_update_timestamps = []
+    meta.recent_decisions = []
+    meta.add_recent_update = MagicMock(
+        side_effect=lambda ts, dec: (meta.recent_update_timestamps.append(ts), meta.recent_decisions.append(dec))
+    )
+    meta.add_lifecycle_event = MagicMock()
+    meta.loop_cooldown_until = None
+    meta.loop_detected_at = None
+    meta.loop_incidents = []
+    meta.tags = []
+    meta.dialectic_conditions = []
+    meta.parent_agent_id = None
+
+    monitors_dict = {agent_id: mon}
+    metadata_dict = {agent_id: meta}
+    server = make_mock_server(agent_metadata=metadata_dict, monitors=monitors_dict)
+    server.lock_manager.acquire_agent_lock_async = MagicMock(return_value=_DummyLock())
+    server.process_update_authenticated_async = ald.process_update_authenticated_async
+
+    storage = SimpleNamespace(
+        get_agent=AsyncMock(return_value=SimpleNamespace(api_key="test-api-key")),
+        record_agent_state=AsyncMock(side_effect=db.record_agent_state_from_storage),
+        create_agent=AsyncMock(),
+        update_agent=AsyncMock(),
+        get_db=lambda: db,
+    )
+
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
+    monkeypatch.setattr(agent_monitor_state, "monitors", monitors_dict)
+    monkeypatch.setattr(ald, "monitors", monitors_dict)
+    monkeypatch.setattr(ald, "agent_metadata", metadata_dict)
+    monkeypatch.setattr(ald, "verify_agent_ownership", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(ald, "detect_loop_pattern", lambda *_a: (False, ""))
+    monkeypatch.setattr(ald, "save_monitor_state_async", AsyncMock())
+    monkeypatch.setattr(agent_monitor_state, "save_monitor_state_async", AsyncMock())
+    monkeypatch.setattr(agent_lifecycle, "monitors", monitors_dict)
+    monkeypatch.setattr(agent_lifecycle, "agent_metadata", metadata_dict)
+    monkeypatch.setattr(agent_lifecycle, "get_or_create_monitor", lambda aid: monitors_dict[aid])
+    monkeypatch.setattr(agent_monitor_state, "hydrate_from_db_if_fresh", AsyncMock(return_value=False))
+    monkeypatch.setattr(agent_monitor_state, "hydrate_resolved_authority_if_missing", AsyncMock(return_value=False))
+    monkeypatch.setattr(agent_monitor_state, "hydrate_stated_confidence_if_missing", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    monkeypatch.setattr("src.mcp_handlers.updates.phases.agent_storage", storage)
+    monkeypatch.setattr("src.mcp_handlers.updates.post_update_helpers.agent_storage", storage)
+    monkeypatch.setattr("src.mcp_handlers.context.get_context_agent_id", lambda: agent_id)
+    monkeypatch.setattr("src.mcp_handlers.context.get_context_session_key", lambda: "sess-p3")
+    monkeypatch.setattr("src.mcp_handlers.context.get_session_resolution_source", lambda: "client_session_id")
+    monkeypatch.setattr("src.mcp_handlers.context.get_session_proof_origin", lambda: "caller_asserted")
+    monkeypatch.setattr("src.mcp_handlers.context.get_trajectory_confidence", lambda: None)
+    monkeypatch.setattr("src.mcp_handlers.identity.handlers.ensure_agent_persisted", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.agent_behavioral_baseline.ensure_baseline_loaded", AsyncMock(return_value=None))
+    monkeypatch.setattr("src.agent_behavioral_baseline.compute_anomaly_entropy", lambda *_a, **_kw: 0.0)
+    monkeypatch.setattr("src.agent_behavioral_baseline.schedule_baseline_save", lambda *_a: None)
+    monkeypatch.setattr("src.agent_profile.save_profile_to_postgres", AsyncMock())
+    monkeypatch.setattr(
+        "src.services.model_observations.attach_model_observation",
+        AsyncMock(side_effect=lambda result, **_: result),
+    )
+    monkeypatch.setattr(
+        "src.knowledge_notices.attach_notices",
+        AsyncMock(side_effect=lambda name, arguments, ctx, result: result),
+    )
+    return SimpleNamespace(
+        agent_id=agent_id,
+        server=server,
+        monitors=monitors_dict,
+        meta=meta,
+        storage=storage,
+        db=db,
+    )
+
+
+async def _submit(harness, *, key="p3-key-1", text="Implemented and verified the fix — task completed.", confidence=0.82, **extra):
+    args = {
+        "response_text": text,
+        "complexity": 0.6,
+        "confidence": confidence,
+        "task_type": "implementation",
+        "idempotency_key": key,
+        "client_session_id": "sess-p3",
+        **extra,
+    }
+    ctx = UpdateContext(arguments=args, mcp_server=harness.server)
+    return parse_result(await run_process_update_workflow(ctx))
+
+
+async def _envelope_sync_state(payload: dict, args: dict | None = None) -> dict:
+    raw = [TextContent(type="text", text=json.dumps(payload))]
+    served = await apply_experience_envelope(
+        "process_agent_update",
+        args or {"response_mode": "compact"},
+        SimpleNamespace(original_name="sync_state"),
+        raw,
+    )
+    return json.loads(served[0].text)
+
+
+@pytest.mark.asyncio
+async def test_clone_for_staged_update_handles_live_asyncio_task_and_isolates_registries():
+    """Live asyncio.Task must not break deepcopy, and staged updates must isolate _AGENT_PREDICTIONS, drift baseline LRU, and DriftTelemetry."""
+    agent_id = f"agent-clone-task-{uuid4().hex[:8]}"
+    mp._AGENT_PREDICTIONS.pop(agent_id, None)
+    mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+
+    async def _noop():
+        await asyncio.sleep(0)
+        return False
+
+    task = asyncio.create_task(_noop())
+    mon._arbitrary_async_task = task
+    try:
+        assert peek_agent_baseline(agent_id) is None
+        clone = mon.clone_for_staged_update()
+        assert clone._staged_update is True
+        assert clone._arbitrary_async_task is None
+        assert mon._arbitrary_async_task is task
+
+        before_updates = mon.state.update_count
+        before_beh_updates = mon._behavioral_state.update_count
+        clone.process_update(
+            {"response_text": "staged work", "complexity": 0.5, "ethical_drift": [0.0, 0.0, 0.0]},
+            confidence=0.8,
+        )
+        assert mon.state.update_count == before_updates
+        assert mon._behavioral_state.update_count == before_beh_updates
+        assert clone.state.update_count == before_updates + 1
+        assert mp.get_agent_predictions(agent_id) is None
+        # Process-wide drift baseline LRU must NOT have been populated pre-commit!
+        assert peek_agent_baseline(agent_id) is None
+        assert isinstance(clone._pending_drift_telemetry, dict)
+
+        # Only publish_staged_update binds _AGENT_PREDICTIONS and promotes drift baseline.
+        clone.publish_staged_update()
+        assert clone._staged_update is False
+        assert clone._pending_drift_telemetry is None
+        assert mp.get_agent_predictions(agent_id) is clone._open_predictions
+        assert peek_agent_baseline(agent_id) is not None
+    finally:
+        await task
+        mp._AGENT_PREDICTIONS.pop(agent_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault_kind", ["timeout", "cancelled"])
+async def test_drill_process_survived_timeout_keeps_monitor_unmutated_and_reclaims_once(
+    monkeypatch: pytest.MonkeyPatch, fault_kind: str,
+):
+    """Drill 1: DB timeout/cancellation after ODE -> live monitor, drift LRU, and meta.health_status untouched -> lease expires -> reclaim applies ODE/EMA ONCE, stamps eisv_instrument, suppresses duplicate outcomes, and sync_state keeps the new verdict."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-timeout-{fault_kind}-{uuid4().hex[:6]}"
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id)
+    orig_monitor = harness.monitors[agent_id]
+    pre_ode = (
+        orig_monitor.state.update_count,
+        float(orig_monitor.state.E),
+        float(orig_monitor.state.I),
+        float(orig_monitor.state.S),
+        float(orig_monitor.state.V),
+        orig_monitor._behavioral_state.update_count,
+    )
+
+    async def _fail_once(**_kwargs):
+        db.record_state_hook = None
+        if fault_kind == "timeout":
+            raise TimeoutError("simulated DB commit timeout after ODE")
+        raise asyncio.CancelledError()
+
+    db.record_state_hook = _fail_once
+
+    if fault_kind == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await _submit(harness, key="k-timeout-1")
+    else:
+        first = await _submit(harness, key="k-timeout-1")
+        assert first["success"] is False
+        assert first["error_code"] == "CHECKPOINT_ASSESSMENT_UNCONFIRMED"
+        assert first["checkpoint"]["assessment"]["status"] == "started"
+
+    # Live monitor, drift baseline LRU, and meta.health_status MUST remain untouched!
+    live = harness.monitors[agent_id]
+    assert live is orig_monitor
+    assert (
+        live.state.update_count,
+        float(live.state.E),
+        float(live.state.I),
+        float(live.state.S),
+        float(live.state.V),
+        live._behavioral_state.update_count,
+    ) == pre_ode
+    assert peek_agent_baseline(agent_id) is None
+    assert harness.meta.health_status == "unknown"
+    assert len(db.all_states) == 0
+    assert len(db.predictions) == 0
+    assert len(db.outcome_events) == 0
+
+    cp_id = db.checkpoints[0].checkpoint_id
+    assert db.deliveries[(cp_id, "eisv-sync-v1")]["status"] == "started"
+    assert db.deliveries[(cp_id, "eisv-sync-v1")]["attempt_generation"] == 1
+
+    # Before lease expiry (< 90s): retry MUST NOT reclaim!
+    db.advance_clock(30.0)
+    early_retry = await _submit(harness, key="k-timeout-1")
+    assert early_retry["checkpoint"]["idempotent_replay"] is True
+    assert early_retry["checkpoint"]["assessment"]["status"] == "not_repeated"
+    assert harness.monitors[agent_id].state.update_count == pre_ode[0]
+    assert len(db.all_states) == 0
+
+    # After lease expiry (> 90s): reclaim completes assessment cleanly ONCE!
+    db.advance_clock(65.0)
+    reclaimed = await _submit(harness, key="k-timeout-1")
+    assert reclaimed["success"] is True
+    assert reclaimed["checkpoint"]["checkpoint_id"] == cp_id
+    assert reclaimed["checkpoint"]["assessment"]["status"] == "completed"
+    assert db.deliveries[(cp_id, "eisv-sync-v1")]["status"] == "completed"
+    assert db.deliveries[(cp_id, "eisv-sync-v1")]["attempt_generation"] == 2
+
+    # Verify sync_state experience envelope preserves the newly computed verdict (not stripped as replay)!
+    enveloped = await _envelope_sync_state(reclaimed, {"response_mode": "compact"})
+    assert enveloped["success"] is True
+    assert "action_summary" in enveloped
+    assert enveloped["action_summary"]["action"] in ("proceed", "guide", "pause")
+    assert enveloped["state_persistence"]["state_id"] == db.agent_states[cp_id].state_id
+
+    # Verify eisv_instrument was stamped accurately on check-in #1!
+    stamp = db.agent_states[cp_id].state_json["eisv_instrument"]
+    assert isinstance(stamp, dict) and stamp["updates_since_change"] == 1
+
+    # ODE/EMA applied EXACTLY ONCE, 1 core.agent_state row, 1 advertised prediction!
+    after = harness.monitors[agent_id]
+    assert after.state.update_count == pre_ode[0] + 1
+    assert after._behavioral_state.update_count == pre_ode[5] + 1
+    assert len(db.all_states) == 1
+    assert len(db.agent_states) == 1
+    assert len(db.predictions) == 1
+    assert db.predictions[0]["checkpoint_id"] == cp_id
+    assert db.predictions[0]["prediction_role"] == "advertised"
+    # Non-tautological side-effect suppression check: our response_text carries
+    # "Implemented and verified the fix — task completed." (which triggers
+    # auto-outcome on a normal check-in below), yet recovery_reclaim emitted 0!
+    assert len(db.outcome_events) == 0
+
+    # Control: a normal non-reclaim check-in with the EXACT SAME text DOES emit
+    # an auto-outcome event and advances eisv_instrument to updates_since_change=2!
+    normal = await _submit(harness, key="k-normal-2")
+    assert normal["success"] is True
+    assert len(db.outcome_events) == 1
+    cp2_id = normal["checkpoint"]["checkpoint_id"]
+    assert db.agent_states[cp2_id].state_json["eisv_instrument"]["updates_since_change"] == 2
+
+
+@pytest.mark.asyncio
+async def test_drill_post_state_commit_crash_reconciles_without_restepping_ode_and_fences_first(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Drill 2: core.agent_state exists while delivery is 'started' -> reclaim fences FIRST, then reconciles without ODE/EMA re-step, preserves update_count > 50, and sync_state envelope satisfies LIFECYCLE_SUCCESS_REQUIRED_FIELDS."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-post-commit-crash-{uuid4().hex[:6]}"
+    mon = UNITARESMonitor(agent_id=agent_id, load_state=False)
+    mon.state.update_count = 75  # Established monitor (> 50-row DB fetch cap)
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id, monitor=mon)
+
+    # Attempt 1: core.agent_state commits, then process is killed before finish commits!
+    async def _crash_on_finish(**_kwargs):
+        db.finish_hook = None
+        raise asyncio.CancelledError()
+
+    db.finish_hook = _crash_on_finish
+    with pytest.raises(asyncio.CancelledError):
+        await _submit(harness, key="k-crash-1")
+
+    cp_id = db.checkpoints[0].checkpoint_id
+    assert len(db.all_states) == 1
+    assert cp_id in db.agent_states
+    assert len(db.predictions) == 1
+    assert db.deliveries[(cp_id, "eisv-sync-v1")]["status"] == "started"
+    assert harness.monitors[agent_id].state.update_count == 75
+
+    # If a fenced attempt tries to reconcile, monitors[agent_id] MUST NOT be touched!
+    db.advance_clock(95.0)
+
+    async def _fence_reconcile(**kwargs):
+        key = (kwargs["checkpoint_id"], kwargs["assessor"])
+        db.deliveries[key]["attempt_generation"] += 1
+        db.deliveries[key]["claim_token"] = str(uuid4())
+        return None
+
+    db.finish_hook = _fence_reconcile
+    fenced = await _submit(harness, key="k-crash-1")
+    assert fenced["success"] is False
+    assert fenced["error_code"] == "CHECKPOINT_ASSESSMENT_FENCED"
+    assert harness.monitors[agent_id] is mon
+    assert harness.monitors[agent_id].state.update_count == 75
+
+    # Now let the real reconcile succeed:
+    db.finish_hook = None
+    db.advance_clock(95.0)
+    process_spy = MagicMock(wraps=UNITARESMonitor.process_update)
+    monkeypatch.setattr(UNITARESMonitor, "process_update", process_spy)
+
+    reconciled = await _submit(harness, key="k-crash-1")
+    assert reconciled["success"] is True
+    assert reconciled["reconciled"] is True
+    assert reconciled["assessment_repeated"] is False
+    assert reconciled["checkpoint"]["checkpoint_id"] == cp_id
+    assert reconciled["checkpoint"]["assessment"]["status"] == "completed"
+    assert reconciled["state_persistence"]["state_id"] == db.agent_states[cp_id].state_id
+    assert reconciled["assessment_result"]["checkpoint_id"] == cp_id
+    assert reconciled["assessment_result"]["prediction_id"] == db.predictions[0]["prediction_id"]
+    assert "next_action" in reconciled
+
+    # sync_state envelope passes reconciled through and satisfies LIFECYCLE_SUCCESS_REQUIRED_FIELDS!
+    enveloped = await _envelope_sync_state(reconciled)
+    assert set(LIFECYCLE_SUCCESS_REQUIRED_FIELDS) <= enveloped.keys()
+    assert enveloped["reconciled"] is True
+    assert enveloped["assessment_result"]["checkpoint_id"] == cp_id
+
+    # Zero ODE/EMA re-steps, still 1 state row, 1 prediction row, 0 outcomes,
+    # update_count incremented cleanly from 75 -> 76 (NOT rewound to 1/50!), and _AGENT_PREDICTIONS rebound!
+    process_spy.assert_not_called()
+    assert len(db.all_states) == 1
+    assert len(db.predictions) == 1
+    assert len(db.outcome_events) == 0
+    assert harness.monitors[agent_id].state.update_count == 76
+    assert mp.get_agent_predictions(agent_id) is harness.monitors[agent_id]._open_predictions
+
+
+@pytest.mark.asyncio
+async def test_drill_stale_attempt_generation_is_fenced_and_does_not_mutate_monitor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Drill 3: stale attempt losing attempt_generation fence is rejected and never publishes its clone."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-fenced-{uuid4().hex[:6]}"
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id)
+    orig_monitor = harness.monitors[agent_id]
+
+    async def _supersede_before_finish(**kwargs):
+        key = (kwargs["checkpoint_id"], kwargs["assessor"])
+        db.deliveries[key]["attempt_generation"] = 2
+        db.deliveries[key]["claim_token"] = str(uuid4())
+        return None
+
+    db.finish_hook = _supersede_before_finish
+    fenced = await _submit(harness, key="k-fenced-1")
+
+    assert fenced["success"] is False
+    assert fenced["error_code"] == "CHECKPOINT_ASSESSMENT_FENCED"
+    assert harness.monitors[agent_id] is orig_monitor
+    assert harness.monitors[agent_id].state.update_count == 0
+    assert peek_agent_baseline(agent_id) is None
+    assert harness.meta.health_status == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_staged_unconfirmed_state_or_finish_ack_loss_does_not_mark_completed_or_publish(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Commit-barrier B2/B5: state_id=None or finish ConnectionError with real staged monitor aborts cleanly without publishing or marking completed."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-unconfirmed-{uuid4().hex[:6]}"
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id)
+    orig_monitor = harness.monitors[agent_id]
+
+    # Case 1: record_agent_state returns None -> must NOT mark completed or publish!
+    harness.storage.record_agent_state = AsyncMock(return_value=None)
+    res_none = await _submit(harness, key="k-none")
+    assert res_none["success"] is False
+    assert res_none["error_code"] == "CHECKPOINT_ASSESSMENT_UNCONFIRMED"
+    cp1 = db.checkpoints[0].checkpoint_id
+    assert db.deliveries[(cp1, "eisv-sync-v1")]["status"] == "started"
+    assert harness.monitors[agent_id] is orig_monitor
+    assert orig_monitor._needs_db_reconcile is True
+    assert len(db.predictions) == 0
+
+    # Case 2: finish_checkpoint_assessment raises ConnectionError -> does NOT publish and marks _needs_db_reconcile!
+    orig_monitor._needs_db_reconcile = False
+    harness.storage.record_agent_state = AsyncMock(side_effect=db.record_agent_state_from_storage)
+
+    async def _drop_finish_ack(**_kwargs):
+        db.finish_hook = None
+        raise ConnectionError("TCP dropped during finish")
+
+    db.finish_hook = _drop_finish_ack
+    db.advance_clock(95.0)
+    res_ack_loss = await _submit(harness, key="k-none")
+    assert res_ack_loss["success"] is False
+    assert res_ack_loss["error_code"] == "CHECKPOINT_ASSESSMENT_UNCONFIRMED"
+    assert harness.monitors[agent_id] is orig_monitor
+    assert orig_monitor._needs_db_reconcile is True
+
+
+@pytest.mark.asyncio
+async def test_drill_predecessor_overtake_prevented_until_earlier_seq_completes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Drill 4: seq=2 cannot overtake unresolved seq=1 ('started'), and completes via sync_state once seq=1 finishes."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-order-{uuid4().hex[:6]}"
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id)
+
+    async def _timeout_seq1(**_kwargs):
+        db.record_state_hook = None
+        raise TimeoutError("seq1 stalled")
+
+    db.record_state_hook = _timeout_seq1
+    res1 = await _submit(harness, key="k-seq-1", text="First step.")
+    assert res1["error_code"] == "CHECKPOINT_ASSESSMENT_UNCONFIRMED"
+    cp1 = db.checkpoints[0].checkpoint_id
+    assert db.deliveries[(cp1, "eisv-sync-v1")]["status"] == "started"
+
+    # Submit seq=2 while seq=1 is unresolved -> refused with CHECKPOINT_PREDECESSOR_PENDING!
+    res2 = await _submit(harness, key="k-seq-2", text="Second step.")
+    assert res2["success"] is False
+    assert res2["error_code"] == "CHECKPOINT_PREDECESSOR_PENDING"
+    assert res2["checkpoint"]["seq"] == 2
+    assert res2["checkpoint"]["assessment"]["status"] == "pending"
+    cp2 = db.checkpoints[1].checkpoint_id
+    assert db.deliveries[(cp2, "eisv-sync-v1")]["status"] == "pending"
+    assert len(db.all_states) == 0
+    assert harness.monitors[agent_id].state.update_count == 0
+
+    # Expire seq=1 lease and reclaim seq=1 -> seq=1 completes!
+    db.advance_clock(95.0)
+    rec1 = await _submit(harness, key="k-seq-1", text="First step.")
+    assert rec1["success"] is True
+    assert db.deliveries[(cp1, "eisv-sync-v1")]["status"] == "completed"
+    assert harness.monitors[agent_id].state.update_count == 1
+
+    # Now retry seq=2 -> predecessor resolved, seq=2 transitions pending -> completed!
+    rec2 = await _submit(harness, key="k-seq-2", text="Second step.")
+    assert rec2["success"] is True
+    assert rec2["checkpoint"]["checkpoint_id"] == cp2
+    assert rec2["checkpoint"]["assessment"]["status"] == "completed"
+    assert db.deliveries[(cp2, "eisv-sync-v1")]["status"] == "completed"
+    assert harness.monitors[agent_id].state.update_count == 2
+    assert len(db.all_states) == 2
+
+    # sync_state envelope preserves seq=2's newly computed assessment!
+    env2 = await _envelope_sync_state(rec2, {"response_mode": "compact"})
+    assert env2["success"] is True
+    assert "action_summary" in env2
+    assert env2["checkpoint"]["checkpoint_id"] == cp2
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_include_assessment_result_contract_and_all_states(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """§7.4 opt-in include_assessment_result covers pending/started/completed/failed/not_claimed/not_requested/unavailable and preserves P1 default."""
+    db = _P3InMemoryDB()
+    agent_id = f"agent-s74-{uuid4().hex[:6]}"
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=agent_id)
+
+    async def _timeout_first(**_kwargs):
+        db.record_state_hook = None
+        raise TimeoutError("still running")
+
+    db.record_state_hook = _timeout_first
+    await _submit(harness, key="k-s74", text="Checking §7.4 lookup.")
+    cp_id = db.checkpoints[0].checkpoint_id
+
+    # Default include_assessment_result=False preserves P1 contract verbatim.
+    default_lookup = await _submit(harness, key="k-s74", text="Checking §7.4 lookup.", receipt_only=True)
+    assert default_lookup["success"] is True
+    assert default_lookup["receipt_only"] is True
+    assert default_lookup["checkpoint"]["assessment"]["status"] == "started"
+    assert "assessment_result" not in default_lookup
+
+    # Opt-in include_assessment_result=True while 'started' returns pending without synthetic verdict!
+    pending_lookup = await _submit(
+        harness, key="k-s74", text="Checking §7.4 lookup.",
+        receipt_only=True, include_assessment_result=True,
+    )
+    assert pending_lookup["success"] is True
+    ar_pending = pending_lookup["assessment_result"]
+    assert ar_pending["status"] == "pending"
+    assert ar_pending["delivery_status"] == "started"
+    assert ar_pending["checkpoint_id"] == cp_id
+    assert "hint" in ar_pending
+    for forbidden in ("verdict", "action", "risk_score", "E", "I", "S", "V", "prediction_id"):
+        assert forbidden not in ar_pending
+
+    # Failed delivery -> truthful status + hint, no synthetic verdict.
+    db.deliveries[(cp_id, "eisv-sync-v1")]["status"] = "failed"
+    failed_lookup = await _submit(
+        harness, key="k-s74", text="Checking §7.4 lookup.",
+        receipt_only=True, include_assessment_result=True,
+    )
+    assert failed_lookup["assessment_result"]["status"] == "failed"
+    assert "verdict" not in failed_lookup["assessment_result"]
+
+    # Completed delivery WITHOUT linked core.agent_state (pre-P3 legacy row) -> unavailable, no synthetic verdict.
+    db.deliveries[(cp_id, "eisv-sync-v1")]["status"] = "completed"
+    unavail_lookup = await _submit(
+        harness, key="k-s74", text="Checking §7.4 lookup.",
+        receipt_only=True, include_assessment_result=True,
+    )
+    assert unavail_lookup["assessment_result"]["status"] == "unavailable"
+    assert "verdict" not in unavail_lookup["assessment_result"]
+
+    # Restore started, complete via lease-expired reclaim -> returns real persisted assessment_result!
+    db.deliveries[(cp_id, "eisv-sync-v1")]["status"] = "started"
+    db.advance_clock(95.0)
+    completed = await _submit(harness, key="k-s74", text="Checking §7.4 lookup.")
+    assert completed["success"] is True
+
+    done_lookup = await _submit(
+        harness, key="k-s74", text="Checking §7.4 lookup.",
+        receipt_only=True, include_assessment_result=True,
+    )
+    ar = done_lookup["assessment_result"]
+    assert ar["status"] == "completed"
+    assert ar["checkpoint_id"] == cp_id
+    assert ar["state_id"] == db.agent_states[cp_id].state_id
+    assert ar["verdict"] in ("safe", "caution", "high-risk")
+    assert isinstance(ar["action"], str) and ar["action"]
+    assert isinstance(ar["risk_score"], float)
+    assert isinstance(ar["coherence"], float)
+    for axis in ("E", "I", "S", "V"):
+        assert isinstance(ar[axis], float)
+    assert ar["prediction_id"] == db.predictions[0]["prediction_id"]
+    assert isinstance(ar["recorded_at"], str)
+
+    # sync_state experience envelope passes the entire payload (including assessment_result) through whole!
+    enveloped = await _envelope_sync_state(
+        done_lookup, {"receipt_only": True, "include_assessment_result": True},
+    )
+    assert enveloped["tool"] == "sync_state"
+    assert enveloped["assessment_result"] == ar
+
+    # No-assessor server: not_requested status, no synthetic verdict.
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "none")
+    db.deliveries.pop((cp_id, "eisv-sync-v1"), None)
+    none_lookup = await _submit(
+        harness, key="k-s74", text="Checking §7.4 lookup.",
+        receipt_only=True, include_assessment_result=True,
+    )
+    assert none_lookup["assessment_result"]["status"] == "not_requested"
+    assert "verdict" not in none_lookup["assessment_result"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_value", ["true", 1, 0, "false", [True]])
+async def test_include_assessment_result_rejects_non_boolean_values(
+    monkeypatch: pytest.MonkeyPatch, bad_value,
+):
+    db = _P3InMemoryDB()
+    harness = _build_real_monitor_harness(monkeypatch, db, agent_id=f"agent-s74-bad-{uuid4().hex[:6]}")
+    res = await _submit(
+        harness, key="k-bad", receipt_only=True, include_assessment_result=bad_value,
+    )
+    assert res["success"] is False
+    assert res["error_code"] == "INVALID_PARAM"
+    assert db.checkpoints == []
+
+
+def test_include_assessment_result_is_declared_boolean_parameter():
+    assert ProcessAgentUpdateParams().include_assessment_result is False
+    assert ProcessAgentUpdateParams(receipt_only=True, include_assessment_result=True).include_assessment_result is True

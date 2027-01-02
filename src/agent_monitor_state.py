@@ -484,6 +484,201 @@ async def hydrate_stated_confidence_if_missing(
             setattr(monitor, task_attr, None)
 
 
+def _apply_db_state_history(
+    monitor: UNITARESMonitor,
+    rows: list,
+    *,
+    prior_update_count: int = 0,
+) -> bool:
+    """Populate a monitor's ODE, behavioral, and authority state from DB rows.
+
+    Returns True when ODE ``unitaires_state`` was seeded directly from stored
+    ODE measurements (``eisv_telemetry.measurement.ode``), False when seeded
+    from primary EISV columns (in which case callers mark hydration).
+    """
+    chrono = list(reversed(rows))
+    latest = chrono[-1]
+    latest_sj = getattr(latest, "state_json", None) or {}
+
+    # The DB row stores the exact final decision-time pair. Restore it
+    # alongside EISV so get_metrics() cannot fall back to Φ history after a
+    # JSON-snapshot-loss restart or P3 crash reconciliation.
+    _restore_resolved_authority(monitor, latest_sj)
+
+    # Prefer stored ODE coordinates when present in eisv_telemetry so
+    # reconciliation does not seed ODE state from behavioral primary values.
+    ode_block = (
+        ((latest_sj.get("eisv_telemetry") or {}).get("measurement") or {}).get("ode")
+        if isinstance(latest_sj, dict)
+        else None
+    )
+    used_exact_ode = (
+        isinstance(ode_block, dict)
+        and all(isinstance(ode_block.get(k), (int, float)) for k in ("E", "I", "S", "V"))
+    )
+    if used_exact_ode:
+        monitor.state.unitaires_state.E = float(ode_block["E"])
+        monitor.state.unitaires_state.I = float(ode_block["I"])
+        monitor.state.unitaires_state.S = float(ode_block["S"])
+        monitor.state.unitaires_state.V = float(ode_block["V"])
+    else:
+        monitor.state.unitaires_state.E = float(latest.energy)
+        monitor.state.unitaires_state.I = float(latest.integrity)
+        monitor.state.unitaires_state.S = float(latest.entropy)
+        monitor.state.unitaires_state.V = float(latest.void)
+    monitor.state.coherence = float(latest.coherence)
+    monitor.state.regime = str(latest.regime)
+
+    # Rolling histories (capped at what we fetched; monitor trims itself on next update)
+    monitor.state.E_history = [float(r.energy) for r in chrono]
+    monitor.state.I_history = [float(r.integrity) for r in chrono]
+    monitor.state.S_history = [float(r.entropy) for r in chrono]
+    monitor.state.V_history = [float(r.void) for r in chrono]
+    monitor.state.coherence_history = [float(r.coherence) for r in chrono]
+    monitor.state.regime_history = [str(r.regime) for r in chrono]
+
+    from src.agent_storage import extract_actions_verdicts
+    actions, verdicts = extract_actions_verdicts(chrono)
+    monitor.state.decision_history = actions
+    monitor.state.verdict_history = verdicts
+
+    # Never rewind an established monitor's update_count past the 50-row DB
+    # fetch ceiling.
+    if prior_update_count >= len(chrono):
+        monitor.state.update_count = prior_update_count + 1
+    else:
+        monitor.state.update_count = len(chrono)
+
+    try:
+        beh_blob = latest_sj.get("behavioral_eisv") if isinstance(latest_sj, dict) else None
+        if isinstance(beh_blob, dict) and beh_blob:
+            from src.behavioral_state import BehavioralEISV
+            monitor._behavioral_state = BehavioralEISV.from_dict(beh_blob)
+    except Exception:
+        logger.debug("Behavioral baseline restore during hydrate skipped", exc_info=True)
+
+    _restore_stated_confidence(monitor, latest_sj)
+    return used_exact_ode
+
+
+async def reconcile_monitor_from_db(
+    agent_id: str,
+    *,
+    monitors_dict: dict[str, UNITARESMonitor] | None = None,
+    checkpoint_id: str | None = None,
+) -> bool:
+    """Align the in-memory monitor with persisted ``core.agent_state`` rows.
+
+    Used during P3 post-state-commit crash reconciliation: ``core.agent_state``
+    already contains the committed row for the reclaimed checkpoint, so we
+    refresh ``monitors[agent_id]`` from PostgreSQL instead of re-stepping
+    ODE/EMA. Re-binds ``_AGENT_PREDICTIONS`` and restores any unconsumed
+    advertised prediction linked to ``checkpoint_id``. Fail-open: never raises.
+    """
+    target = monitors_dict if monitors_dict is not None else monitors
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        if db is None or not callable(getattr(db, "get_identity", None)):
+            return False
+        identity = await db.get_identity(agent_id)
+        if identity is None or not callable(getattr(db, "get_agent_state_history", None)):
+            return False
+        rows = await db.get_agent_state_history(
+            identity_id=identity.identity_id,
+            limit=50,
+            exclude_synthetic=True,
+        )
+        if not rows:
+            return False
+        existing = target.get(agent_id)
+        prior_count = 0
+        if existing is not None and isinstance(existing, UNITARESMonitor):
+            prior_count = int(getattr(existing.state, "update_count", 0) or 0)
+            reconciled = existing.clone_for_staged_update()
+            reconciled._staged_update = False
+            reconciled._staged_baseline = None
+            reconciled._staged_redis_handles = None
+        else:
+            reconciled = UNITARESMonitor(agent_id, load_state=False)
+        used_exact_ode = _apply_db_state_history(
+            reconciled, rows, prior_update_count=prior_count,
+        )
+        reconciled._needs_hydration = False
+        reconciled._needs_db_reconcile = False
+        reconciled._cold_start_confirmation_lineage_status = "db_reconciled"
+        if not used_exact_ode or existing is None:
+            from src.eisv_instrument import mark_hydrated
+            mark_hydrated(reconciled)
+
+        # Re-bind _AGENT_PREDICTIONS to the reconciled monitor's dict, preserving
+        # any concurrent consumed=True flags and restoring the checkpoint's
+        # durable advertised prediction if still open.
+        from src.monitor_prediction import (
+            bind_agent_predictions,
+            get_agent_predictions,
+            restore_open_predictions,
+        )
+
+        live_preds = get_agent_predictions(agent_id)
+        if isinstance(live_preds, dict) and live_preds is not reconciled._open_predictions:
+            for pid, live_rec in list(live_preds.items()):
+                if isinstance(live_rec, dict) and live_rec.get("consumed"):
+                    rec_entry = reconciled._open_predictions.get(pid)
+                    if isinstance(rec_entry, dict):
+                        rec_entry["consumed"] = True
+        if checkpoint_id:
+            get_adv = getattr(db, "get_checkpoint_advertised_prediction", None)
+            if callable(get_adv):
+                try:
+                    adv = await get_adv(agent_id=agent_id, checkpoint_id=checkpoint_id)
+                    if isinstance(adv, dict) and adv.get("prediction_id") and not adv.get("consumed") and not adv.get("expired"):
+                        pid = str(adv["prediction_id"])
+                        if pid not in reconciled._open_predictions:
+                            created_iso = adv.get("created_at_iso")
+                            created_epoch = time.time()
+                            if isinstance(created_iso, str):
+                                try:
+                                    from datetime import datetime as _dt
+                                    created_epoch = _dt.fromisoformat(created_iso).timestamp()
+                                except ValueError:
+                                    pass
+                            restored = restore_open_predictions(
+                                [{
+                                    "prediction_id": pid,
+                                    "confidence": adv.get("confidence", 0.5),
+                                    "decision_action": adv.get("decision_action"),
+                                    "created_at_epoch": created_epoch,
+                                    "created_at_iso": created_iso,
+                                    "checkpoint_id": checkpoint_id,
+                                }],
+                                float(getattr(reconciled, "_prediction_ttl_seconds", 3600.0)),
+                            )
+                            reconciled._open_predictions.update(restored)
+                        if pid in reconciled._open_predictions:
+                            reconciled._last_prediction_id = pid
+                except Exception as pred_err:
+                    logger.debug("Reconciled prediction restore skipped for %s: %s", agent_id, pred_err)
+        bind_agent_predictions(
+            agent_id,
+            reconciled._open_predictions,
+            clear_if_empty=not reconciled._open_predictions,
+        )
+
+        target[agent_id] = reconciled
+        if target is not monitors and agent_id in monitors:
+            monitors[agent_id] = reconciled
+        try:
+            await save_monitor_state_async(agent_id, reconciled)
+        except Exception as save_err:
+            logger.debug("Reconciled state file save skipped for %s: %s", agent_id, save_err)
+        return True
+    except Exception as exc:
+        logger.debug("Monitor DB reconciliation skipped for %s: %s", agent_id, exc)
+        return False
+
+
 async def hydrate_from_db_if_fresh(monitor: UNITARESMonitor, agent_id: str) -> bool:
     """Rehydrate a fresh monitor from core.agent_state when the JSON file is missing.
 
@@ -527,71 +722,12 @@ async def hydrate_from_db_if_fresh(monitor: UNITARESMonitor, agent_id: str) -> b
         )
         if not rows:
             return False
-        chrono = list(reversed(rows))
-        latest = chrono[-1]
-        latest_sj = getattr(latest, "state_json", None) or {}
-
-        # The DB row stores the exact final decision-time pair.  Restore it
-        # alongside EISV so get_metrics() cannot fall back to Φ history after a
-        # JSON-snapshot-loss restart.
-        _restore_resolved_authority(monitor, latest_sj)
-
-        # Core EISV + coherence from latest row
-        monitor.state.unitaires_state.E = float(latest.energy)
-        monitor.state.unitaires_state.I = float(latest.integrity)
-        monitor.state.unitaires_state.S = float(latest.entropy)
-        monitor.state.unitaires_state.V = float(latest.void)
-        monitor.state.coherence = float(latest.coherence)
-        monitor.state.regime = str(latest.regime)
-
-        # Rolling histories (capped at what we fetched; monitor trims itself on next update)
-        monitor.state.E_history = [float(r.energy) for r in chrono]
-        monitor.state.I_history = [float(r.integrity) for r in chrono]
-        monitor.state.S_history = [float(r.entropy) for r in chrono]
-        monitor.state.V_history = [float(r.void) for r in chrono]
-        monitor.state.coherence_history = [float(r.coherence) for r in chrono]
-        monitor.state.regime_history = [str(r.regime) for r in chrono]
-
-        # decision_history rebuilt from state_json.action when present.
-        # Rows written before record_agent_state's `action` parameter shipped
-        # carry no action key — those rows are skipped, preserving a partial
-        # replay rather than padding with placeholders. Pre-action-write rows
-        # leave decision_history empty until the next live process_update
-        # populates it, which observe surfaces as zero counts.
-        # verdict_history rebuilt from state_json.verdict — that key has been
-        # persisted since long before this change, so legacy rows DO replay.
-        from src.agent_storage import extract_actions_verdicts
-        actions, verdicts = extract_actions_verdicts(chrono)
-        monitor.state.decision_history = actions
-        monitor.state.verdict_history = verdicts
-
-        # update_count gates the "uninitialized" display. Using len(chrono) is
-        # a floor (true count may be higher — we only fetched 50); that's fine
-        # since the gate is >0, and downstream consumers of update_count treat
-        # it as "how much history have we seen" which is exactly len(chrono).
-        monitor.state.update_count = len(chrono)
-
-        # Restore the behavioral baseline from the latest row's state_json.
-        # hydrate previously healed only the ODE state, leaving _behavioral_state
-        # fresh (update_count=0) on every JSON-snapshot-loss restart — which kept
-        # the entire fleet permanently is_baselined=false (2026-06-03 starvation).
-        # record_agent_state now persists behavioral_eisv into state_json, so the
-        # DB path is symmetric with the JSON path (PR #545). Fail-open.
-        try:
-            beh_blob = latest_sj.get("behavioral_eisv") if isinstance(latest_sj, dict) else None
-            if isinstance(beh_blob, dict) and beh_blob:
-                from src.behavioral_state import BehavioralEISV
-                monitor._behavioral_state = BehavioralEISV.from_dict(beh_blob)
-        except Exception:
-            logger.debug("Behavioral baseline restore during hydrate skipped", exc_info=True)
-
-        # The agent's own stated-confidence history (display only).
-        _restore_stated_confidence(monitor, latest_sj)
+        _apply_db_state_history(monitor, rows)
 
         logger.info(
             "Hydrated monitor from core.agent_state: "
             "%s records, coherence=%.3f, regime=%s",
-            len(chrono),
+            len(rows),
             monitor.state.coherence,
             monitor.state.regime,
         )

@@ -251,7 +251,7 @@ def _project_checkpoint_receipt(value: Any) -> Optional[Dict[str, Any]]:
             and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", assessor)
             and isinstance(status, str)
             and status in {
-                "started", "completed", "failed", "unconfirmed", "not_repeated",
+                "pending", "started", "completed", "failed", "unconfirmed", "not_repeated",
                 # UNITARES_CHECKIN_ASSESSOR=none: no assessment was asked for.
                 "not_requested",
             }
@@ -267,18 +267,31 @@ def _project_checkpoint_receipt(value: Any) -> Optional[Dict[str, Any]]:
 
 
 def _checkpoint_receipt_only(payload: Dict[str, Any], receipt) -> bool:
-    """Capture acknowledgement does not supply a new operational decision."""
+    """Capture acknowledgement does not supply a new operational decision.
+
+    A P3 lease-expired reclaim or unblocked pending retry sets
+    ``idempotent_replay=True`` on the checkpoint while actually completing a
+    fresh assessment (``assessment.status == 'completed'``, a computed
+    decision, and no ``assessment_repeated: False`` flag); those replies carry
+    their newly computed verdict and pass through the full envelope.
+    """
     if "checkpoint" not in payload:
         return False
-    return (
+    if (
         payload.get("success") is False
         or "error" in payload
         or payload.get("assessment_repeated") is False
-        or (receipt is not None and (
-            receipt["status"] == "unconfirmed" or receipt.get("idempotent_replay") is True
-        ))
         or _decision_action(payload) is None
-    )
+    ):
+        return True
+    if receipt is not None:
+        if receipt["status"] == "unconfirmed":
+            return True
+        if receipt.get("idempotent_replay") is True:
+            assessment = receipt.get("assessment")
+            if not (isinstance(assessment, dict) and assessment.get("status") == "completed"):
+                return True
+    return False
 
 
 SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"

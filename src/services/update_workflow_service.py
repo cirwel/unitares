@@ -20,9 +20,12 @@ from src.services.update_response_service import (
 )
 from src.state_locking import LockTimeoutError
 from src.services.checkpoint_service import (
+    CheckpointAssessmentCommitError,
+    CheckpointAssessmentReconciled,
     CheckpointBoundaryStop,
     capture_checkpoint_request,
     checkpoint_boundary_response,
+    checkpoint_reconciled_response,
     checkpoint_recorded_response,
     checkpoint_response,
     finish_checkpoint_assessment,
@@ -158,7 +161,8 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
                     return early_exit
 
                 # Capture monitor ref while lock guarantees consistent state
-                ctx.monitor = ctx.mcp_server.monitors.get(ctx.agent_id)
+                if getattr(ctx, "monitor", None) is None:
+                    ctx.monitor = ctx.mcp_server.monitors.get(ctx.agent_id)
         except LockTimeoutError:
             # Only a lock-acquisition timeout. A TimeoutError from the locked
             # body (a slow query, a Redis wait) is not contention and must not
@@ -177,7 +181,8 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
         # Metric replacement is flag-gated. Provenance is always stamped on ctx
         # so the persisted row identifies the winning coherence instrument even
         # when both flags are off. See #1092 ordering fix.
-        await run_grounding_stage(ctx)
+        if not getattr(ctx, "_grounding_committed", False):
+            await run_grounding_stage(ctx)
         _tick("grounding")
 
         await execute_post_update_effects(ctx)
@@ -216,7 +221,8 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
             logger.error(f"Response formatting failed: {fmt_err}", exc_info=True)
 
         ctx.arguments["lite_response"] = True
-        await finish_checkpoint_assessment(ctx)
+        if not getattr(ctx, "_state_committed_in_lock", False):
+            await finish_checkpoint_assessment(ctx)
         result = serialize_process_update_response(
             response_data=ctx.response_data,
             agent_uuid=ctx.agent_uuid,
@@ -234,6 +240,17 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
             logger.debug(f"Check-in experiment observation skipped: {exp_err}")
         _tick("serialize")
         return result
+    except CheckpointAssessmentReconciled:
+        return await checkpoint_reconciled_response(ctx)
+    except CheckpointAssessmentCommitError as exc:
+        # Transient DB failure/timeout during the durable commit barrier:
+        # live monitors[agent_id] was never mutated, and the delivery stays
+        # 'started' (never marked 'failed') so lease-expired reclaim can
+        # reconcile or retry safely.
+        logger.warning("Checkpoint assessment commit interrupted: %s", exc)
+        return checkpoint_boundary_response(
+            ctx, code="CHECKPOINT_ASSESSMENT_UNCONFIRMED", message=str(exc),
+        )
     except CheckpointBoundaryStop as exc:
         return checkpoint_boundary_response(
             ctx, code=exc.code, message=str(exc), replay=exc.replay,
@@ -248,7 +265,7 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
             error_category="system_error",
             arguments=ctx.arguments,
         )]
-    except Exception:
+    except Exception as exc:
         if getattr(ctx, "checkpoint_receipt", None) is None:
             raise
         if getattr(ctx, "checkin_assessor", None) == ASSESSOR_NONE:
@@ -259,9 +276,36 @@ async def run_process_update_workflow(ctx, *, serializer=None) -> Sequence[TextC
                 ctx, code="CHECKPOINT_FOLLOWUP_FAILED",
                 message="Checkpoint accepted, but its acknowledgement did not complete. Retrying the same key returns the receipt; no assessment runs on this server.",
             )
+        # Transient post-claim DB/timeout error (e.g. inside assess_eisv before
+        # commit): leave delivery 'started' for lease-expired reclaim rather
+        # than marking it permanently 'failed'.
+        from src.services.checkpoint_service import is_transient_db_error
+        root_cause = exc.__cause__ or exc
+        if (
+            getattr(getattr(ctx, "checkpoint_assessment", None), "claimed", False)
+            and getattr(ctx, "checkpoint_assessment_status", None) != "completed"
+            and not getattr(getattr(ctx, "state_persistence", None), "confirmed", False)
+            and is_transient_db_error(root_cause)
+        ):
+            logger.warning("Transient post-claim DB error; keeping delivery started for reclaim: %s", root_cause)
+            return checkpoint_boundary_response(
+                ctx,
+                code="CHECKPOINT_ASSESSMENT_UNCONFIRMED",
+                message=(
+                    "Checkpoint accepted, but assessment hit a transient database error. "
+                    "Monitor state was not published; retry with the same idempotency key after lease expiry."
+                ),
+            )
         # The neutral record survives failed or partial downstream execution.
         # Do not turn record acceptance into a synthetic operational verdict.
-        await finish_checkpoint_assessment(ctx, failed=True)
+        # If durable state + delivery completion already committed before a
+        # late response-formatting error, preserve 'completed' rather than
+        # attempting to overwrite it with 'failed'.
+        if (
+            getattr(ctx, "checkpoint_assessment_status", None) != "completed"
+            and not getattr(getattr(ctx, "state_persistence", None), "confirmed", False)
+        ):
+            await finish_checkpoint_assessment(ctx, failed=True)
         logger.exception("Assessment failed after checkpoint acceptance")
         boundary_result = checkpoint_boundary_response(
             ctx, code="CHECKPOINT_ASSESSMENT_FAILED",

@@ -18,7 +18,8 @@ from typing import Any
 
 from src.checkpoints import (
     CheckpointAssessmentClaim, CheckpointConflict, CheckpointProvenance,
-    CheckpointReceipt, checkpoint_digests, checkpoint_request_bytes,
+    CheckpointReceipt, DEFAULT_ASSESSMENT_LEASE_SECONDS,
+    checkpoint_digests, checkpoint_request_bytes,
 )
 from src.logging_utils import get_logger
 from src.report_excerpt import make_report_excerpt
@@ -26,6 +27,11 @@ from src.report_excerpt import make_report_excerpt
 from .identity import CheckpointIdentityRefused
 
 logger = get_logger(__name__)
+
+# Distinct 32-bit advisory lock namespace ('CPAS' = checkpoint assessment)
+# serializing per-identity assessment claim, reclaim, and predecessor checks.
+_CHECKPOINT_ASSESSMENT_LOCK_NS = 0x43504153
+_INT32_MOD = 2147483647
 
 
 def checkpoint_receipt(row, *, replayed: bool, retry_safe: bool) -> CheckpointReceipt:
@@ -169,47 +175,446 @@ class CheckpointMixin:
                     result = checkpoint_receipt(row, replayed=False, retry_safe=retry_safe)
             return result
 
-    async def claim_checkpoint_assessment(
-        self, *, checkpoint_id: str, assessor: str,
-    ) -> CheckpointAssessmentClaim:
-        """Claim execution once; a prior started/failed claim is never resumed."""
+    async def get_checkpoint_delivery(
+        self,
+        *,
+        checkpoint_id: str,
+        assessor: str,
+        lease_seconds: float = DEFAULT_ASSESSMENT_LEASE_SECONDS,
+    ) -> dict[str, Any] | None:
+        """Read-only inspection of one checkpoint delivery, including lease expiry."""
         checkpoint = uuid.UUID(checkpoint_id)
         assessor = checked_assessor(assessor)
+        if isinstance(lease_seconds, bool):
+            raise ValueError("lease_seconds must be positive and finite")
+        lease_val = float(lease_seconds)
+        if not (math.isfinite(lease_val) and lease_val > 0.0):
+            raise ValueError("lease_seconds must be positive and finite")
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT checkpoint_id::text AS checkpoint_id,
+                       assessor,
+                       status,
+                       started_at,
+                       finished_at,
+                       attempt_generation,
+                       lease_expires_at,
+                       (
+                           status = 'started'
+                           AND (
+                               (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
+                               OR (
+                                   lease_expires_at IS NULL
+                                   AND started_at IS NOT NULL
+                                   AND started_at < clock_timestamp() - make_interval(secs => $3)
+                               )
+                           )
+                       ) AS lease_expired
+                FROM assessment.checkpoint_deliveries
+                WHERE checkpoint_id = $1 AND assessor = $2
+                """,
+                checkpoint,
+                assessor,
+                lease_val,
+            )
+        if row is None:
+            return None
+        return {
+            "checkpoint_id": str(row["checkpoint_id"]),
+            "assessor": str(row["assessor"]),
+            "status": str(row["status"]),
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "attempt_generation": int(row["attempt_generation"]),
+            "lease_expires_at": row["lease_expires_at"],
+            "lease_expired": bool(row["lease_expired"]),
+        }
+
+    async def claim_checkpoint_assessment(
+        self,
+        *,
+        checkpoint_id: str,
+        assessor: str,
+        lease_seconds: float = DEFAULT_ASSESSMENT_LEASE_SECONDS,
+        allow_reclaim: bool = False,
+    ) -> CheckpointAssessmentClaim:
+        """Fenced assessment claim with optional lease-expired reclaim.
+
+        Enforces per-identity predecessor ordering (no later ``seq`` overtakes
+        an unresolved ``pending``/``started`` predecessor for the same
+        ``assessor``), sets a monotonic ``attempt_generation`` and
+        ``lease_expires_at``, and reports any already-persisted
+        ``core.agent_state`` row for ``checkpoint_id`` on reclaim so the caller
+        can reconcile without re-stepping ODE/EMA.
+        """
+        checkpoint = uuid.UUID(checkpoint_id)
+        assessor = checked_assessor(assessor)
+        if isinstance(lease_seconds, bool):
+            raise ValueError("lease_seconds must be positive and finite")
+        lease_val = float(lease_seconds)
+        if not (math.isfinite(lease_val) and lease_val > 0.0):
+            raise ValueError("lease_seconds must be positive and finite")
         token = uuid.uuid4()
         async with self.acquire() as conn:
             async with conn.transaction():
+                cp_meta = await conn.fetchrow(
+                    "SELECT identity_id, seq FROM core.checkpoints WHERE checkpoint_id = $1",
+                    checkpoint,
+                )
+                if cp_meta is not None:
+                    lock_key = int(cp_meta["identity_id"]) % _INT32_MOD
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock($1, $2)",
+                        _CHECKPOINT_ASSESSMENT_LOCK_NS,
+                        lock_key,
+                    )
                 await conn.execute(
                     "INSERT INTO assessment.checkpoint_deliveries (checkpoint_id, assessor) "
                     "VALUES ($1, $2) ON CONFLICT (checkpoint_id, assessor) DO NOTHING",
                     checkpoint, assessor,
                 )
                 row = await conn.fetchrow(
-                    "UPDATE assessment.checkpoint_deliveries SET status = 'started', "
-                    "claim_token = $3, started_at = clock_timestamp() "
-                    "WHERE checkpoint_id = $1 AND assessor = $2 AND status = 'pending' RETURNING *",
-                    checkpoint, assessor, token,
+                    """
+                    SELECT *,
+                           (
+                               status = 'started'
+                               AND (
+                                   (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
+                                   OR (
+                                       lease_expires_at IS NULL
+                                       AND started_at IS NOT NULL
+                                       AND started_at < clock_timestamp() - make_interval(secs => $3)
+                                   )
+                               )
+                           ) AS lease_expired
+                    FROM assessment.checkpoint_deliveries
+                    WHERE checkpoint_id = $1 AND assessor = $2
+                    FOR UPDATE
+                    """,
+                    checkpoint, assessor, lease_val,
                 )
-                claimed = row is not None
-                if row is None:
-                    row = await conn.fetchrow(
-                        "SELECT * FROM assessment.checkpoint_deliveries WHERE checkpoint_id = $1 AND assessor = $2",
-                        checkpoint, assessor,
+                status = str(row["status"])
+                generation = int(row["attempt_generation"])
+                can_claim_pending = status == "pending"
+                can_reclaim_started = (
+                    bool(allow_reclaim)
+                    and status == "started"
+                    and bool(row["lease_expired"])
+                )
+                if (can_claim_pending or can_reclaim_started) and cp_meta is not None:
+                    predecessor_seq = await conn.fetchval(
+                        """
+                        SELECT MIN(c.seq)
+                        FROM core.checkpoints c
+                        JOIN assessment.checkpoint_deliveries d
+                          ON d.checkpoint_id = c.checkpoint_id
+                         AND d.assessor = $3
+                        WHERE c.identity_id = $1
+                          AND c.seq < $2
+                          AND d.status IN ('pending', 'started')
+                        """,
+                        cp_meta["identity_id"],
+                        cp_meta["seq"],
+                        assessor,
                     )
-                result = CheckpointAssessmentClaim(
-                    checkpoint_id, assessor, row["status"],
-                    str(row["claim_token"]) if claimed else None, claimed,
+                    if predecessor_seq is not None:
+                        return CheckpointAssessmentClaim(
+                            checkpoint_id,
+                            assessor,
+                            status,
+                            None,
+                            False,
+                            attempt_generation=generation,
+                            lease_expires_at=row["lease_expires_at"],
+                            reclaimed=False,
+                            existing_state_id=None,
+                            blocked_by_predecessor_seq=int(predecessor_seq),
+                        )
+
+                find_existing_state = getattr(self, "find_agent_state_id_for_checkpoint", None)
+                cp_identity_id = int(cp_meta["identity_id"]) if cp_meta is not None else None
+
+                if can_claim_pending:
+                    existing_state_id = (
+                        await find_existing_state(conn, checkpoint, identity_id=cp_identity_id)
+                        if callable(find_existing_state)
+                        else None
+                    )
+                    updated = await conn.fetchrow(
+                        """
+                        UPDATE assessment.checkpoint_deliveries
+                        SET status = 'started',
+                            claim_token = $3,
+                            started_at = clock_timestamp(),
+                            finished_at = NULL,
+                            attempt_generation = 1,
+                            lease_expires_at = clock_timestamp() + make_interval(secs => $4)
+                        WHERE checkpoint_id = $1
+                          AND assessor = $2
+                          AND status = 'pending'
+                        RETURNING *
+                        """,
+                        checkpoint, assessor, token, lease_val,
+                    )
+                    if updated is not None:
+                        return CheckpointAssessmentClaim(
+                            checkpoint_id,
+                            assessor,
+                            str(updated["status"]),
+                            str(updated["claim_token"]),
+                            True,
+                            attempt_generation=int(updated["attempt_generation"]),
+                            lease_expires_at=updated["lease_expires_at"],
+                            reclaimed=False,
+                            existing_state_id=int(existing_state_id) if existing_state_id is not None else None,
+                        )
+                elif can_reclaim_started:
+                    existing_state_id = (
+                        await find_existing_state(conn, checkpoint, identity_id=cp_identity_id)
+                        if callable(find_existing_state)
+                        else None
+                    )
+                    updated = await conn.fetchrow(
+                        """
+                        UPDATE assessment.checkpoint_deliveries
+                        SET status = 'started',
+                            claim_token = $3,
+                            started_at = clock_timestamp(),
+                            finished_at = NULL,
+                            attempt_generation = attempt_generation + 1,
+                            lease_expires_at = clock_timestamp() + make_interval(secs => $4)
+                        WHERE checkpoint_id = $1
+                          AND assessor = $2
+                          AND status = 'started'
+                          AND attempt_generation = $5
+                        RETURNING *
+                        """,
+                        checkpoint, assessor, token, lease_val, generation,
+                    )
+                    if updated is not None:
+                        return CheckpointAssessmentClaim(
+                            checkpoint_id,
+                            assessor,
+                            str(updated["status"]),
+                            str(updated["claim_token"]),
+                            True,
+                            attempt_generation=int(updated["attempt_generation"]),
+                            lease_expires_at=updated["lease_expires_at"],
+                            reclaimed=True,
+                            existing_state_id=int(existing_state_id) if existing_state_id is not None else None,
+                        )
+
+                return CheckpointAssessmentClaim(
+                    checkpoint_id,
+                    assessor,
+                    status,
+                    None,
+                    False,
+                    attempt_generation=generation,
+                    lease_expires_at=row["lease_expires_at"],
+                    reclaimed=False,
+                    existing_state_id=None,
                 )
-            return result
+
+    async def commit_checkpoint_assessment(
+        self,
+        *,
+        checkpoint_id: str,
+        assessor: str,
+        claim_token: str,
+        expected_generation: int,
+        state_row: dict[str, Any],
+        prediction: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically fence and commit state row, optional advertised prediction, and delivery completion.
+
+        Locks ``assessment.checkpoint_deliveries`` under ``(checkpoint_id, assessor)``
+        FIRST; if ``claim_token``, ``attempt_generation``, or ``status='started'``
+        do not match, returns ``fenced=True`` without touching ``core.agent_state``
+        or ``core.tactical_predictions``.
+        """
+        if type(expected_generation) is not int or expected_generation < 1:
+            raise ValueError("expected_generation must be a positive integer")
+        checkpoint, token = uuid.UUID(checkpoint_id), uuid.UUID(claim_token)
+        assessor = checked_assessor(assessor)
+        insert_state = getattr(self, "insert_agent_state_in_tx", None)
+        find_state = getattr(self, "find_agent_state_id_for_checkpoint", None)
+        if not callable(insert_state):
+            raise RuntimeError("commit_checkpoint_assessment requires StateMixin.insert_agent_state_in_tx")
+
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                delivery = await conn.fetchrow(
+                    """
+                    SELECT status, claim_token, attempt_generation
+                    FROM assessment.checkpoint_deliveries
+                    WHERE checkpoint_id = $1 AND assessor = $2
+                    FOR UPDATE
+                    """,
+                    checkpoint,
+                    assessor,
+                )
+                if delivery is None:
+                    return {"committed": False, "fenced": True, "state_id": None, "prediction_id": None}
+                token_matches = delivery["claim_token"] is not None and str(delivery["claim_token"]) == str(token)
+                gen_matches = int(delivery["attempt_generation"]) == expected_generation
+                if token_matches and gen_matches and delivery["status"] == "completed":
+                    existing_sid = (
+                        await find_state(conn, checkpoint, identity_id=state_row["identity_id"])
+                        if callable(find_state)
+                        else None
+                    )
+                    existing_pid = None
+                    if prediction is not None and prediction.get("agent_id"):
+                        existing_pid = await conn.fetchval(
+                            """
+                            SELECT prediction_id FROM core.tactical_predictions
+                            WHERE agent_id = $1 AND checkpoint_id = $2 AND prediction_role = 'advertised'
+                            ORDER BY created_at ASC LIMIT 1
+                            """,
+                            str(prediction["agent_id"]),
+                            checkpoint,
+                        )
+                    return {
+                        "committed": True,
+                        "fenced": False,
+                        "state_id": int(existing_sid) if existing_sid is not None else None,
+                        "prediction_id": str(existing_pid) if existing_pid else None,
+                    }
+                if not (token_matches and gen_matches and delivery["status"] == "started"):
+                    return {"committed": False, "fenced": True, "state_id": None, "prediction_id": None}
+
+                state_id = await insert_state(
+                    conn,
+                    identity_id=state_row["identity_id"],
+                    entropy=state_row["entropy"],
+                    integrity=state_row["integrity"],
+                    void=state_row["void"],
+                    regime=state_row["regime"],
+                    coherence=state_row["coherence"],
+                    state_json=state_row.get("state_json"),
+                    risk_score=state_row.get("risk_score"),
+                    epistemic_class=state_row.get("epistemic_class"),
+                    checkpoint_id=checkpoint_id,
+                )
+
+                canonical_pid: str | None = None
+                if isinstance(prediction, dict) and prediction.get("prediction_id") and prediction.get("agent_id"):
+                    conf_val = float(prediction["confidence"])
+                    if math.isfinite(conf_val) and 0.0 <= conf_val <= 1.0:
+                        ttl_val = float(prediction.get("ttl_seconds", 3600.0))
+                        if not (math.isfinite(ttl_val) and ttl_val > 0.0):
+                            ttl_val = 3600.0
+                        created_epoch = prediction.get("created_at_epoch")
+                        created_dt = (
+                            datetime.fromtimestamp(float(created_epoch), tz=timezone.utc)
+                            if isinstance(created_epoch, (int, float))
+                            and not isinstance(created_epoch, bool)
+                            and math.isfinite(float(created_epoch))
+                            else datetime.now(timezone.utc)
+                        )
+                        expires_dt = created_dt + timedelta(seconds=ttl_val)
+                        action_raw = prediction.get("decision_action")
+                        action_val = (
+                            str(action_raw)[:64]
+                            if isinstance(action_raw, str) and action_raw.strip()
+                            else None
+                        )
+                        inserted_pid = await conn.fetchval(
+                            """
+                            INSERT INTO core.tactical_predictions (
+                                prediction_id, agent_id, checkpoint_id, prediction_role,
+                                evidence_row_index, confidence, decision_action,
+                                created_at, expires_at
+                            )
+                            VALUES ($1, $2, $3, 'advertised', NULL, $4, $5, $6, $7)
+                            ON CONFLICT DO NOTHING
+                            RETURNING prediction_id
+                            """,
+                            str(prediction["prediction_id"])[:128],
+                            str(prediction["agent_id"])[:255],
+                            checkpoint,
+                            conf_val,
+                            action_val,
+                            created_dt,
+                            expires_dt,
+                        )
+                        if inserted_pid is not None:
+                            canonical_pid = str(inserted_pid)
+                        else:
+                            existing_pid = await conn.fetchval(
+                                """
+                                SELECT prediction_id FROM core.tactical_predictions
+                                WHERE agent_id = $1 AND checkpoint_id = $2 AND prediction_role = 'advertised'
+                                ORDER BY created_at ASC LIMIT 1
+                                """,
+                                str(prediction["agent_id"])[:255],
+                                checkpoint,
+                            )
+                            canonical_pid = str(existing_pid) if existing_pid is not None else str(prediction["prediction_id"])
+
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE assessment.checkpoint_deliveries
+                    SET status = 'completed', finished_at = clock_timestamp()
+                    WHERE checkpoint_id = $1
+                      AND assessor = $2
+                      AND claim_token = $3
+                      AND attempt_generation = $4
+                      AND status = 'started'
+                    RETURNING status
+                    """,
+                    checkpoint,
+                    assessor,
+                    token,
+                    expected_generation,
+                )
+                if updated is None:
+                    return {"committed": False, "fenced": True, "state_id": None, "prediction_id": None}
+                return {
+                    "committed": True,
+                    "fenced": False,
+                    "state_id": int(state_id) if state_id is not None else None,
+                    "prediction_id": canonical_pid,
+                }
 
     async def finish_checkpoint_assessment(
-        self, *, checkpoint_id: str, assessor: str, claim_token: str, status: str,
+        self,
+        *,
+        checkpoint_id: str,
+        assessor: str,
+        claim_token: str,
+        status: str,
+        expected_generation: int | None = None,
     ) -> bool:
-        """Record execution return/failure; no claim says all effects committed."""
+        """Record execution return/failure, fenced by claim_token and attempt_generation."""
         if status not in {"completed", "failed"}:
             raise ValueError("assessment terminal status must be completed or failed")
+        if expected_generation is not None and (
+            type(expected_generation) is not int or expected_generation < 1
+        ):
+            raise ValueError("expected_generation must be a positive integer")
         checkpoint, token = uuid.UUID(checkpoint_id), uuid.UUID(claim_token)
         assessor = checked_assessor(assessor)
         async with self.acquire() as conn:
+            if expected_generation is not None:
+                row = await conn.fetchrow(
+                    "UPDATE assessment.checkpoint_deliveries "
+                    "SET status = $4, finished_at = clock_timestamp() "
+                    "WHERE checkpoint_id = $1 AND assessor = $2 AND claim_token = $3 "
+                    "AND status = 'started' AND attempt_generation = $5 "
+                    "RETURNING status",
+                    checkpoint, assessor, token, status, expected_generation,
+                )
+                if row is not None:
+                    return True
+                return bool(await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM assessment.checkpoint_deliveries "
+                    "WHERE checkpoint_id = $1 AND assessor = $2 AND claim_token = $3 "
+                    "AND status = $4 AND attempt_generation = $5)",
+                    checkpoint, assessor, token, status, expected_generation,
+                ))
             row = await conn.fetchrow(
                 "UPDATE assessment.checkpoint_deliveries SET status = $4, finished_at = clock_timestamp() "
                 "WHERE checkpoint_id = $1 AND assessor = $2 AND claim_token = $3 AND status = 'started' "
@@ -326,7 +731,7 @@ class CheckpointMixin:
                         $8,
                         $9
                     )
-                    ON CONFLICT (prediction_id) DO NOTHING
+                    ON CONFLICT DO NOTHING
                     """,
                     str(prediction_id)[:128],
                     str(agent_id)[:255],
@@ -347,6 +752,50 @@ class CheckpointMixin:
                 exc,
             )
             return False
+
+    async def get_checkpoint_advertised_prediction(
+        self,
+        *,
+        agent_id: str,
+        checkpoint_id: str,
+    ) -> dict[str, Any] | None:
+        """Look up the advertised tactical prediction for one agent's checkpoint."""
+        if not agent_id or not checkpoint_id:
+            return None
+        cp_uuid = uuid.UUID(str(checkpoint_id))
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT prediction_id, agent_id, checkpoint_id, prediction_role,
+                       confidence, decision_action, created_at, expires_at,
+                       consumed_at, consumed_outcome_id,
+                       (clock_timestamp() > expires_at) AS is_expired
+                FROM core.tactical_predictions
+                WHERE agent_id = $1
+                  AND checkpoint_id = $2
+                  AND prediction_role = 'advertised'
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                str(agent_id),
+                cp_uuid,
+            )
+        if row is None:
+            return None
+        created_at = row["created_at"]
+        expires_at = row["expires_at"]
+        return {
+            "prediction_id": str(row["prediction_id"]),
+            "agent_id": str(row["agent_id"]),
+            "checkpoint_id": str(row["checkpoint_id"]) if row["checkpoint_id"] is not None else None,
+            "prediction_role": str(row["prediction_role"]),
+            "confidence": float(row["confidence"]),
+            "decision_action": row["decision_action"],
+            "created_at_iso": created_at.isoformat() if hasattr(created_at, "isoformat") else None,
+            "expires_at_iso": expires_at.isoformat() if hasattr(expires_at, "isoformat") else None,
+            "consumed": row["consumed_at"] is not None,
+            "expired": bool(row["is_expired"]),
+        }
 
     async def lookup_tactical_prediction(
         self,

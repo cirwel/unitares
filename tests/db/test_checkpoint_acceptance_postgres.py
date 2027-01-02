@@ -111,6 +111,7 @@ async def identities():
             "(SELECT checkpoint_id FROM core.checkpoints WHERE identity_id = ANY($1::bigint[]))", ids,
         )
         await conn.execute("DELETE FROM core.tactical_predictions WHERE agent_id = ANY($1::text[])", agents)
+        await conn.execute("DELETE FROM core.agent_state WHERE identity_id = ANY($1::bigint[])", ids)
         await conn.execute("DELETE FROM core.checkpoint_outbox WHERE identity_id = ANY($1::bigint[])", ids)
         await conn.execute(
             "UPDATE core.checkpoint_streams SET last_seq = 0, last_checkpoint_id = NULL WHERE identity_id = ANY($1::bigint[])", ids,

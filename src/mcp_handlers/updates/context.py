@@ -87,6 +87,14 @@ class UpdateContext:
     checkpoint_unconfirmed: bool = False
     checkpoint_assessment: Any = None
     checkpoint_assessment_status: str | None = None
+    checkpoint_assessment_fenced: bool = False
+    recovery_reclaim: bool = False
+    checkpoint_reconciled: bool = False
+    _grounding_committed: bool = False
+    _stated_confidence_recorded: bool = False
+    _health_prepared: bool = False
+    _state_committed_in_lock: bool = False
+    _state_record_aborted: bool = False
     # Operator selection (UNITARES_CHECKIN_ASSESSOR), captured once per
     # check-in by the workflow; never read from the request.
     checkin_assessor: str = "eisv"

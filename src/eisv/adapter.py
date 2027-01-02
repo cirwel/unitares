@@ -61,7 +61,12 @@ async def assess_eisv(request: EisvRequest) -> EisvAssessment:
     from src.agent_monitor_state import (
         hydrate_from_db_if_fresh,
         hydrate_resolved_authority_if_missing,
+        reconcile_monitor_from_db,
     )
+    if getattr(monitor, "_needs_db_reconcile", False) is True:
+        await reconcile_monitor_from_db(request.agent_id)
+        monitor = await loop.run_in_executor(None, get_or_create_monitor, request.agent_id)
+        monitor._needs_db_reconcile = False
     await hydrate_from_db_if_fresh(monitor, request.agent_id)
     if getattr(monitor, "_needs_hydration", False) is True:
         try:
@@ -86,15 +91,28 @@ async def assess_eisv(request: EisvRequest) -> EisvAssessment:
         await ensure_actor_work_tool_stats_async(request.agent_id, request.agent_state)
 
     task_type = request.agent_state.get("task_type", "mixed")
+    # P3 commit-before-monitor-mutation: when the caller passes an internal
+    # staging slot, evaluate ODE/EMA on a deep-copied clone so live
+    # monitors[agent_id] stays untouched until durable DB commit succeeds.
+    staged_slot = request.agent_state.pop("_staged_publish_slot", None)
+    working_monitor = monitor
+    if (
+        isinstance(staged_slot, dict)
+        and callable(getattr(monitor, "clone_for_staged_update", None))
+    ):
+        working_monitor = monitor.clone_for_staged_update()
+        staged_slot["base_monitor"] = monitor
+        staged_slot["staged_monitor"] = working_monitor
+
     # This span includes default-executor queue wait as well as numpy work.
     # Keep run_in_executor: to_thread would additionally propagate contextvars.
     _t_numpy = time.perf_counter()
     result = await loop.run_in_executor(
         None,
         partial(
-            monitor.process_update, request.agent_state,
+            working_monitor.process_update, request.agent_state,
             confidence=request.confidence, task_type=task_type,
         ),
     )
     _perf_record_ms("ode.numpy_step_ms", (time.perf_counter() - _t_numpy) * 1000.0)
-    return EisvAssessment(result=result, monitor=monitor)
+    return EisvAssessment(result=result, monitor=working_monitor)

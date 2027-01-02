@@ -42,8 +42,10 @@ from .post_update_helpers import (
     _r2_post_update_hook,
     _rewrap_behavioral_verdict,  # noqa: F401
     rewrap_behavioral_verdict,  # noqa: F401
+    _prepare_health_and_dialectic_for_commit,
     _post_update_health_and_baselines,
     _eisv_instrument_stamp,
+    _build_state_record_envelopes,
     _post_update_record_state,
     _recover_missing_agent_for_state_record,
     _post_update_save_baseline,
@@ -425,6 +427,14 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
                     "related_tools": ["bind_session", "identity", "onboard"],
                 }
             )]
+
+    include_assessment_result = ctx.arguments.get("include_assessment_result")
+    if include_assessment_result is not None and type(include_assessment_result) is not bool:
+        return [error_response(
+            "include_assessment_result must be the boolean true or false",
+            error_code="INVALID_PARAM",
+            error_category="validation_error",
+        )]
 
     # receipt_only: report an existing checkpoint for this caller's own key
     # and content, and accept nothing. Answered here, after the caller is
@@ -1587,6 +1597,8 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
     # already captures locked_update_total + total_ms; this wrap captures the
     # ODE-only time so A′.1 = ode_call_ms / total_ms is computable.
     ctx.agent_state["task_type"] = ctx.task_type
+    _staged_publish_slot: dict[str, Any] = {}
+    ctx.agent_state["_staged_publish_slot"] = _staged_publish_slot
 
     _ode_start = time.perf_counter()
     from src.services.checkpoint_service import accept_before_assessment
@@ -1614,52 +1626,126 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
     finally:
         ctx.agent_state.pop("_prepare_restored_monitor", None)
         ctx.agent_state.pop("_behavioral_sensor_context", None)
+        ctx.agent_state.pop("_staged_publish_slot", None)
         _perf_record_ms("phases.ode_call_ms", (time.perf_counter() - _ode_start) * 1000)
 
-    # Cache monitor reference for Phase 5 and Phase 6 (guaranteed to exist post-ODE)
-    ctx.monitor = mcp_server.monitors.get(ctx.agent_id)
-    if ctx.confidence is not None and ctx.monitor is not None:
-        minted_pid = (ctx.result or {}).get("prediction_id") or getattr(
-            ctx.monitor, "_last_prediction_id", None
+    staged_monitor = _staged_publish_slot.get("staged_monitor")
+    base_monitor = _staged_publish_slot.get("base_monitor")
+    has_claimed_checkpoint = bool(
+        getattr(getattr(ctx, "checkpoint_assessment", None), "claimed", False)
+    )
+    if staged_monitor is not None or has_claimed_checkpoint:
+        # P3 commit-before-monitor-mutation barrier (still inside the agent lock):
+        # run grounding + stated-confidence + health/dialectic prep + instrument
+        # advance against the isolated staged monitor, atomically commit
+        # core.agent_state(checkpoint_id) + core.tactical_predictions +
+        # assessment.checkpoint_deliveries='completed' (fenced by attempt_generation),
+        # and publish staged_monitor into monitors[agent_id] ONLY AFTER durable
+        # DB commit succeeds.
+        from src import eisv_instrument
+        from src.mcp_handlers.updates.enrichments import run_grounding_stage
+        from src.services.checkpoint_service import (
+            ASSESSOR,
+            CheckpointAssessmentCommitError,
+            CheckpointBoundaryStop,
+            finish_checkpoint_assessment,
         )
-        if minted_pid:
-            minted_rec = (
-                ctx.monitor.lookup_prediction(str(minted_pid))
-                if callable(getattr(ctx.monitor, "lookup_prediction", None))
-                else None
-            ) or {}
-            cp_id = minted_rec.get("checkpoint_id") or getattr(
-                getattr(ctx, "checkpoint_receipt", None), "checkpoint_id", None
+
+        ctx.monitor = staged_monitor if staged_monitor is not None else mcp_server.monitors.get(ctx.agent_id)
+        await run_grounding_stage(ctx)
+        ctx._grounding_committed = True
+        await _record_stated_confidence(ctx)
+        ctx._stated_confidence_recorded = True
+        _prepare_health_and_dialectic_for_commit(ctx)
+
+        if staged_monitor is not None:
+            # Advance the isolated clone's instrument counter BEFORE stamping
+            # core.agent_state so check-in #1 and era changes are stamped
+            # accurately; commit_auto_save skips double-advancing.
+            eisv_instrument.advance(staged_monitor)
+
+        claim = getattr(ctx, "checkpoint_assessment", None)
+        use_atomic_tx = False
+        if (
+            staged_monitor is not None
+            and has_claimed_checkpoint
+            and getattr(claim, "claim_token", None)
+            and callable(getattr(agent_storage, "commit_checkpoint_assessment", None))
+        ):
+            try:
+                from src.db import get_db as _get_db
+                _db = _get_db()
+                use_atomic_tx = (
+                    _db is not None
+                    and callable(getattr(_db, "commit_checkpoint_assessment", None))
+                    and callable(getattr(_db, "insert_agent_state_in_tx", None))
+                )
+            except Exception:
+                use_atomic_tx = False
+
+        if use_atomic_tx:
+            committed = await _atomic_commit_checkpoint_assessment(
+                ctx,
+                assessor=ASSESSOR,
+                claim=claim,
+                base_monitor=base_monitor,
             )
-            decision_action = minted_rec.get("decision_action") or (
-                (ctx.result or {}).get("decision") or {}
-            ).get("action")
-            raw_ttl = getattr(ctx.monitor, "_prediction_ttl_seconds", None)
-            ttl_s = (
-                float(raw_ttl)
-                if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
-                else 3600.0
+            if not committed:
+                raise CheckpointBoundaryStop(
+                    "CHECKPOINT_ASSESSMENT_FENCED",
+                    "Assessment delivery generation was superseded by a newer attempt; "
+                    "local monitor state was not published.",
+                )
+            finished = True
+        else:
+            state_ok = await _post_update_record_state(ctx)
+            ctx._state_record_aborted = not state_ok
+            if staged_monitor is not None and not getattr(ctx.state_persistence, "confirmed", False):
+                if base_monitor is not None:
+                    base_monitor._needs_db_reconcile = True
+                raise CheckpointAssessmentCommitError(
+                    "Checkpoint accepted, but assessment state persistence was not confirmed. "
+                    "Monitor state was not published; delivery remains open for reclaim."
+                )
+            await _persist_advertised_checkpoint_prediction(ctx)
+            finished = await finish_checkpoint_assessment(ctx)
+            if getattr(ctx, "checkpoint_assessment_fenced", False):
+                raise CheckpointBoundaryStop(
+                    "CHECKPOINT_ASSESSMENT_FENCED",
+                    "Assessment delivery generation was superseded by a newer attempt; "
+                    "local monitor state was not published.",
+                )
+            if not finished and staged_monitor is not None:
+                if base_monitor is not None:
+                    base_monitor._needs_db_reconcile = True
+                raise CheckpointAssessmentCommitError(
+                    "Checkpoint accepted, but delivery completion acknowledgement was lost. "
+                    "Monitor state was not published; retry or reconcile cleanly."
+                )
+
+        if (
+            finished
+            and staged_monitor is not None
+            and getattr(ctx.state_persistence, "confirmed", False)
+        ):
+            staged_monitor.publish_staged_update(
+                suppress_calibration=bool(getattr(ctx, "recovery_reclaim", False)),
             )
-            raw_rec_conf = minted_rec.get("confidence") if isinstance(minted_rec, dict) else None
-            pred_conf = (
-                float(raw_rec_conf)
-                if isinstance(raw_rec_conf, (int, float)) and not isinstance(raw_rec_conf, bool)
-                else float(ctx.confidence)
-            )
-            await _persist_tactical_prediction_durable(
-                agent_id=ctx.agent_id,
-                prediction_id=str(minted_pid),
-                confidence=pred_conf,
-                decision_action=decision_action if isinstance(decision_action, str) else None,
-                checkpoint_id=cp_id if isinstance(cp_id, str) else None,
-                ttl_seconds=ttl_s,
-                created_at_epoch=(
-                    minted_rec.get("created_at_epoch")
-                    if isinstance(minted_rec, dict)
-                    else None
-                ),
-                prediction_role="advertised",
-            )
+            mcp_server.monitors[ctx.agent_id] = staged_monitor
+            from src.agent_monitor_state import monitors as _global_monitors
+            if mcp_server.monitors is not _global_monitors and ctx.agent_id in _global_monitors:
+                _global_monitors[ctx.agent_id] = staged_monitor
+            commit_auto_save = _staged_publish_slot.get("commit_auto_save")
+            if callable(commit_auto_save):
+                await commit_auto_save(
+                    recovery_reclaim=bool(getattr(ctx, "recovery_reclaim", False)),
+                    advance_instrument=False,
+                )
+        ctx._state_committed_in_lock = True
+    else:
+        # Cache monitor reference for Phase 5 and Phase 6 (guaranteed to exist post-ODE)
+        ctx.monitor = mcp_server.monitors.get(ctx.agent_id)
+        await _persist_advertised_checkpoint_prediction(ctx)
 
     # Auto-infer purpose from response_text if agent has none.
     # In-memory mutation stays inside the lock (cheap); PG persist moves
@@ -1780,16 +1866,114 @@ async def _post_update_cirs_and_drift(ctx: UpdateContext) -> None:
     # is already how most dialectic sessions strand.
 
 
-async def _persist_agent_state_row(
+from src.services.checkpoint_service import is_transient_db_error as _is_transient_db_error
+
+
+def _extract_advertised_prediction_payload(ctx: UpdateContext) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+    """Extract the check-in's minted advertised prediction payload (if any)."""
+    if ctx.confidence is None or ctx.monitor is None:
+        return None, None
+    minted_pid = (ctx.result or {}).get("prediction_id") or getattr(
+        ctx.monitor, "_last_prediction_id", None
+    )
+    if not minted_pid:
+        return None, None
+    minted_rec = (
+        ctx.monitor.lookup_prediction(str(minted_pid))
+        if callable(getattr(ctx.monitor, "lookup_prediction", None))
+        else None
+    ) or {}
+    cp_id = minted_rec.get("checkpoint_id") or getattr(
+        getattr(ctx, "checkpoint_receipt", None), "checkpoint_id", None
+    )
+    decision_action = minted_rec.get("decision_action") or (
+        (ctx.result or {}).get("decision") or {}
+    ).get("action")
+    raw_ttl = getattr(ctx.monitor, "_prediction_ttl_seconds", None)
+    ttl_s = (
+        float(raw_ttl)
+        if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
+        else 3600.0
+    )
+    raw_rec_conf = minted_rec.get("confidence") if isinstance(minted_rec, dict) else None
+    pred_conf = (
+        float(raw_rec_conf)
+        if isinstance(raw_rec_conf, (int, float)) and not isinstance(raw_rec_conf, bool)
+        else float(ctx.confidence)
+    )
+    return str(minted_pid), {
+        "prediction_id": str(minted_pid),
+        "agent_id": ctx.agent_id,
+        "confidence": pred_conf,
+        "decision_action": decision_action if isinstance(decision_action, str) else None,
+        "checkpoint_id": cp_id if isinstance(cp_id, str) else None,
+        "ttl_seconds": ttl_s,
+        "created_at_epoch": (
+            minted_rec.get("created_at_epoch")
+            if isinstance(minted_rec, dict)
+            else None
+        ),
+    }
+
+
+def _reconcile_canonical_prediction_on_monitor(
     ctx: UpdateContext,
-    behavioral_snapshot: Optional[dict],
-    eisv_telemetry: Optional[dict],
+    minted_pid: Optional[str],
+    canonical_pid: Optional[str],
+    canonical_row: Optional[dict[str, Any]] = None,
+) -> None:
+    """Replace a conflicting minted prediction ID with the canonical persisted ID on monitor & result."""
+    if not canonical_pid or canonical_pid == minted_pid:
+        return
+    if isinstance(ctx.result, dict):
+        ctx.result["prediction_id"] = canonical_pid
+    monitor = ctx.monitor
+    if monitor is None:
+        return
+    open_preds = getattr(monitor, "_open_predictions", None)
+    if isinstance(open_preds, dict):
+        prior_rec = open_preds.pop(str(minted_pid), None) if minted_pid else None
+        if canonical_pid not in open_preds:
+            base = dict(prior_rec) if isinstance(prior_rec, dict) else {
+                "confidence": float(ctx.confidence or 0.5),
+                "decision_action": ((ctx.result or {}).get("decision") or {}).get("action"),
+                "created_at": time.monotonic(),
+                "created_at_epoch": time.time(),
+                "consumed": False,
+            }
+            if isinstance(canonical_row, dict):
+                if canonical_row.get("confidence") is not None:
+                    base["confidence"] = float(canonical_row["confidence"])
+                if canonical_row.get("decision_action") is not None:
+                    base["decision_action"] = canonical_row["decision_action"]
+                if canonical_row.get("checkpoint_id") is not None:
+                    base["checkpoint_id"] = str(canonical_row["checkpoint_id"])
+                if canonical_row.get("consumed") is not None:
+                    base["consumed"] = bool(canonical_row["consumed"])
+            open_preds[canonical_pid] = base
+    monitor._last_prediction_id = canonical_pid
+
+
+async def _atomic_commit_checkpoint_assessment(
+    ctx: UpdateContext,
+    *,
+    assessor: str,
+    claim: Any,
+    base_monitor: Any,
 ) -> bool:
+    """Single-transaction fenced commit of state row + advertised prediction + delivery completion.
+
+    Returns True if committed cleanly, False if fenced out by a newer generation.
+    Raises ``CheckpointAssessmentCommitError`` on transient DB/timeout failures.
+    """
+    from src.services.checkpoint_service import CheckpointAssessmentCommitError
+
     agent_id = ctx.agent_id
     monitor = ctx.monitor
-    # Computed once, before the write: make_report_excerpt never raises, so a
-    # bad report can cost the excerpt but never the state row. Clean, un-truncated
-    # excerpts skip the second scan because their entire text fit without redaction.
+    checkpoint_id = ctx.checkpoint_receipt.checkpoint_id
+    behavioral_snapshot, eisv_telemetry = _build_state_record_envelopes(
+        ctx, deferred_meta_increment=True,
+    )
     report_excerpt = make_report_excerpt(ctx.response_text)
     excerpt_redactions = (
         count_report_excerpt_redactions(ctx.response_text)
@@ -1801,21 +1985,22 @@ async def _persist_agent_state_row(
         )
         else {}
     )
-
-    # PostgreSQL: Record EISV state
-    # Failure to receive an acknowledgement does not establish that no row
-    # committed. Keep this call-local, including while the writer is awaiting.
+    minted_pid, prediction_payload = _extract_advertised_prediction_payload(ctx)
     ctx.state_persistence = StatePersistenceReceipt()
     try:
-        state_id = await agent_storage.record_agent_state(
-            agent_id=agent_id,
+        commit_res = await agent_storage.commit_checkpoint_assessment(
+            agent_id,
+            checkpoint_id=checkpoint_id,
+            assessor=assessor,
+            claim_token=claim.claim_token,
+            expected_generation=int(getattr(claim, "attempt_generation", 1)),
             E=ctx.metrics_dict.get('E', 0.7),
             I=ctx.metrics_dict.get('I', 0.8),
             S=ctx.metrics_dict.get('S', 0.1),
             V=ctx.metrics_dict.get('V', 0.0),
             regime=ctx.metrics_dict.get('regime', 'EXPLORATION'),
             coherence=ctx.metrics_dict.get('coherence', 0.5),
-            health_status=ctx.health_status.value,
+            health_status=ctx.health_status.value if ctx.health_status is not None else "unknown",
             risk_score=ctx.risk_score,
             phi=ctx.metrics_dict.get('phi', 0.0),
             verdict=ctx.metrics_dict.get('verdict', 'continue'),
@@ -1830,6 +2015,153 @@ async def _persist_agent_state_row(
             eisv_instrument=_eisv_instrument_stamp(monitor),
             stated_confidence=_stated_confidence_snapshot(monitor),
             report_excerpt=report_excerpt,
+            prediction=prediction_payload,
+        )
+    except Exception as exc:
+        if _is_transient_db_error(exc):
+            if base_monitor is not None:
+                base_monitor._needs_db_reconcile = True
+            logger.warning(
+                "Atomic checkpoint assessment commit interrupted by transient DB error for %s: %s",
+                agent_id,
+                exc,
+            )
+            raise CheckpointAssessmentCommitError(
+                "Checkpoint accepted, but atomic assessment commit timed out or lost connection. "
+                "Monitor state was not published; retry with the same idempotency key after lease expiry."
+            ) from exc
+        raise
+
+    if commit_res.get("fenced"):
+        ctx.checkpoint_assessment_fenced = True
+        ctx.checkpoint_assessment_status = "unconfirmed"
+        return False
+
+    state_id = commit_res.get("state_id")
+    ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
+    if not ctx.state_persistence.confirmed:
+        if STATE_PERSISTENCE_UNCONFIRMED_WARNING not in ctx.warnings:
+            ctx.warnings.append(STATE_PERSISTENCE_UNCONFIRMED_WARNING)
+        if base_monitor is not None:
+            base_monitor._needs_db_reconcile = True
+        raise CheckpointAssessmentCommitError(
+            "Checkpoint assessment commit returned without a confirmed state_id."
+        )
+    ctx.checkpoint_assessment_status = "completed"
+    canonical_pid = commit_res.get("prediction_id")
+    if canonical_pid and canonical_pid != minted_pid:
+        _reconcile_canonical_prediction_on_monitor(ctx, minted_pid, canonical_pid)
+    if excerpt_redactions:
+        try:
+            schedule_excerpt_redacted_audit(
+                agent_id=agent_id,
+                categories=excerpt_redactions,
+                epistemic_class=ctx.epistemic_class,
+            )
+        except Exception as e:
+            logger.debug("Could not schedule excerpt redaction audit: %s", e)
+    return True
+
+
+async def _persist_advertised_checkpoint_prediction(ctx: UpdateContext) -> None:
+    """Persist the check-in's advertised tactical prediction idempotently."""
+    minted_pid, payload = _extract_advertised_prediction_payload(ctx)
+    if not minted_pid or payload is None:
+        return
+    await _persist_tactical_prediction_durable(
+        agent_id=payload["agent_id"],
+        prediction_id=payload["prediction_id"],
+        confidence=payload["confidence"],
+        decision_action=payload["decision_action"],
+        checkpoint_id=payload["checkpoint_id"],
+        ttl_seconds=payload["ttl_seconds"],
+        created_at_epoch=payload["created_at_epoch"],
+        prediction_role="advertised",
+    )
+    cp_id = payload.get("checkpoint_id")
+    if isinstance(cp_id, str) and cp_id:
+        try:
+            from src.db import get_db
+
+            db = get_db()
+            get_adv = getattr(db, "get_checkpoint_advertised_prediction", None) if db is not None else None
+            if callable(get_adv):
+                canonical = await get_adv(agent_id=ctx.agent_id, checkpoint_id=cp_id)
+                if (
+                    isinstance(canonical, dict)
+                    and isinstance(canonical.get("prediction_id"), str)
+                    and canonical["prediction_id"]
+                    and canonical["prediction_id"] != str(minted_pid)
+                ):
+                    _reconcile_canonical_prediction_on_monitor(
+                        ctx, minted_pid, canonical["prediction_id"], canonical,
+                    )
+        except Exception as exc:
+            logger.debug("Canonical checkpoint prediction reconcile skipped: %s", exc)
+
+
+async def _persist_agent_state_row(
+    ctx: UpdateContext,
+    behavioral_snapshot: Optional[dict],
+    eisv_telemetry: Optional[dict],
+) -> bool:
+    agent_id = ctx.agent_id
+    monitor = ctx.monitor
+    checkpoint_id = getattr(
+        getattr(ctx, "checkpoint_receipt", None), "checkpoint_id", None
+    )
+    has_claimed_checkpoint = bool(
+        getattr(getattr(ctx, "checkpoint_assessment", None), "claimed", False)
+    )
+    # Computed once, before the write: make_report_excerpt never raises, so a
+    # bad report can cost the excerpt but never the state row. Clean, un-truncated
+    # excerpts skip the second scan because their entire text fit without redaction.
+    report_excerpt = make_report_excerpt(ctx.response_text)
+    excerpt_redactions = (
+        count_report_excerpt_redactions(ctx.response_text)
+        if ctx.response_text
+        and (
+            report_excerpt is None
+            or REDACTED in report_excerpt
+            or report_excerpt.endswith("…")
+        )
+        else {}
+    )
+    health_val = ctx.health_status.value if ctx.health_status is not None else "unknown"
+    decision_action = (
+        (ctx.result.get('decision') or {}).get('sub_action')
+        or (ctx.result.get('decision') or {}).get('action')
+    )
+    cp_extra = {"checkpoint_id": checkpoint_id} if checkpoint_id is not None else {}
+
+    # PostgreSQL: Record EISV state
+    # Failure to receive an acknowledgement does not establish that no row
+    # committed. Keep this call-local, including while the writer is awaiting.
+    ctx.state_persistence = StatePersistenceReceipt()
+    try:
+        state_id = await agent_storage.record_agent_state(
+            agent_id=agent_id,
+            E=ctx.metrics_dict.get('E', 0.7),
+            I=ctx.metrics_dict.get('I', 0.8),
+            S=ctx.metrics_dict.get('S', 0.1),
+            V=ctx.metrics_dict.get('V', 0.0),
+            regime=ctx.metrics_dict.get('regime', 'EXPLORATION'),
+            coherence=ctx.metrics_dict.get('coherence', 0.5),
+            health_status=health_val,
+            risk_score=ctx.risk_score,
+            phi=ctx.metrics_dict.get('phi', 0.0),
+            verdict=ctx.metrics_dict.get('verdict', 'continue'),
+            action=decision_action,
+            provenance_context=ctx.agent_state.get("provenance_context"),
+            epistemic_class=ctx.epistemic_class,
+            behavioral_eisv=behavioral_snapshot,
+            sensor_eisv_source=ctx.agent_state.get("sensor_eisv_source"),
+            eisv_telemetry=eisv_telemetry,
+            coherence_form=getattr(ctx, "coherence_form", None),
+            eisv_instrument=_eisv_instrument_stamp(monitor),
+            stated_confidence=_stated_confidence_snapshot(monitor),
+            report_excerpt=report_excerpt,
+            **cp_extra,
         )
         ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
         logger.debug(f"PostgreSQL: Recorded state for {agent_id}")
@@ -1855,12 +2187,11 @@ async def _persist_agent_state_row(
                 V=ctx.metrics_dict.get('V', 0.0),
                 regime=ctx.metrics_dict.get('regime', 'EXPLORATION'),
                 coherence=ctx.metrics_dict.get('coherence', 0.5),
-                health_status=ctx.health_status.value,
+                health_status=health_val,
                 risk_score=ctx.risk_score,
                 phi=ctx.metrics_dict.get('phi', 0.0),
                 verdict=ctx.metrics_dict.get('verdict', 'continue'),
-                action=(ctx.result.get('decision') or {}).get('sub_action')
-                    or (ctx.result.get('decision') or {}).get('action'),
+                action=decision_action,
                 provenance_context=ctx.agent_state.get("provenance_context"),
                 epistemic_class=ctx.epistemic_class,
                 behavioral_eisv=behavioral_snapshot,
@@ -1870,12 +2201,32 @@ async def _persist_agent_state_row(
                 eisv_instrument=_eisv_instrument_stamp(monitor),
                 stated_confidence=_stated_confidence_snapshot(monitor),
                 report_excerpt=report_excerpt,
+                **cp_extra,
             )
             ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
             logger.debug(f"PostgreSQL: Created agent and recorded state for {agent_id}")
         except Exception as create_error:
+            if has_claimed_checkpoint and _is_transient_db_error(create_error):
+                from src.services.checkpoint_service import CheckpointAssessmentCommitError
+
+                raise CheckpointAssessmentCommitError(
+                    "Checkpoint accepted, but recovery state persistence timed out or lost connection. "
+                    "Monitor state was not published; retry with the same idempotency key after lease expiry."
+                ) from create_error
             logger.warning(f"PostgreSQL create+record failed: {create_error}", exc_info=True)
     except Exception as e:
+        if has_claimed_checkpoint and _is_transient_db_error(e):
+            from src.services.checkpoint_service import CheckpointAssessmentCommitError
+
+            logger.warning(
+                "Checkpoint state commit interrupted by transient DB error for %s: %s",
+                agent_id,
+                e,
+            )
+            raise CheckpointAssessmentCommitError(
+                "Checkpoint accepted, but assessment state persistence timed out or lost connection. "
+                "Monitor state was not published; retry with the same idempotency key after lease expiry."
+            ) from e
         logger.warning(f"PostgreSQL record_agent_state failed: {e}", exc_info=True)
     finally:
         if (
@@ -2094,11 +2445,22 @@ def _stated_confidence_snapshot(monitor: Any) -> Optional[dict]:
 
 async def execute_post_update_effects(ctx: UpdateContext) -> None:
     """Run post-update effects in their established fail-soft order."""
-    await _record_stated_confidence(ctx)
+    if not getattr(ctx, "_stated_confidence_recorded", False):
+        await _record_stated_confidence(ctx)
     await _post_update_health_and_baselines(ctx)
-    await _post_update_cirs_and_drift(ctx)
-    if not await _post_update_record_state(ctx):
+    if getattr(ctx, "recovery_reclaim", False):
+        # P3 recovery reclaim suppresses duplicate non-idempotent side effects
+        # (CIRS alerts/outcomes, auto-outcomes, trajectory outcomes, Phase-5
+        # evidence outcomes, R2 lineage hook).
         return
+    if not getattr(ctx, "_state_committed_in_lock", False):
+        await _post_update_cirs_and_drift(ctx)
+        if not await _post_update_record_state(ctx):
+            return
+    else:
+        await _post_update_cirs_and_drift(ctx)
+        if getattr(ctx, "_state_record_aborted", False):
+            return
     await _post_update_save_baseline(ctx)
     await _post_update_auto_outcome(ctx)
     await _post_update_trajectory(ctx)

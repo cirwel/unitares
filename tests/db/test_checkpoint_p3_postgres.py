@@ -1,0 +1,522 @@
+"""Live PostgreSQL (governance_test) drills for Stage 2 PR 2:
+- Migration 095 idempotency, pre-existing duplicate safe-detach, ON DELETE SET NULL, and schema constraints
+- Atomic single-transaction fenced commit_checkpoint_assessment (stale gen=1 writes 0 rows!)
+- Concurrent reclaim & concurrent seq=1/seq=2 advisory locking
+- Predecessor overtake prevention and unblocking
+- Process-survived-timeout & post-state-commit crash drills against real PostgreSQL + UNITARESMonitor
+- §7.4 receipt_only + include_assessment_result end-to-end (including cross-agent isolation)
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+import uuid
+
+import pytest
+import pytest_asyncio
+
+from src import agent_lifecycle, agent_loop_detection as ald, agent_monitor_state
+from src.checkpoints import CheckpointProvenance
+from src.db.mixins.agent import AgentMixin
+from src.db.mixins.checkpoint import CheckpointMixin
+from src.db.mixins.identity import IdentityMixin
+from src.db.mixins.state import StateMixin
+from src.governance_monitor import UNITARESMonitor
+from src.mcp_handlers.updates.context import UpdateContext
+from src.services.update_workflow_service import run_process_update_workflow
+from tests.helpers import make_agent_meta, make_mock_server, parse_result
+from tests.test_db_utils import TEST_DB_URL, can_connect_to_test_db, ensure_test_database_schema
+
+asyncpg = pytest.importorskip("asyncpg")
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(
+        not can_connect_to_test_db(), reason="governance_test database not available",
+    ),
+]
+
+
+class _PGBackend(CheckpointMixin, StateMixin, IdentityMixin, AgentMixin):
+    @asynccontextmanager
+    async def acquire(self):
+        conn = await asyncpg.connect(TEST_DB_URL)
+        try:
+            yield conn
+        finally:
+            await conn.close()
+
+
+class _DummyLock:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+@pytest_asyncio.fixture
+async def pg_identities():
+    await ensure_test_database_schema()
+    conn = await asyncpg.connect(TEST_DB_URL)
+    values = []
+    try:
+        database = await conn.fetchval("SELECT current_database()")
+        assert database != "governance" and database.startswith("governance_test")
+        for _ in range(2):
+            agent = f"test-p3-{uuid.uuid4()}"
+            await conn.execute("INSERT INTO core.agents(id, api_key) VALUES ($1, 'test-key')", agent)
+            identity = await conn.fetchval(
+                "INSERT INTO core.identities(agent_id, api_key_hash) VALUES ($1, 'test-hash') RETURNING identity_id",
+                agent,
+            )
+            values.append((agent, identity))
+        yield values
+    finally:
+        ids, agents = [item[1] for item in values], [item[0] for item in values]
+        await conn.execute(
+            "DELETE FROM assessment.checkpoint_deliveries WHERE checkpoint_id IN "
+            "(SELECT checkpoint_id FROM core.checkpoints WHERE identity_id = ANY($1::bigint[]))",
+            ids,
+        )
+        await conn.execute("DELETE FROM core.tactical_predictions WHERE agent_id = ANY($1::text[])", agents)
+        await conn.execute("DELETE FROM core.agent_state WHERE identity_id = ANY($1::bigint[])", ids)
+        await conn.execute("DELETE FROM core.checkpoint_outbox WHERE identity_id = ANY($1::bigint[])", ids)
+        await conn.execute(
+            "UPDATE core.checkpoint_streams SET last_seq = 0, last_checkpoint_id = NULL WHERE identity_id = ANY($1::bigint[])",
+            ids,
+        )
+        await conn.execute("DELETE FROM core.checkpoints WHERE identity_id = ANY($1::bigint[])", ids)
+        await conn.execute("DELETE FROM core.checkpoint_streams WHERE identity_id = ANY($1::bigint[])", ids)
+        await conn.execute("DELETE FROM core.identities WHERE identity_id = ANY($1::bigint[])", ids)
+        await conn.execute("DELETE FROM core.agents WHERE id = ANY($1::text[])", agents)
+        await conn.close()
+
+
+async def _accept(backend: _PGBackend, identity: tuple[str, int], *, key: str, payload: bytes = b'{"step":1}'):
+    return await backend.accept_checkpoint(
+        agent_id=identity[0],
+        identity_id=identity[1],
+        idempotency_key=key,
+        request_payload=payload,
+        report_excerpt="P3 live Postgres drill.",
+        provenance=CheckpointProvenance(identity_tier="strong", proof_origin="caller_asserted"),
+        attempt_id=str(uuid.uuid4()),
+    )
+
+
+async def test_migration_095_is_idempotent_and_enforces_partial_unique_indexes(pg_identities):
+    sql = (Path(__file__).parents[2] / "db/postgres/migrations/095_checkpoint_assessment_idempotency.sql").read_text()
+    body = sql.split("BEGIN;", 1)[1].rsplit("COMMIT;", 1)[0]
+    backend = _PGBackend()
+    agent, identity_id = pg_identities[0]
+
+    # Re-apply migration 095 body twice inside a rollback-only transaction.
+    async with backend.acquire() as conn:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await conn.execute(body)
+            await conn.execute(body)
+        finally:
+            await tx.rollback()
+
+    # Verify core.agent_state allows multiple NULL checkpoint_id rows and deduplicates non-NULL checkpoint_id.
+    s_null_1 = await backend.record_agent_state(identity_id, 0.2, 0.8, 0.0, "EXPLORATION", 0.5, {"E": 0.7})
+    await asyncio.sleep(0.01)
+    s_null_2 = await backend.record_agent_state(identity_id, 0.2, 0.8, 0.0, "EXPLORATION", 0.5, {"E": 0.7})
+    assert s_null_1 != s_null_2
+
+    cp = await _accept(backend, pg_identities[0], key="mig-095-state-key")
+    s_cp_1 = await backend.record_agent_state(
+        identity_id, 0.2, 0.8, 0.0, "EXPLORATION", 0.5, {"E": 0.7, "verdict": "safe"}, checkpoint_id=cp.checkpoint_id,
+    )
+    s_cp_2 = await backend.record_agent_state(
+        identity_id, 0.3, 0.7, 0.1, "CONVERGENCE", 0.6, {"E": 0.6, "verdict": "caution"}, checkpoint_id=cp.checkpoint_id,
+    )
+    assert s_cp_1 == s_cp_2
+
+    # Verify core.tactical_predictions enforces 1 advertised prediction per checkpoint while allowing multiple evidence_row indices!
+    assert await backend.record_tactical_prediction(
+        prediction_id=f"adv-1-{uuid.uuid4().hex[:8]}",
+        agent_id=agent,
+        confidence=0.8,
+        decision_action="proceed",
+        checkpoint_id=cp.checkpoint_id,
+        prediction_role="advertised",
+    ) is True
+    assert await backend.record_tactical_prediction(
+        prediction_id=f"adv-2-{uuid.uuid4().hex[:8]}",
+        agent_id=agent,
+        confidence=0.9,
+        decision_action="proceed",
+        checkpoint_id=cp.checkpoint_id,
+        prediction_role="advertised",
+    ) is True
+    for idx in (0, 1, 0):  # index 0 repeated -> deduplicated, index 1 allowed!
+        assert await backend.record_tactical_prediction(
+            prediction_id=f"ev-{idx}-{uuid.uuid4().hex[:8]}",
+            agent_id=agent,
+            confidence=0.8,
+            decision_action="proceed",
+            checkpoint_id=cp.checkpoint_id,
+            prediction_role="evidence_row",
+            evidence_row_index=idx,
+        ) is True
+
+    async with backend.acquire() as conn:
+        adv_count = await conn.fetchval(
+            "SELECT count(*) FROM core.tactical_predictions WHERE checkpoint_id = $1 AND prediction_role = 'advertised'",
+            uuid.UUID(cp.checkpoint_id),
+        )
+        ev_count = await conn.fetchval(
+            "SELECT count(*) FROM core.tactical_predictions WHERE checkpoint_id = $1 AND prediction_role = 'evidence_row'",
+            uuid.UUID(cp.checkpoint_id),
+        )
+    assert adv_count == 1
+    assert ev_count == 2
+
+
+async def test_postgres_atomic_fenced_commit_concurrent_reclaim_and_predecessor_blocking(pg_identities):
+    backend = _PGBackend()
+    agent, identity_id = pg_identities[0]
+    other_agent, other_identity_id = pg_identities[1]
+    cp1 = await _accept(backend, pg_identities[0], key="pg-seq-1", payload=b'{"seq":1}')
+    cp2 = await _accept(backend, pg_identities[0], key="pg-seq-2", payload=b'{"seq":2}')
+
+    # 1) Claim cp1 -> attempt_generation=1, lease_expires_at set.
+    c1 = await backend.claim_checkpoint_assessment(checkpoint_id=cp1.checkpoint_id, assessor="eisv-sync-v1")
+    assert c1.claimed is True
+    assert c1.attempt_generation == 1
+    assert c1.lease_expires_at is not None
+    assert c1.reclaimed is False
+
+    # 2) cp2 cannot overtake unresolved cp1!
+    c2_blocked = await backend.claim_checkpoint_assessment(checkpoint_id=cp2.checkpoint_id, assessor="eisv-sync-v1")
+    assert c2_blocked.claimed is False
+    assert c2_blocked.blocked_by_predecessor_seq == 1
+    assert c2_blocked.status == "pending"
+
+    # 3) Active lease cannot be reclaimed yet.
+    not_expired = await backend.claim_checkpoint_assessment(
+        checkpoint_id=cp1.checkpoint_id, assessor="eisv-sync-v1", allow_reclaim=True,
+    )
+    assert not_expired.claimed is False
+
+    # 4) Legacy NULL lease_expires_at with old started_at IS reclaimable;
+    #    two concurrent reclaimers get strictly ONE winner!
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE assessment.checkpoint_deliveries "
+            "SET lease_expires_at = NULL, started_at = clock_timestamp() - interval '120 seconds' "
+            "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(cp1.checkpoint_id),
+        )
+    reclaim_results = await asyncio.gather(
+        backend.claim_checkpoint_assessment(checkpoint_id=cp1.checkpoint_id, assessor="eisv-sync-v1", allow_reclaim=True),
+        backend.claim_checkpoint_assessment(checkpoint_id=cp1.checkpoint_id, assessor="eisv-sync-v1", allow_reclaim=True),
+    )
+    winners = [r for r in reclaim_results if r.claimed]
+    losers = [r for r in reclaim_results if not r.claimed]
+    assert len(winners) == 1 and len(losers) == 1
+    c1_reclaimed = winners[0]
+    assert c1_reclaimed.reclaimed is True
+    assert c1_reclaimed.attempt_generation == 2
+    assert c1_reclaimed.claim_token != c1.claim_token
+
+    # 5) Stale generation 1 atomic commit is FENCED FIRST and writes ZERO rows to agent_state or tactical_predictions!
+    stale_commit = await backend.commit_checkpoint_assessment(
+        checkpoint_id=cp1.checkpoint_id,
+        assessor="eisv-sync-v1",
+        claim_token=c1.claim_token,
+        expected_generation=1,
+        state_row={
+            "identity_id": identity_id,
+            "entropy": 0.9, "integrity": 0.1, "void": 0.5,
+            "regime": "DIVERGENCE", "coherence": 0.2,
+            "state_json": {"E": 0.1, "verdict": "high-risk"},
+            "risk_score": 0.9, "epistemic_class": "agent_report",
+        },
+        prediction={
+            "prediction_id": f"stale-pred-{uuid.uuid4().hex[:8]}",
+            "agent_id": agent,
+            "confidence": 0.1,
+            "decision_action": "pause",
+        },
+    )
+    assert stale_commit["committed"] is False
+    assert stale_commit["fenced"] is True
+    async with backend.acquire() as conn:
+        assert await conn.fetchval(
+            "SELECT count(*) FROM core.agent_state WHERE checkpoint_id = $1", uuid.UUID(cp1.checkpoint_id),
+        ) == 0
+        assert await conn.fetchval(
+            "SELECT count(*) FROM core.tactical_predictions WHERE checkpoint_id = $1", uuid.UUID(cp1.checkpoint_id),
+        ) == 0
+
+    # 6) Generation 2 atomic commit persists state + prediction + completed delivery in ONE transaction!
+    pred2_id = f"gen2-pred-{uuid.uuid4().hex[:8]}"
+    good_commit = await backend.commit_checkpoint_assessment(
+        checkpoint_id=cp1.checkpoint_id,
+        assessor="eisv-sync-v1",
+        claim_token=c1_reclaimed.claim_token,
+        expected_generation=2,
+        state_row={
+            "identity_id": identity_id,
+            "entropy": 0.15, "integrity": 0.85, "void": 0.0,
+            "regime": "EXPLORATION", "coherence": 0.55,
+            "state_json": {"E": 0.75, "verdict": "safe", "action": "proceed"},
+            "risk_score": 0.12, "epistemic_class": "agent_report",
+        },
+        prediction={
+            "prediction_id": pred2_id,
+            "agent_id": agent,
+            "confidence": 0.85,
+            "decision_action": "proceed",
+        },
+    )
+    assert good_commit["committed"] is True
+    assert good_commit["fenced"] is False
+    assert good_commit["state_id"] is not None
+    assert good_commit["prediction_id"] == pred2_id
+
+    # Cross-agent isolation on get_agent_state_by_checkpoint_id & get_checkpoint_advertised_prediction:
+    assert await backend.get_agent_state_by_checkpoint_id(
+        identity_id=other_identity_id, checkpoint_id=cp1.checkpoint_id, agent_id=other_agent,
+    ) is None
+    assert await backend.get_checkpoint_advertised_prediction(
+        agent_id=other_agent, checkpoint_id=cp1.checkpoint_id,
+    ) is None
+    own_state = await backend.get_agent_state_by_checkpoint_id(
+        identity_id=identity_id, checkpoint_id=cp1.checkpoint_id, agent_id=agent,
+    )
+    assert own_state is not None and own_state.state_id == good_commit["state_id"]
+
+    # 7) cp1 completion unblocks cp2!
+    c2_ok = await backend.claim_checkpoint_assessment(checkpoint_id=cp2.checkpoint_id, assessor="eisv-sync-v1")
+    assert c2_ok.claimed is True
+    assert c2_ok.attempt_generation == 1
+    assert c2_ok.blocked_by_predecessor_seq is None
+
+
+async def test_postgres_end_to_end_drills_and_receipt_only_assessment_result(pg_identities, monkeypatch):
+    """Real PostgreSQL + real UNITARESMonitor end-to-end:
+    (a) process-survived-timeout on atomic commit -> live monitor unmutated -> lease expires -> reclaim applies ODE/EMA once
+    (b) receipt_only=True + include_assessment_result=True reads persisted core.agent_state + core.tactical_predictions
+    (c) process-killed post-state-commit crash -> reclaim reconciles without ODE/EMA re-step (including cold empty monitors dict)
+    """
+    from src import agent_storage
+
+    backend = _PGBackend()
+    agent, identity_id = pg_identities[0]
+    mon = UNITARESMonitor(agent_id=agent, load_state=False)
+    meta = make_agent_meta(status="active", total_updates=0, purpose="testing", active_session_key="pg-sess")
+    meta.api_key = "test-key"
+    meta.health_status = "unknown"
+    meta.recent_update_timestamps = []
+    meta.recent_decisions = []
+    meta.add_recent_update = MagicMock(
+        side_effect=lambda ts, dec: (meta.recent_update_timestamps.append(ts), meta.recent_decisions.append(dec))
+    )
+    meta.add_lifecycle_event = MagicMock()
+    meta.loop_cooldown_until = None
+    meta.loop_detected_at = None
+    meta.loop_incidents = []
+    meta.tags = []
+    meta.dialectic_conditions = []
+    meta.parent_agent_id = None
+
+    monitors_dict = {agent: mon}
+    metadata_dict = {agent: meta}
+    server = make_mock_server(agent_metadata=metadata_dict, monitors=monitors_dict)
+    server.lock_manager.acquire_agent_lock_async = MagicMock(return_value=_DummyLock())
+    server.process_update_authenticated_async = ald.process_update_authenticated_async
+
+    backend.load_agent_baseline = AsyncMock(return_value=None)
+    backend.save_agent_baseline = AsyncMock(return_value=None)
+    backend.record_outcome_event = AsyncMock(return_value="out-pg")
+
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "observe")
+    monkeypatch.setattr("src.db.get_db", lambda: backend)
+    monkeypatch.setattr("src.agent_storage.get_db", lambda: backend)
+    monkeypatch.setattr(agent_storage, "_db_ready_cache", {id(backend): True})
+    monkeypatch.setattr(agent_monitor_state, "monitors", monitors_dict)
+    monkeypatch.setattr(ald, "monitors", monitors_dict)
+    monkeypatch.setattr(ald, "agent_metadata", metadata_dict)
+    monkeypatch.setattr(ald, "verify_agent_ownership", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(ald, "detect_loop_pattern", lambda *_a: (False, ""))
+    monkeypatch.setattr(ald, "save_monitor_state_async", AsyncMock())
+    monkeypatch.setattr(agent_monitor_state, "save_monitor_state_async", AsyncMock())
+    monkeypatch.setattr(agent_lifecycle, "monitors", monitors_dict)
+    monkeypatch.setattr(agent_lifecycle, "agent_metadata", metadata_dict)
+    monkeypatch.setattr(agent_lifecycle, "get_or_create_monitor", lambda aid: monitors_dict[aid])
+    monkeypatch.setattr(agent_monitor_state, "hydrate_from_db_if_fresh", AsyncMock(return_value=False))
+    monkeypatch.setattr(agent_monitor_state, "hydrate_resolved_authority_if_missing", AsyncMock(return_value=False))
+    monkeypatch.setattr(agent_monitor_state, "hydrate_stated_confidence_if_missing", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.mcp_handlers.context.get_context_agent_id", lambda: agent)
+    monkeypatch.setattr("src.mcp_handlers.context.get_context_session_key", lambda: "pg-sess")
+    monkeypatch.setattr("src.mcp_handlers.context.get_session_resolution_source", lambda: "client_session_id")
+    monkeypatch.setattr("src.mcp_handlers.context.get_session_proof_origin", lambda: "caller_asserted")
+    monkeypatch.setattr("src.mcp_handlers.context.get_trajectory_confidence", lambda: None)
+    monkeypatch.setattr("src.mcp_handlers.identity.handlers.ensure_agent_persisted", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.agent_behavioral_baseline.ensure_baseline_loaded", AsyncMock(return_value=None))
+    monkeypatch.setattr("src.agent_behavioral_baseline.compute_anomaly_entropy", lambda *_a, **_kw: 0.0)
+    monkeypatch.setattr("src.agent_behavioral_baseline.schedule_baseline_save", lambda *_a: None)
+    monkeypatch.setattr("src.agent_profile.save_profile_to_postgres", AsyncMock())
+
+    async def _call(**args):
+        ctx = UpdateContext(
+            arguments={"client_session_id": "pg-sess", "complexity": 0.5, "confidence": 0.85, **args},
+            mcp_server=server,
+        )
+        return parse_result(await run_process_update_workflow(ctx))
+
+    # --- (a) process-survived-timeout drill against real Postgres (atomic commit tx) ---
+    orig_commit = agent_storage.commit_checkpoint_assessment
+    fail_once = {"armed": True}
+
+    async def _flaky_commit(*a, **kw):
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise TimeoutError("postgres atomic commit timed out")
+        return await orig_commit(*a, **kw)
+
+    monkeypatch.setattr(agent_storage, "commit_checkpoint_assessment", _flaky_commit)
+    res_timeout = await _call(idempotency_key="pg-drill-1", response_text="Completed P3 postgres drill 1.")
+    assert res_timeout["error_code"] == "CHECKPOINT_ASSESSMENT_UNCONFIRMED"
+    cp1_id = res_timeout["checkpoint"]["checkpoint_id"]
+    assert monitors_dict[agent] is mon
+    assert monitors_dict[agent].state.update_count == 0
+    assert meta.health_status == "unknown"
+
+    # Pending lookup while delivery is 'started' returns pending without synthetic verdict.
+    pending = await _call(
+        idempotency_key="pg-drill-1",
+        response_text="Completed P3 postgres drill 1.",
+        receipt_only=True,
+        include_assessment_result=True,
+    )
+    assert pending["success"] is True
+    assert pending["assessment_result"]["status"] == "pending"
+    assert "verdict" not in pending["assessment_result"]
+
+    # Expire lease in Postgres and reclaim!
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE assessment.checkpoint_deliveries "
+            "SET lease_expires_at = clock_timestamp() - interval '5 seconds' "
+            "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(cp1_id),
+        )
+    res_reclaim = await _call(idempotency_key="pg-drill-1", response_text="Completed P3 postgres drill 1.")
+    assert res_reclaim["success"] is True
+    assert res_reclaim["checkpoint"]["assessment"]["status"] == "completed"
+    assert monitors_dict[agent].state.update_count == 1
+
+    # --- (b) §7.4 completed receipt_only + include_assessment_result ---
+    completed_lookup = await _call(
+        idempotency_key="pg-drill-1",
+        response_text="Completed P3 postgres drill 1.",
+        receipt_only=True,
+        include_assessment_result=True,
+    )
+    ar = completed_lookup["assessment_result"]
+    assert ar["status"] == "completed"
+    assert ar["checkpoint_id"] == cp1_id
+    assert ar["verdict"] in ("safe", "caution", "high-risk")
+    assert isinstance(ar["prediction_id"], str) and ar["prediction_id"]
+    assert isinstance(ar["risk_score"], float)
+
+    # Verify exact row counts + eisv_instrument stamp in Postgres:
+    async with backend.acquire() as conn:
+        state_row = await conn.fetchrow(
+            "SELECT state_id, state_json FROM core.agent_state WHERE checkpoint_id = $1",
+            uuid.UUID(cp1_id),
+        )
+        assert state_row is not None
+        import json as _json
+        sj = _json.loads(state_row["state_json"]) if isinstance(state_row["state_json"], str) else state_row["state_json"]
+        assert sj["eisv_instrument"]["updates_since_change"] == 1
+        pred_cnt = await conn.fetchval(
+            "SELECT count(*) FROM core.tactical_predictions WHERE checkpoint_id = $1 AND prediction_role = 'advertised'",
+            uuid.UUID(cp1_id),
+        )
+        gen = await conn.fetchval(
+            "SELECT attempt_generation FROM assessment.checkpoint_deliveries WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(cp1_id),
+        )
+    assert pred_cnt == 1 and gen == 2
+
+    # --- (c) process-killed / post-state-commit crash drill (cold empty monitors dict!) ---
+    # Accept cp2, claim delivery 'started', persist core.agent_state + tactical_prediction,
+    # then simulate process restart (empty monitors_dict!) and lease expiry.
+    monkeypatch.setattr(agent_storage, "commit_checkpoint_assessment", orig_commit)
+    cp2_ctx = UpdateContext(
+        arguments={
+            "client_session_id": "pg-sess",
+            "complexity": 0.5,
+            "confidence": 0.85,
+            "idempotency_key": "pg-drill-2",
+            "response_text": "Completed P3 postgres drill 2.",
+        },
+        mcp_server=server,
+    )
+    from src.services.checkpoint_service import capture_checkpoint_request
+    capture_checkpoint_request(cp2_ctx)
+    cp2 = await backend.accept_checkpoint(
+        agent_id=agent,
+        identity_id=identity_id,
+        idempotency_key="pg-drill-2",
+        request_payload=cp2_ctx.checkpoint_request,
+        report_excerpt="Completed P3 postgres drill 2.",
+        provenance=CheckpointProvenance(identity_tier="strong", proof_origin="caller_asserted"),
+        attempt_id=str(uuid.uuid4()),
+    )
+    c2 = await backend.claim_checkpoint_assessment(checkpoint_id=cp2.checkpoint_id, assessor="eisv-sync-v1")
+    assert c2.claimed is True
+    await backend.record_agent_state(
+        identity_id, 0.14, 0.82, 0.01, "EXPLORATION", 0.52,
+        {"E": 0.74, "verdict": "safe", "action": "proceed", "risk_score": 0.15},
+        risk_score=0.15, epistemic_class="agent_report", checkpoint_id=cp2.checkpoint_id,
+    )
+    cp2_pred_id = f"pg-crash-pred-{uuid.uuid4().hex[:8]}"
+    await backend.record_tactical_prediction(
+        prediction_id=cp2_pred_id, agent_id=agent, confidence=0.85,
+        decision_action="proceed", checkpoint_id=cp2.checkpoint_id, prediction_role="advertised",
+    )
+    # Simulate process restart: wipe in-memory monitors and expire cp2's lease!
+    monitors_dict.clear()
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE assessment.checkpoint_deliveries "
+            "SET lease_expires_at = clock_timestamp() - interval '5 seconds' "
+            "WHERE checkpoint_id = $1 AND assessor = 'eisv-sync-v1'",
+            uuid.UUID(cp2.checkpoint_id),
+        )
+
+    process_spy = MagicMock(wraps=UNITARESMonitor.process_update)
+    monkeypatch.setattr(UNITARESMonitor, "process_update", process_spy)
+    reconciled = await _call(idempotency_key="pg-drill-2", response_text="Completed P3 postgres drill 2.")
+
+    assert reconciled["success"] is True
+    assert reconciled["reconciled"] is True
+    assert "next_action" in reconciled
+    assert reconciled["checkpoint"]["checkpoint_id"] == cp2.checkpoint_id
+    assert reconciled["checkpoint"]["assessment"]["status"] == "completed"
+    assert reconciled["assessment_result"]["checkpoint_id"] == cp2.checkpoint_id
+    assert reconciled["assessment_result"]["prediction_id"] == cp2_pred_id
+    process_spy.assert_not_called()
+    assert agent in monitors_dict
+    assert monitors_dict[agent].state.update_count == 2
+    assert monitors_dict[agent]._last_prediction_id == cp2_pred_id
+    async with backend.acquire() as conn:
+        assert await conn.fetchval(
+            "SELECT count(*) FROM core.agent_state WHERE checkpoint_id = $1", uuid.UUID(cp2.checkpoint_id),
+        ) == 1
+        assert await conn.fetchval(
+            "SELECT count(*) FROM core.tactical_predictions WHERE checkpoint_id = $1 AND prediction_role = 'advertised'",
+            uuid.UUID(cp2.checkpoint_id),
+        ) == 1

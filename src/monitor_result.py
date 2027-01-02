@@ -580,17 +580,22 @@ def build_result(
         })
 
         try:
-            record_drift(
+            drift_kwargs = dict(
                 drift_vector=dv,
                 agent_id=monitor.agent_id,
                 update_count=monitor.state.update_count,
                 baseline=(
                     getattr(monitor, '_simulation_baseline', None)
+                    or getattr(monitor, '_staged_baseline', None)
                     or get_agent_baseline(monitor.agent_id)
                 ),
                 decision=decision['action'],
                 confidence=confidence,
             )
+            if getattr(monitor, '_staged_update', False):
+                monitor._pending_drift_telemetry = drift_kwargs
+            else:
+                record_drift(**drift_kwargs)
         except Exception as e:
             logger.debug(f"Failed to record drift telemetry: {e}")
 
