@@ -1,0 +1,1 @@
+- **skills:** Clarify in `knowledge-graph/SKILL.md` that terse operator go-aheads (`"proceed"`, `"proceed best"`, `"sounds good"`) on an explicit proposal authorize executing and landing the work through normal CI and independent review, while keeping the KG record tagged `agent-advisory` with revisit triggers so later agents can revise it on new evidence.
