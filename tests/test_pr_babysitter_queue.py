@@ -3919,6 +3919,31 @@ def test_unqueued_attention_replaces_old_blockers_without_adopting(tmp_path: Pat
         assert row["last_substantive_activity_at"] is None
 
 
+@pytest.mark.parametrize(
+    "body,labels,family",
+    [
+        ("Model: grok-4.7\nUNITARES agent: 11111111-2222-4333-8444-555555555555\n", (), "xai"),
+        ("Model: x-ai/grok-4.7\n", (), "xai"),
+        ("Model: glm-5.3\n", (), "zhipu"),
+        ("Model: deepseek-v3\n", (), "deepseek"),
+        ("Model: muse-spark-1.3\n", (), "meta"),
+        ("Model: unavailable\n", ("agent/grok",), "xai"),
+        ("", (), "unclassified"),
+    ],
+)
+def test_observation_classifies_counted_author_families(
+    tmp_path: Path, body: str, labels: tuple[str, ...], family: str
+) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pr = dict(_pr(1, draft=True, labels=labels, body=body), updatedAt=_iso(48 * 60))
+    pr["headRefName"] = "grok/family-fix"
+    del pr["statusCheckRollup"]
+    _run(tmp_path, [pr], PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    _tick, obs = _read_obs(obs_file)
+    assert obs[0]["author_family"] == family
+    assert obs[0]["head_ref"] == "grok/family-fix"
+
+
 def test_unqueued_attention_clears_retargeted_and_operator_prs(tmp_path: Path) -> None:
     obs_file = tmp_path / "obs.jsonl"
     pulls = [
