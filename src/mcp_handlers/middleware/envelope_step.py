@@ -1236,9 +1236,13 @@ def build_experience_envelope(
     # raw_governance_hint, as a bounded sync_state does; response_options
     # reports the tier whenever a non-default one is served.
     bounded_metrics = friendly_name == "check_working_state" and not include_raw
+    is_knowledge_details = (
+        friendly_name == "search_shared_memory"
+        and isinstance(source_payload.get("discovery"), dict)
+    )
     options = (
         None
-        if bounded_sync or bounded_metrics or lean_search
+        if bounded_sync or bounded_metrics or lean_search or is_knowledge_details
         else _response_options(friendly_name, source_payload, arguments)
     )
 
@@ -1666,19 +1670,50 @@ def build_experience_envelope(
                     "resolution_notes='...')."
                 )
 
-    elif canonical_name == "knowledge" and isinstance(source_payload.get("discovery"), dict):
+    elif (
+        canonical_name == "knowledge"
+        and friendly_name == "search_shared_memory"
+        and isinstance(source_payload.get("discovery"), dict)
+    ):
         # Single-discovery detail lookup via search_shared_memory(discovery_id=...):
-        # return the full finding record directly without search-list budgeting.
+        # return the finding record directly without search-list budgeting.
         discovery = source_payload["discovery"]
         envelope["discovery"] = discovery
-        for detail_key in ("details", "pagination", "resolution_notes_hint"):
-            if detail_key in source_payload and source_payload[detail_key] is not None:
-                envelope[detail_key] = source_payload[detail_key]
-        target_id = discovery.get("id") or arguments.get("discovery_id") or "..."
-        next_action = (
-            f"Full details loaded for '{target_id}'. Revise with "
-            f"knowledge(action='update', discovery_id='{target_id}', ...) when needed."
-        )
+        if source_payload.get("details") is not None:
+            envelope["details"] = source_payload["details"]
+        if source_payload.get("resolution_notes_hint") is not None:
+            envelope["resolution_notes_hint"] = _friendly_action_hint(
+                source_payload["resolution_notes_hint"]
+            )
+        target_id = discovery.get("id") or (arguments or {}).get("discovery_id") or "..."
+        pagination = source_payload.get("pagination")
+        if isinstance(pagination, dict):
+            pagination = dict(pagination)
+            if pagination.get("has_more"):
+                next_offset = pagination.get("next_offset")
+                pagination["hint"] = _friendly_action_hint(
+                    f"Continue with knowledge(action='details', discovery_id='{target_id}', "
+                    f"offset={next_offset}) or pass a larger length there."
+                )
+            envelope["pagination"] = pagination
+        if isinstance(pagination, dict) and pagination.get("has_more"):
+            offset = pagination.get("offset", 0)
+            shown = pagination.get("length", 0)
+            total = pagination.get("total_length", offset + shown)
+            next_offset = pagination.get("next_offset")
+            next_action = (
+                f"Showing chars {offset}-{offset + shown} of {total} for '{target_id}'. "
+                f"Continue with knowledge(action='details', discovery_id='{target_id}', "
+                f"offset={next_offset}), or revise with "
+                f"knowledge(action='update', discovery_id='{target_id}', status='resolved', "
+                "resolution_notes='...')."
+            )
+        else:
+            next_action = (
+                f"Full details loaded for '{target_id}'. Revise with "
+                f"knowledge(action='update', discovery_id='{target_id}', status='resolved', "
+                "resolution_notes='...') when needed."
+            )
 
     elif canonical_name == "knowledge":
         is_knowledge_search = True
@@ -2124,9 +2159,7 @@ def build_experience_envelope(
         # this ack.
         # An unbound metrics read (no tier hint) has nothing more to fetch
         # at any tier until the caller binds.
-        if friendly_name in _COMPACT_READ_ALIASES and not (
-            friendly_name == "check_working_state" and raw_hint is None
-        ):
+        if friendly_name in _COMPACT_READ_ALIASES and raw_hint is not None:
             envelope["raw_governance_available"] = True
         if raw_hint:
             # A finding write's hint names a knowledge(action='details') read

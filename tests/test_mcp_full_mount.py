@@ -319,6 +319,16 @@ def test_mode_filtered_server_preserves_custom_and_explicit_instructions():
             .instructions
             == "explicit call override"
         )
+        # On MCP 2.x, custom server instructions must also survive server/discover.
+        custom_ll = lowlevel_server(custom_server)
+        custom_handlers = getattr(custom_ll, "_request_handlers", {})
+        if "server/discover" in custom_handlers:
+            import asyncio
+
+            entry = custom_handlers["server/discover"]
+            ctx = type("Ctx", (), {"protocol_version": "2026-07-28"})()
+            discovered = asyncio.run(entry.handler(ctx, None))
+            assert discovered.instructions == "custom test instructions"
     finally:
         reset_request_advertisement_mode(token)
 

@@ -1195,14 +1195,29 @@ async def handle_search_knowledge_graph(
     to ``handle_get_discovery_details`` so progressive callers can open full
     finding details via ``search_shared_memory(discovery_id=...)`` in one call.
     """
-    discovery_id = arguments.get("discovery_id")
-    if isinstance(discovery_id, str) and discovery_id.strip():
-        if arguments.get("query") or arguments.get("search_query"):
+    if "discovery_id" in arguments and arguments["discovery_id"] is not None:
+        raw_id = arguments["discovery_id"]
+        cleaned_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not cleaned_id:
+            return [error_response(
+                "discovery_id must be a non-empty string.",
+                error_code="INVALID_PARAM",
+            )]
+        has_query = any(
+            isinstance(arguments.get(k), str) and arguments[k].strip()
+            for k in ("query", "search_query")
+        )
+        if has_query:
             return [error_response(
                 "Pass either discovery_id (to open one finding's full details) or query (to search), not both.",
                 error_code="INVALID_PARAM",
             )]
-        return await handle_get_discovery_details(arguments)
+        # Forward only discovery_id (plus response_mode when supplied) so
+        # search_shared_memory's dropped pagination fields are never read here.
+        detail_args: Dict[str, Any] = {"discovery_id": cleaned_id}
+        if arguments.get("response_mode") is not None:
+            detail_args["response_mode"] = arguments["response_mode"]
+        return await handle_get_discovery_details(detail_args)
     # The decorator's timeout started a moment earlier; the second pass's
     # response reserve covers the difference.
     deadline = time.monotonic() + KNOWLEDGE_SEARCH_TIMEOUT_S

@@ -218,6 +218,11 @@ def test_dropped_params_are_never_read_by_the_injected_action():
         source = inspect.getsource(obj)
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                # handle_search_knowledge_graph delegates single-finding lookups
+                # to handle_get_discovery_details with an explicit {discovery_id,
+                # response_mode} dict, never forwarding search's `arguments`.
+                if node.func.id == "handle_get_discovery_details":
+                    continue
                 helper = getattr(knowledge_handlers, node.func.id, None)
                 if (inspect.isfunction(helper) or inspect.isclass(helper)) and (
                     helper.__module__ == knowledge_handlers.__name__
@@ -344,10 +349,14 @@ def test_discovery_reads_disclose_the_call_gate():
 
 
 @pytest.mark.parametrize(
-    "lure", ["content", "summary", "discovery_id", "superseded_by"]
+    "lure", ["content", "summary", "superseded_by"]
 )
 def test_write_lures_are_gone(lure):
-    """The parameters that actually misled a model, named individually."""
+    """The write-only parameters that misled a model remain dropped.
+
+    `discovery_id` was intentionally re-admitted in interface contract 3.18.0
+    as a read-only single-finding details lookup on `search_shared_memory`.
+    """
     assert lure in ALIAS_SCHEMA_DROP["search_shared_memory"], (
         f"{lure} is back on the read alias; this is the exact affordance that "
         "made a local model choose search_shared_memory for an update task"

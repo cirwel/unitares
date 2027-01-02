@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2027-01-02T06:58:28Z",
+  "verified_at": "2027-01-02T07:13:02Z",
   "verified_date": "2027-01-02",
-  "verifier": "gemini-4-neon-xhigh: updated dialectic-reasoning (record_external_verdict) and knowledge-graph (search_shared_memory discovery_id details); verified governance-fundamentals, governance-lifecycle, and unitares-governance claims remain accurate across Wave 1 hygiene diff",
+  "verifier": "gemini-4-neon-xhigh: updated dialectic-reasoning (record_external_verdict) and knowledge-graph (search_shared_memory discovery_id details); verified governance-fundamentals, governance-lifecycle, and unitares-governance claims remain accurate after council fixes",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "3eb1181e38ae3d10",
     "unitares/skills/dialectic-reasoning/SKILL.md": "08c619fbb54c39f4",
@@ -20,7 +20,7 @@
     "unitares/src/mcp_handlers/identity/session.py": "7d5ae692c03e1e2c",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "74a709557160318e",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
-    "unitares/src/mcp_handlers/middleware/envelope_step.py": "98973b494ca4527d",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "b1ba75ca01bcffe7",
     "unitares/src/mcp_handlers/middleware/identity_step.py": "e260613e35982163",
     "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
     "unitares/src/mcp_handlers/tool_stability.py": "89f4f39f23bbee0b",
@@ -32,6 +32,9 @@
   "superseded_digests": {
     "unitares/skills/dialectic-reasoning/SKILL.md": [
       "f6a16738845e8265"
+    ],
+    "unitares/skills/governance-lifecycle/SKILL.md": [
+      "e2db88d12dbdc81c"
     ],
     "unitares/skills/knowledge-graph/SKILL.md": [
       "c7addeb875978529"
