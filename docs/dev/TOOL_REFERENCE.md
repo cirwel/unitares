@@ -1011,17 +1011,17 @@ RETURNS:
 
 SEE ALSO:
 - knowledge(action='store') - Full-featured discovery storage (more fields, types, severity)
-- search_knowledge_graph() - Find notes and other discoveries (read, not write)
+- search_shared_memory() - Find notes and other discoveries (read, not write)
 - knowledge(action='get') - Get your notes (read, not write)
 
 ALTERNATIVES:
 - Want full control? → Use knowledge(action='store') (more fields, can set type/severity)
-- Want to find notes? → Use search_knowledge_graph() (read, not write)
+- Want to find notes? → Use search_shared_memory() (read, not write)
 - Want your notes? → Use knowledge(action='get') (read, not write)
 
 RELATED TOOLS:
 - knowledge(action='store'): Full-featured discovery storage (more fields)
-- search_knowledge_graph: Find notes and other discoveries
+- search_shared_memory: Find notes and other discoveries
 
 ~~~text
 EXAMPLE REQUEST (simple):
@@ -1294,7 +1294,7 @@ Read two fields as different questions: available says the adapter could run (a 
 
 Inspect one inference host by host_id: registry record and readiness; to find ids use list_inference_hosts.
 
-Read accepts_host_id_from, not available, to learn which tool will take it. An unregistered id returns INFERENCE_HOST_NOT_FOUND rather than an empty record, so enumerate ids with list_inference_hosts; consult reaches every advisory host (legacy call_model and delegate_inference are deprecated). Reading the record neither invokes the host nor proves its credentials work.
+Read accepts_host_id_from, not available, to learn which tool will take it. An unregistered id returns INFERENCE_HOST_NOT_FOUND rather than an empty record, so enumerate ids with list_inference_hosts; consult reaches every advisory host (legacy delegate_inference is deprecated). Reading the record neither invokes the host nor proves its credentials work.
 
 ### `consult`
 

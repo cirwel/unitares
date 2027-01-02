@@ -202,7 +202,7 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "learn which tool will take it. An unregistered id returns "
         "INFERENCE_HOST_NOT_FOUND rather than an empty record, so enumerate "
         "ids with list_inference_hosts; consult reaches every advisory host "
-        "(legacy call_model and delegate_inference are deprecated). Reading "
+        "(legacy delegate_inference is deprecated). Reading "
         "the record neither invokes the host nor proves its credentials work."
     ),
     "delegate_inference": (
